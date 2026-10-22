@@ -12884,14 +12884,36 @@ public:
             }
             return covered_bits < container_bits;
         };
-        std::map<std::string, std::uint32_t, std::less<>> call_occurrence_by_site;
+        /// Stores a borrowed call-site ID and its durable operation occurrence for sorted memory-route lookup.
+        /// The view remains valid while the staged FunctionWork graph projections are retained through this pass.
+        struct CallSiteOccurrenceIndexEntry final {
+            /// Borrowed stable call-boundary identity, ordered lexicographically like the former transparent map.
+            std::string_view call_site;
+            /// Durable semantic operation occurrence selected by the first staged row for this call-site identity.
+            std::uint32_t occurrence{};
+        };
+        std::vector<CallSiteOccurrenceIndexEntry> call_occurrence_by_site;
+        std::uint64_t call_site_occurrence_lookup_candidate_count{};
         for (const auto& caller : work) {
             for (const auto& call : caller.graph->call_boundaries) {
                 const auto occurrence = caller.operation_occurrences.find(call.operation);
-                if (occurrence != caller.operation_occurrences.end())
-                    call_occurrence_by_site.try_emplace(call.id, occurrence->second);
+                if (occurrence == caller.operation_occurrences.end())
+                    continue;
+                call_occurrence_by_site.push_back(CallSiteOccurrenceIndexEntry{call.id, occurrence->second});
+                add_saturated(call_site_occurrence_lookup_candidate_count, 1U);
             }
         }
+        // Stable ordering preserves work/call-boundary insertion order for duplicate IDs; unique keeps the same
+        // first occurrence that map::try_emplace selected while replacing per-node string keys with borrowed views.
+        std::ranges::stable_sort(call_occurrence_by_site, {}, &CallSiteOccurrenceIndexEntry::call_site);
+        const auto duplicate_call_site_occurrence_rows_removed = call_site_occurrence_lookup_candidate_count -
+            static_cast<std::uint64_t>(call_occurrence_by_site.size());
+        const auto duplicate_call_site_range = std::ranges::unique(
+            call_occurrence_by_site, {}, &CallSiteOccurrenceIndexEntry::call_site);
+        call_occurrence_by_site.erase(duplicate_call_site_range.begin(), duplicate_call_site_range.end());
+        const auto unique_call_site_occurrence_lookup_rows = call_occurrence_by_site.size();
+        std::uint64_t call_site_occurrence_lookup_match_count{};
+        std::uint64_t call_site_occurrence_lookup_miss_count{};
         /// Resolves one Global DFG node reference only when its installed body revision matches the staged inventory.
         /// @param reference Stable function/revision/local-ID tuple from a value-flow memory component.
         /// @return Owning staged function record, or null when the reference is stale or outside this build inventory.
@@ -13259,9 +13281,17 @@ public:
                     route.caller_memory_offset = invocation->caller_memory_offset;
                     route.callee_memory_base = invocation->callee_memory_base;
                     route.callee_memory_offset = invocation->callee_memory_offset;
-                    if (const auto call = call_occurrence_by_site.find(invocation->call_site);
-                        call != call_occurrence_by_site.end())
-                        route.call_occurrence = call->second;
+                    const auto call = std::ranges::lower_bound(
+                        call_occurrence_by_site, std::string_view{invocation->call_site}, {},
+                        &CallSiteOccurrenceIndexEntry::call_site);
+                    if (call != call_occurrence_by_site.end() &&
+                        call->call_site == std::string_view{invocation->call_site}) {
+                        route.call_occurrence = call->occurrence;
+                        add_saturated(call_site_occurrence_lookup_match_count, 1U);
+                    } else {
+                        // Keep an unresolved route explicitly partial instead of attaching a similarly named callsite.
+                        add_saturated(call_site_occurrence_lookup_miss_count, 1U);
+                    }
                     invocation_routes.push_back(std::move(route));
                 }
                 state_alternative.invocation_routes = std::move(invocation_routes);
@@ -13338,6 +13368,28 @@ public:
                     "only for the listed source bit intervals.");
             }
         }
+        std::uint64_t call_site_occurrence_lookup_vector_capacity_bytes{};
+        add_capacity_bytes(call_site_occurrence_lookup_vector_capacity_bytes,
+                           call_occurrence_by_site.capacity(), sizeof(CallSiteOccurrenceIndexEntry));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.candidate_count",
+                                    bounded_telemetry_count(call_site_occurrence_lookup_candidate_count));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.index_row_count",
+                                    bounded_telemetry_count(unique_call_site_occurrence_lookup_rows));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.duplicate_rows_removed",
+                                    bounded_telemetry_count(duplicate_call_site_occurrence_rows_removed));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.map_rows_avoided",
+                                    bounded_telemetry_count(unique_call_site_occurrence_lookup_rows));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release",
+                                    bounded_telemetry_count(call_site_occurrence_lookup_vector_capacity_bytes));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.route_match_count",
+                                    bounded_telemetry_count(call_site_occurrence_lookup_match_count));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.route_miss_count",
+                                    bounded_telemetry_count(call_site_occurrence_lookup_miss_count));
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.strategy",
+                                    "stable_sorted_borrowed_string_views");
+        // Invocation routes now own only occurrence indexes; release the borrowed lookup rows before later projections.
+        std::vector<CallSiteOccurrenceIndexEntry>{}.swap(call_occurrence_by_site);
+        memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.released_after_use", true);
         memory_state_span.attribute("class_recovery.memory_state_candidate_count",
                                     static_cast<std::int64_t>(memory_state_candidate_count));
         memory_state_span.attribute("class_recovery.memory_state_packed_candidate_count",
@@ -13393,7 +13445,25 @@ public:
                                         bounded_telemetry_count(
                                             function_entry_duplicate_directory_entries_avoided)},
                        telemetry::Field{"function_entry_lookup_strategy",
-                                        "reused_lifetime_address_index"}});
+                                        "reused_lifetime_address_index"},
+                       telemetry::Field{"call_site_occurrence_lookup_candidate_count",
+                                        bounded_telemetry_count(call_site_occurrence_lookup_candidate_count)},
+                       telemetry::Field{"call_site_occurrence_lookup_index_row_count",
+                                        bounded_telemetry_count(unique_call_site_occurrence_lookup_rows)},
+                       telemetry::Field{"call_site_occurrence_lookup_duplicate_rows_removed",
+                                        bounded_telemetry_count(duplicate_call_site_occurrence_rows_removed)},
+                       telemetry::Field{"call_site_occurrence_lookup_map_rows_avoided",
+                                        bounded_telemetry_count(unique_call_site_occurrence_lookup_rows)},
+                       telemetry::Field{"call_site_occurrence_lookup_vector_capacity_bytes_before_release",
+                                        bounded_telemetry_count(
+                                            call_site_occurrence_lookup_vector_capacity_bytes)},
+                       telemetry::Field{"call_site_occurrence_lookup_route_match_count",
+                                        bounded_telemetry_count(call_site_occurrence_lookup_match_count)},
+                       telemetry::Field{"call_site_occurrence_lookup_route_miss_count",
+                                        bounded_telemetry_count(call_site_occurrence_lookup_miss_count)},
+                       telemetry::Field{"call_site_occurrence_lookup_strategy",
+                                        "stable_sorted_borrowed_string_views"},
+                       telemetry::Field{"call_site_occurrence_lookup_released_after_use", true}});
 
         for (std::size_t group_index = 0; group_index < model->object_groups.size(); ++group_index) {
             auto& group = model->object_groups[group_index];

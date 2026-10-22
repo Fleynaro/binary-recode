@@ -1131,3 +1131,43 @@ This continuation took about 8 minutes from 02:43:40 through 02:51:33 UTC. Inven
 ### Final Outcome
 
 The memory-stage duplicate address directory is removed, and the sibling-call integration test verifies telemetry, release ordering, and route behavior. Focused and complete Class Recovery VERIFY both pass. This closes one bounded P2 lookup-directory improvement only; the overall PSM objective and P2/P10 acceptance gates remain open. A checkpoint commit is being created before continuing the residency audit.
+
+## Continuation Addendum (2026-10-22 02:51 UTC - in progress)
+
+### Task Statement
+
+Continue the Program Semantic Model P2 residency audit from the new checkpoint. Inspect remaining whole-program field/type evidence indexes and accumulators for a safe, semantics-preserving lifetime or representation improvement. Implement the next concrete improvement only after verifying its ordering, identity, and last-use contract; add focused tests, telemetry, documentation, and PSM ledger evidence; run focused and complete Class Recovery VERIFY; commit a checkpoint and continue the larger PSM objective.
+
+### Execution Timeline
+
+- 2026-10-22 02:51:58 UTC - Verified the function-entry directory checkpoint is committed and the worktree is clean; started the next field/type evidence residency audit.
+- 2026-10-22 02:52 UTC - Located `call_occurrence_by_site`, a memory-stage tree map that duplicates Global DFG call IDs and remains live after route translation; selected a stable sorted borrowed-view index with first-row-preserving deduplication.
+- 2026-10-22 02:54 UTC - The first focused compile reached the changed service module and failed because one map-style `.second` access remained after introducing a named index-entry struct; corrected it to `.occurrence` before rerunning.
+- 2026-10-22 03:00 UTC - The corrected focused compile passed, but the sibling-route test showed zero lookups: that fixture's route is injected by an earlier discriminator-evidence projection and does not traverse this callsite index. Moved hit/miss assertions to the nested fragment fixture, whose memory route is produced by `resolve_value_at`.
+
+### Implementation Details
+
+Replaced the memory-stage `map<string, occurrence>` callsite directory with a stable-sorted flat vector of `string_view` plus durable operation-occurrence rows. The views borrow call IDs from immutable staged graph projections, which remain alive through route translation; they are never stored in the semantic model. Stable sorting preserves work/call-boundary insertion order for equal IDs, then adjacent unique keeps the same first row selected by `try_emplace`. Exact binary search retains logarithmic lookup and assigns the same durable occurrence. The vector is swapped empty immediately after all memory routes are translated. Stage span and completion log now report candidate and unique row counts, removed duplicates, rows replacing former map nodes, temporary vector capacity, route hits/misses, strategy, and release. Updated the [Class Recovery README](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and [PSM ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+`KeepsSiblingCallRoutesToSharedStoreDistinct` checks the directory row count, strategy, and release timing. `ComposesNestedCalleeStoreFragmentsAcrossRoute` exercises actual `resolve_value_at` call-context routes and asserts both route hops resolve to the exact expected call occurrences, two lookup hits, zero misses, release telemetry, and matching completion-log counts.
+
+### Problems and Resolutions
+
+The first focused VERIFY attempt failed during compilation with MSVC C2039 at the new callsite lookup: the replacement entry uses a named `occurrence` field but one translated line still accessed `.second` from the former map value. Corrected the field access. The next focused run exposed a test-placement mistake: the sibling-route fixture creates routes earlier from discriminator evidence, so its existing route assertions do not exercise this memory-stage index and the newly added hit counter correctly stayed zero. Moved the hit/miss assertions to `ComposesNestedCalleeStoreFragmentsAcrossRoute`, which obtains its route from `resolve_value_at`; the sibling fixture continues checking index population and release. The service behavior and existing snapshot semantics remained unchanged.
+
+### Validation
+
+- `git diff --check` - passed before validation; expected Git line-ending notices only.
+- First attempt: `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryMemoryStateIntegration.KeepsSiblingCallRoutesToSharedStoreDistinct` - failed to compile with MSVC C2039 for the stale `.second` member. The wrapper ran about 135 seconds while reconfiguring and compiling; no test executed.
+- Second attempt, after the compile fix: same focused command - compiled but the C++ test failed after 0.17 seconds because the fixture did not exercise the new lookup and therefore reported zero route hits. Mermaid validation passed in 32.33 seconds; CTest returned failure in 32.91 seconds. This assertion was moved to the resolver-produced route fixture.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryMemoryStateIntegration.KeepsSiblingCallRoutesToSharedStoreDistinct:ClassRecoveryMemoryStateIntegration.ComposesNestedCalleeStoreFragmentsAcrossRoute` - passed both selected C++ tests and Mermaid validation (CTest 31.81 seconds; Mermaid 31.63 seconds). Exact two-hop resolver route produced two callsite hits and zero misses.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed the complete registered Class Recovery suite and Mermaid validation (CTest 48.33 seconds; C++ suite 19.66 seconds, Mermaid check 28.64 seconds). The incremental build reported no work to do; snapshots matched.
+- No full-project suite, formatter, or static-analysis command was run.
+
+### Performance and Process Reflection
+
+This continuation took about 11 minutes 30 seconds from 02:51:58 through 03:03:28 UTC. The lookup/lifetime audit and diagnosing which fixture exercised the new route path used about 2 minutes 30 seconds; implementation, tests, documentation, and report updates used about 2 minutes 15 seconds; build/test execution and waits used about 6 minutes 40 seconds; final review used about 5 seconds. Three focused wrapper invocations and one full service invocation ran. The first cold focused attempt reconfigured CMake and built 54 tasks before stopping on the source compile error; the corrected-code attempt built 27 tasks before the test assertion failure; the final focused attempt rebuilt the changed test module in five tasks. Full incremental VERIFY reported no work to build. Both failed attempts were code/test-placement issues, not environment or dependency failures. The focused and full service checks were appropriate because the compact lookup feeds whole-program memory routes. No package installation, full-project build, formatting, or static analysis ran.
+
+### Final Outcome
+
+The copied string-key tree map is replaced with a borrowed sorted directory, lookup behavior is covered by exact nested-call route assertions, and the temporary storage is released at last use. Focused and complete Class Recovery VERIFY pass with unchanged snapshots and valid Mermaid reports. A checkpoint commit is being created before continuing the broader PSM residency work; P2 and P10 remain open.

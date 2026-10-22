@@ -959,12 +959,27 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         "class_recovery.memory_state.callee_membership_marker_capacity_bytes");
     const auto avoided_entry_directory_rows = read_memory_state_count(
         "class_recovery.memory_state.function_entry_lookup.duplicate_directory_entries_avoided");
+    const auto call_site_candidates = read_memory_state_count(
+        "class_recovery.memory_state.call_site_lookup.candidate_count");
+    const auto call_site_index_rows = read_memory_state_count(
+        "class_recovery.memory_state.call_site_lookup.index_row_count");
+    const auto call_site_duplicates = read_memory_state_count(
+        "class_recovery.memory_state.call_site_lookup.duplicate_rows_removed");
+    const auto call_site_map_rows_avoided = read_memory_state_count(
+        "class_recovery.memory_state.call_site_lookup.map_rows_avoided");
+    const auto call_site_index_capacity = read_memory_state_count(
+        "class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
     ASSERT_TRUE(candidate_rows);
     ASSERT_TRUE(unique_edges);
     ASSERT_TRUE(duplicate_rows);
     ASSERT_TRUE(avoided_forward_rows);
     ASSERT_TRUE(marker_bytes);
     ASSERT_TRUE(avoided_entry_directory_rows);
+    ASSERT_TRUE(call_site_candidates);
+    ASSERT_TRUE(call_site_index_rows);
+    ASSERT_TRUE(call_site_duplicates);
+    ASSERT_TRUE(call_site_map_rows_avoided);
+    ASSERT_TRUE(call_site_index_capacity);
     EXPECT_GE(*candidate_rows, 3)
         << "Both caller callsites and the relay-to-writer call must resolve a target candidate.";
     EXPECT_GT(*duplicate_rows, 0)
@@ -992,6 +1007,31 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     ASSERT_NE(entry_lookup_released_value, nullptr);
     EXPECT_TRUE(*entry_lookup_released_value)
         << "The shared address directory is released before memory field-query facts accumulate.";
+    EXPECT_EQ(*call_site_candidates,
+              static_cast<std::int64_t>(caller_graph->call_boundaries.size() +
+                                        relay_graph->call_boundaries.size() +
+                                        writer_graph->call_boundaries.size()));
+    EXPECT_EQ(*call_site_index_rows, 3)
+        << "The sorted borrowed index keeps one row per unique call-site ID in the three-function fixture.";
+    EXPECT_EQ(*call_site_duplicates, 0);
+    EXPECT_EQ(*call_site_map_rows_avoided, *call_site_index_rows)
+        << "Every former tree-map row is replaced by one borrowed flat-index row.";
+    EXPECT_GT(*call_site_index_capacity, 0);
+    const auto call_site_strategy = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(call_site_strategy, memory_state_span->attributes.end());
+    const auto* call_site_strategy_value = std::get_if<std::string>(&call_site_strategy->value);
+    ASSERT_NE(call_site_strategy_value, nullptr);
+    EXPECT_EQ(*call_site_strategy_value, "stable_sorted_borrowed_string_views");
+    const auto call_site_released = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.released_after_use",
+        &telemetry::Field::key);
+    ASSERT_NE(call_site_released, memory_state_span->attributes.end());
+    const auto* call_site_released_value = std::get_if<bool>(&call_site_released->value);
+    ASSERT_NE(call_site_released_value, nullptr);
+    EXPECT_TRUE(*call_site_released_value)
+        << "The borrowed callsite directory is released after all memory routes have been translated.";
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
             log.message != "Projected local and interprocedural field memory sources")
@@ -1002,19 +1042,34 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
             log.fields, "function_entry_lookup_duplicate_directory_entries_avoided", &telemetry::Field::key);
         const auto strategy = std::ranges::find(
             log.fields, "function_entry_lookup_strategy", &telemetry::Field::key);
+        const auto callsite_strategy = std::ranges::find(
+            log.fields, "call_site_occurrence_lookup_strategy", &telemetry::Field::key);
+        const auto callsite_release = std::ranges::find(
+            log.fields, "call_site_occurrence_lookup_released_after_use", &telemetry::Field::key);
+        const auto callsite_rows = std::ranges::find(
+            log.fields, "call_site_occurrence_lookup_index_row_count", &telemetry::Field::key);
         return field != log.fields.end() && std::get_if<std::int64_t>(&field->value) != nullptr &&
                *std::get_if<std::int64_t>(&field->value) == *duplicate_rows &&
                avoided_entries != log.fields.end() && std::get_if<std::int64_t>(&avoided_entries->value) != nullptr &&
                *std::get_if<std::int64_t>(&avoided_entries->value) == *avoided_entry_directory_rows &&
                strategy != log.fields.end() && std::get_if<std::string>(&strategy->value) != nullptr &&
-               *std::get_if<std::string>(&strategy->value) == "reused_lifetime_address_index";
-    })) << "The stage log must expose duplicate suppression and the reused address-index strategy.";
+               *std::get_if<std::string>(&strategy->value) == "reused_lifetime_address_index" &&
+               callsite_strategy != log.fields.end() &&
+               std::get_if<std::string>(&callsite_strategy->value) != nullptr &&
+               *std::get_if<std::string>(&callsite_strategy->value) ==
+                   "stable_sorted_borrowed_string_views" &&
+               callsite_rows != log.fields.end() && std::get_if<std::int64_t>(&callsite_rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&callsite_rows->value) == *call_site_index_rows &&
+               callsite_release != log.fields.end() && std::get_if<bool>(&callsite_release->value) != nullptr &&
+               *std::get_if<bool>(&callsite_release->value);
+    })) << "The stage log must expose duplicate suppression, the reused address-index strategy, and the bounded callsite lookup result.";
 }
 
 /// Verifies STOREs in an intermediate callee and its leaf compose into one complete nested-call memory path.
 /// The relay's outer bytes survive the leaf's middle-byte overwrite in one shared alternative.
 TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcrossRoute) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
@@ -1174,6 +1229,65 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) > 0;
     })) << "The aggregate build span reports the bounded count of composed current-memory paths.";
+    const auto memory_state_span = std::ranges::find(
+        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    const auto read_lookup_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find_if(memory_state_span->attributes,
+            [&](const telemetry::Field& candidate) { return candidate.key == key; });
+        if (attribute == memory_state_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto callsite_candidates = read_lookup_count(
+        "class_recovery.memory_state.call_site_lookup.candidate_count");
+    const auto callsite_rows = read_lookup_count(
+        "class_recovery.memory_state.call_site_lookup.index_row_count");
+    const auto callsite_matches = read_lookup_count(
+        "class_recovery.memory_state.call_site_lookup.route_match_count");
+    const auto callsite_misses = read_lookup_count(
+        "class_recovery.memory_state.call_site_lookup.route_miss_count");
+    const auto callsite_capacity = read_lookup_count(
+        "class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
+    ASSERT_TRUE(callsite_candidates);
+    ASSERT_TRUE(callsite_rows);
+    ASSERT_TRUE(callsite_matches);
+    ASSERT_TRUE(callsite_misses);
+    ASSERT_TRUE(callsite_capacity);
+    EXPECT_EQ(*callsite_candidates, 2);
+    EXPECT_EQ(*callsite_rows, 2);
+    EXPECT_EQ(*callsite_matches, 2)
+        << "The one complete two-hop resolver route must bind both call IDs through the borrowed index.";
+    EXPECT_EQ(*callsite_misses, 0);
+    EXPECT_GT(*callsite_capacity, 0);
+    const auto callsite_strategy = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(callsite_strategy, memory_state_span->attributes.end());
+    const auto* callsite_strategy_value = std::get_if<std::string>(&callsite_strategy->value);
+    ASSERT_NE(callsite_strategy_value, nullptr);
+    EXPECT_EQ(*callsite_strategy_value, "stable_sorted_borrowed_string_views");
+    const auto callsite_released = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.released_after_use",
+        &telemetry::Field::key);
+    ASSERT_NE(callsite_released, memory_state_span->attributes.end());
+    const auto* callsite_released_value = std::get_if<bool>(&callsite_released->value);
+    ASSERT_NE(callsite_released_value, nullptr);
+    EXPECT_TRUE(*callsite_released_value);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Projected local and interprocedural field memory sources")
+            return false;
+        const auto matches = std::ranges::find(
+            log.fields, "call_site_occurrence_lookup_route_match_count", &telemetry::Field::key);
+        const auto misses = std::ranges::find(
+            log.fields, "call_site_occurrence_lookup_route_miss_count", &telemetry::Field::key);
+        return matches != log.fields.end() && std::get_if<std::int64_t>(&matches->value) != nullptr &&
+               *std::get_if<std::int64_t>(&matches->value) == *callsite_matches &&
+               misses != log.fields.end() && std::get_if<std::int64_t>(&misses->value) != nullptr &&
+               *std::get_if<std::int64_t>(&misses->value) == *callsite_misses;
+    })) << "The completion log must match the callsite lookup results observed on the memory-state span.";
 }
 
 /// Verifies a sparse local relay write composes with both caller-entry and nested leaf bytes.

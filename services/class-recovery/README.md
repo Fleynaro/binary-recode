@@ -38,7 +38,10 @@ unique edges, duplicate candidates, removed forward membership rows, and the tem
 The call-effect stage reuses the exact entry-address directory already built for lifetime analysis; its first ordered
 function index preserves the former first-match lookup for duplicate entries. The shared directory is released after
 its last memory-state lookup, before per-field source facts accumulate, and telemetry reports the avoided duplicate
-directory rows and release strategy.
+directory rows and release strategy. Memory invocation routes use a stable sorted vector of borrowed call-site IDs
+instead of a second tree map with copied string keys. Duplicate IDs retain the former first-call occurrence, lookups
+remain logarithmic, and the flat directory is released as soon as every resolved route has been translated to durable
+operation-occurrence indexes; the span and completion log report hit/miss counts and its temporary capacity.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`
