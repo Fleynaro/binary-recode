@@ -17,6 +17,50 @@ Get-Content -LiteralPath $cacheFile | ForEach-Object {
 
 $sourceDirectory = [IO.Path]::GetFullPath($env:SCRIPT_DIR).Replace('\', '/').TrimEnd('/')
 $vcpkgToolchain = [IO.Path]::GetFullPath((Join-Path $env:VCPKG_ROOT 'scripts\buildsystems\vcpkg.cmake')).Replace('\', '/')
+
+# Resolve the build switch with the same process-environment, then root-.env precedence as CMake.
+# Returning an invalid marker forces configure, where CMake emits the actionable value error.
+function Get-RecodeDisablePdbValue {
+    $rawValue = $null
+    if (Test-Path Env:RECODE_DISABLE_PDB) {
+        $rawValue = $env:RECODE_DISABLE_PDB
+    } else {
+        $envFile = Join-Path $sourceDirectory '.env'
+        if (Test-Path -LiteralPath $envFile) {
+            $entries = @(Get-Content -LiteralPath $envFile | Where-Object {
+                $_ -match '^\s*(?:export\s+)?RECODE_DISABLE_PDB\s*='
+            })
+            if ($entries.Count -gt 1) {
+                return '__INVALID__'
+            }
+            if ($entries.Count -eq 1) {
+                $rawValue = [regex]::Replace(
+                    $entries[0],
+                    '^\s*(?:export\s+)?RECODE_DISABLE_PDB\s*=\s*',
+                    ''
+                )
+                $rawValue = [regex]::Replace($rawValue, '\s+#.*$', '').Trim()
+            }
+        }
+    }
+
+    if ($null -eq $rawValue) {
+        return 'OFF'
+    }
+    $rawValue = $rawValue.Trim()
+    if ($rawValue.Length -ge 2 -and (
+        ($rawValue.StartsWith('"') -and $rawValue.EndsWith('"')) -or
+        ($rawValue.StartsWith("'") -and $rawValue.EndsWith("'"))
+    )) {
+        $rawValue = $rawValue.Substring(1, $rawValue.Length - 2)
+    }
+    switch ($rawValue.ToLowerInvariant()) {
+        { $_ -in @('1', 'true', 'yes', 'on') } { return 'ON' }
+        { $_ -in @('0', 'false', 'no', 'off') } { return 'OFF' }
+        default { return '__INVALID__' }
+    }
+}
+
 $expected = [ordered]@{
     CMAKE_HOME_DIRECTORY = $sourceDirectory
     CMAKE_GENERATOR = 'Ninja'
@@ -25,6 +69,7 @@ $expected = [ordered]@{
     CMAKE_BUILD_TYPE = $env:BUILD_CONFIG
     BUILD_TESTING = $env:RUN_TESTS
     RECODE_ENABLE_VTUNE_PROFILING = $env:PROFILE_CMAKE_OPTION
+    RECODE_DISABLE_PDB = Get-RecodeDisablePdbValue
 }
 
 # Profile mode and filters affect the generated profile target only when profiling is enabled.
