@@ -7181,6 +7181,8 @@ public:
                                      bounded_handoff_count(graph_handoff_unique_storage_slot_count));
         graph_handoff_span.attribute("class_recovery.graph_handoff.unique_storage_slot_capacity_bytes",
                                      bounded_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.anchor_lookup_strategy",
+                                     "sorted_function_work_binary_search");
         graph_handoff_span.result("complete");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Detached compact graph facts for semantic staging",
@@ -7190,7 +7192,8 @@ public:
                        telemetry::Field{"unique_storage_slot_count",
                                         bounded_handoff_count(graph_handoff_unique_storage_slot_count)},
                        telemetry::Field{"unique_storage_slot_capacity_bytes",
-                                        bounded_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes)}});
+                                        bounded_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes)},
+                       telemetry::Field{"anchor_lookup_strategy", "sorted_function_work_binary_search"}});
         std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
             return std::tie(left.function_anchor, left.content_id) <
                    std::tie(right.function_anchor, right.content_id);
@@ -7198,9 +7201,14 @@ public:
         // Freeze dense positions before cross-stage callback descriptors refer to owners by index.
         for (std::size_t index = 0U; index < work.size(); ++index)
             work[index].function_index = static_cast<std::uint32_t>(index);
-        std::map<std::string, FunctionWork*, std::less<>> work_by_anchor;
-        for (auto& item : work)
-            work_by_anchor.emplace(item.function_anchor, &item);
+        /// Resolves a durable function anchor directly in the immutable sorted work vector.
+        /// The `(anchor, content)` ordering makes the first equal anchor match the same row the former map kept.
+        /// @param anchor Content-independent function identity already normalized for this build's image manifest.
+        /// @return First staged owner with that anchor, or null when the function is outside the pinned inventory.
+        const auto find_work_by_anchor = [&](const std::string& anchor) -> FunctionWork* {
+            const auto found = std::ranges::lower_bound(work, anchor, {}, &FunctionWork::function_anchor);
+            return found == work.end() || found->function_anchor != anchor ? nullptr : &*found;
+        };
         auto initial_analysis_call_targets = policy.initial_analysis_call_targets;
         canonicalize_analysis_call_target_facts(initial_analysis_call_targets);
         std::set<std::string, std::less<>> indirect_calls_by_id;
@@ -7246,10 +7254,10 @@ public:
             }
         }
         const auto find_work = [&](const FunctionKey& function, std::uint64_t graph_version) -> FunctionWork* {
-            const auto found = work_by_anchor.find(make_function_anchor(function, canonical_source_manifest));
-            if (found == work_by_anchor.end() || found->second->graph->graph_version != graph_version)
+            auto* found = find_work_by_anchor(make_function_anchor(function, canonical_source_manifest));
+            if (!found || !found->graph || found->graph->graph_version != graph_version)
                 return nullptr;
-            return found->second;
+            return found;
         };
         const auto find_occurrence = [&](const GlobalDfgNodeRef& node) -> std::optional<std::uint32_t> {
             const auto* item = find_work(node.function, node.graph_version);
@@ -7317,10 +7325,10 @@ public:
                                                  contract->registration_call.graph_version);
             auto* dispatch_owner = find_work(contract->dispatch_call.function,
                                              contract->dispatch_call.graph_version);
-            const auto callback = work_by_anchor.find(
+            const auto* callback = find_work_by_anchor(
                 make_function_anchor(contract->callback_function, canonical_source_manifest));
-            if (!registration_owner || !dispatch_owner || callback == work_by_anchor.end() ||
-                callback->second->graph->function != contract->callback_function) {
+            if (!registration_owner || !dispatch_owner || !callback || !callback->graph ||
+                callback->graph->function != contract->callback_function) {
                 const auto error = Error::make(
                     DiagnosticCode::invalid_argument,
                     "External callback relation references a stale call graph or an uninstalled callback body");
@@ -7333,7 +7341,7 @@ public:
                 ? find_boundary(*registration_owner, contract->registration_call.id) : nullptr;
             const auto* dispatch_boundary = contract->dispatch_call.is_operation
                 ? find_boundary(*dispatch_owner, contract->dispatch_call.id) : nullptr;
-            auto* callback_owner = callback->second;
+            auto* callback_owner = callback;
             const auto* callback_context_entry = find_local_entry(
                 *callback_owner, contract->callback_context_entry_storage);
             const auto* callback_event_entry = find_local_entry(
@@ -7958,10 +7966,8 @@ public:
                             source_work = find_work(*alternative.value.function,
                                                     *alternative.value.graph_version);
                         } else if (alternative.value.kind == GlobalDfgValueKind::local_entry) {
-                            const auto source = work_by_anchor.find(
+                            source_work = find_work_by_anchor(
                                 make_function_anchor(*alternative.value.function, canonical_source_manifest));
-                            if (source != work_by_anchor.end())
-                                source_work = source->second;
                         }
                         if (!source_work)
                             continue;
@@ -11305,10 +11311,8 @@ public:
                                 // Sparse implicit-entry references intentionally omit a process graph revision.
                                 // The analysis inventory is pinned for this build, so the stable function anchor
                                 // identifies the sole eligible graph without inventing a node ID or revision.
-                                const auto source_manifest = work_by_anchor.find(
+                                source_work = find_work_by_anchor(
                                     make_function_anchor(*alternative.value.function, canonical_source_manifest));
-                                if (source_manifest != work_by_anchor.end())
-                                    source_work = source_manifest->second;
                             }
                             if (!source_work)
                                 continue;
@@ -11543,10 +11547,8 @@ public:
             if (alternative.value.graph_version) {
                 owner = find_work(*alternative.value.function, *alternative.value.graph_version);
             } else if (alternative.value.kind == GlobalDfgValueKind::local_entry) {
-                const auto found = work_by_anchor.find(
+                owner = find_work_by_anchor(
                     make_function_anchor(*alternative.value.function, canonical_source_manifest));
-                if (found != work_by_anchor.end())
-                    owner = found->second;
             }
             if (!owner)
                 return std::nullopt;
@@ -12511,13 +12513,12 @@ public:
                     function_has_open_call_effect[caller_index] || target_snapshot->residual_unknown;
                 for (const auto& target : target_snapshot->functions) {
                     const auto target_anchor = make_function_anchor(target, canonical_source_manifest);
-                    const auto target_work = work_by_anchor.find(target_anchor);
-                    if (target_work == work_by_anchor.end() || !target_work->second->graph ||
-                        target_work->second->graph->function != target) {
+                    const auto* target_work = find_work_by_anchor(target_anchor);
+                    if (!target_work || !target_work->graph || target_work->graph->function != target) {
                         function_has_open_call_effect[caller_index] = true;
                         continue;
                     }
-                    function_callees[caller_index].insert(target_work->second->function_index);
+                    function_callees[caller_index].insert(target_work->function_index);
                 }
                 for (const auto& target_entry : target_snapshot->entries) {
                     const auto target = function_by_entry.find(
@@ -12682,13 +12683,12 @@ public:
         /// @param reference Stable function/revision/local-ID tuple from a value-flow memory component.
         /// @return Owning staged function record, or null when the reference is stale or outside this build inventory.
         const auto find_work_for_memory_node = [&](const GlobalDfgNodeRef& reference) -> const FunctionWork* {
-            const auto owner = work_by_anchor.find(make_function_anchor(reference.function,
-                                                                         canonical_source_manifest));
-            if (owner == work_by_anchor.end() || !owner->second->graph ||
-                owner->second->graph->function != reference.function ||
-                owner->second->graph->graph_version != reference.graph_version)
+            const auto* owner = find_work_by_anchor(make_function_anchor(reference.function,
+                                                                          canonical_source_manifest));
+            if (!owner || !owner->graph || owner->graph->function != reference.function ||
+                owner->graph->graph_version != reference.graph_version)
                 return nullptr;
-            return owner->second;
+            return owner;
         };
         for (std::size_t field_index = 0U; field_index < model->fields.size(); ++field_index) {
             const auto& field = model->fields[field_index];
@@ -14054,7 +14054,6 @@ public:
             bounded_telemetry_count(estimated_released_projection_vector_bytes));
         projection_release_span.attribute(
             "class_recovery.projection_release.estimate_scope", "tracked_vector_capacities_only");
-        work_by_anchor.clear();
         std::vector<const FunctionWork*>{}.swap(function_work_by_index);
         std::vector<FunctionWork>{}.swap(work);
         projection_release_span.attribute(

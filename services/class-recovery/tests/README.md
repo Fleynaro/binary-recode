@@ -70,7 +70,8 @@ documentation-only oracles and are never passed to the analyzer.
   back to the original field LOAD, preserves the composed mask across snapshots, and retains the branch-local route.
   `ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation` also audits the compact unique-
   storage slot count/capacity against actual Low P-code ranges while proving operation, value, PHI, and CFG-edge
-  identities remain stable across two image bases.
+  identities remain stable across two image bases; it also asserts that function-owner lookups use binary search over
+  the sorted staged-function vector.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` verifies copied

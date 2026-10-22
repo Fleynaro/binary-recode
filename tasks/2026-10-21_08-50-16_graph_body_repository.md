@@ -681,3 +681,43 @@ This continuation took about eight minutes wall-clock: roughly two minutes for s
 ### Final Outcome
 
 The retained per-function unique-range index is now flat and compact while preserving first-use numbering and relocation-stable identities. Telemetry exposes retained rows/capacity at handoff and reclamation, and focused plus full Class Recovery validation pass. This is another bounded P2 staging improvement; whole-program fact/query-index scaling, Global DFG cold-body routes, P10 persistence and the remaining P2/P10 gates are still open. Save this checkpoint and continue the active PSM implementation.
+
+## Continuation Addendum (2026-10-22 00:42-00:50 UTC)
+
+### Task Statement
+
+Continue P2 whole-build residency reduction by removing the per-function ordered `work_by_anchor` directory, whose keys duplicate each function's durable anchor and whose tree node is retained throughout semantic analysis. Preserve exact owner selection when anchors repeat, replace lookups with binary search over the already sorted `FunctionWork` vector, add coverage and update docs, then run focused and full Class Recovery validation.
+
+### Execution Timeline
+
+- 2026-10-22 00:42 UTC - Began after clean checkpoint `f098f000`; audited the sorted `FunctionWork` lifecycle and every lookup of the duplicate string-keyed map. The work vector is sorted by `(function_anchor, content_id)` before the directory is created and is not reordered until destruction.
+- 2026-10-22 00:43 UTC - Replaced the map with a binary search over `work`, routing versioned and sparse implicit-entry lookups through one helper. The first compile exposed an MSVC ranges-comparator constraint; changing the helper key to `const std::string&` allowed `std::ranges::lower_bound` to use the same projected string type without a copy.
+- 2026-10-22 00:44-00:48 UTC - Added a bounded lookup-strategy span/log attribute and asserted it in the relocation identity test. The focused VERIFY passed after compiling the changed service and 27 test/module targets.
+- 2026-10-22 00:49-00:50 UTC - Full Class Recovery VERIFY passed, including all interprocedural/callback/memory cases and Mermaid validation.
+
+### Implementation Details
+
+`work` is sorted once by `(function_anchor, content_id)` and remains in that order through all analysis stages. The per-function `std::map<std::string, FunctionWork*>` duplicated every anchor string and allocated one tree node per function; it is removed. `find_work_by_anchor` now performs a heterogeneous-free binary search using the same `std::string` key type as the stored projection. If anchor duplicates occur, lower-bound selects the first content-sorted row, preserving the old map's first-emplace choice. Revision-qualified lookups share this helper and retain their explicit graph-revision checks. The temporary map is no longer cleared at projection release because it no longer exists.
+
+The `class_recovery.compact_graph_handoff` span and structured log report `sorted_function_work_binary_search` as the anchor lookup strategy. `ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation` checks the strategy while its existing assertions verify durable identities across relocation. Full VERIFY provides the multi-function resolver/callback/memory integration coverage. Documentation was updated in [Class Recovery README](../services/class-recovery/README.md) and [test README](../services/class-recovery/tests/README.md).
+
+### Problems and Resolutions
+
+- The first focused compile failed after approximately 57 seconds. MSVC rejected the initial heterogeneous `std::ranges::lower_bound` comparator because the ranges concept requires a strict weak ordering across both projected and key types. The helper now accepts the `std::string` returned by `make_function_anchor` directly, and the default projected comparator operates on `std::string` in both directions; no lookup-key copy is added.
+- The corrected build, focused test, complete suite, snapshots, and Mermaid validation all passed.
+
+### Validation
+
+- `git diff --check` - passed after implementation and documentation changes; Git emitted only expected LF-to-CRLF working-copy notices.
+- `rg -n "work_by_anchor" services/class-recovery/src/class_recovery_service.cppm` - only `find_work_by_anchor` helper references remain; the owning `std::map` and its release call are gone.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation` - first run failed during service compilation due to the ranges comparator described above. The corrected run passed the filtered executable (0.10 seconds) and Mermaid validation (27.06 seconds), total CTest time 27.46 seconds. It rebuilt 27 module/test targets and took approximately 2 minutes 4 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both entries: Class Recovery executable 18.98 seconds, Mermaid validation 27.18 seconds, total CTest time 46.19 seconds; wrapper elapsed approximately 47.3 seconds. All checked-in snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about 8 minutes 24 seconds wall-clock: about 1.5 minutes for source audit and design, 2 minutes editing/testing the lookup, approximately 57 seconds lost to the first compile constraint, 2 minutes 4 seconds for the corrected focused rebuild, 47 seconds for full VERIFY, and the remainder for documentation/diff review. The focused wrapper was run twice (first compile failed; second passed) and full Class Recovery VERIFY ran once and passed. The retry reused most of the dependency build and compiled 27 targets. No shell environment failures, agents, worktree conflicts, rebases, or duplicated work occurred. The test-module rebuild remains the dominant iteration cost; a narrower test target would improve future efficiency. Full suite coverage was necessary because this lookup is used by call-target, callback, sparse-entry, and memory-route joins.
+
+### Final Outcome
+
+The duplicate per-function anchor directory is removed, all owner lookups binary-search the existing sorted work projection, OTel records the selected strategy, and focused plus full Class Recovery VERIFY pass. The initial MSVC ranges-concept failure is resolved and recorded. This reduces temporary whole-program staging overhead but leaves larger operation/value facts and model-owned query postings, cold Global DFG paths, P2 whole-build residency, and P10 spill/persistence work open. Save this checkpoint and continue the active PSM goal.

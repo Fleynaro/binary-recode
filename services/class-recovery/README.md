@@ -89,6 +89,11 @@ The short per-function map used to assign first-use ordinals is discarded before
 `class_recovery.compact_graph_handoff` reports the resulting row count and vector-capacity bytes. Identity construction
 uses exact binary-search lookup, guard normalization scans the deterministic flat index, and the vector is included in
 detached-projection release accounting.
+The staged function inventory is already sorted by durable function anchor and content ID, so cross-function owner
+lookups binary-search that vector directly instead of retaining a second `std::map` with one copied anchor string and
+tree node per function. Equal anchors select the first content-sorted row, matching the former map's insertion result.
+The graph-handoff span and log expose the bounded lookup-strategy name; the existing function count describes its
+search corpus.
 After final guard normalization, the builder also destroys the entire detached `FunctionWork` collection before
 constructing the semantic model's secondary query index. At this point durable operations, values, fields, relations,
 contexts, memory facts, and normalized guards are owned by the model. The

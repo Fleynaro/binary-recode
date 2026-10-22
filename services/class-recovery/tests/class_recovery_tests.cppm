@@ -5025,6 +5025,12 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
               *unique_slot_count * static_cast<std::int64_t>(
                                        sizeof(std::pair<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>)))
         << "The measured flat index capacity must cover each unique temporary range row.";
+    const auto anchor_lookup_field = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.anchor_lookup_strategy", &telemetry::Field::key);
+    ASSERT_NE(anchor_lookup_field, handoff_span->attributes.end());
+    const auto* anchor_lookup = std::get_if<std::string>(&anchor_lookup_field->value);
+    ASSERT_NE(anchor_lookup, nullptr);
+    EXPECT_EQ(*anchor_lookup, "sorted_function_work_binary_search");
 
     const auto& first_function = (*first_model)->functions.front();
     const auto& second_function = (*second_model)->functions.front();
