@@ -760,3 +760,41 @@ This continuation took about six and a half minutes: roughly one minute for sour
 ### Final Outcome
 
 The unused per-value ordered map has been removed while preserving dense value occurrence descriptors and the consumed occurrence list. Focused identity and full Class Recovery VERIFY pass, with reports and snapshots unchanged. This is a narrow P2 memory reduction; other fact vectors/indexes, Global DFG residency, P2 completion, and P10 spill/persistence remain open. Save the checkpoint and continue the active PSM goal.
+
+## Continuation Addendum (2026-10-22 00:57 UTC - in progress)
+
+### Task Statement
+
+Continue the active Program Semantic Model implementation after saving the previous validated checkpoint. Audit the remaining high-cardinality staging structures and remove a redundant per-value occurrence directory if the existing dense function-local descriptors can drive grouping directly. Preserve deterministic grouping and all semantic identities, expose useful bounded telemetry for the grouping pass, add focused coverage where appropriate, update documentation, and run focused plus complete Class Recovery VERIFY validation. This is an incremental P2 residency improvement only; do not claim whole-program bounded residency or P10 spill/persistence is complete.
+
+### Execution Timeline
+
+- 2026-10-22 00:57 UTC - Verified checkpoint `c9cdc802` is present and the worktree is clean. Audited `FunctionWork` occurrence descriptors, the temporary `all_value_occurrences` vector, and its sole consumer in exact-value and semantic-domain grouping.
+- 2026-10-22 00:58 UTC - Confirmed `DenseGlobalDfgOccurrenceIndex` is a non-allocating forward range in ascending local-ID order, so its nested iteration preserves the existing deterministic `(function anchor, local value ID)` row order without materializing a 32-bit occurrence vector. Implementation and validation are in progress.
+- 2026-10-22 00:59 UTC - Removed the vector and changed exact-value/domain member collection to iterate the sorted `FunctionWork` rows and dense value ranges. Added aggregate stage telemetry for row count, duplicate payload avoided, group counts, and iteration strategy; extended the zero-cache body handoff regression.
+- 2026-10-22 01:00 UTC - Updated service/test documentation and the design continuation. `git diff --check` passed; the first report append patch missed its exact trailing text and was retried against the file's actual final paragraph without changing source.
+- 2026-10-22 01:00-01:04 UTC - Focused VERIFY passed after a cold 54-target dependency rebuild; the chosen stress test and Mermaid validation passed. Complete Class Recovery VERIFY then passed with snapshots unchanged.
+
+### Implementation Details
+
+Exact-value and semantic-domain membership construction now traverses `FunctionWork` in its existing anchor/content order and iterates each dense value index in ascending local ID order. This is the same row sequence previously materialized into `all_value_occurrences`, but without the duplicate vector allocation and write/read pass. Model-owned occurrence rows, exact/domain union-find parents, and final member tables are retained because later queries and identity assignments consume them. The new `class_recovery.group_value_occurrences` span and one aggregate info log expose the number of values grouped, a lower-bound duplicate-row payload byte count avoided, exact/domain group counts, and a bounded strategy label. The estimate deliberately excludes vector-capacity slack and allocator overhead.
+
+### Problems and Resolutions
+
+The first attempt to append this addendum used an outdated exact final paragraph and was rejected by patch context; rereading the report tail and applying a smaller, exact-context patch resolved it. No source files were changed by the failed attempt. The code and test changes then compiled on the first build and passed focused and complete VERIFY. This is intentionally not represented as full P2 completion: the final model, union-find arrays and numerous whole-build maps still scale with input size, and P10 spill/persistence remains missing.
+
+### Validation
+
+- `rg -n "all_value_occurrences" services/class-recovery/src/class_recovery_service.cppm` - no matches; the duplicate whole-program vector and its consumer are gone.
+- `git diff --check` - passed; Git printed only expected working-copy LF-to-CRLF notices.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` - passed the Class Recovery case (0.08 seconds) and Mermaid validation (27.31 seconds), total CTest time 27.62 seconds. The cold wrapper reconfigured and compiled 54 dependent targets; wall time was approximately 3 minutes 47 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: Class Recovery tests 19.16 seconds, Mermaid validation 25.99 seconds, total CTest time 45.18 seconds; wrapper elapsed approximately 46.8 seconds. All checked-in semantic snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+The prior checkpoint is `c9cdc802`. This continuation took about eight minutes wall-clock from source audit through final validation. Approximately one minute went to inspecting dense occurrence iteration and consumers, one minute to implementation and focused telemetry coverage, about two minutes to documentation and review, 3 minutes 47 seconds to the focused cold build/test, and 47 seconds to complete VERIFY. The focused wrapper and full service wrapper each ran once and passed; no build or test retries were needed. One documentation patch-context retry cost under a second. No environment, toolchain, agent, or worktree conflicts occurred. Reusing the configured build kept the final full check incremental; the initial target fan-out remains expensive for even narrow service changes. No unrelated full-project validation was run.
+
+### Final Outcome
+
+The duplicate whole-program 32-bit occurrence vector is removed; dense descriptors now provide the same deterministic grouping order directly, and focused telemetry coverage plus complete Class Recovery VERIFY pass. This checkpoint reduces transient memory by at least four payload bytes per SSA value during grouping, without changing durable semantic facts or reports. P2 whole-build residency, the complete PSM objective, and P10 durable spill/persistence remain active and incomplete. Save the validated change and continue the active PSM implementation.

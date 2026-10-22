@@ -106,6 +106,11 @@ FunctionWork's operation/value occurrence indexes are fixed base/count descripto
 occurrence rows. The builder emits one-based operation and value IDs in vector order, so each dense local namespace
 maps arithmetically into its own contiguous occurrence range. Class Recovery validates every ID against that order
 while indexing and fails on sparse, duplicated, or reordered IDs instead of manufacturing incorrect provenance.
+Exact-value and semantic-domain grouping walks these dense function-local value ranges directly. It no longer builds a
+second whole-program vector containing one 32-bit occurrence index per SSA value; the
+`class_recovery.group_value_occurrences` span and its aggregate log report the scanned rows, avoided index payload,
+emitted group counts, and iteration strategy. The avoided-byte counter measures row payload only and does not pretend
+to estimate allocator slack from the vector that is no longer allocated.
 Operation identities are materialized once into the model's append-order node index; values that name a defining
 operation resolve its stable anchor and stability directly through the occurrence descriptor. The
 `class_recovery.build_durable_identity_index` span reports

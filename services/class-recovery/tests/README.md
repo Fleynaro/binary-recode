@@ -86,7 +86,10 @@ documentation-only oracles and are never passed to the analyzer.
   construction.
   `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies three exact-address
   memory observations remain visible after the temporary per-function access-to-field join switches to a sorted flat
-  pair vector; it also checks the compact-row and duplicate-ID telemetry.
+  pair vector; it also checks the compact-row and duplicate-ID telemetry. The
+  `ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` case additionally verifies that value-group
+  construction walks the dense per-function occurrence ranges directly, reports the corresponding avoided
+  32-bit-row payload, and preserves the field evidence after the Global DFG body has been evicted.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v45 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not

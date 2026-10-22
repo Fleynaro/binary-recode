@@ -7834,12 +7834,9 @@ public:
                 "Initial graph indexing exceeded the configured work-item budget."});
         }
 
-        std::vector<std::uint32_t> all_value_occurrences;
-        for (const auto& item : work) {
-            // The dense descriptor already maps each local value ID to its occurrence; grouping needs only rows.
-            for (const auto& value_entry : item.value_occurrences)
-                all_value_occurrences.push_back(value_entry.second);
-        }
+        telemetry::Span value_grouping_span{"class_recovery.group_value_occurrences",
+                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                            "class_recovery"};
         std::vector<std::size_t> exact_parent(model->occurrences.size());
         std::vector<std::size_t> domain_parent(model->occurrences.size());
         std::iota(exact_parent.begin(), exact_parent.end(), 0U);
@@ -8183,11 +8180,17 @@ public:
 
         std::map<std::size_t, std::vector<std::uint32_t>> exact_members;
         std::map<std::size_t, std::vector<std::uint32_t>> domain_members;
-        for (const auto occurrence : all_value_occurrences) {
-            const auto exact = find_root(find_root, exact_parent, occurrence);
-            const auto domain = find_root(find_root, domain_parent, occurrence);
-            exact_members[exact].push_back(occurrence);
-            domain_members[domain].push_back(occurrence);
+        std::uint64_t grouped_value_occurrence_count{};
+        for (const auto& item : work) {
+            // Dense local IDs map directly to contiguous model rows, avoiding a whole-program duplicate row vector.
+            for (const auto value_entry : item.value_occurrences) {
+                const auto occurrence = value_entry.second;
+                const auto exact = find_root(find_root, exact_parent, occurrence);
+                const auto domain = find_root(find_root, domain_parent, occurrence);
+                exact_members[exact].push_back(occurrence);
+                domain_members[domain].push_back(occurrence);
+                ++grouped_value_occurrence_count;
+            }
         }
         for (const auto& [representative, members] : exact_members) {
             if (members.size() < 2U)
@@ -8209,6 +8212,31 @@ public:
             for (const auto member : members)
                 model->occurrences[member].semantic_domain = id;
         }
+        constexpr std::uint64_t occurrence_row_payload_bytes = sizeof(std::uint32_t);
+        const auto grouping_payload_bytes_avoided =
+            grouped_value_occurrence_count * occurrence_row_payload_bytes;
+        value_grouping_span.attribute("class_recovery.value_grouping.value_occurrence_count",
+                                      bounded_handoff_count(grouped_value_occurrence_count));
+        value_grouping_span.attribute("class_recovery.value_grouping.temporary_row_payload_bytes_avoided",
+                                      bounded_handoff_count(grouping_payload_bytes_avoided));
+        value_grouping_span.attribute("class_recovery.value_grouping.exact_group_count",
+                                      bounded_handoff_count(model->exact_value_groups.size()));
+        value_grouping_span.attribute("class_recovery.value_grouping.semantic_domain_count",
+                                      bounded_handoff_count(model->semantic_domains.size()));
+        value_grouping_span.attribute("class_recovery.value_grouping.iteration_strategy",
+                                      "nested_dense_function_value_ranges");
+        value_grouping_span.result("complete");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Grouped semantic value occurrences from dense ranges",
+            std::array{telemetry::Field{"value_occurrence_count",
+                                        bounded_handoff_count(grouped_value_occurrence_count)},
+                       telemetry::Field{"temporary_row_payload_bytes_avoided",
+                                        bounded_handoff_count(grouping_payload_bytes_avoided)},
+                       telemetry::Field{"exact_group_count",
+                                        bounded_handoff_count(model->exact_value_groups.size())},
+                       telemetry::Field{"semantic_domain_count",
+                                        bounded_handoff_count(model->semantic_domains.size())},
+                       telemetry::Field{"iteration_strategy", "nested_dense_function_value_ranges"}});
 
         std::map<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>, std::uint32_t> object_groups_by_root;
         std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> absolute_storage_groups_by_root;

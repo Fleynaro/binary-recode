@@ -1562,6 +1562,30 @@ TEST(ClassRecoveryStress, UsesCompactGraphHandoffWithZeroBodyCacheBudget) {
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) == 1;
     }));
+    // The dense value descriptor should feed grouping directly, with telemetry making the avoided duplicate row
+    // directory visible to residency-focused tests without changing the semantic model's occurrence rows.
+    const auto value_grouping = std::ranges::find(
+        captured, "class_recovery.group_value_occurrences", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(value_grouping, captured.end());
+    ASSERT_EQ(value_grouping->outcome, "ok");
+    const auto grouped_count = std::ranges::find(value_grouping->attributes,
+                                                "class_recovery.value_grouping.value_occurrence_count",
+                                                &telemetry::Field::key);
+    ASSERT_NE(grouped_count, value_grouping->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(grouped_count->value));
+    EXPECT_GT(std::get<std::int64_t>(grouped_count->value), 0);
+    const auto avoided_payload = std::ranges::find(
+        value_grouping->attributes, "class_recovery.value_grouping.temporary_row_payload_bytes_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(avoided_payload, value_grouping->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(avoided_payload->value));
+    EXPECT_EQ(std::get<std::int64_t>(avoided_payload->value),
+              std::get<std::int64_t>(grouped_count->value) * static_cast<std::int64_t>(sizeof(std::uint32_t)));
+    const auto grouping_strategy = std::ranges::find(
+        value_grouping->attributes, "class_recovery.value_grouping.iteration_strategy", &telemetry::Field::key);
+    ASSERT_NE(grouping_strategy, value_grouping->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(grouping_strategy->value));
+    EXPECT_EQ(std::get<std::string>(grouping_strategy->value), "nested_dense_function_value_ranges");
     const auto reloads = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& candidate) {
         return candidate.name == "global_dfg.service.graph_body_reload" &&
                std::ranges::any_of(candidate.attributes, [](const telemetry::Field& attribute) {
