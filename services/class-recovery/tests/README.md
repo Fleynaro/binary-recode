@@ -112,6 +112,11 @@ documentation-only oracles and are never passed to the analyzer.
   graph also checks exact value/operation row totals for all converted dense-ID passes instead of materializing
   per-value/per-operation pointer hash tables. Its use-observation span, aggregate build span, and completion log also
   agree that its single LOAD's memory-access row was handled without a temporary ID-to-pointer map.
+  `ClassRecoveryValueIntegration.DiscoversExactAndComputedRelationsWithoutASelectedRoot` also verifies that exact
+  COPY members and computed quantity-domain members survive value-group materialization, while the unmodified input
+  and incremented result remain distinct exact identities. Its parent-release and partition-release span/log checks
+  prove that union-find rows and temporary maps are gone only after their final consumers, and that transferred member
+  capacities remain represented by the durable groups.
   `ClassRecoveryUseObservationIntegration.StreamsMultipleOrderedTailCallBoundaries` validates the Global DFG ordering
   invariant used by the no-allocation call-boundary join and checks that two external BRANCH targets retain both
   `call_target` and `branch_target` observations, with exact stream-join counters on the span and build log.

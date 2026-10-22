@@ -96,6 +96,12 @@ semantic model.
   is its only durable downstream product. Interprocedural root vectors are erased individually after transfer to each
   function's active address worklist; aggregate span/log telemetry reports all discovered and transferred root IDs,
   estimated row capacity, unclaimed roots, and the zero remaining map rows.
+- Exact-value/domain grouping releases its occurrence-sized union-find parent arrays after ordered member partitions
+  are complete. Durable exact groups and semantic domains take ownership of those same member vectors by move, then
+  the temporary partition/rule maps are released after model back-references and rule strings have been materialized.
+  `class_recovery.release_consumed_value_group_parents` and
+  `class_recovery.release_consumed_value_group_partitions` report element/member rows, transferred vector capacity,
+  scoped temporary-capacity estimates, and zero remainders; map tree-node allocator overhead is excluded.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

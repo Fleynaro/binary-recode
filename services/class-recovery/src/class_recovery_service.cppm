@@ -8726,26 +8726,214 @@ public:
                 ++grouped_value_occurrence_count;
             }
         }
-        for (const auto& [representative, members] : exact_members) {
-            if (members.size() < 2U)
+        // Union-find roots have now been converted to ordered group-member rows; later model construction reads only
+        // those rows, so reclaim both occurrence-sized parent arrays before copying or transferring group payloads.
+        std::optional<telemetry::Span> value_group_parent_release_span;
+        value_group_parent_release_span.emplace(
+            "class_recovery.release_consumed_value_group_parents",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t estimated_value_group_parent_capacity_bytes{};
+        add_capacity_bytes(estimated_value_group_parent_capacity_bytes, exact_parent.capacity(), sizeof(std::size_t));
+        add_capacity_bytes(estimated_value_group_parent_capacity_bytes, domain_parent.capacity(), sizeof(std::size_t));
+        std::uint64_t released_value_group_parent_element_count{};
+        add_saturated(released_value_group_parent_element_count, static_cast<std::uint64_t>(exact_parent.size()));
+        add_saturated(released_value_group_parent_element_count, static_cast<std::uint64_t>(domain_parent.size()));
+        std::vector<std::size_t>{}.swap(exact_parent);
+        std::vector<std::size_t>{}.swap(domain_parent);
+        std::uint64_t remaining_value_group_parent_element_count{};
+        add_saturated(remaining_value_group_parent_element_count, static_cast<std::uint64_t>(exact_parent.size()));
+        add_saturated(remaining_value_group_parent_element_count, static_cast<std::uint64_t>(domain_parent.size()));
+        value_group_parent_release_span->attribute(
+            "class_recovery.value_group_parent_release.element_count",
+            bounded_telemetry_count(released_value_group_parent_element_count));
+        value_group_parent_release_span->attribute(
+            "class_recovery.value_group_parent_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_value_group_parent_capacity_bytes));
+        value_group_parent_release_span->attribute(
+            "class_recovery.value_group_parent_release.remaining_element_count",
+            bounded_telemetry_count(remaining_value_group_parent_element_count));
+        value_group_parent_release_span->attribute(
+            "class_recovery.value_group_parent_release.last_consumer", "exact_and_domain_member_partition");
+        value_group_parent_release_span->attribute(
+            "class_recovery.value_group_parent_release.strategy", "swap_after_member_partition");
+        value_group_parent_release_span->attribute(
+            "class_recovery.value_group_parent_release.estimate_scope", "two_parent_vector_capacity_only");
+        value_group_parent_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed value-group union-find parents",
+            std::array{telemetry::Field{"element_count",
+                                        bounded_telemetry_count(released_value_group_parent_element_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_value_group_parent_capacity_bytes)},
+                       telemetry::Field{"remaining_element_count",
+                                        bounded_telemetry_count(remaining_value_group_parent_element_count)},
+                       telemetry::Field{"last_consumer", "exact_and_domain_member_partition"},
+                       telemetry::Field{"strategy", "swap_after_member_partition"}});
+        value_group_parent_release_span.reset();
+
+        std::uint64_t exact_member_row_count_transferred{};
+        std::uint64_t exact_member_capacity_bytes_transferred{};
+        std::uint64_t exact_singleton_group_count{};
+        for (auto& [representative, members] : exact_members) {
+            if (members.size() < 2U) {
+                add_saturated(exact_singleton_group_count, 1U);
                 continue;
+            }
             const auto id = static_cast<std::uint32_t>(model->exact_value_groups.size());
-            model->exact_value_groups.push_back(SemanticExactValueGroup{id, members});
+            add_saturated(exact_member_row_count_transferred, static_cast<std::uint64_t>(members.size()));
+            add_capacity_bytes(exact_member_capacity_bytes_transferred, members.capacity(), sizeof(std::uint32_t));
             for (const auto member : members)
                 model->occurrences[member].exact_value_group = id;
+            // The map traversal already supplies canonical group order; moving its member buffer preserves that order
+            // while avoiding a second whole-group allocation and element copy in the durable model.
+            model->exact_value_groups.push_back(SemanticExactValueGroup{id, std::move(members)});
             static_cast<void>(representative);
         }
-        for (const auto& [representative, members] : domain_members) {
-            if (members.size() < 2U)
+        std::uint64_t domain_member_row_count_transferred{};
+        std::uint64_t domain_member_capacity_bytes_transferred{};
+        std::uint64_t domain_singleton_group_count{};
+        for (auto& [representative, members] : domain_members) {
+            if (members.size() < 2U) {
+                add_saturated(domain_singleton_group_count, 1U);
                 continue;
+            }
             const auto id = static_cast<std::uint32_t>(model->semantic_domains.size());
             std::vector<std::string> rules;
             if (const auto found = domain_rules.find(representative); found != domain_rules.end())
                 rules.assign(found->second.begin(), found->second.end());
-            model->semantic_domains.push_back(SemanticDomain{id, members, std::move(rules)});
+            add_saturated(domain_member_row_count_transferred, static_cast<std::uint64_t>(members.size()));
+            add_capacity_bytes(domain_member_capacity_bytes_transferred, members.capacity(), sizeof(std::uint32_t));
             for (const auto member : members)
                 model->occurrences[member].semantic_domain = id;
+            // Quantity domains retain the same ordered rows and stable rule strings, but take over the existing
+            // member buffer so the temporary partition and durable index never own duplicate row arrays.
+            model->semantic_domains.push_back(SemanticDomain{id, std::move(members), std::move(rules)});
         }
+
+        // Group IDs and occurrence back-references are durable now; reclaim the temporary ordered partitions and rule
+        // directory before object analysis grows its independent root and provenance indexes.
+        std::optional<telemetry::Span> value_group_partition_release_span;
+        value_group_partition_release_span.emplace(
+            "class_recovery.release_consumed_value_group_partitions",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t estimated_released_value_group_partition_bytes{};
+        std::uint64_t released_domain_rule_count{};
+        std::uint64_t released_domain_rule_string_capacity_bytes{};
+        for (const auto& [representative, members] : exact_members) {
+            static_cast<void>(representative);
+            add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U,
+                               sizeof(std::pair<const std::size_t, std::vector<std::uint32_t>>));
+            add_capacity_bytes(estimated_released_value_group_partition_bytes, members.capacity(),
+                               sizeof(std::uint32_t));
+        }
+        for (const auto& [representative, members] : domain_members) {
+            static_cast<void>(representative);
+            add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U,
+                               sizeof(std::pair<const std::size_t, std::vector<std::uint32_t>>));
+            add_capacity_bytes(estimated_released_value_group_partition_bytes, members.capacity(),
+                               sizeof(std::uint32_t));
+        }
+        for (const auto& [representative, rules] : domain_rules) {
+            static_cast<void>(representative);
+            add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U,
+                               sizeof(std::pair<const std::size_t, std::set<std::string>>));
+            for (const auto& rule : rules) {
+                add_saturated(released_domain_rule_count, 1U);
+                add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U, sizeof(std::string));
+                add_capacity_bytes(estimated_released_value_group_partition_bytes, rule.capacity(), sizeof(char));
+                add_capacity_bytes(released_domain_rule_string_capacity_bytes, rule.capacity(), sizeof(char));
+            }
+        }
+        const auto released_exact_partition_entry_count = static_cast<std::uint64_t>(exact_members.size());
+        const auto released_domain_partition_entry_count = static_cast<std::uint64_t>(domain_members.size());
+        const auto released_domain_rule_entry_count = static_cast<std::uint64_t>(domain_rules.size());
+        std::map<std::size_t, std::vector<std::uint32_t>>{}.swap(exact_members);
+        std::map<std::size_t, std::vector<std::uint32_t>>{}.swap(domain_members);
+        std::map<std::size_t, std::set<std::string>>{}.swap(domain_rules);
+        std::uint64_t remaining_value_group_partition_entry_count{};
+        add_saturated(remaining_value_group_partition_entry_count, static_cast<std::uint64_t>(exact_members.size()));
+        add_saturated(remaining_value_group_partition_entry_count, static_cast<std::uint64_t>(domain_members.size()));
+        add_saturated(remaining_value_group_partition_entry_count, static_cast<std::uint64_t>(domain_rules.size()));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_partition_entry_count",
+            bounded_telemetry_count(released_exact_partition_entry_count));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_partition_entry_count",
+            bounded_telemetry_count(released_domain_partition_entry_count));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_rule_entry_count",
+            bounded_telemetry_count(released_domain_rule_entry_count));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_rule_count",
+            bounded_telemetry_count(released_domain_rule_count));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_member_row_count_transferred",
+            bounded_telemetry_count(exact_member_row_count_transferred));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_member_row_count_transferred",
+            bounded_telemetry_count(domain_member_row_count_transferred));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_member_capacity_bytes_transferred",
+            bounded_telemetry_count(exact_member_capacity_bytes_transferred));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_member_capacity_bytes_transferred",
+            bounded_telemetry_count(domain_member_capacity_bytes_transferred));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_singleton_group_count",
+            bounded_telemetry_count(exact_singleton_group_count));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_singleton_group_count",
+            bounded_telemetry_count(domain_singleton_group_count));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_rule_string_capacity_bytes_released",
+            bounded_telemetry_count(released_domain_rule_string_capacity_bytes));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.estimated_temporary_bytes_released",
+            bounded_telemetry_count(estimated_released_value_group_partition_bytes));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.remaining_entry_count",
+            bounded_telemetry_count(remaining_value_group_partition_entry_count));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.last_consumer",
+            "exact_and_semantic_group_materialization");
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.strategy",
+            "move_member_vectors_then_swap_partitions_and_rules");
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.estimate_scope",
+            "map_value_objects_remaining_vector_payload_and_rule_strings_excludes_tree_nodes");
+        value_group_partition_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Transferred and released value-group partitions",
+            std::array{telemetry::Field{"exact_partition_entry_count",
+                                        bounded_telemetry_count(released_exact_partition_entry_count)},
+                       telemetry::Field{"domain_partition_entry_count",
+                                        bounded_telemetry_count(released_domain_partition_entry_count)},
+                       telemetry::Field{"domain_rule_entry_count",
+                                        bounded_telemetry_count(released_domain_rule_entry_count)},
+                       telemetry::Field{"domain_rule_count", bounded_telemetry_count(released_domain_rule_count)},
+                       telemetry::Field{"exact_member_row_count_transferred",
+                                        bounded_telemetry_count(exact_member_row_count_transferred)},
+                       telemetry::Field{"domain_member_row_count_transferred",
+                                        bounded_telemetry_count(domain_member_row_count_transferred)},
+                       telemetry::Field{"exact_member_capacity_bytes_transferred",
+                                        bounded_telemetry_count(exact_member_capacity_bytes_transferred)},
+                       telemetry::Field{"domain_member_capacity_bytes_transferred",
+                                        bounded_telemetry_count(domain_member_capacity_bytes_transferred)},
+                       telemetry::Field{"exact_singleton_group_count",
+                                        bounded_telemetry_count(exact_singleton_group_count)},
+                       telemetry::Field{"domain_singleton_group_count",
+                                        bounded_telemetry_count(domain_singleton_group_count)},
+                       telemetry::Field{"domain_rule_string_capacity_bytes_released",
+                                        bounded_telemetry_count(released_domain_rule_string_capacity_bytes)},
+                       telemetry::Field{"estimated_temporary_bytes_released",
+                                        bounded_telemetry_count(estimated_released_value_group_partition_bytes)},
+                       telemetry::Field{"remaining_entry_count",
+                                        bounded_telemetry_count(remaining_value_group_partition_entry_count)},
+                       telemetry::Field{"last_consumer", "exact_and_semantic_group_materialization"},
+                       telemetry::Field{"strategy", "move_member_vectors_then_swap_partitions_and_rules"}});
+        value_group_partition_release_span.reset();
+
         constexpr std::uint64_t occurrence_row_payload_bytes = sizeof(std::uint32_t);
         const auto grouping_payload_bytes_avoided =
             grouped_value_occurrence_count * occurrence_row_payload_bytes;

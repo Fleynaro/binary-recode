@@ -7170,6 +7170,7 @@ TEST(ClassRecoverySnapshotTest, RejectsMalformedJson) {
 /// arithmetic operation so computed values are never described as copies.
 TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASelectedRoot) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     auto input = arithmetic_fixture(0x810000U);
@@ -7197,6 +7198,29 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
                                                           *add_output);
     ASSERT_TRUE(entry_occurrence);
     ASSERT_TRUE(output_occurrence);
+
+    // The first COPY must remain an exact group while its increment stays a separate bit identity in the quantity domain.
+    const auto copy = find_graph_operation(
+        *graph, recode::core::PcodeOpcode::copy,
+        StorageLocation{"unique", input.function.key.entry.offset + 0x100U, 4U});
+    ASSERT_NE(copy, nullptr);
+    ASSERT_TRUE(copy->output);
+    const auto copy_occurrence = find_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, *copy->output);
+    ASSERT_TRUE(copy_occurrence);
+    const auto exact_group_id = model.occurrences[*entry_occurrence].exact_value_group;
+    ASSERT_NE(exact_group_id, std::numeric_limits<std::uint32_t>::max());
+    EXPECT_EQ(exact_group_id, model.occurrences[*copy_occurrence].exact_value_group);
+    const auto exact_group = std::ranges::find(model.exact_value_groups, exact_group_id, &SemanticExactValueGroup::id);
+    ASSERT_NE(exact_group, model.exact_value_groups.end());
+    EXPECT_TRUE(std::ranges::find(exact_group->members, *entry_occurrence) != exact_group->members.end());
+    EXPECT_TRUE(std::ranges::find(exact_group->members, *copy_occurrence) != exact_group->members.end());
+    const auto domain_id = model.occurrences[*entry_occurrence].semantic_domain;
+    ASSERT_NE(domain_id, std::numeric_limits<std::uint32_t>::max());
+    const auto domain = std::ranges::find(model.semantic_domains, domain_id, &SemanticDomain::id);
+    ASSERT_NE(domain, model.semantic_domains.end());
+    EXPECT_TRUE(std::ranges::find(domain->members, *entry_occurrence) != domain->members.end());
+    EXPECT_TRUE(std::ranges::find(domain->members, *output_occurrence) != domain->members.end());
     EXPECT_NE(model.occurrences[*entry_occurrence].exact_value_group,
               model.occurrences[*output_occurrence].exact_value_group)
         << "An incremented value must not share a bit-identity component with its unmodified input.";
@@ -7207,6 +7231,97 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
         return relation.destination_occurrence == *output_occurrence &&
                relation.kind == SemanticRelationKind::computed_dependency;
     }));
+
+    // Verify that the temporary union-find and ordered partitions are gone while the same member rows live in the model.
+    const auto captured_grouping_spans = spans.spans();
+    const auto parent_release = std::ranges::find(
+        captured_grouping_spans, "class_recovery.release_consumed_value_group_parents",
+        &telemetry::CapturedSpanRecord::name);
+    const auto partition_release = std::ranges::find(
+        captured_grouping_spans, "class_recovery.release_consumed_value_group_partitions",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(parent_release, captured_grouping_spans.end());
+    ASSERT_NE(partition_release, captured_grouping_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_grouping_spans.begin(), parent_release),
+              std::ranges::distance(captured_grouping_spans.begin(), partition_release));
+    // Read one integer attribute from the captured span record; `record` owns the span snapshot and `key` is the exact
+    // fully qualified attribute name. Missing or non-integer attributes return no value so the assertion names them.
+    const auto integer_span_metric = [](const telemetry::CapturedSpanRecord& record,
+                                        std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(record.attributes, key, &telemetry::Field::key);
+        if (field == record.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    ASSERT_TRUE(integer_span_metric(*parent_release,
+                                    "class_recovery.value_group_parent_release.element_count"));
+    EXPECT_EQ(*integer_span_metric(*parent_release,
+                                   "class_recovery.value_group_parent_release.element_count"),
+              static_cast<std::int64_t>(model.occurrences.size() * 2U));
+    ASSERT_TRUE(integer_span_metric(*parent_release,
+                                    "class_recovery.value_group_parent_release.estimated_capacity_bytes"));
+    EXPECT_GT(*integer_span_metric(*parent_release,
+                                   "class_recovery.value_group_parent_release.estimated_capacity_bytes"), 0);
+    ASSERT_TRUE(integer_span_metric(*parent_release,
+                                    "class_recovery.value_group_parent_release.remaining_element_count"));
+    EXPECT_EQ(*integer_span_metric(*parent_release,
+                                   "class_recovery.value_group_parent_release.remaining_element_count"), 0);
+    std::uint64_t exact_member_rows{};
+    for (const auto& group : model.exact_value_groups)
+        exact_member_rows += static_cast<std::uint64_t>(group.members.size());
+    std::uint64_t domain_member_rows{};
+    for (const auto& group : model.semantic_domains)
+        domain_member_rows += static_cast<std::uint64_t>(group.members.size());
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.exact_member_row_count_transferred"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.exact_member_row_count_transferred"),
+              static_cast<std::int64_t>(exact_member_rows));
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.domain_member_row_count_transferred"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.domain_member_row_count_transferred"),
+              static_cast<std::int64_t>(domain_member_rows));
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.exact_member_capacity_bytes_transferred"));
+    EXPECT_GT(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.exact_member_capacity_bytes_transferred"), 0);
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.estimated_temporary_bytes_released"));
+    EXPECT_GT(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.estimated_temporary_bytes_released"), 0);
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.remaining_entry_count"));
+    EXPECT_EQ(*integer_span_metric(*partition_release,
+                                   "class_recovery.value_group_partition_release.remaining_entry_count"), 0);
+    // Structured lifecycle records expose the same zero-residual guarantees outside the tracing backend.
+    const auto captured_grouping_logs = logs.logs();
+    const auto parent_release_log = std::ranges::find_if(
+        captured_grouping_logs, [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed value-group union-find parents";
+        });
+    ASSERT_NE(parent_release_log, captured_grouping_logs.end());
+    const auto parent_log_remaining = std::ranges::find(
+        parent_release_log->fields, "remaining_element_count", &telemetry::Field::key);
+    ASSERT_NE(parent_log_remaining, parent_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&parent_log_remaining->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&parent_log_remaining->value), 0);
+    const auto partition_release_log = std::ranges::find_if(
+        captured_grouping_logs, [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" && log.message == "Transferred and released value-group partitions";
+        });
+    ASSERT_NE(partition_release_log, captured_grouping_logs.end());
+    const auto partition_log_remaining = std::ranges::find(
+        partition_release_log->fields, "remaining_entry_count", &telemetry::Field::key);
+    ASSERT_NE(partition_log_remaining, partition_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&partition_log_remaining->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&partition_log_remaining->value), 0);
 
     const std::array seed{SemanticTagSeed{"Counter", *entry_occurrence,
                                           std::numeric_limits<std::uint32_t>::max()}};

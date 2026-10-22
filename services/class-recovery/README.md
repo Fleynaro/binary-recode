@@ -182,7 +182,15 @@ Exact-value and semantic-domain grouping walks these dense function-local value 
 second whole-program vector containing one 32-bit occurrence index per SSA value; the
 `class_recovery.group_value_occurrences` span and its aggregate log report the scanned rows, avoided index payload,
 emitted group counts, and iteration strategy. The avoided-byte counter measures row payload only and does not pretend
-to estimate allocator slack from the vector that is no longer allocated.
+to estimate allocator slack from the vector that is no longer allocated. After ordered member partitions are built,
+the two occurrence-sized union-find parent vectors are released. Group construction transfers each ordered member
+vector into its durable exact-value or semantic-domain row instead of copying the member IDs. The temporary exact/domain
+partition maps and domain-rule set are then released after their last consumer. The corresponding
+`class_recovery.release_consumed_value_group_parents` and
+`class_recovery.release_consumed_value_group_partitions` spans report transfer/release counts, scoped capacity
+estimates, and zero remaining rows; the estimates exclude tree-node allocator overhead. The focused value-integration
+regression checks that durable memberships and exact-versus-computed identity remain unchanged across both release
+boundaries.
 The pointer-formal and address-quantity prepasses, local memory-address projection, packed-flow projection, local
 operation-relation scan, caller-binding pass, and pointer-adjustment scan use borrowed `DenseGraphRecordPointerIndex`
 views over one-based operation/value vectors rather than constructing temporary `unordered_map<GlobalDfgId, pointer>`
