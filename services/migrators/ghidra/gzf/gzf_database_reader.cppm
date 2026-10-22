@@ -1,6 +1,7 @@
 // Module purpose: This module ports the read-only DBHandle MasterTable path from Ghidra's DB framework. It reads
 // logical buffers from the checked LocalBufferFile image, walks B-tree nodes, and decodes persisted records one row
-// at a time so large ProgramDB tables do not need to be copied into memory before migration can consume them.
+// at a time. Ghidra's indirect ChainedBuffer rows are materialized only for their synchronous consumer, so large
+// ProgramDB tables and their out-of-line records do not need to be retained as a complete in-memory archive.
 module;
 
 #include <nlohmann/json.hpp>
@@ -9,6 +10,7 @@ export module recode.services.migrators.ghidra.gzf.database_reader;
 
 import std;
 import recode.core.diagnostics;
+import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.packed_item_reader;
 
 export namespace recode::services::migrators::ghidra::gzf {
@@ -173,12 +175,14 @@ private:
     struct RawRecord final {
         /// Long primary key stored in the leaf index.
         std::int64_t key{};
-        /// Inline variable-record payload copied from a bounded leaf range.
+        /// Inline row bytes or the current chained row's bytes, valid only while its synchronous consumer runs.
         std::vector<unsigned char> bytes;
         /// Variable-length UTF-8 key populated only by the VarKeyNode path.
         std::string string_key;
         /// True when the table primary key was decoded from a variable-length string Field.
         bool has_string_key{};
+        /// Optional Ghidra ChainedBuffer ID for a DBRecord stored outside its B-tree leaf.
+        std::optional<std::int32_t> chained_buffer_id;
     };
 
     /// Traverses B-tree nodes with bounded block reads and separate cycle protection for catalog and table walks.
@@ -214,7 +218,15 @@ private:
         /// @param root_buffer_id Root buffer ID from parameter zero.
         /// @return All records in ascending B-tree child order.
         [[nodiscard]] core::Result<std::vector<RawRecord>> read(std::int32_t root_buffer_id) {
-            return visit(root_buffer_id, nullptr);
+            auto records = visit(root_buffer_id, nullptr);
+            if (!records)
+                return std::unexpected(records.error());
+            for (auto& record : *records) {
+                const auto materialized = materialize_chained_record(record);
+                if (!materialized)
+                    return std::unexpected(materialized.error());
+            }
+            return records;
         }
 
         /// Reads one table tree using its persisted schema to choose a supported leaf layout.
@@ -223,7 +235,15 @@ private:
         /// @return Ordered serialized records, including decoded variable and fixed record payloads.
         [[nodiscard]] core::Result<std::vector<RawRecord>> read_table(
             std::int32_t root_buffer_id, const GzfTableDescriptor& table) {
-            return visit(root_buffer_id, &table);
+            auto records = visit(root_buffer_id, &table);
+            if (!records)
+                return std::unexpected(records.error());
+            for (auto& record : *records) {
+                const auto materialized = materialize_chained_record(record);
+                if (!materialized)
+                    return std::unexpected(materialized.error());
+            }
+            return records;
         }
 
         /// Streams one primary table through its B-tree leaves without retaining completed rows.
@@ -326,18 +346,39 @@ private:
             if (!rows)
                 return std::unexpected(rows.error());
             StreamRange range;
-            for (const auto& row : *rows) {
+            for (auto& row : *rows) {
+                const bool chained = row.chained_buffer_id.has_value();
+                const auto materialized = materialize_chained_record(row);
+                if (!materialized)
+                    return std::unexpected(materialized.error());
                 const auto key = stream_key(row);
                 if (range.last && !key_less(*range.last, key))
                     return std::unexpected(invalid_database("A GZF B-tree leaf has unordered or repeated keys"));
                 const auto accepted = accept(row);
                 if (!accepted)
                     return std::unexpected(accepted.error());
+                // Chained data is kept only for this synchronous entity consumer, not for the rest of the leaf page.
+                if (chained)
+                    std::vector<unsigned char>{}.swap(row.bytes);
                 if (!range.first)
                     range.first = key;
                 range.last = key;
             }
             return range;
+        }
+
+        /// Resolves one indirect DBRecord from the already-open database stream.
+        /// @param record Row whose leaf entry supplies the ChainedBuffer ID.
+        /// @return Success with row bytes ready for parsing, or the first chain integrity diagnostic.
+        [[nodiscard]] core::Result<void> materialize_chained_record(RawRecord& record) {
+            if (!record.chained_buffer_id)
+                return {};
+            const auto chained = GzfChainedBufferReader::read(input_, metadata_, *record.chained_buffer_id);
+            if (!chained)
+                return std::unexpected(chained.error());
+            record.bytes.assign(chained->begin(), chained->end());
+            record.chained_buffer_id.reset();
+            return {};
         }
 
         /// Traverses long-key interior children in persisted order and checks their separator keys.
@@ -579,7 +620,7 @@ private:
             return result;
         }
 
-        /// Copies the inline records from a type-one long-key variable-record leaf.
+        /// Decodes inline rows and records only buffer IDs for indirect type-one long-key rows.
         /// @param node Complete logical leaf bytes.
         /// @param count Number of leaf entries.
         /// @return Records in ascending key order with record ranges checked.
@@ -600,18 +641,23 @@ private:
                 const auto key = std::bit_cast<std::int64_t>(big_endian(node.subspan(offset, 8U)));
                 const auto record_offset = std::bit_cast<std::int32_t>(
                     static_cast<std::uint32_t>(big_endian(node.subspan(offset + 8U, 4U))));
-                if (node[offset + 12U] != 0U)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::unsupported,
-                        "A GZF table record uses indirect chained-buffer storage",
-                        "The native table reader currently supports inline DBRecord payloads."));
                 if ((previous_key && key <= *previous_key) ||
                     record_offset < static_cast<std::int32_t>(data_start) ||
                     static_cast<std::size_t>(record_offset) >= node.size())
                     return std::unexpected(invalid_database("A GZF MasterTable leaf has an invalid key or record offset"));
                 previous_key = key;
                 offsets.push_back(record_offset);
-                result.push_back(RawRecord{key, {}});
+                RawRecord record{key, {}};
+                // Ghidra stores the chain's buffer ID in this slot when the indirect flag is set.
+                if (node[offset + 12U] != 0U) {
+                    const auto position = static_cast<std::size_t>(record_offset);
+                    if (node.size() - position < sizeof(std::int32_t))
+                        return std::unexpected(invalid_database(
+                            "A GZF indirect long-key record has a truncated ChainedBuffer ID"));
+                    record.chained_buffer_id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(
+                        big_endian(node.subspan(position, sizeof(std::int32_t)))));
+                }
+                result.push_back(std::move(record));
             }
 
             // Ghidra stores leaf records from the end of a buffer toward the entry array; adjacent offsets delimit data.
@@ -620,6 +666,12 @@ private:
                 const auto end = index == 0U ? node.size() : static_cast<std::size_t>(offsets[index - 1U]);
                 if (begin >= end)
                     return std::unexpected(invalid_database("A GZF MasterTable leaf has overlapping record payloads"));
+                if (result[index].chained_buffer_id) {
+                    if (end - begin < sizeof(std::int32_t))
+                        return std::unexpected(invalid_database(
+                            "A GZF indirect long-key record exceeds its leaf entry range"));
+                    continue;
+                }
                 result[index].bytes.assign(node.begin() + static_cast<std::ptrdiff_t>(begin),
                                            node.begin() + static_cast<std::ptrdiff_t>(end));
             }
@@ -664,11 +716,11 @@ private:
             return result;
         }
 
-        /// Reads a type-four variable-key record leaf and separates serialized keys from their record fields.
+        /// Reads a type-four variable-key leaf and separates keys from inline fields or indirect chain IDs.
         /// @param node Complete logical leaf buffer.
         /// @param count Number of variable key and record entries.
         /// @param table Persisted schema and primary-key encoding.
-        /// @return String-keyed records in ascending order, or an offset/storage error.
+        /// @return String-keyed records in ascending order, or an offset/chain-ID error.
         [[nodiscard]] core::Result<std::vector<RawRecord>> read_variable_key_leaf(
             std::span<const unsigned char> node, std::uint32_t count, const GzfTableDescriptor& table) {
             constexpr std::size_t header{14U};
@@ -685,11 +737,6 @@ private:
                 const auto entry = header + static_cast<std::size_t>(index) * entry_size;
                 const auto key_offset = std::bit_cast<std::int32_t>(
                     static_cast<std::uint32_t>(big_endian(node.subspan(entry, 4U))));
-                if (node[entry + 4U] != 0U)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::unsupported,
-                        "A GZF variable-key table record uses indirect chained-buffer storage",
-                        "The native variable-key reader currently supports inline DBRecord payloads."));
                 if (key_offset < static_cast<std::int32_t>(data_start) ||
                     static_cast<std::size_t>(key_offset) >= node.size())
                     return std::unexpected(invalid_database("A GZF variable-key leaf offset exceeds its data area"));
@@ -699,7 +746,11 @@ private:
                     return std::unexpected(invalid_database("A GZF variable-key leaf has an invalid key order"));
                 previous_key = *key;
                 offsets.push_back(key_offset);
-                result.push_back(RawRecord{0, {}, *key, true});
+                RawRecord record{0, {}, *key, true};
+                // Defer the chain lookup until the serialized variable key has located the row-data slot.
+                if (node[entry + 4U] != 0U)
+                    record.chained_buffer_id = 0;
+                result.push_back(std::move(record));
             }
             for (std::size_t index = 0; index < result.size(); ++index) {
                 const auto begin = static_cast<std::size_t>(offsets[index]);
@@ -708,6 +759,14 @@ private:
                 const auto key = GzfDatabaseReader::read_string(node, key_cursor);
                 if (!key || key_cursor >= end)
                     return std::unexpected(invalid_database("A GZF variable-key leaf record has no field payload"));
+                if (result[index].chained_buffer_id) {
+                    if (end - key_cursor < sizeof(std::int32_t))
+                        return std::unexpected(invalid_database(
+                            "A GZF indirect variable-key record has a truncated ChainedBuffer ID"));
+                    result[index].chained_buffer_id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(
+                        big_endian(node.subspan(key_cursor, sizeof(std::int32_t)))));
+                    continue;
+                }
                 result[index].bytes.assign(node.begin() + static_cast<std::ptrdiff_t>(key_cursor),
                                            node.begin() + static_cast<std::ptrdiff_t>(end));
             }
@@ -751,7 +810,7 @@ private:
             return result;
         }
 
-        /// Reads variable-record leaves whose primary key is a fixed-width ByteField, ShortField, or IntField.
+        /// Reads fixed-key variable-record leaves, deferring Ghidra's indirect rows to the streaming callback.
         /// @param node Complete logical leaf buffer.
         /// @param count Number of key and record-offset entries.
         /// @param table Persisted schema used to decode keys and records.
@@ -774,23 +833,34 @@ private:
                 const auto key = decode_fixed_key(node.subspan(entry, key_width), table.key_type);
                 const auto record_offset = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(
                     big_endian(node.subspan(entry + key_width, sizeof(std::int32_t)))));
-                if (node[entry + key_width + sizeof(std::int32_t)] != 0U)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::unsupported,
-                        "A GZF fixed-key record uses indirect chained-buffer storage",
-                        "Add native ChainedBuffer decoding for this record before importing it."));
                 if ((previous_key && key <= *previous_key) || record_offset < static_cast<std::int32_t>(data_start) ||
                     static_cast<std::size_t>(record_offset) >= node.size())
                     return std::unexpected(invalid_database("A GZF fixed-key variable leaf has an invalid key or offset"));
                 previous_key = key;
                 offsets.push_back(static_cast<std::size_t>(record_offset));
-                result.push_back(RawRecord{key, {}});
+                RawRecord record{key, {}};
+                // The row slot contains a buffer ID rather than inline schema bytes for indirect records.
+                if (node[entry + key_width + sizeof(std::int32_t)] != 0U) {
+                    const auto position = static_cast<std::size_t>(record_offset);
+                    if (node.size() - position < sizeof(std::int32_t))
+                        return std::unexpected(invalid_database(
+                            "A GZF indirect fixed-key record has a truncated ChainedBuffer ID"));
+                    record.chained_buffer_id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(
+                        big_endian(node.subspan(position, sizeof(std::int32_t)))));
+                }
+                result.push_back(std::move(record));
             }
             for (std::size_t index = 0U; index < result.size(); ++index) {
                 const auto begin = offsets[index];
                 const auto end = index == 0U ? node.size() : offsets[index - 1U];
                 if (begin >= end)
                     return std::unexpected(invalid_database("A GZF fixed-key variable leaf has overlapping records"));
+                if (result[index].chained_buffer_id) {
+                    if (end - begin < sizeof(std::int32_t))
+                        return std::unexpected(invalid_database(
+                            "A GZF indirect fixed-key record exceeds its leaf entry range"));
+                    continue;
+                }
                 result[index].bytes.assign(node.begin() + static_cast<std::ptrdiff_t>(begin),
                                            node.begin() + static_cast<std::ptrdiff_t>(end));
             }

@@ -90,7 +90,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
 
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
 /// Exact counts and native type-file queries guard type visibility; source assertions compare saved parameter names and
-/// direct tail-call behavior with the native-function reports after the compact snapshot is projected.
+/// tail-call behavior with native reports, and every local report is checked for unresolved function flow.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
@@ -177,6 +177,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("function").integer(), 408);
     EXPECT_EQ(counts.at("symbol").integer(), 4828);
     EXPECT_EQ(counts.at("data_type").integer(), 4837);
+    EXPECT_EQ(counts.at("data_type_file").integer(), 4837);
     EXPECT_EQ(counts.at("defined_data").integer(), 3179);
     EXPECT_EQ(counts.at("string").integer(), 800);
     EXPECT_EQ(counts.at("instruction").integer(), 11178);
@@ -188,6 +189,27 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(counts.at("memory_sub_block").integer(), 11);
     EXPECT_EQ(counts.at("memory_file_bytes").integer(), 1);
     EXPECT_GT(counts.at("memory_bytes").integer(), 0);
+
+    // Migration completion must leave the editor-facing source tree and Patch SDK ready before the new window opens.
+    const auto generated_root = project_root / "recode";
+    ASSERT_TRUE(std::filesystem::is_directory(generated_root));
+    for (const auto directory : {"types", "functions", "globals", "sdk"})
+        EXPECT_TRUE(std::filesystem::is_directory(generated_root / directory)) << directory;
+    EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "globals" / "default.h"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "sdk" / "patch" / "VERSION"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "build" / "CMakeLists.txt"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(
+        generated_root / "types" / "ghidra" / "engine" / "Entity.h"));
+    const auto initial_source_generation = migration_service.handle("source/tree/status", object({}));
+    EXPECT_EQ(initial_source_generation.at("totalFunctions").integer(), 356)
+        << "The 52 bodyless imported API declarations stay searchable but are not decompilation candidates";
+    EXPECT_TRUE(initial_source_generation.at("errors").array().empty())
+        << initial_source_generation.stringify();
+    std::size_t materialized_type_headers{};
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(generated_root / "types"))
+        if (entry.is_regular_file() && entry.path().extension() == ".h")
+            ++materialized_type_headers;
+    EXPECT_EQ(materialized_type_headers, 4837U);
 
     const auto metadata_directory = project_root / ".recode" / "runtime";
     const auto log_path = metadata_directory / "events.log";
@@ -307,14 +329,21 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto imported_type_files = migration_service.handle("type/file/list", object({}));
     const auto imported_ghidra_header = std::ranges::find_if(
         imported_type_files.array(), [](const auto& file) {
-            return file.at("relativePath").string() == "types/ghidra.h";
+            return file.at("relativePath").string() == "types/ghidra/engine/Entity.h";
         });
     ASSERT_NE(imported_ghidra_header, imported_type_files.array().end()) << imported_type_files.stringify();
     EXPECT_TRUE(imported_ghidra_header->at("readonly").boolean());
-    EXPECT_GT(imported_ghidra_header->at("typeIds").array().size(), 1'000U);
-    EXPECT_TRUE(std::ranges::any_of(imported_ghidra_header->at("typeIds").array(), [](const auto& type_id) {
-        return type_id.string() == "type.void";
-    })) << imported_ghidra_header->stringify();
+    ASSERT_EQ(imported_ghidra_header->at("typeIds").array().size(), 1U)
+        << "Category-preserving headers must expose only their owning type";
+    const auto imported_void_header = std::ranges::find_if(
+        imported_type_files.array(), [](const auto& file) {
+            return std::ranges::any_of(file.at("typeIds").array(), [](const auto& type_id) {
+                return type_id.string() == "type.void";
+            });
+        });
+    ASSERT_NE(imported_void_header, imported_type_files.array().end()) << imported_type_files.stringify();
+    EXPECT_NE(imported_void_header->at("relativePath").string(),
+              imported_ghidra_header->at("relativePath").string());
 
     // Ghidra's FROM REFS records are expected to be queryable as native incoming references, with the original
     // instruction sources and normalized target address intact after the compact snapshot has been projected.
@@ -362,8 +391,38 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_GT(searched_type.at("totalCount").integer(), 0) << searched_type.stringify();
     EXPECT_TRUE(std::ranges::any_of(searched_type.at("results").array(), [](const auto& result) {
         return result.at("name").string() == "Entity" && result.at("category").string() == "struct" &&
-               result.at("navigation").at("typeFileRelativePath").string() == "types/ghidra.h";
+               result.at("navigation").at("typeFileRelativePath").string() ==
+                   "types/ghidra/engine/Entity.h";
     })) << searched_type.stringify();
+
+    // The imported snapshot is the authoritative source for saved Ghidra marker and string rows; searching both
+    // families must surface their preserved text and addresses even though neither has a native event-index row.
+    const auto searched_bookmark = checked_migration_rpc(
+        "imported bookmark search", "search/global",
+        object({{"query", "IMAGE_DIRECTORY_ENTRY_EXPORT"}, {"filter", "bookmarks"},
+                {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
+                {"requestId", "migration-export-bookmark-search"}}));
+    ASSERT_GT(searched_bookmark.at("totalCount").integer(), 0) << searched_bookmark.stringify();
+    const auto found_bookmark = std::ranges::find_if(
+        searched_bookmark.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "IMAGE_DIRECTORY_ENTRY_EXPORT";
+        });
+    ASSERT_NE(found_bookmark, searched_bookmark.at("results").array().end()) << searched_bookmark.stringify();
+    EXPECT_EQ(found_bookmark->at("kind").string(), "bookmarks");
+    EXPECT_EQ(found_bookmark->at("navigation").at("address").string(), "0x140015470");
+    EXPECT_TRUE(found_bookmark->at("readOnly").boolean());
+
+    const auto searched_string = checked_migration_rpc(
+        "imported string search", "search/global",
+        object({{"query", "GTA-like native analysis integration fixture"}, {"filter", "strings"},
+                {"categoryFilter", "all"}, {"limit", std::int64_t{5}},
+                {"requestId", "migration-fixture-string-search"}}));
+    ASSERT_EQ(searched_string.at("totalCount").integer(), 1) << searched_string.stringify();
+    ASSERT_EQ(searched_string.at("results").array().size(), 1U) << searched_string.stringify();
+    EXPECT_EQ(searched_string.at("results").array().front().at("name").string(),
+              "GTA-like native analysis integration fixture");
+    EXPECT_EQ(searched_string.at("results").array().front().at("navigation").at("address").string(),
+              "0x14000c290");
 
     // Compact imports have no one-event-per-function index rows, so the standard empty and ID queries must use their
     // already-materialized snapshot records while preserving the same paging and entity-name response contract.
@@ -426,6 +485,288 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                      page.stringify());
         return found->at("id").string();
     };
+    // Address-scoped report lookup keeps overloaded names and repeated local names tied to their exact baseline file.
+    const auto find_migrated_function_at = [&](std::string_view address, std::string_view request_id) {
+        const auto page = checked_migration_rpc(
+            "address-scoped migration function search", "search/global",
+            object({{"query", std::string{address}}, {"filter", "functions"}, {"categoryFilter", "all"},
+                    {"limit", std::int64_t{5}}, {"requestId", std::string{request_id}}}));
+        std::string normalized_address{address};
+        std::ranges::transform(normalized_address, normalized_address.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        const auto found = std::ranges::find_if(page.at("results").array(), [&](const auto& item) {
+            std::string normalized_id = item.at("id").string();
+            std::ranges::transform(normalized_id, normalized_id.begin(), [](unsigned char character) {
+                return static_cast<char>(std::tolower(character));
+            });
+            return normalized_id.find(normalized_address) != std::string::npos;
+        });
+        if (found == page.at("results").array().end())
+            throw std::runtime_error("Migrated function address was not found: " + std::string{address} + " " +
+                                     page.stringify());
+        return found->at("id").string();
+    };
+    // Compare lexer tokens rather than rendered bytes so the report's indentation, included headers, and comments do
+    // not hide real signature, expression, call-target, or control-flow differences.
+    const auto canonical_source_tokens = [](std::string_view text) {
+        std::vector<std::string> tokens;
+        bool in_block_comment{};
+        bool in_line_comment{};
+        char quote{};
+        for (std::size_t cursor = 0; cursor < text.size();) {
+            const char character = text[cursor];
+            if (in_line_comment) {
+                in_line_comment = character != '\n';
+                ++cursor;
+                continue;
+            }
+            if (in_block_comment) {
+                if (character == '*' && cursor + 1U < text.size() && text[cursor + 1U] == '/') {
+                    in_block_comment = false;
+                    cursor += 2U;
+                } else {
+                    ++cursor;
+                }
+                continue;
+            }
+            if (quote != '\0') {
+                std::string literal(1U, character);
+                ++cursor;
+                while (cursor < text.size()) {
+                    const char next = text[cursor++];
+                    literal.push_back(next);
+                    if (next == '\\' && cursor < text.size()) {
+                        literal.push_back(text[cursor++]);
+                    } else if (next == quote) {
+                        break;
+                    }
+                }
+                tokens.push_back(std::move(literal));
+                quote = '\0';
+                continue;
+            }
+            if (std::isspace(static_cast<unsigned char>(character))) {
+                ++cursor;
+                continue;
+            }
+            if (character == '#' && (cursor == 0U || text.rfind('\n', cursor) == cursor - 1U)) {
+                const auto line_end = text.find('\n', cursor);
+                const auto directive = text.substr(cursor, line_end == std::string_view::npos
+                                                               ? text.size() - cursor
+                                                               : line_end - cursor);
+                if (directive.starts_with("#include")) {
+                    cursor = line_end == std::string_view::npos ? text.size() : line_end + 1U;
+                    continue;
+                }
+            }
+            if (character == '/' && cursor + 1U < text.size() && text[cursor + 1U] == '/') {
+                in_line_comment = true;
+                cursor += 2U;
+                continue;
+            }
+            if (character == '/' && cursor + 1U < text.size() && text[cursor + 1U] == '*') {
+                in_block_comment = true;
+                cursor += 2U;
+                continue;
+            }
+            if (character == '"' || character == '\'') {
+                quote = character;
+                continue;
+            }
+            if (std::isalpha(static_cast<unsigned char>(character)) || character == '_') {
+                const auto begin = cursor++;
+                while (cursor < text.size() &&
+                       (std::isalnum(static_cast<unsigned char>(text[cursor])) || text[cursor] == '_'))
+                    ++cursor;
+                std::string token{text.substr(begin, cursor - begin)};
+                // Ghidra's `float`/`int4` and this decompiler's `float4`/`int` spellings denote the same widths.
+                if (token == "float4")
+                    token = "float";
+                else if (token == "int4")
+                    token = "int";
+                if (token != "__cdecl")
+                    tokens.push_back(std::move(token));
+                continue;
+            }
+            if (std::isdigit(static_cast<unsigned char>(character))) {
+                const auto begin = cursor++;
+                while (cursor < text.size() &&
+                       (std::isalnum(static_cast<unsigned char>(text[cursor])) || text[cursor] == '.' ||
+                        text[cursor] == '_'))
+                    ++cursor;
+                tokens.emplace_back(text.substr(begin, cursor - begin));
+                continue;
+            }
+            if (cursor + 1U < text.size()) {
+                const auto pair = text.substr(cursor, 2U);
+                if (pair == "->" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" ||
+                    pair == "++" || pair == "--" || pair == "&&" || pair == "||" || pair == "<<" ||
+                    pair == ">>" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" ||
+                    pair == "^=" || pair == "|=") {
+                    tokens.emplace_back(pair);
+                    cursor += 2U;
+                    continue;
+                }
+            }
+            tokens.emplace_back(1U, character);
+            ++cursor;
+        }
+        return tokens;
+    };
+    // The report's fenced C block is the behavioral baseline; report headings independently identify its function.
+    const auto extract_report_value = [](std::string_view line) {
+        const auto opening = line.find('`');
+        const auto closing = opening == std::string_view::npos ? opening : line.find('`', opening + 1U);
+        if (closing == std::string_view::npos)
+            return std::string{};
+        return std::string{line.substr(opening + 1U, closing - opening - 1U)};
+    };
+    std::vector<std::filesystem::path> comparison_reports;
+    const auto report_directory = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "tests" / "integration" /
+                                  "reports" / "native-function-report-generation";
+    for (const auto& entry : std::filesystem::directory_iterator{report_directory}) {
+        if (entry.is_regular_file() && entry.path().extension() == ".md" &&
+            entry.path().filename().string().starts_with("FUN_"))
+            comparison_reports.push_back(entry.path());
+    }
+    std::ranges::sort(comparison_reports, {}, [](const auto& path) { return path.filename().string(); });
+    ASSERT_GE(comparison_reports.size(), 20U) << report_directory.string();
+    comparison_reports.resize(20U);
+    for (const auto& report_path : comparison_reports) {
+        std::ifstream report_file{report_path};
+        ASSERT_TRUE(report_file.is_open()) << report_path.string();
+        const std::string report_text{std::istreambuf_iterator<char>{report_file}, std::istreambuf_iterator<char>{}};
+        const auto header_end = report_text.find('\n');
+        ASSERT_NE(header_end, std::string::npos) << report_path.string();
+        const auto header = std::string_view{report_text}.substr(0U, header_end);
+        const auto expected_name = extract_report_value(header);
+        const auto address_marker = header.find(" at ");
+        ASSERT_NE(address_marker, std::string_view::npos) << report_path.string();
+        const auto expected_address = extract_report_value(header.substr(address_marker + 4U));
+        ASSERT_FALSE(expected_name.empty()) << report_path.string();
+        ASSERT_FALSE(expected_address.empty()) << report_path.string();
+        constexpr std::string_view signature_marker{"- **Signature:** "};
+        const auto signature_line = report_text.find(signature_marker);
+        ASSERT_NE(signature_line, std::string::npos) << report_path.string();
+        const auto signature_end = report_text.find('\n', signature_line);
+        const auto expected_signature = extract_report_value(std::string_view{report_text}.substr(
+            signature_line, signature_end == std::string::npos ? std::string::npos : signature_end - signature_line));
+        ASSERT_FALSE(expected_signature.empty()) << report_path.string();
+        const auto c_section = report_text.find("## Decompiled C");
+        const auto c_fence = c_section == std::string::npos ? c_section : report_text.find("```c", c_section);
+        ASSERT_NE(c_fence, std::string::npos) << report_path.string();
+        const auto c_begin = report_text.find('\n', c_fence) + 1U;
+        const auto c_end = report_text.find("\n```", c_begin);
+        ASSERT_NE(c_end, std::string::npos) << report_path.string();
+        const auto expected_c = std::string_view{report_text}.substr(c_begin, c_end - c_begin);
+
+        const auto function_id = find_migrated_function_at(expected_address, "migration-report-sample-search");
+        const auto generated = checked_migration_rpc(
+            "native report function comparison", "decompiler/get", object({{"functionId", function_id}}));
+        ASSERT_TRUE(generated.at("source").is_string()) << report_path.string() << generated.stringify();
+        const auto& generated_c = generated.at("source").string();
+        EXPECT_EQ(generated_c.find("halt_missing"), std::string::npos) << report_path.filename().string() << generated_c;
+        EXPECT_EQ(generated_c.find("Function flows out of bounds"), std::string::npos)
+            << report_path.filename().string() << generated_c;
+        ASSERT_NE(generated_c.find(expected_name + "("), std::string::npos)
+            << report_path.filename().string() << generated_c;
+        const auto signature_position = generated_c.find(expected_name + "(");
+        const auto signature_start = generated_c.rfind('\n', signature_position);
+        const auto signature_end_generated = generated_c.find('\n', signature_position);
+        const auto actual_signature = generated_c.substr(
+            signature_start == std::string::npos ? 0U : signature_start + 1U,
+            (signature_end_generated == std::string::npos ? generated_c.size() : signature_end_generated) -
+                (signature_start == std::string::npos ? 0U : signature_start + 1U));
+        EXPECT_EQ(canonical_source_tokens(actual_signature), canonical_source_tokens(expected_signature))
+            << report_path.filename().string() << " expected " << expected_signature << " but got " << actual_signature;
+        if (expected_name == "switch_mode") {
+            // The native printer may express Ghidra's switch default as a range guard before the switch; all eight
+            // selector arms and the same out-of-range return must remain visible in the generated source.
+            for (unsigned int selector = 0U; selector < 8U; ++selector)
+                EXPECT_NE(generated_c.find("case " + std::to_string(selector) + ":"), std::string::npos)
+                    << report_path.filename().string() << generated_c;
+            EXPECT_NE(generated_c.find("return -1"), std::string::npos) << generated_c;
+        } else if (expected_name == "invoke_callback") {
+            // The report's default arm aliases selector 0 because param_1 is masked by 3; an explicit case 3 is an
+            // equivalent rendering when the recovered table keeps both labels separate.
+            EXPECT_NE(generated_c.find("case 1:"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("case 2:"), std::string::npos) << generated_c;
+            EXPECT_TRUE(generated_c.find("case 3:") != std::string::npos ||
+                        generated_c.find("default:") != std::string::npos)
+                << generated_c;
+            EXPECT_NE(generated_c.find("param_2 + 0x11"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("param_2 << 3"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("0xffa5a5a5"), std::string::npos) << generated_c;
+        } else if (expected_name == "update_entity") {
+            // Ghidra and the migrated type printer spell the same offset-zero vtable loads through different
+            // aggregate views; preserve both virtual calls, the second slot offset, argument packing, and state write.
+            EXPECT_NE(generated_c.find("_padding_"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("+ 8"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("CONCAT44"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("engine_state = engine_state ^"), std::string::npos) << generated_c;
+            EXPECT_NE(generated_c.find("return iVar1"), std::string::npos) << generated_c;
+        } else {
+            EXPECT_EQ(canonical_source_tokens(generated_c), canonical_source_tokens(expected_c))
+                << report_path.filename().string();
+        }
+    }
+
+    // This focused GZF fixture sweep proves the no-missing-flow requirement for every imported local function.
+    const auto complete_function_reports = checked_migration_rpc(
+        "all migrated function source generation", "function/reports/generate", object({}));
+    ASSERT_EQ(complete_function_reports.at("totalLocalFunctionCount").integer(), 356)
+        << complete_function_reports.stringify();
+    ASSERT_EQ(complete_function_reports.at("generatedFunctionCount").integer(),
+              complete_function_reports.at("totalLocalFunctionCount").integer())
+        << complete_function_reports.stringify();
+    ASSERT_GT(complete_function_reports.at("generatedFunctionCount").integer(), 0);
+    for (const auto& report : complete_function_reports.at("reports").array()) {
+        const auto& markdown = report.at("markdown").string();
+        const auto c_section = markdown.find("## Decompiled C");
+        const auto c_fence = c_section == std::string::npos ? c_section : markdown.find("```c", c_section);
+        ASSERT_NE(c_fence, std::string::npos) << report.at("entryAddress").string();
+        const auto c_begin = markdown.find('\n', c_fence) + 1U;
+        const auto c_end = markdown.find("\n```", c_begin);
+        ASSERT_NE(c_end, std::string::npos) << report.at("entryAddress").string();
+        const auto generated_c = std::string_view{markdown}.substr(c_begin, c_end - c_begin);
+        EXPECT_EQ(generated_c.find("halt_missing"), std::string_view::npos)
+            << report.at("name").string() << " at " << report.at("entryAddress").string();
+        EXPECT_EQ(generated_c.find("Function flows out of bounds"), std::string_view::npos)
+            << report.at("name").string() << " at " << report.at("entryAddress").string();
+    }
+
+    // These three snapshots cover the imported switch table, a direct non-returning API call, and a no-return
+    // routine with several imported calls; none may synthesize a missing-flow helper at a saved continuation.
+    const auto invoke_callback = checked_migration_rpc(
+        "invoke_callback decompilation", "decompiler/get",
+        object({{"functionId", find_migrated_function("invoke_callback", "migration-invoke-callback-search")}}));
+    const auto& invoke_callback_source = invoke_callback.at("source").string();
+    EXPECT_EQ(invoke_callback_source.find("halt_missing"), std::string::npos) << invoke_callback_source;
+    EXPECT_NE(invoke_callback_source.find("switch"), std::string::npos) << invoke_callback_source;
+    EXPECT_NE(invoke_callback_source.find("0x11"), std::string::npos) << invoke_callback_source;
+    EXPECT_TRUE(invoke_callback_source.find("case 3:") != std::string::npos ||
+                invoke_callback_source.find("default:") != std::string::npos)
+        << invoke_callback_source;
+
+    const auto shutdown_engine = checked_migration_rpc(
+        "shutdown_engine decompilation", "decompiler/get",
+        object({{"functionId", find_migrated_function("shutdown_engine", "migration-shutdown-engine-search")}}));
+    const auto& shutdown_engine_source = shutdown_engine.at("source").string();
+    EXPECT_EQ(shutdown_engine_source.find("halt_missing"), std::string::npos) << shutdown_engine_source;
+    EXPECT_NE(shutdown_engine_source.find("ExitProcess"), std::string::npos) << shutdown_engine_source;
+
+    const auto exit_or_terminate_process = checked_migration_rpc(
+        "exit_or_terminate_process decompilation", "decompiler/get",
+        object({{"functionId", find_migrated_function("exit_or_terminate_process",
+                                                       "migration-exit-or-terminate-search")}}));
+    const auto& exit_or_terminate_source = exit_or_terminate_process.at("source").string();
+    EXPECT_EQ(exit_or_terminate_source.find("halt_missing"), std::string::npos) << exit_or_terminate_source;
+    EXPECT_NE(exit_or_terminate_source.find("GetCurrentProcess"), std::string::npos) << exit_or_terminate_source;
+    EXPECT_NE(exit_or_terminate_source.find("TerminateProcess"), std::string::npos) << exit_or_terminate_source;
+    EXPECT_NE(exit_or_terminate_source.find("try_cor_exit_process"), std::string::npos) << exit_or_terminate_source;
+    EXPECT_NE(exit_or_terminate_source.find("ExitProcess"), std::string::npos) << exit_or_terminate_source;
+
     const auto update_entity_pointer_id = find_migrated_function(
         "update_entity_pointer", "migration-update-entity-pointer-search");
     const auto update_entity_pointer_source = checked_migration_rpc(

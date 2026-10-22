@@ -2446,6 +2446,9 @@ private:
                       : symbol_type == "NAMESPACE" || symbol_type == "CLASS" ? core::SymbolKind::namespace_scope
                       : symbol_type == "GLOBAL_VAR" || symbol_type == "LOCAL_VAR" ? core::SymbolKind::data
                                                                                    : core::SymbolKind::unknown;
+        if (payload.contains("external") && payload["external"].is_boolean() && payload["external"].get<bool>())
+            // External GZF functions keep a FUNCTION source type but must remain distinguishable from local bodies.
+            symbol.kind = core::SymbolKind::external;
         const auto& source = payload["source"].get_ref<const std::string&>();
         symbol.source = source == "USER_DEFINED" ? core::SymbolSource::user
                         : source == "IMPORTED" ? core::SymbolSource::import
@@ -2454,9 +2457,14 @@ private:
         if (payload.contains("primary") && payload["primary"].is_boolean())
             symbol.primary = payload["primary"].get<bool>();
         if (payload.contains("address") && payload["address"].is_string()) {
-            const auto parsed = parse_migration_model_address(payload["address"].get_ref<const std::string&>());
+            const auto& encoded_address = payload["address"].get_ref<const std::string&>();
+            const auto parsed = parse_migration_model_address(encoded_address);
             if (parsed)
                 symbol.address = *parsed;
+            else if (encoded_address.starts_with("ghidra-key:"))
+                // Opaque external program keys are not RAM addresses; retain them so imported IAT references can
+                // resolve the original external symbol name during decompilation.
+                symbol.external_identity = encoded_address;
         }
         if (payload.contains("data_type_id") && payload["data_type_id"].is_string())
             symbol.data_type = core::DataTypeId{payload["data_type_id"].get<std::string>()};

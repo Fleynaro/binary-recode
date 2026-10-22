@@ -8,6 +8,7 @@ module;
 export module recode.services.migrators.ghidra.gzf.tests;
 
 import recode.services.migrators.ghidra.gzf.archive_reader;
+import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
 import recode.services.migrators.ghidra.gzf.entity_extractor;
 import recode.services.migrators.ghidra.gzf.packed_item_reader;
@@ -70,6 +71,143 @@ protected:
         return std::filesystem::temp_directory_path() / ("recode-gzf-" + id + std::string{suffix});
     }
 };
+
+/// Rewrites one row as an indirect DBRecord and checks BufferSubMemoryBlock reads the same chained logical bytes.
+TEST_F(GzfArchiveReaderTest, ReadsIndirectLongKeyRecordsThroughChainedBuffers) {
+    const TemporaryFile database{temporary_path("-indirect-record.gbf")};
+    const auto unpacked = gzf::GzfPackedItemReader::extract_database_file(GZF_TEST_FIXTURE_PATH, database.path());
+    ASSERT_TRUE(unpacked.has_value()) << (unpacked ? "" : unpacked.error().message);
+    const auto catalog = gzf::GzfDatabaseReader::read_table_catalog(database.path());
+    ASSERT_TRUE(catalog.has_value()) << (catalog ? "" : catalog.error().message);
+    const auto original_layout = gzf::GzfPackedItemReader::inspect_buffer_file(database.path());
+    ASSERT_TRUE(original_layout.has_value()) << (original_layout ? "" : original_layout.error().message);
+
+    // The synthetic leaf and DBBuffer use Ghidra's network-order integer encoding.
+    const auto read_u32 = [](std::span<const unsigned char> bytes) {
+        return (static_cast<std::uint32_t>(bytes[0]) << 24U) | (static_cast<std::uint32_t>(bytes[1]) << 16U) |
+               (static_cast<std::uint32_t>(bytes[2]) << 8U) | static_cast<std::uint32_t>(bytes[3]);
+    };
+    const auto write_u32 = [](std::span<unsigned char> bytes, std::uint32_t value) {
+        bytes[0] = static_cast<unsigned char>(value >> 24U);
+        bytes[1] = static_cast<unsigned char>(value >> 16U);
+        bytes[2] = static_cast<unsigned char>(value >> 8U);
+        bytes[3] = static_cast<unsigned char>(value);
+    };
+
+    std::optional<gzf::GzfTableDescriptor> selected_table;
+    std::optional<gzf::GzfDatabaseRecord> expected_record;
+    std::vector<unsigned char> leaf_node;
+    std::size_t record_offset{};
+    for (const auto& table : *catalog) {
+        // Select a primary long-key table whose whole tree is one leaf so the fixture mutation stays minimal.
+        if (table.indexed_column != -1 || table.key_type != 3U || table.record_count == 0U ||
+            table.root_buffer_id < 0)
+            continue;
+        const auto rows = gzf::GzfDatabaseReader::read_table_records(database.path(), table);
+        ASSERT_TRUE(rows.has_value()) << table.name << ": " << (rows ? "" : rows.error().message);
+        if (rows->empty())
+            continue;
+
+        std::ifstream input{database.path(), std::ios::binary};
+        ASSERT_TRUE(input.good());
+        const auto block_offset =
+            (static_cast<std::uint64_t>(table.root_buffer_id) + 1U) * original_layout->block_size;
+        input.seekg(static_cast<std::streamoff>(block_offset + 5U), std::ios::beg);
+        std::vector<unsigned char> candidate(original_layout->block_size - 5U);
+        input.read(reinterpret_cast<char*>(candidate.data()), static_cast<std::streamsize>(candidate.size()));
+        ASSERT_EQ(input.gcount(), static_cast<std::streamsize>(candidate.size()));
+        if (candidate[0] != 1U || read_u32(std::span{candidate}.subspan(1U, 4U)) == 0U)
+            continue;
+
+        constexpr std::size_t leaf_header_size{13U};
+        constexpr std::size_t entry_size{13U};
+        constexpr std::size_t record_offset_in_entry{8U};
+        constexpr std::size_t indirect_flag_in_entry{12U};
+        const auto entry = leaf_header_size;
+        const auto encoded_offset = std::bit_cast<std::int32_t>(read_u32(
+            std::span{candidate}.subspan(entry + record_offset_in_entry, sizeof(std::int32_t))));
+        if (candidate[entry + indirect_flag_in_entry] != 0U || encoded_offset < 0 ||
+            static_cast<std::size_t>(encoded_offset) >= candidate.size())
+            continue;
+        const auto payload_offset = static_cast<std::size_t>(encoded_offset);
+        const auto payload_size = candidate.size() - payload_offset;
+        const auto one_page_payload_limit = original_layout->block_size - 5U - 5U;
+        if (payload_size == 0U || payload_size > one_page_payload_limit)
+            continue;
+
+        selected_table = table;
+        expected_record = rows->front();
+        leaf_node = std::move(candidate);
+        record_offset = payload_offset;
+        break;
+    }
+    ASSERT_TRUE(selected_table.has_value()) << "The checked-in fixture must contain a single-page long-key leaf row";
+    ASSERT_TRUE(expected_record.has_value());
+    ASSERT_FALSE(leaf_node.empty());
+
+    const auto indirect_buffer_id = static_cast<std::uint32_t>(original_layout->buffer_count);
+    ASSERT_LE(indirect_buffer_id, static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()));
+    std::vector<unsigned char> chained_node(original_layout->block_size - 5U);
+    chained_node[0] = 9U;
+    const auto serialized_record = std::span<const unsigned char>{leaf_node}.subspan(record_offset);
+    write_u32(std::span{chained_node}.subspan(1U, sizeof(std::uint32_t)),
+              static_cast<std::uint32_t>(serialized_record.size()));
+    std::copy(serialized_record.begin(), serialized_record.end(), chained_node.begin() + 5);
+    std::array<unsigned char, 5U> buffer_prefix{};
+    write_u32(std::span{buffer_prefix}.subspan(1U), indirect_buffer_id);
+
+    // Append one allocated Data node; the record leaf will then point to its DBBuffer ID.
+    {
+        std::ofstream append{database.path(), std::ios::binary | std::ios::app};
+        ASSERT_TRUE(append.good());
+        append.write(reinterpret_cast<const char*>(buffer_prefix.data()),
+                     static_cast<std::streamsize>(buffer_prefix.size()));
+        append.write(reinterpret_cast<const char*>(chained_node.data()),
+                     static_cast<std::streamsize>(chained_node.size()));
+        append.close();
+        ASSERT_TRUE(append.good());
+    }
+    const auto full_buffer = gzf::GzfChainedBufferReader::read_database_buffer(
+        database.path(), static_cast<std::int32_t>(indirect_buffer_id), serialized_record.size());
+    ASSERT_TRUE(full_buffer.has_value()) << (full_buffer ? "" : full_buffer.error().message);
+    EXPECT_TRUE(std::ranges::equal(*full_buffer, serialized_record));
+    ASSERT_GT(serialized_record.size(), 1U);
+    const auto partial_buffer = gzf::GzfChainedBufferReader::read_database_buffer(
+        database.path(), static_cast<std::int32_t>(indirect_buffer_id), serialized_record.size() - 1U);
+    ASSERT_TRUE(partial_buffer.has_value()) << (partial_buffer ? "" : partial_buffer.error().message);
+    EXPECT_TRUE(std::ranges::equal(*partial_buffer, serialized_record.first(serialized_record.size() - 1U)));
+    {
+        std::fstream patch{database.path(), std::ios::binary | std::ios::in | std::ios::out};
+        ASSERT_TRUE(patch.good());
+        const auto leaf_physical_offset =
+            (static_cast<std::uint64_t>(selected_table->root_buffer_id) + 1U) * original_layout->block_size + 5U;
+        std::array<unsigned char, 4U> encoded_buffer_id{};
+        write_u32(encoded_buffer_id, indirect_buffer_id);
+        patch.seekp(static_cast<std::streamoff>(leaf_physical_offset + record_offset), std::ios::beg);
+        patch.write(reinterpret_cast<const char*>(encoded_buffer_id.data()),
+                    static_cast<std::streamsize>(encoded_buffer_id.size()));
+        constexpr std::size_t entry_size{13U};
+        constexpr std::size_t indirect_flag_in_entry{12U};
+        const auto flag_offset = leaf_physical_offset + entry_size + indirect_flag_in_entry;
+        patch.seekp(static_cast<std::streamoff>(flag_offset), std::ios::beg);
+        const unsigned char indirect_flag{1U};
+        patch.write(reinterpret_cast<const char*>(&indirect_flag), 1);
+        patch.close();
+        ASSERT_TRUE(patch.good());
+    }
+
+    const auto expanded_layout = gzf::GzfPackedItemReader::inspect_buffer_file(database.path());
+    ASSERT_TRUE(expanded_layout.has_value()) << (expanded_layout ? "" : expanded_layout.error().message);
+    ASSERT_EQ(expanded_layout->buffer_count, original_layout->buffer_count + 1U);
+    const auto decoded_rows = gzf::GzfDatabaseReader::read_table_records(database.path(), *selected_table);
+    ASSERT_TRUE(decoded_rows.has_value()) << (decoded_rows ? "" : decoded_rows.error().message);
+    ASSERT_EQ(decoded_rows->size(), selected_table->record_count);
+    const auto decoded = std::ranges::find_if(*decoded_rows, [&](const auto& row) {
+        return row.key == expected_record->key;
+    });
+    ASSERT_NE(decoded, decoded_rows->end());
+    EXPECT_EQ(decoded->fields_json, expected_record->fields_json);
+}
 
 /// Verifies native decompression, DBHandle parameters, and MasterTable schemas against the real GZF payload.
 TEST_F(GzfArchiveReaderTest, ExtractsAndValidatesNativeBufferFile) {
@@ -203,8 +341,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsAndValidatesNativeBufferFile) {
     }));
 }
 
-/// Verifies native ProgramDB extraction emits its complete common type catalog, saved function parameters, direct
-/// control-flow targets, named functions, and manager records without requiring a Ghidra install.
+/// Verifies native ProgramDB extraction emits its complete common type catalog as individual category-preserving
+/// headers, along with saved function parameters, direct control-flow targets, and manager records.
 TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const TemporaryFile output{temporary_path("-entities.gbf")};
     const auto unpacked = gzf::GzfPackedItemReader::extract_database_file(GZF_TEST_FIXTURE_PATH, output.path());
@@ -241,6 +379,10 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     std::set<std::string> data_type_kinds;
     std::set<std::string> data_type_ids;
     std::map<std::string, nlohmann::json> data_type_models_by_id;
+    std::map<std::string, std::string> data_type_file_ids_by_type_id;
+    std::map<std::string, std::string> data_type_file_paths_by_type_id;
+    std::set<std::string> imported_type_file_ids;
+    std::set<std::string> imported_type_file_paths;
     std::size_t pointer_type_count{};
     bool named_global_symbol_found{};
     std::string named_global_payload;
@@ -330,7 +472,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             data_type_kinds.emplace(model.at("kind").get<std::string>());
             data_type_ids.emplace(model.at("id").get<std::string>());
             data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
-            ASSERT_EQ(model.value("file_id", std::string{}), "type-file.ghidra") << entity.source_id;
+            EXPECT_TRUE(model.value("file_id", std::string{}).starts_with("type-file.ghidra.")) << entity.source_id;
             normalized_void_type_found |= model.at("id") == "type.void" && model.at("name") == "void_t" &&
                                           model.at("kind") == "void";
             if (model.at("kind") == "pointer") {
@@ -343,10 +485,23 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         } else if (entity.kind == "data_type_file") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             const auto& model = payload.at("model");
-            ASSERT_EQ(model.at("id"), "type-file.ghidra");
-            ASSERT_EQ(model.at("relative_path"), "types/ghidra.h");
+            ASSERT_TRUE(model.at("id").is_string());
+            ASSERT_TRUE(model.at("relative_path").is_string());
             ASSERT_TRUE(model.at("type_ids").is_array());
-            imported_type_file_members = model.at("type_ids").size();
+            ASSERT_EQ(model.at("type_ids").size(), 1U) << model.dump();
+            const auto file_id = model.at("id").get<std::string>();
+            const auto relative_path = model.at("relative_path").get<std::string>();
+            const auto type_id = model.at("type_ids").front().get<std::string>();
+            EXPECT_TRUE(file_id.starts_with("type-file.ghidra.")) << model.dump();
+            EXPECT_TRUE(relative_path.starts_with("types/ghidra/")) << model.dump();
+            EXPECT_TRUE(relative_path.ends_with(".h")) << model.dump();
+            EXPECT_EQ(relative_path.find(".."), std::string::npos) << model.dump();
+            EXPECT_EQ(relative_path.find('\\'), std::string::npos) << model.dump();
+            EXPECT_TRUE(imported_type_file_ids.emplace(file_id).second) << model.dump();
+            EXPECT_TRUE(imported_type_file_paths.emplace(relative_path).second) << model.dump();
+            EXPECT_TRUE(data_type_file_ids_by_type_id.emplace(type_id, file_id).second) << model.dump();
+            EXPECT_TRUE(data_type_file_paths_by_type_id.emplace(type_id, relative_path).second) << model.dump();
+            imported_type_file_members += model.at("type_ids").size();
             imported_type_file_found = true;
         } else if (entity.kind == "reference") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
@@ -417,7 +572,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(counts["function"], 408U);
     EXPECT_EQ(counts["symbol"], 4'828U);
     EXPECT_EQ(counts["data_type"], 4'837U);
-    EXPECT_EQ(counts["data_type_file"], 1U);
+    EXPECT_EQ(counts["data_type_file"], data_type_ids.size());
     EXPECT_EQ(counts["defined_data"], 3'179U);
     EXPECT_EQ(counts["string"], 800U);
     EXPECT_GT(decoded_string_count, 0U);
@@ -437,6 +592,27 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(function_signature_link_found);
     EXPECT_TRUE(imported_type_file_found);
     EXPECT_EQ(imported_type_file_members, data_type_ids.size());
+    EXPECT_EQ(imported_type_file_ids.size(), data_type_ids.size());
+    EXPECT_EQ(data_type_file_ids_by_type_id.size(), data_type_ids.size());
+    EXPECT_EQ(imported_type_file_paths.size(), data_type_ids.size());
+    EXPECT_TRUE(std::ranges::all_of(data_type_ids, [&](const auto& type_id) {
+        const auto model = data_type_models_by_id.find(type_id);
+        const auto binding = data_type_file_ids_by_type_id.find(type_id);
+        return model != data_type_models_by_id.end() && binding != data_type_file_ids_by_type_id.end() &&
+               binding->second == model->second.value("file_id", std::string{});
+    }));
+    bool entity_type_has_category_path{};
+    for (const auto& [type_id, model] : data_type_models_by_id) {
+        if (model.value("name", std::string{}) != "Entity" ||
+            model.value("namespace_name", std::string{}) != "engine")
+            continue;
+        const auto type_path = data_type_file_paths_by_type_id.find(type_id);
+        ASSERT_NE(type_path, data_type_file_paths_by_type_id.end());
+        EXPECT_EQ(type_path->second, "types/ghidra/engine/Entity.h");
+        entity_type_has_category_path = true;
+        break;
+    }
+    EXPECT_TRUE(entity_type_has_category_path);
     EXPECT_EQ(data_type_ids.size(), counts["data_type"]);
     // Built-in DB rows omit widths that Ghidra resolves through Program DataOrganization; these concrete assertions
     // protect the fields used by Entity layout and the scalar types referenced by imported function signatures.

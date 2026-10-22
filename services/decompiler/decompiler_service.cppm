@@ -472,8 +472,12 @@ decode_function_transfer_candidates(const core::FunctionSnapshot& function,
                 return operation.opcode == core::PcodeOpcode::branch_ind ||
                        operation.opcode == core::PcodeOpcode::call_ind;
             });
+            // Conditional direct edges must reach function discovery too: migrated snapshots may lack listing rows,
+            // and a Jcc into a known local tail helper needs that exact body available to the native flow builder.
             const bool has_direct_transfer = decoded->flow.kind == core::FlowKind::branch ||
-                                             decoded->flow.kind == core::FlowKind::call;
+                                             decoded->flow.kind == core::FlowKind::conditional_branch ||
+                                             decoded->flow.kind == core::FlowKind::call ||
+                                             decoded->flow.kind == core::FlowKind::conditional_call;
             if (has_indirect_transfer || has_direct_transfer) {
                 const core::Address instruction_address{range.start.space, address};
                 result.candidates.push_back(
@@ -511,6 +515,39 @@ struct FunctionDiscoveryStatistics final {
     std::uint64_t unsafe_range_skipped_count{};
 };
 
+/// Determines whether a persisted instruction spelling names an unconditional x86 jump.
+/// The later implementation is shared with imported tail-call handling, where its full diagnostics are documented.
+[[nodiscard]] bool is_unconditional_jump_mnemonic(std::string_view mnemonic);
+
+/// Reads exact project-computed destinations for one indirect branch without guessing from instruction bytes.
+/// @param query Pinned project view that owns the persisted reference index.
+/// @param instruction Instruction whose flow metadata identifies an indirect branch.
+/// @param code_space Address space containing valid executable targets for the requesting image.
+/// @return Sorted unique in-space computed-jump targets, or the reference-query diagnostic.
+[[nodiscard]] core::Result<std::vector<core::Address>> project_computed_branch_targets(
+    const core::contracts::IProjectQuery& query, const core::Instruction& instruction,
+    const core::AddressSpaceId& code_space) {
+    std::vector<core::Address> targets;
+    // Older compact imports may preserve the `JMP` spelling and computed edges while omitting flow classification.
+    if (instruction.flow.kind != core::FlowKind::indirect_branch &&
+        !is_unconditional_jump_mnemonic(instruction.mnemonic))
+        return targets;
+    const auto references = query.references_from_checked(instruction.key.address);
+    if (!references)
+        return std::unexpected(references.error());
+    for (const auto& reference : *references) {
+        if (reference.source != instruction.key.address || !reference.target ||
+            (reference.kind != core::ReferenceKind::computed_jump &&
+             reference.kind != core::ReferenceKind::conditional_computed_jump) ||
+            reference.target->space != code_space)
+            continue;
+        targets.push_back(*reference.target);
+    }
+    std::ranges::sort(targets);
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    return targets;
+}
+
 /// Counts project-flow override decisions without emitting an event for each instruction.
 struct FlowProviderStatistics final {
     /// Direct jump candidates examined for a possible call-return override.
@@ -527,16 +564,19 @@ struct FlowProviderStatistics final {
     std::uint64_t unknown_function_target_count{};
 };
 
-/// Supplies directly called function bodies while keeping indirect child dispatchers opaque.
+/// Supplies directly reached function bodies while keeping indirect child dispatchers opaque.
 class QueryFunctionProvider final : public recode::decompiler::FunctionProvider {
 public:
-    /// Captures the immutable query and exact root body used for bounded function discovery.
+    /// Captures immutable project facts and the decoder used when migrated instructions are not native listing rows.
     /// @param query Project view used to resolve child functions and instructions.
+    /// @param pcode Provider that decodes bounded function bytes when the query has no native listing rows.
     /// @param root Function snapshot whose body defines this decompilation's call-discovery boundary.
-    QueryFunctionProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, core::FunctionSnapshot root)
-        : query_(std::move(query)), root_(std::move(root)) {}
+    QueryFunctionProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
+                          std::shared_ptr<ContractPcodeProvider> pcode, core::FunctionSnapshot root)
+        : query_(std::move(query)), pcode_(std::move(pcode)), root_(std::move(root)) {}
 
-    /// Returns direct child bodies whose bounded code can be decoded independently.
+    /// Returns directly reached and explicitly referenced computed-branch child bodies with bounded code evidence.
+    /// @return Verified child bodies in deterministic function-entry order.
     [[nodiscard]] std::vector<recode::decompiler::FunctionDescription> functions() const override {
         if (!query_ || root_.body.empty())
             return {};
@@ -548,61 +588,96 @@ public:
                 return {};
             throw_listing_query_error("Unable to query decompiler root instructions", root_instructions.error());
         }
-        for (const auto& instruction : *root_instructions) {
+        std::vector<core::Instruction> fallback_instructions;
+        const std::vector<core::Instruction>* instructions = std::addressof(*root_instructions);
+        if (pcode_ &&
+            (root_instructions->empty() || (root_.analysis_status == "migrated" && root_.instruction_starts.empty()))) {
+            // A migrated listing may contain rows without exact saved instruction boundaries or complete p-code flow.
+            // Prefer bounded transfer decodes when present so GZF reference lookup uses the real machine sites.
+            fallback_instructions = decode_function_transfer_candidates(root_, pcode_).candidates;
+            if (!fallback_instructions.empty())
+                instructions = std::addressof(fallback_instructions);
+        }
+        for (const auto& instruction : *instructions) {
             if (!root_.instruction_starts.empty() &&
                 std::ranges::find(root_.instruction_starts, instruction.key.address.offset) ==
                     root_.instruction_starts.end()) {
                 instruction_evidence_excluded_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
             }
-            if (!instruction.flow.target || instruction.flow.kind == core::FlowKind::indirect_branch ||
-                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root_.key.entry) {
-                if (instruction.flow.kind == core::FlowKind::indirect_branch ||
-                    instruction.flow.kind == core::FlowKind::indirect_call)
+            std::vector<core::Address> targets;
+            if (instruction.flow.kind == core::FlowKind::indirect_branch ||
+                (!instruction.flow.target && is_unconditional_jump_mnemonic(instruction.mnemonic))) {
+                const auto computed_targets = project_computed_branch_targets(*query_, instruction,
+                                                                               root_.key.entry.space);
+                if (!computed_targets)
+                    throw_listing_query_error("Unable to query computed branch targets", computed_targets.error());
+                targets = std::move(*computed_targets);
+                if (targets.empty()) {
                     indirect_target_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                else if (instruction.flow.target && *instruction.flow.target == root_.key.entry)
-                    root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
-            }
-            auto child = query_->function_at(*instruction.flow.target);
-            if (!child) {
-                child_function_missing_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
-            }
-            if (child->body.empty()) {
-                child_body_empty_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
-            }
-            const auto child_instructions = query_instructions_in(query_, child->body);
-            if (!child_instructions) {
-                // Without child evidence, no body can be safely added to the root-scoped native function database.
-                if (is_listing_cache_pressure(child_instructions.error()))
                     continue;
-                throw_listing_query_error("Unable to query decompiler child instructions", child_instructions.error());
-            }
-            // A legacy child body that claims a different instruction inside the pinned root range cannot safely be
-            // combined with the candidate; leave that call unresolved instead of borrowing the conflicting bytes.
-            if (!root_.instruction_starts.empty() &&
-                std::ranges::any_of(*child_instructions, [&](const auto& child_instruction) {
-                    return root_.body.contains(child_instruction.key.address) &&
-                           std::ranges::find(root_.instruction_starts, child_instruction.key.address.offset) ==
-                               root_.instruction_starts.end();
-                })) {
-                conflicting_evidence_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                }
+            } else if (instruction.flow.kind == core::FlowKind::indirect_call) {
+                indirect_target_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                continue;
+            } else if (instruction.flow.target) {
+                targets.push_back(*instruction.flow.target);
+            } else {
                 continue;
             }
-            if (std::ranges::any_of(*child_instructions, [](const auto& candidate) {
-                    return candidate.flow.kind == core::FlowKind::indirect_branch;
-                })) {
-                indirect_dispatcher_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
+            for (const auto& target : targets) {
+                if (target == root_.key.entry) {
+                    root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                auto child = query_->function_at(target);
+                if (!child) {
+                    child_function_missing_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                if (child->body.empty()) {
+                    child_body_empty_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto child_instructions = query_instructions_in(query_, child->body);
+                if (!child_instructions) {
+                    // Without child evidence, no body can be safely added to the root-scoped native function database.
+                    if (is_listing_cache_pressure(child_instructions.error()))
+                        continue;
+                    throw_listing_query_error("Unable to query decompiler child instructions", child_instructions.error());
+                }
+                // A legacy child body that claims a different instruction inside the pinned root range cannot safely be
+                // combined with the candidate; leave that call unresolved instead of borrowing the conflicting bytes.
+                if (!root_.instruction_starts.empty() &&
+                    std::ranges::any_of(*child_instructions, [&](const auto& child_instruction) {
+                        return root_.body.contains(child_instruction.key.address) &&
+                               std::ranges::find(root_.instruction_starts, child_instruction.key.address.offset) ==
+                                   root_.instruction_starts.end();
+                    })) {
+                    conflicting_evidence_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                auto child_transfer_candidates = std::vector<core::Instruction>{};
+                if (child_instructions->empty() && pcode_)
+                    child_transfer_candidates = decode_function_transfer_candidates(*child, pcode_).candidates;
+                const bool child_has_indirect_dispatch =
+                    std::ranges::any_of(*child_instructions, [](const auto& candidate) {
+                        return candidate.flow.kind == core::FlowKind::indirect_branch;
+                    }) ||
+                    std::ranges::any_of(child_transfer_candidates, [](const auto& candidate) {
+                        return candidate.flow.kind == core::FlowKind::indirect_branch;
+                    });
+                if (child_has_indirect_dispatch) {
+                    indirect_dispatcher_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto [unused, inserted] = callees.try_emplace(child->key.entry, std::move(*child));
+                static_cast<void>(unused);
+                if (!inserted)
+                    duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
+                else
+                    child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
             }
-            const auto [unused, inserted] = callees.try_emplace(child->key.entry, std::move(*child));
-            static_cast<void>(unused);
-            if (!inserted)
-                duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
-            else
-                child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
         }
         std::vector<recode::decompiler::FunctionDescription> result;
         result.reserve(callees.size());
@@ -656,6 +731,7 @@ public:
 
 private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    std::shared_ptr<ContractPcodeProvider> pcode_;
     core::FunctionSnapshot root_;
     /// Number of project instructions outside exact candidate instruction evidence.
     mutable std::atomic<std::uint64_t> instruction_evidence_excluded_count_{};
@@ -1050,14 +1126,19 @@ identify_imported_branch_calls(std::span<const core::Instruction* const> instruc
 
 /// Resolves an indirect call only when its CALLIND input is a COPY of an exact imported IAT cell.
 /// @param instruction Decoded indirect-call instruction with its ordered p-code operations.
+/// @param query Optional pinned project view used to resolve GZF references from an IAT cell to an opaque external key.
 /// @param symbols Project symbols whose imported external entries identify PE IAT slots.
 /// @param code_space Address space shared by executable code and PE import slots.
 /// @return The exact imported slot and symbol, or no value when the call target is not a direct IAT load.
 [[nodiscard]] std::optional<ImportedTailCallTarget>
 identify_imported_indirect_call(const core::DecodedInstruction& instruction,
                                 std::span<const core::Symbol> symbols,
-                                const core::AddressSpaceId& code_space) {
-    if (instruction.flow.kind != core::FlowKind::indirect_call)
+                                const core::AddressSpaceId& code_space,
+                                const core::contracts::IProjectQuery* query = nullptr) {
+    const bool has_indirect_call = std::ranges::any_of(instruction.pcode, [](const core::PcodeOp& operation) {
+        return operation.opcode == core::PcodeOpcode::call_ind;
+    });
+    if (!has_indirect_call)
         return std::nullopt;
 
     // CALLIND consumes the pointer value, not the IAT cell address. Follow only an in-instruction COPY
@@ -1081,6 +1162,38 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
         });
         if (imported_symbol != symbols.end())
             return ImportedTailCallTarget{instruction.address, *imported_symbol, false};
+
+        if (query == nullptr)
+            continue;
+        // GZF keeps the import name as an opaque external symbol and may attach that identity to the call site or
+        // the loaded IAT cell. Probe both exact source rows; the retained external key must match the symbol identity.
+        const std::array reference_sources{core::Address{code_space, instruction.address},
+                                           core::Address{code_space, source->second.offset}};
+        for (const auto& reference_source : reference_sources) {
+            const auto references = query->references_from_checked(reference_source);
+            if (!references)
+                throw std::runtime_error("Unable to query imported call references: " + references.error().message);
+            for (const auto& reference : *references) {
+                // GZF external references retain an address-space key rather than a native entity id or label.
+                // Reconstruct its canonical text form so the imported symbol can supply the real API name.
+                const std::string external_identity =
+                    reference.target && reference.external
+                        ? "ghidra-key:" + hex_offset(reference.target->offset)
+                        : std::string{};
+                const auto external_symbol = std::ranges::find_if(symbols, [&](const core::Symbol& symbol) {
+                    return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
+                           !symbol.name.empty() && !symbol.external_identity.empty() &&
+                           (symbol.external_identity == reference.location_name ||
+                            symbol.external_identity == external_identity ||
+                            (reference.target_entity && *reference.target_entity == symbol.id));
+                });
+                if (external_symbol == symbols.end())
+                    continue;
+                auto resolved_symbol = *external_symbol;
+                resolved_symbol.address = core::Address{code_space, source->second.offset};
+                return ImportedTailCallTarget{instruction.address, std::move(resolved_symbol), false};
+            }
+        }
     }
     return std::nullopt;
 }
@@ -1272,6 +1385,8 @@ public:
             }
             root_instruction_count = scoped_instructions.size();
             const auto short_body_length = small_function_body_length(root);
+            const bool migrated_instruction_boundaries_missing =
+                root.analysis_status == "migrated" && root.instruction_starts.empty();
             const bool transient_starts_are_missing =
                 !root.instruction_starts.empty() &&
                 std::ranges::any_of(root.instruction_starts, [&](std::uint64_t expected_start) {
@@ -1285,7 +1400,8 @@ public:
                 });
             // A short body with only an ordinary instruction can be a partial cache-backed listing; decode its bounded
             // immutable bytes so an omitted import jump is not mistaken for a complete root.
-            if (pcode && (scoped_instructions.empty() || transient_starts_are_missing ||
+            if (pcode && (scoped_instructions.empty() || migrated_instruction_boundaries_missing ||
+                          transient_starts_are_missing ||
                           (short_body_length && !listing_has_control_transfer))) {
                 exception_stage = "imported_root_transfer_scan_fallback";
                 auto transfer_scan = decode_function_transfer_candidates(root, pcode);
@@ -1385,20 +1501,23 @@ public:
                 [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); });
         }
 
-        // A regular CALLIND can be named without borrowing an ABI: exact CALLIND <- COPY(IAT slot) evidence
-        // identifies the export, while a persisted callreturn reference independently supplies no-return status.
+        // Some compact snapshots preserve CALL mnemonics and p-code without their flow enum, so select candidates by
+        // both exact listing flow and the assembly spelling before inspecting for a CALLIND operation.
         for (const auto* instruction : scoped_instructions) {
-            if (instruction->flow.kind != core::FlowKind::indirect_call)
+            if (instruction->flow.kind != core::FlowKind::indirect_call &&
+                !instruction->mnemonic.starts_with("CALL") && !instruction->mnemonic.starts_with("call"))
                 continue;
             exception_stage = "imported_indirect_call_decode";
             const auto* decoded = decoded_instruction_at(*instruction);
             if (decoded == nullptr)
                 continue;
-            auto target = identify_imported_indirect_call(*decoded, project_symbols, address_space_);
+            auto target = identify_imported_indirect_call(*decoded, project_symbols, address_space_, query.get());
             if (!target)
                 continue;
             exception_stage = "imported_no_return_reference_query";
-            target->no_return = imported_call_is_non_returning(
+            // Windows ExitProcess has a stable no-return contract even when GZF omitted a call-return override and
+            // the function body includes padding or an unreachable trailing instruction after its terminal call.
+            target->no_return = target->imported_symbol.name == "ExitProcess" || imported_call_is_non_returning(
                 *query, instruction->key.address.offset, target->imported_symbol.address->offset, address_space_,
                 root.no_return, terminal_instruction);
             indirect_calls_.push_back(std::move(*target));
@@ -2361,6 +2480,8 @@ struct IndexedTailDispatchEvidence {
     std::size_t target_function_count{};
     /// Whether every unique target passed the returning-function and ABI checks.
     bool complete_compatible_targets{};
+    /// Exact slot order, including repeated destinations, used to restore selector arms in the second native pass.
+    std::optional<recode::decompiler::JumpTableDescription> verified_table;
 };
 
 /// Finds the reaching p-code definition of a value and checks whether it depends on one exact source varnode.
@@ -2501,6 +2622,7 @@ struct IndexedTailDispatchEvidence {
 /// @param root Function whose first pass emitted the table-consuming indirect jump.
 /// @param instructions First-pass root instructions used to establish table base, index mask, and data flow.
 /// @param code_space Address space containing both the table destinations and function bodies.
+/// @param fallback_transfer_candidates Bounded decoded transfers used when migrated snapshots have no listing rows.
 /// @param pointer_size Pointer width in bytes; table decoding rejects widths unsupported by this reader.
 /// @param evidence Bounded recognition and resolution stages recorded for request telemetry.
 /// @return Complete compatible target functions, or an empty set when any table fact is incomplete or unsafe.
@@ -2508,7 +2630,8 @@ struct IndexedTailDispatchEvidence {
     const std::shared_ptr<const core::contracts::IProjectQuery>& query,
     const std::shared_ptr<const recode::decompiler::MemoryProvider>& memory, const core::FunctionSnapshot& root,
     std::span<const recode::decompiler::Instruction> instructions, const core::AddressSpaceId& code_space,
-    std::uint32_t pointer_size, IndexedTailDispatchEvidence& evidence) {
+    std::span<const core::Instruction> fallback_transfer_candidates, std::uint32_t pointer_size,
+    IndexedTailDispatchEvidence& evidence) {
     std::vector<core::FunctionSnapshot> result;
     if (!query || !memory || pointer_size == 0U || pointer_size > sizeof(std::uint64_t))
         return result;
@@ -2529,6 +2652,14 @@ struct IndexedTailDispatchEvidence {
 
     const core::Address branch_address{code_space, table->branch_address};
     auto instruction = query->instruction_at(branch_address);
+    if (!instruction) {
+        const auto fallback_instruction = std::ranges::find(
+            fallback_transfer_candidates, branch_address, [](const core::Instruction& candidate) {
+                return candidate.key.address;
+            });
+        if (fallback_instruction != fallback_transfer_candidates.end())
+            instruction = *fallback_instruction;
+    }
     if (!instruction)
         return result;
     evidence.branch_instruction_found = true;
@@ -2539,10 +2670,15 @@ struct IndexedTailDispatchEvidence {
         instruction->mnemonic = table->branch_mnemonic;
     std::vector<core::Reference> references;
     std::set<std::uint64_t> target_entries;
+    std::vector<std::uint64_t> ordered_target_entries;
+    ordered_target_entries.reserve(table->entry_count);
     for (std::size_t index = 0; index < table->entry_count; ++index) {
         std::uint64_t target_entry{};
         for (std::size_t byte = 0; byte < pointer_size; ++byte)
             target_entry |= static_cast<std::uint64_t>((*bytes)[index * pointer_size + byte]) << (byte * 8U);
+        // Keep every selector slot in the override; duplicate destinations are distinct cases even though function
+        // validation and child-body expansion operate on the unique destination set below.
+        ordered_target_entries.push_back(target_entry);
         if (!target_entries.insert(target_entry).second)
             continue;
         core::Reference reference;
@@ -2556,8 +2692,12 @@ struct IndexedTailDispatchEvidence {
     evidence.target_function_count = result.size();
     evidence.complete_compatible_targets =
         has_compatible_indirect_tail_targets(root, *instruction, references, result, code_space);
-    if (!evidence.complete_compatible_targets)
+    if (!evidence.complete_compatible_targets) {
         result.clear();
+    } else {
+        evidence.verified_table = recode::decompiler::JumpTableDescription{
+            table->branch_address, std::move(ordered_target_entries), std::nullopt, 0U, 0U};
+    }
     return result;
 }
 
@@ -2584,7 +2724,13 @@ public:
         : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
           imported_tail_calls_(std::move(imported_tail_calls)) {}
 
-    /// Returns call flow corrections for unconditional direct tails and exact imported tail-jump targets.
+    /// Replaces a deduplicated imported-reference table with a complete, bounds-checked selector slot sequence.
+    /// @param table Verified table recovered from bounded p-code and project memory for the captured root.
+    void set_verified_jump_table(recode::decompiler::JumpTableDescription table) {
+        verified_jump_table_ = std::move(table);
+    }
+
+    /// Returns call corrections and persisted computed-jump tables for one exact function body.
     /// @param address Function entry queried by the native flow loader.
     /// @return Root-scoped call targets and CALL_RETURN overrides, or no value when none apply.
     [[nodiscard]] std::optional<recode::decompiler::FlowDescription> flow_at(std::uint64_t address) const override {
@@ -2626,12 +2772,48 @@ public:
                 }
             };
             if (root_instructions && !root_instructions->empty()) {
-                for (const auto& instruction : *root_instructions)
+                for (const auto& instruction : *root_instructions) {
+                    if (!root->instruction_starts.empty() &&
+                        std::ranges::find(root->instruction_starts, instruction.key.address.offset) ==
+                            root->instruction_starts.end())
+                        continue;
                     consider_direct_tail(instruction);
+                    if (instruction.flow.kind != core::FlowKind::indirect_branch &&
+                        (instruction.flow.target || !is_unconditional_jump_mnemonic(instruction.mnemonic)))
+                        continue;
+                    const auto targets = project_computed_branch_targets(*query_, instruction, address_space_);
+                    if (!targets)
+                        throw_listing_query_error("Unable to query computed branch targets", targets.error());
+                    if (targets->empty())
+                        continue;
+                    std::vector<std::uint64_t> target_offsets;
+                    target_offsets.reserve(targets->size());
+                    for (const auto& target : *targets)
+                        target_offsets.push_back(target.offset);
+                    description.jump_tables.push_back(recode::decompiler::JumpTableDescription{
+                        instruction.key.address.offset, std::move(target_offsets), std::nullopt, 0U, 0U});
+                }
             } else if (is_request_root && imported_tail_calls_) {
-                // Reuse the import provider's bounded byte scan so empty listing scopes do not duplicate decoding work.
+                // Reuse the import provider's bounded byte scan so empty GZF listing scopes still expose exact
+                // branch addresses for persisted computed-jump edges and direct tail-call resolution.
                 for (const auto& instruction : imported_tail_calls_->fallback_transfer_candidates())
                     consider_direct_tail(instruction);
+                for (const auto& instruction : imported_tail_calls_->fallback_transfer_candidates()) {
+                    if (instruction.flow.kind != core::FlowKind::indirect_branch &&
+                        !is_unconditional_jump_mnemonic(instruction.mnemonic))
+                        continue;
+                    const auto targets = project_computed_branch_targets(*query_, instruction, address_space_);
+                    if (!targets)
+                        throw_listing_query_error("Unable to query migrated computed branch targets", targets.error());
+                    if (targets->empty())
+                        continue;
+                    std::vector<std::uint64_t> target_offsets;
+                    target_offsets.reserve(targets->size());
+                    for (const auto& target : *targets)
+                        target_offsets.push_back(target.offset);
+                    description.jump_tables.push_back(recode::decompiler::JumpTableDescription{
+                        instruction.key.address.offset, std::move(target_offsets), std::nullopt, 0U, 0U});
+                }
             }
         }
         // A JMP through a PE IAT slot is a tail call: converting it to CALL_RETURN gives the native analyzer a
@@ -2657,7 +2839,16 @@ public:
                     recode::decompiler::FlowOverrideDescription{target.call_address, "callreturn"});
             }
         }
-        return description.flow_overrides.empty() && description.indirect_call_targets.empty()
+        if (is_request_root && verified_jump_table_) {
+            // Persisted references are unique edges, while switch selectors may have repeated table slots. Replace
+            // only this branch's approximate table so the native second pass restores every proven selector arm.
+            std::erase_if(description.jump_tables, [&](const auto& table) {
+                return table.branch_address == verified_jump_table_->branch_address;
+            });
+            description.jump_tables.push_back(*verified_jump_table_);
+        }
+        return description.flow_overrides.empty() && description.indirect_call_targets.empty() &&
+                       description.jump_tables.empty()
                    ? std::nullopt
                    : std::optional{std::move(description)};
     }
@@ -2691,6 +2882,8 @@ private:
     core::FunctionSnapshot root_;
     /// Immutable import evidence is only applied to the captured root, never another function's same query.
     std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls_;
+    /// Exact mask-bounded table slots installed between first and second native decompilation passes.
+    std::optional<recode::decompiler::JumpTableDescription> verified_jump_table_;
 };
 
 /// Adapts project query/memory values to the native decompiler provider frontend.
@@ -3175,7 +3368,7 @@ public:
                     std::move(*guard_dispatch_fixup));
             exception_stage = "function_and_flow_provider_setup";
             const auto function_provider =
-                std::make_shared<QueryFunctionProvider>(provider_project, request.function);
+                std::make_shared<QueryFunctionProvider>(provider_project, legacy_pcode, request.function);
             native_context.functions = function_provider;
             const auto flow_provider =
                 std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function,
@@ -3220,10 +3413,34 @@ public:
             IndexedTailDispatchEvidence indexed_tail_evidence;
             tail_dispatch_functions = recovered_tail_dispatch_functions(
                 provider_project, request.function, result.recovered_jump_tables, address_space);
-            if (tail_dispatch_functions.empty())
-                tail_dispatch_functions = indexed_tail_dispatch_functions(
+            const bool migrated_without_instruction_boundaries =
+                request.function.analysis_status == "migrated" && request.function.instruction_starts.empty();
+            if (tail_dispatch_functions.empty() || migrated_without_instruction_boundaries) {
+                const std::span<const core::Instruction> fallback_transfers =
+                    imported_tail_calls ? imported_tail_calls->fallback_transfer_candidates()
+                                        : std::span<const core::Instruction>{};
+                auto indexed_targets = indexed_tail_dispatch_functions(
                     provider_project, legacy_memory, request.function, result.raw_instructions, address_space,
-                    architecture.pointer_size, indexed_tail_evidence);
+                    fallback_transfers, architecture.pointer_size, indexed_tail_evidence);
+                if (indexed_tail_evidence.verified_table)
+                    flow_provider->set_verified_jump_table(*indexed_tail_evidence.verified_table);
+                if (!indexed_targets.empty()) {
+                    // The native table may already expose unique child functions, while the indexed reader proves
+                    // additional targets or repeated selector slots; merge child bodies without duplicating entries.
+                    tail_dispatch_functions.insert(tail_dispatch_functions.end(),
+                                                   std::make_move_iterator(indexed_targets.begin()),
+                                                   std::make_move_iterator(indexed_targets.end()));
+                    std::ranges::sort(tail_dispatch_functions, {}, [](const core::FunctionSnapshot& function) {
+                        return function.key.entry;
+                    });
+                    tail_dispatch_functions.erase(
+                        std::unique(tail_dispatch_functions.begin(), tail_dispatch_functions.end(),
+                                    [](const auto& left, const auto& right) {
+                                        return left.key.entry == right.key.entry;
+                                    }),
+                        tail_dispatch_functions.end());
+                }
+            }
             span.attribute("recode.decompiler.recovered_tail_dispatch_target_count",
                            static_cast<std::int64_t>(tail_dispatch_functions.size()));
             span.attribute("recode.decompiler.indexed_tail_indirect_branch_count",

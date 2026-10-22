@@ -373,8 +373,12 @@ public:
         const auto initialized_memory_count = count_initialized_memory_entities(source_index);
         if (!initialized_memory_count)
             return std::unexpected(initialized_memory_count.error());
+        const auto imported_type_file_count = count_unique_type_file_bindings(database_path, *catalog, source_index);
+        if (!imported_type_file_count)
+            return std::unexpected(imported_type_file_count.error());
         ProgressTracker progress{report, progress_totals(
-            *catalog, *initialized_memory_count, string_record_count, *saved_reference_count)};
+            *catalog, *initialized_memory_count, string_record_count, *saved_reference_count,
+            *imported_type_file_count)};
         const auto cached_file_bytes = stage_file_bytes(database_path, source_index);
         if (!cached_file_bytes)
             return std::unexpected(cached_file_bytes.error());
@@ -391,10 +395,111 @@ public:
         if (!emitted_memory)
             return std::unexpected(emitted_memory.error());
 
-        // A migration-owned header binds imported descriptors into the native type-file tree and source renderer.
-        // Only the compact type identities stay in memory; their descriptor payloads remain streamed to the sink.
-        std::vector<std::string> imported_type_ids;
-        std::unordered_set<std::string> imported_type_id_set;
+        // Per-type bindings mirror Ghidra's category/type hierarchy in the generated tree while the extractor still
+        // streams descriptor payloads directly to the snapshot sink. Only compact identity/path metadata is retained.
+        struct ImportedTypeFile final {
+            /// Stable binding identity assigned to this canonical Ghidra datatype.
+            std::string id;
+            /// Safe project-relative header path under `types/ghidra/`.
+            std::string relative_path;
+            /// Canonical imported datatype identity owned by this one-type header.
+            std::string type_id;
+        };
+        std::vector<ImportedTypeFile> imported_type_files;
+        std::unordered_map<std::string, std::size_t> imported_type_file_index;
+        std::set<std::string> occupied_type_file_paths;
+
+        /// Produces an eight-digit stable suffix so shortening never merges distinct imported names.
+        const auto stable_path_suffix = [](std::string_view value) {
+            std::uint64_t hash{14695981039346656037ULL};
+            for (const unsigned char character : value) {
+                hash ^= character;
+                hash *= 1099511628211ULL;
+            }
+            std::array<char, 16U> digits{};
+            const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), hash, 16);
+            const auto hash_text = error == std::errc{} ? std::string{digits.data(), end} : std::string{"00000000"};
+            return hash_text.substr(hash_text.size() > 8U ? hash_text.size() - 8U : 0U);
+        };
+        /// Converts one untrusted archive category or datatype name into a single safe Windows/POSIX path component.
+        const auto safe_path_component = [&](std::string_view value) {
+            std::string component;
+            component.reserve(value.size());
+            for (const unsigned char character : value) {
+                if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                    (character >= '0' && character <= '9') || character == '_' || character == '-' ||
+                    character == '.')
+                    component.push_back(static_cast<char>(character));
+                else
+                    component.push_back('_');
+            }
+            while (!component.empty() && (component.back() == '.' || component.back() == ' '))
+                component.pop_back();
+            if (component.empty() || component == "." || component == "..")
+                component = "unnamed";
+            if (component.size() > 48U) {
+                // Keep names comfortably below Windows path limits while making truncation deterministic.
+                component.resize(38U);
+                component += "__" + stable_path_suffix(value);
+            }
+            // Windows reserves device names even when they have an extension, so keep imported names portable.
+            std::string folded;
+            folded.reserve(component.size());
+            for (const unsigned char character : component)
+                folded.push_back(static_cast<char>(character >= 'A' && character <= 'Z'
+                                                       ? character - 'A' + 'a'
+                                                       : character));
+            static constexpr std::array<std::string_view, 22U> reserved_names{
+                "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+                "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+            if (std::ranges::find(reserved_names, folded) != reserved_names.end())
+                component.insert(component.begin(), '_');
+            return component;
+        };
+        /// Makes a case-insensitive comparison key because generated projects are commonly opened on Windows.
+        const auto type_path_key = [](std::string value) {
+            for (auto& character : value)
+                if (character >= 'A' && character <= 'Z')
+                    character = static_cast<char>(character - 'A' + 'a');
+            return value;
+        };
+        /// Builds a portable per-type header path, preserving Ghidra category components and avoiding path aliases.
+        const auto make_type_file = [&](const Json& model) {
+            const auto type_id = model.at("id").get<std::string>();
+            const auto binding_id = "type-file.ghidra." + type_id;
+            std::filesystem::path relative_path{"types/ghidra"};
+            const auto namespace_name = model.value("namespace_name", std::string{});
+            std::size_t begin{};
+            while (begin < namespace_name.size()) {
+                const auto separator = namespace_name.find("::", begin);
+                const auto end = separator == std::string::npos ? namespace_name.size() : separator;
+                relative_path /= safe_path_component(std::string_view{namespace_name}.substr(begin, end - begin));
+                if (separator == std::string::npos)
+                    break;
+                begin = separator + 2U;
+            }
+            if (relative_path.generic_string().size() > 56U) {
+                // Retain the source category in the type record, but hash unusually deep paths to bound file names.
+                relative_path = std::filesystem::path{"types/ghidra"} /
+                                ("_nested_" + stable_path_suffix(namespace_name));
+            }
+            const auto file_stem = safe_path_component(model.value("name", std::string{}));
+            auto filename = file_stem + ".h";
+            relative_path /= filename;
+            if (!occupied_type_file_paths.emplace(type_path_key(relative_path.generic_string())).second) {
+                // Distinct source categories may collapse to the same safe path on a case-insensitive filesystem.
+                filename = file_stem.substr(0U, 38U) + "__" + stable_path_suffix(type_id) + ".h";
+                relative_path.replace_filename(filename);
+                auto candidate = relative_path.generic_string();
+                for (std::uint32_t collision{};
+                     !occupied_type_file_paths.emplace(type_path_key(candidate)).second; ++collision) {
+                    relative_path.replace_filename(file_stem + "__" + safe_path_component(type_id) + "_" +
+                                                   std::to_string(collision + 1U) + ".h");
+                    candidate = relative_path.generic_string();
+                }
+            }
+            return ImportedTypeFile{binding_id, relative_path.generic_string(), type_id};
+        };
 
         for (const auto& table : *catalog) {
             if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
@@ -430,18 +535,22 @@ public:
                     return std::unexpected(payload.error());
                 auto record_payload = *payload;
                 if (kind == "data_type") {
-                    // Bind every descriptor to one generated header so native type-file queries and source includes
-                    // can discover the immutable migration-owned records after projection replay.
+                    // One descriptor per generated file keeps Global Search navigation aligned with Ghidra's
+                    // category tree and lets generated C++ include only the type headers it actually needs.
                     const auto model = record_payload.find("model");
                     if (model == record_payload.end() || !model->is_object() ||
                         !model->contains("id") || !model->at("id").is_string())
                         return std::unexpected(record_error(
                             "A normalized GZF datatype has no stable model identity", table.name, row.key));
                     auto& model_value = *model;
-                    model_value["file_id"] = "type-file.ghidra";
-                    auto type_id = model_value["id"].get<std::string>();
-                    if (imported_type_id_set.emplace(type_id).second)
-                        imported_type_ids.push_back(std::move(type_id));
+                    const auto type_id = model_value["id"].get<std::string>();
+                    auto file = imported_type_file_index.find(type_id);
+                    if (file == imported_type_file_index.end()) {
+                        const auto index = imported_type_files.size();
+                        imported_type_files.push_back(make_type_file(model_value));
+                        file = imported_type_file_index.emplace(type_id, index).first;
+                    }
+                    model_value["file_id"] = imported_type_files[file->second].id;
                 }
                 if (table.name == "File Bytes") {
                     const auto bytes = source_index.file_bytes_contents(row.key);
@@ -523,11 +632,13 @@ public:
             }
         }
 
-        if (!imported_type_ids.empty()) {
-            Json binding{{"id", "type-file.ghidra"}, {"relative_path", "types/ghidra.h"},
-                         {"type_ids", imported_type_ids}, {"readonly", true}, {"revision", 0U}};
+        std::ranges::sort(imported_type_files, {}, &ImportedTypeFile::relative_path);
+        for (const auto& type_file : imported_type_files) {
+            Json binding{{"id", type_file.id}, {"relative_path", type_file.relative_path},
+                         {"type_ids", Json::array({type_file.type_id})}, {"readonly", true}, {"revision", 0U}};
             const auto emitted = emit(MigrationEntity{
-                "data_type_file", "ghidra-type-file", Json{{"schema_version", 1}, {"model", std::move(binding)}}.dump()},
+                "data_type_file", "ghidra-type-file." + type_file.id,
+                Json{{"schema_version", 1}, {"model", std::move(binding)}}.dump()},
                 accept, progress);
             if (!emitted)
                 return std::unexpected(emitted.error());
@@ -617,6 +728,7 @@ private:
               source_row_insert_(std::exchange(other.source_row_insert_, nullptr)),
               function_range_insert_(std::exchange(other.function_range_insert_, nullptr)),
               source_scan_(std::exchange(other.source_scan_, nullptr)),
+              nested_source_scan_(std::exchange(other.nested_source_scan_, nullptr)),
               source_lookup_(std::exchange(other.source_lookup_, nullptr)),
               related_scan_(std::exchange(other.related_scan_, nullptr)),
               function_range_scan_(std::exchange(other.function_range_scan_, nullptr)),
@@ -930,6 +1042,48 @@ private:
             return {};
         }
 
+        /// Scans a related table without resetting an outer source-row traversal that is building function entities.
+        /// @param table_name Persisted source table name to scan synchronously.
+        /// @param accept Receiver for each row; returning an error stops the nested scan.
+        /// @return Success after the table is exhausted, or its first SQLite/callback diagnostic.
+        [[nodiscard]] core::Result<void> for_each_nested_record(
+            std::string_view table_name,
+            const std::function<core::Result<void>(const GzfDatabaseRecord&)>& accept) {
+            if (!accept)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument, "A nested GZF row scan requires a record receiver"));
+            constexpr std::string_view sql{
+                "SELECT source_key,fields_json FROM source_rows WHERE table_name=? ORDER BY row_id;"};
+            if (!prepare_cached(nested_source_scan_, sql))
+                return std::unexpected(storage_error("Unable to prepare a nested GZF source row scan", database_));
+            reset_statement(nested_source_scan_);
+            if (!bind_text(nested_source_scan_, 1, table_name)) {
+                reset_statement(nested_source_scan_);
+                return std::unexpected(storage_error("A nested GZF source table name exceeds SQLite's supported size"));
+            }
+            int step{};
+            while ((step = sqlite3_step(nested_source_scan_)) == SQLITE_ROW) {
+                const auto key = column_text(nested_source_scan_, 0);
+                const auto fields = column_text(nested_source_scan_, 1);
+                if (!key || !fields) {
+                    reset_statement(nested_source_scan_);
+                    return std::unexpected(storage_error("A nested GZF source row contains a null column"));
+                }
+                const auto accepted = accept(GzfDatabaseRecord{*key, *fields});
+                if (!accepted) {
+                    reset_statement(nested_source_scan_);
+                    return accepted;
+                }
+            }
+            if (step != SQLITE_DONE) {
+                const auto error = storage_error("Unable to read a nested GZF source table", database_);
+                reset_statement(nested_source_scan_);
+                return std::unexpected(error);
+            }
+            reset_statement(nested_source_scan_);
+            return {};
+        }
+
         /// Looks up one source record by its table name and primary key without loading the table.
         /// @param table_name Persisted source table name.
         /// @param source_key Exact primary-key text produced by the B-tree reader.
@@ -1092,7 +1246,8 @@ private:
 
         /// Finalizes all prepared statements before the connection is closed.
         void finalize_statements() {
-            for (auto* statement : {source_row_insert_, function_range_insert_, source_scan_, source_lookup_,
+            for (auto* statement : {source_row_insert_, function_range_insert_, source_scan_, nested_source_scan_,
+                                     source_lookup_,
                                      related_scan_, function_range_scan_, file_bytes_insert_, file_bytes_lookup_, file_bytes_slice_,
                                      memory_range_insert_, memory_range_lookup_}) {
                 if (statement != nullptr)
@@ -1211,6 +1366,8 @@ private:
         sqlite3_stmt* function_range_insert_{};
         /// Reused ordered scan statement for one source table at a time.
         sqlite3_stmt* source_scan_{};
+        /// Independent ordered scan cursor for bounded nested lookups made while the primary row scan stays active.
+        sqlite3_stmt* nested_source_scan_{};
         /// Reused indexed source-table primary-key lookup for entity joins.
         sqlite3_stmt* source_lookup_{};
         /// Reused indexed child scan for components, enum values, and function-type parameters.
@@ -1513,6 +1670,7 @@ private:
                 {"memory_file_bytes", "Saved file bytes"}, {"memory_bytes", "Initialized memory bytes"},
                 {"function", "Functions"},
                 {"symbol", "Symbols"}, {"data_type", "Data types"},
+                {"data_type_file", "Type headers"},
                 {"data_type_component", "Data type components"}, {"data_type_category", "Data type categories"},
                 {"function_parameter", "Function type parameters"}, {"enum_value", "Enumeration values"},
                 {"reference", "References"},
@@ -1608,25 +1766,65 @@ private:
         return "database_record";
     }
 
-    /// Computes progress denominators from primary tables, including one combined Program entity and typed strings.
+    /// Scans only datatype primary rows to compute the exact number of one-type generated headers before progress starts.
+    /// @param database_path Expanded, disk-backed LocalBufferFile image.
+    /// @param catalog Validated MasterTable descriptors for the source Program database.
+    /// @param source_index Disk-backed manager index used to canonicalize saved Ghidra datatype identities.
+    /// @return Unique canonical datatype count, or the first malformed key/index diagnostic.
+    [[nodiscard]] static core::Result<std::uint64_t> count_unique_type_file_bindings(
+        const std::filesystem::path& database_path, const std::vector<GzfTableDescriptor>& catalog,
+        SourceRecordIndex& source_index) {
+        static constexpr std::array<std::string_view, 7U> type_tables{
+            "Built-in datatypes", "Arrays", "Typedefs", "Composite Data Types", "Function Definitions",
+            "Pointers", "Enumeration Data Types"};
+        std::set<std::string> unique_type_ids;
+        for (const auto& table : catalog) {
+            if (table.indexed_column != -1 || std::ranges::find(type_tables, table.name) == type_tables.end())
+                continue;
+            const auto scanned = GzfDatabaseReader::for_each_table_record(
+                database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+                    std::uint64_t source_type_id{};
+                    const auto [end, error] = std::from_chars(
+                        row.key.data(), row.key.data() + row.key.size(), source_type_id);
+                    if (error != std::errc{} || end != row.key.data() + row.key.size()) {
+                        const auto signed_key = parse_signed_key(row.key);
+                        if (!signed_key)
+                            return std::unexpected(record_error(
+                                "A GZF datatype has a nonnumeric primary key", table.name, row.key));
+                        source_type_id = static_cast<std::uint64_t>(*signed_key);
+                    }
+                    const auto canonical = canonical_type_identity(source_index, source_type_id);
+                    if (!canonical)
+                        return std::unexpected(canonical.error());
+                    unique_type_ids.emplace(*canonical);
+                    return {};
+                });
+            if (!scanned)
+                return std::unexpected(scanned.error());
+        }
+        return static_cast<std::uint64_t>(unique_type_ids.size());
+    }
+
+    /// Computes progress denominators from primary tables, including exact per-type headers and typed strings.
     /// @param catalog Validated MasterTable descriptors from the native GZF database reader.
     /// @param initialized_memory_count Exact count from a streaming Sub Memory Blocks pass.
     /// @param string_record_count Number of string-family rows discovered by a streaming Data-table pass.
     /// @param saved_reference_count Number of logical rows decoded from the Ghidra source-reference index.
+    /// @param imported_type_file_count Unique canonical data-type headers counted by a streaming manager-table pass.
     /// @return Exact expected entity count for each visible common family.
     [[nodiscard]] static std::map<std::string, std::uint64_t> progress_totals(
         const std::vector<GzfTableDescriptor>& catalog,
         std::uint64_t initialized_memory_count,
         std::uint64_t string_record_count,
-        std::uint64_t saved_reference_count) {
+        std::uint64_t saved_reference_count,
+        std::uint64_t imported_type_file_count) {
         std::map<std::string, std::uint64_t> totals{{"program", 1U}};
         for (const auto& table : catalog) {
             if (table.indexed_column != -1 || table.name == "Program" || table.name == "Metadata")
                 continue;
             totals[entity_kind(table.name)] += table.record_count;
         }
-        if (totals["data_type"] != 0U)
-            totals["data_type_file"] = 1U;
+        totals["data_type_file"] = imported_type_file_count;
         totals["string"] = string_record_count;
         totals["reference"] = saved_reference_count;
         totals["memory_bytes"] = initialized_memory_count;
@@ -2705,6 +2903,78 @@ private:
         return std::optional<std::string>{};
     }
 
+    /// Finds the saved pointer descriptor for a qualified member's implicit `this` parameter.
+    /// @param source_index Disk-backed datatype and category rows from the archive being streamed.
+    /// @param function_namespace Qualified namespace of the function, whose final component names its class.
+    /// @return Canonical pointer datatype ID when the class and pointer are uniquely represented, otherwise empty.
+    /// @throws core::Error if a required source-table scan or category lookup fails.
+    [[nodiscard]] static core::Result<std::optional<std::string>> member_receiver_pointer_type(
+        SourceRecordIndex& source_index, std::string_view function_namespace) {
+        const auto separator = function_namespace.rfind("::");
+        if (separator == std::string_view::npos || separator + 2U >= function_namespace.size())
+            return std::optional<std::string>{};
+        const auto class_namespace = function_namespace.substr(0U, separator);
+        const auto class_name = function_namespace.substr(separator + 2U);
+        std::optional<std::uint64_t> class_type_id;
+        std::optional<std::uint64_t> class_category_id;
+        bool ambiguous_class{};
+        const auto class_scan = source_index.for_each_nested_record(
+            "Composite Data Types", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                const auto name = field_value(row.fields_json, "Name");
+                if (!name.is_string() || name.get<std::string>() != class_name)
+                    return {};
+                const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
+                                             .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
+                                                           .value_or(0U));
+                const auto category_path = resolve_category_path(source_index, category_id);
+                if (!category_path)
+                    return std::unexpected(category_path.error());
+                if (*category_path != class_namespace)
+                    return {};
+                std::uint64_t type_id{};
+                const auto [end, error] = std::from_chars(row.key.data(), row.key.data() + row.key.size(), type_id);
+                if (error != std::errc{} || end != row.key.data() + row.key.size())
+                    return {};
+                if (class_type_id)
+                    ambiguous_class = true;
+                else {
+                    class_type_id = type_id;
+                    class_category_id = category_id;
+                }
+                return {};
+            });
+        if (!class_scan)
+            return std::unexpected(class_scan.error());
+        if (!class_type_id || !class_category_id || ambiguous_class)
+            return std::optional<std::string>{};
+
+        std::optional<std::uint64_t> pointer_type_id;
+        bool ambiguous_pointer{};
+        const auto pointer_scan = source_index.for_each_nested_record(
+            "Pointers", [&](const GzfDatabaseRecord& row) -> core::Result<void> {
+                const auto referenced_id = unsigned_value(field_value(row.fields_json, "Data Type ID"));
+                const auto category_id = unsigned_value(field_value(row.fields_json, "Category ID"))
+                                             .value_or(unsigned_value(field_value(row.fields_json, "Cat ID"))
+                                                           .value_or(0U));
+                if (!referenced_id || *referenced_id != *class_type_id || category_id != *class_category_id)
+                    return {};
+                std::uint64_t type_id{};
+                const auto [end, error] = std::from_chars(row.key.data(), row.key.data() + row.key.size(), type_id);
+                if (error != std::errc{} || end != row.key.data() + row.key.size())
+                    return {};
+                if (pointer_type_id)
+                    ambiguous_pointer = true;
+                else
+                    pointer_type_id = type_id;
+                return {};
+            });
+        if (!pointer_scan)
+            return std::unexpected(pointer_scan.error());
+        if (!pointer_type_id || ambiguous_pointer)
+            return std::optional<std::string>{};
+        return std::optional<std::string>{"ghidra.type." + std::to_string(*pointer_type_id)};
+    }
+
     /// Builds one common function from one streamed Function Data row and bounded indexed lookups.
     /// @param function Saved Function Data row keyed by the primary function symbol ID.
     /// @param symbol Matched Symbols row that supplies the function's source name and entry address.
@@ -2779,6 +3049,48 @@ private:
             });
         if (!read_parameters)
             return std::unexpected(read_parameters.error());
+
+        // Ghidra stores method receiver typing outside the ordinary parameter rows. Rebuild it only when the saved
+        // convention, namespace, class descriptor, and a matching pointer datatype all agree.
+        const auto calling_convention_id = unsigned_value(field_value(function.fields_json, "Calling Convention ID"));
+        std::string calling_convention;
+        if (calling_convention_id) {
+            const auto convention = source_index.find_record("Calling Conventions", std::to_string(*calling_convention_id));
+            if (!convention)
+                return std::unexpected(convention.error());
+            if (*convention) {
+                const auto convention_name = field_value((**convention).fields_json, "Name");
+                if (convention_name.is_string())
+                    calling_convention = convention_name.get<std::string>();
+            }
+        }
+        bool this_call{};
+        if (calling_convention == "__thiscall" && !function_namespace->empty()) {
+            const auto receiver_type = member_receiver_pointer_type(source_index, *function_namespace);
+            if (!receiver_type)
+                return std::unexpected(receiver_type.error());
+            const bool has_receiver = std::ranges::any_of(parameters, [](const ImportedParameter& parameter) {
+                const auto name = parameter.model.find("name");
+                return name != parameter.model.end() && name->is_string() && name->get<std::string>() == "this";
+            });
+            if (*receiver_type && !has_receiver) {
+                // Thiscall's receiver occupies the first Windows x64 argument slot; shift saved explicit ordinals so
+                // the decompiler binds source parameter 1 to RDX and parameter 2 to R8 as the original method does.
+                for (auto& parameter : parameters) {
+                    if (parameter.ordinal != std::numeric_limits<std::uint32_t>::max()) {
+                        ++parameter.ordinal;
+                        parameter.model["ordinal"] = parameter.ordinal;
+                    }
+                }
+                parameters.push_back(ImportedParameter{
+                    0U,
+                    Json{{"id", "ghidra.parameter.this." + function.key}, {"name", "this"},
+                         {"type_id", **receiver_type}, {"ordinal", 0U}, {"storage", ""},
+                         {"indirect", false}, {"comment", ""}},
+                    function.key + ":this"});
+                this_call = true;
+            }
+        }
         std::ranges::sort(parameters, [](const ImportedParameter& left, const ImportedParameter& right) {
             return std::tie(left.ordinal, left.source_key) < std::tie(right.ordinal, right.source_key);
         });
@@ -2814,6 +3126,7 @@ private:
             {"body_ranges", std::move(range_values)},
             {"external", !entry.starts_with("0x")},
             {"no_return", (function_flags & 0x04U) != 0U},
+            {"this_call", this_call},
             {"variadic", (function_flags & 0x01U) != 0U},
             {"inline_hint", (function_flags & 0x02U) != 0U},
             {"parameters", std::move(parameter_models)},
@@ -2828,17 +3141,8 @@ private:
                 return std::unexpected(canonical_return_type.error());
             payload["return_type_id"] = *canonical_return_type;
         }
-        const auto calling_convention_id = unsigned_value(field_value(function.fields_json, "Calling Convention ID"));
-        if (calling_convention_id) {
-            auto convention = source_index.find_record("Calling Conventions", std::to_string(*calling_convention_id));
-            if (!convention)
-                return std::unexpected(convention.error());
-            if (*convention) {
-                const auto convention_name = field_value((**convention).fields_json, "Name");
-                if (convention_name.is_string())
-                    payload["calling_convention"] = convention_name;
-            }
-        }
+        if (!calling_convention.empty())
+            payload["calling_convention"] = calling_convention;
         return MigrationEntity{"function", "function:" + entry + ":" + function.key, payload.dump()};
     }
 

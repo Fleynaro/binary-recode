@@ -2035,8 +2035,12 @@ private:
                 symbol.id = core::EntityId{entity.source_id};
                 symbol.name = name->string();
                 symbol.namespace_name = name_space->string();
-                if (address != nullptr && address->is_string())
+                if (address != nullptr && address->is_string()) {
                     symbol.address = parse_address(address->string());
+                    if (!symbol.address && address->string().starts_with("ghidra-key:"))
+                        // Preserve the opaque external key separately from addressable RAM or IAT locations.
+                        symbol.external_identity = address->string();
+                }
                 const auto& source_kind = source->string();
                 symbol.source = source_kind == "USER_DEFINED" ? core::SymbolSource::user
                                 : source_kind == "IMPORTED"   ? core::SymbolSource::import
@@ -2755,7 +2759,12 @@ private:
             throw RpcError{-32602, "The migration destination could not be inspected. Choose a writable folder."};
         }
         const auto recode_directory = destination_path / ".recode";
-        if (std::filesystem::exists(recode_directory, filesystem_error) || filesystem_error) {
+        const auto generated_source_directory = destination_path / "recode";
+        // Refuse both metadata and generated-source collisions so rollback can safely remove a partial fresh import.
+        const bool has_project_metadata = std::filesystem::exists(recode_directory, filesystem_error);
+        const bool has_generated_sources = !filesystem_error &&
+                                           std::filesystem::exists(generated_source_directory, filesystem_error);
+        if (has_project_metadata || has_generated_sources || filesystem_error) {
             outcome.failure_category = filesystem_error ? "destination_inspection_failed"
                                                         : "destination_contains_project_data";
             const std::string message = filesystem_error
@@ -2894,6 +2903,22 @@ private:
                 telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
                                           "Migration completed without native decompiler services",
                                           native_context.error());
+            // Publishing now makes imported headers and globals visible as soon as the project window opens; the
+            // explicit background mode also starts the existing low-priority decompilation pass for migrated functions.
+            outcome.stage = "materialize_generated_source_tree";
+            const auto generated_tree = source_rpc_.source_tree(true, true);
+            std::size_t generated_type_header_count{};
+            for (const auto& file : generated_tree.at("files").array())
+                if (file.at("kind").string() == "type-header")
+                    ++generated_type_header_count;
+            span.attribute("recode.migration.generated_type_header_count",
+                           static_cast<std::int64_t>(generated_type_header_count));
+            span.attribute("recode.migration.source_generation_state",
+                           generated_tree.at("generation").at("state").string());
+            outcome.stage = "initialize_project_patch_sdk";
+            const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
+            RuntimePatchArtifactService::initialize_project(
+                std::filesystem::path{project_state_.descriptor.rootPath}, sdk_source_root);
             std::uint64_t native_image_bytes{};
             if (native_context) {
                 // Include the project-local executable materialization in the user-visible project size.
@@ -2965,6 +2990,12 @@ private:
                 if (!cleanup_error && canonical_metadata.parent_path() == canonical_destination &&
                     canonical_metadata.filename() == ".recode")
                     std::filesystem::remove_all(canonical_metadata, cleanup_error);
+                cleanup_error.clear();
+                const auto canonical_generated_sources =
+                    std::filesystem::weakly_canonical(generated_source_directory, cleanup_error);
+                if (!cleanup_error && canonical_generated_sources.parent_path() == canonical_destination &&
+                    canonical_generated_sources.filename() == "recode")
+                    std::filesystem::remove_all(canonical_generated_sources, cleanup_error);
             }
             throw;
         }

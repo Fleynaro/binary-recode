@@ -1,6 +1,6 @@
 // Module purpose: This module ports Ghidra's ChainedBuffer read path for FileBytes and layered memory overlays.
 // It follows LocalBufferFile node IDs, sparse index entries, bounded block payloads, and the source XOR mask so the
-// GZF migrator can recover exact initialized bytes without opening or mutating a Ghidra database.
+// GZF migrator can recover initialized bytes and Ghidra's indirect DBRecord payloads without opening or mutating a database.
 export module recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 
 import std;
@@ -13,33 +13,37 @@ namespace core = recode::core;
 
 /// Reads one Ghidra DBBuffer chain from a validated LocalBufferFile, including sparse source-backed overlays.
 ///
-/// One chain is bounded by Ghidra's signed 32-bit buffer size. FileBytes records may contain several chain IDs;
-/// callers combine them in order and provide the original bytes as fallback when reading the layered chains.
+/// One chain is bounded by Ghidra's signed 32-bit buffer size. BufferSubMemoryBlock and indirect DBRecord rows each
+/// reference a single chain, while FileBytes records may contain several chain IDs that callers combine in order.
 class GzfChainedBufferReader final {
 public:
-    /// Reads the raw LocalBufferFile payload used by Ghidra BufferSubMemoryBlock records.
+    /// Reads a prefix of the DBBuffer chain referenced by a Ghidra BufferSubMemoryBlock record.
     /// @param database_path Expanded `.gbf` database file.
-    /// @param buffer_id Buffer ID stored in the Sub Memory Blocks row.
-    /// @param logical_size Exact sub-block length that must fit in this DBBuffer payload.
-    /// @return The requested prefix of raw DBBuffer bytes or a corrupt, unsupported, or I/O diagnostic.
+    /// @param buffer_id First ChainedBuffer node ID stored in the Sub Memory Blocks row.
+    /// @param logical_size Sub-block length to read from the beginning of the logical DBBuffer.
+    /// @return The requested prefix of logical DBBuffer bytes or a corrupt, unsupported, or I/O diagnostic.
     [[nodiscard]] static core::Result<std::vector<std::uint8_t>> read_database_buffer(
         const std::filesystem::path& database_path, std::int32_t buffer_id, std::size_t logical_size) {
         const auto metadata = GzfPackedItemReader::inspect_buffer_file(database_path);
         if (!metadata)
             return std::unexpected(metadata.error());
-        auto payload = read_physical_buffer(database_path, *metadata, buffer_id);
+        std::ifstream input{database_path, std::ios::binary};
+        if (!input)
+            return std::unexpected(io_error("Unable to open the GZF database for BufferSubMemoryBlock bytes"));
+        // Ghidra DBBuffer wraps a ChainedBuffer, so a sub-block may span many physical LocalBufferFile pages.
+        auto payload = read(input, *metadata, buffer_id);
         if (!payload)
             return std::unexpected(payload.error());
         if (logical_size == 0U || logical_size > payload->size())
             return std::unexpected(invalid_database(
-                "A GZF BufferSubMemoryBlock length exceeds its physical DBBuffer payload"));
+                "A GZF BufferSubMemoryBlock length exceeds its logical DBBuffer chain"));
         payload->resize(logical_size);
         return payload;
     }
 
     /// Reads one complete Data node or indexed ChainedBuffer into logical source bytes.
     /// @param database_path Expanded `.gbf` file produced by GzfPackedItemReader.
-    /// @param first_buffer_id First chained/index node ID stored in the Ghidra File Bytes row.
+    /// @param first_buffer_id First chained/index node ID stored by File Bytes or an indirect B-tree record.
     /// @param fallback Logical bytes supplied by an original FileBytes chain for sparse layered entries.
     /// @return Decoded chain contents or a corrupt, unsupported, or I/O diagnostic.
     [[nodiscard]] static core::Result<std::vector<std::uint8_t>> read(
@@ -48,29 +52,44 @@ public:
         const auto metadata = GzfPackedItemReader::inspect_buffer_file(database_path);
         if (!metadata)
             return std::unexpected(metadata.error());
-        const auto first = read_physical_buffer(database_path, *metadata, first_buffer_id);
+        std::ifstream input{database_path, std::ios::binary};
+        if (!input)
+            return std::unexpected(io_error("Unable to open the GZF database for ChainedBuffer traversal"));
+        return read(input, *metadata, first_buffer_id, fallback);
+    }
+
+    /// Reads one chained record using an already validated database stream, preserving the caller's open-file lifetime.
+    /// @param input Open read-only LocalBufferFile stream; this function seeks it and leaves it at the last read range.
+    /// @param metadata Validated fixed-block layout for the same file as `input`.
+    /// @param first_buffer_id First chained/index node ID stored in a Ghidra record leaf.
+    /// @param fallback Optional same-length bytes for unallocated layered data pages.
+    /// @return Decoded chain contents or a corrupt, unsupported, or I/O diagnostic.
+    [[nodiscard]] static core::Result<std::vector<std::uint8_t>> read(
+        std::ifstream& input, const GzfBufferFileMetadata& metadata, std::int32_t first_buffer_id,
+        std::span<const std::uint8_t> fallback = {}) {
+        const auto first = read_physical_buffer(input, metadata, first_buffer_id);
         if (!first)
             return std::unexpected(first.error());
         if (first->size() < 5U || ((*first)[0] != data_node_type && (*first)[0] != index_node_type))
-            return std::unexpected(invalid_database("A GZF File Bytes chain begins with an invalid node type"));
+            return std::unexpected(invalid_database("A GZF chained buffer begins with an invalid node type"));
 
         const auto encoded_length = read_u32(std::span{*first}.subspan(1U, 4U));
         const auto size = static_cast<std::size_t>(encoded_length & size_mask);
         const bool obfuscated = (encoded_length & xor_flag) != 0U;
         if (size == 0U || size > maximum_buffer_size)
-            return std::unexpected(invalid_database("A GZF File Bytes chain declares an invalid data length"));
+            return std::unexpected(invalid_database("A GZF chained buffer declares an invalid data length"));
         if (!fallback.empty() && fallback.size() != size)
             return std::unexpected(invalid_database("A layered GZF File Bytes chain disagrees with its source length"));
 
         const bool indexed = (*first)[0] == index_node_type;
         const std::size_t data_offset = indexed ? indexed_data_offset : unindexed_data_offset;
-        const std::size_t data_space = metadata->block_size - buffer_file_prefix_size - data_offset;
+        const std::size_t data_space = metadata.block_size - buffer_file_prefix_size - data_offset;
         if (size > data_space && !indexed)
             return std::unexpected(invalid_database("A single GZF File Bytes data node is shorter than its declared size"));
 
         std::vector<std::int32_t> data_buffer_ids;
         if (indexed) {
-            const auto indexes_per_buffer = (metadata->block_size - buffer_file_prefix_size - index_entries_offset) / 4U;
+            const auto indexes_per_buffer = (metadata.block_size - buffer_file_prefix_size - index_entries_offset) / 4U;
             const auto data_buffer_count = (size + data_space - 1U) / data_space;
             const auto index_buffer_count = (data_buffer_count + indexes_per_buffer - 1U) / indexes_per_buffer;
             std::set<std::int32_t> visited_index_ids;
@@ -79,7 +98,7 @@ public:
             for (std::size_t page{}; page < index_buffer_count; ++page) {
                 if (index_id < 0 || !visited_index_ids.insert(index_id).second)
                     return std::unexpected(invalid_database("A GZF ChainedBuffer index contains an invalid ID or cycle"));
-                const auto node = page == 0U ? first : read_physical_buffer(database_path, *metadata, index_id);
+                const auto node = page == 0U ? first : read_physical_buffer(input, metadata, index_id);
                 if (!node)
                     return std::unexpected(node.error());
                 if (node->size() < index_entries_offset || (*node)[0] != index_node_type)
@@ -120,7 +139,7 @@ public:
                 output_offset += buffer_size;
                 continue;
             }
-            const auto data_node = read_physical_buffer(database_path, *metadata, data_buffer_id);
+            const auto data_node = read_physical_buffer(input, metadata, data_buffer_id);
             if (!data_node)
                 return std::unexpected(data_node.error());
             if (data_node->size() < 1U || (*data_node)[0] != data_node_type ||
@@ -147,11 +166,21 @@ private:
     /// @return Node bytes excluding the five-byte LocalBufferFile prefix.
     [[nodiscard]] static core::Result<std::vector<std::uint8_t>> read_physical_buffer(
         const std::filesystem::path& path, const GzfBufferFileMetadata& metadata, std::int32_t id) {
-        if (id < 0 || static_cast<std::uint64_t>(id) >= metadata.buffer_count)
-            return std::unexpected(invalid_database("A GZF ChainedBuffer references a buffer outside the file"));
         std::ifstream input{path, std::ios::binary};
         if (!input)
             return std::unexpected(io_error("Unable to open the GZF database for ChainedBuffer traversal"));
+        return read_physical_buffer(input, metadata, id);
+    }
+
+    /// Reads a physical buffer from a shared LocalBufferFile stream after validating its prefix and ID.
+    /// @param input Caller-owned read-only database stream repositioned by this operation.
+    /// @param metadata Validated fixed-block layout of the same file.
+    /// @param id Nonnegative DBBuffer ID whose live data is requested.
+    /// @return Node bytes excluding the five-byte LocalBufferFile prefix.
+    [[nodiscard]] static core::Result<std::vector<std::uint8_t>> read_physical_buffer(
+        std::ifstream& input, const GzfBufferFileMetadata& metadata, std::int32_t id) {
+        if (id < 0 || static_cast<std::uint64_t>(id) >= metadata.buffer_count)
+            return std::unexpected(invalid_database("A GZF ChainedBuffer references a buffer outside the file"));
         const auto offset = (static_cast<std::uint64_t>(id) + 1U) * metadata.block_size;
         std::array<std::uint8_t, buffer_file_prefix_size> prefix{};
         if (!read_at(input, offset, prefix))
@@ -173,6 +202,8 @@ private:
                                       std::span<std::uint8_t> destination) {
         if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
             return false;
+        // A previous short read sets fail/eof bits; clear them before repositioning for the next chain page.
+        input.clear();
         input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         if (!input)
             return false;

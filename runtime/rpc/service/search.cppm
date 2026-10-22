@@ -278,6 +278,53 @@ public:
         const auto query_matches = [&lowered_query](std::string_view value) {
             return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
         };
+        /// Streams a complete imported entity family while retaining only one bounded page at a time.
+        /// @param kind Normalized migration family to search, such as `string` or `bookmark`.
+        /// @param visit Consumer receiving one source identity and parsed normalized payload at a time.
+        /// @throws RpcError if a page, import identity, or payload violates the migration query contract.
+        const auto for_each_migration_entity = [&](std::string_view kind, auto&& visit) {
+            if (!query_view)
+                return;
+            constexpr std::size_t migration_page_size = 64U;
+            std::size_t offset{};
+            std::optional<std::size_t> expected_total;
+            std::optional<std::string> expected_import;
+            std::optional<std::string> expected_format;
+            while (!expected_total || offset < *expected_total) {
+                const auto page = query_view->migration_entity_page(kind, offset, migration_page_size);
+                if (!page)
+                    throw RpcError{-32001, "Global " + std::string{kind} + " search failed: " + page.error().message};
+                if (page->kind != kind || page->offset != offset ||
+                    (expected_total && page->total_count != *expected_total) ||
+                    (expected_import && page->import_id != *expected_import) ||
+                    (expected_format && page->format_id != *expected_format))
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " page changed during search."};
+                expected_total = page->total_count;
+                expected_import = page->import_id;
+                expected_format = page->format_id;
+                if (page->entities.empty()) {
+                    if (offset != *expected_total)
+                        throw RpcError{-32001, "The imported " + std::string{kind} + " page ended before its total."};
+                    break;
+                }
+                if (page->entities.size() > *expected_total - offset)
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " page exceeds its total."};
+                for (const auto& entity : page->entities) {
+                    if (entity.kind != kind || entity.source_id.empty())
+                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has invalid identity."};
+                    JsonValue payload;
+                    try {
+                        payload = JsonValue::parse(entity.payload_json);
+                    } catch (const std::exception&) {
+                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has malformed JSON."};
+                    }
+                    if (!payload.is_object())
+                        throw RpcError{-32001, "The imported " + std::string{kind} + " payload is not an object."};
+                    std::invoke(visit, entity.source_id, payload, *expected_format);
+                }
+                offset += page->entities.size();
+            }
+        };
         // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.
         const auto global_location_key = [this](std::string_view space, std::uint64_t offset) {
             const auto address = context_.address_string(core::Address{core::AddressSpaceId{std::string{space}}, offset});
@@ -479,6 +526,49 @@ public:
                                                               {"imageId", context_.image_id},
                                                               {"address", bookmark.at("address")}})}}));
                 }
+            // Imported bookmarks belong to the immutable source snapshot, so expose them as read-only search results.
+            for_each_migration_entity("bookmark", [&](std::string_view source_id, const JsonValue& payload,
+                                                        std::string_view format_id) {
+                const auto string_value = [](const JsonValue& object_value, std::string_view key) {
+                    const auto* value = object_value.find(key);
+                    return value != nullptr && value->is_string() ? value->string() : std::string{};
+                };
+                std::string category = string_value(payload, "category");
+                std::string comment = string_value(payload, "comment");
+                if (const auto* fields = payload.find("fields"); fields != nullptr && fields->is_array()) {
+                    for (const auto& field : fields->array()) {
+                        if (!field.is_object())
+                            continue;
+                        const auto name = string_value(field, "name");
+                        const auto* values = field.find("value");
+                        if (values == nullptr || !values->is_array() || values->array().empty() ||
+                            !values->array().front().is_string())
+                            continue;
+                        if (name == "Category")
+                            category = values->array().front().string();
+                        else if (name == "Comment")
+                            comment = values->array().front().string();
+                    }
+                }
+                const auto address = string_value(payload, "address");
+                const std::string visible_name = !comment.empty() ? comment
+                                                : !category.empty() ? category
+                                                                    : std::string{source_id};
+                if (!query_matches(std::string{source_id} + " " + visible_name + " " + category + " " + address))
+                    return;
+                const auto id = "migration:" + std::string{format_id} + ":bookmark:" + std::string{source_id};
+                add_result(object({{"id", id},
+                                   {"kind", "bookmarks"},
+                                   {"entityKind", "bookmarks"},
+                                   {"name", visible_name},
+                                   {"detail", (category.empty() ? std::string{} : category + " | ") + address},
+                                   {"comment", comment},
+                                   {"readOnly", true},
+                                   {"lastModified", std::int64_t{0}},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", address}})}}));
+            });
             }
         if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : context_.breakpoints) {
@@ -688,6 +778,30 @@ public:
                                                           {"address", address_text}})}}),
                            {}, {}, false);
             }
+            // Imported string values do not create native event-index rows, so stream them through the bounded
+            // candidate sorter while preserving source identity and listing navigation.
+            for_each_migration_entity("string", [&](std::string_view source_id, const JsonValue& payload,
+                                                      std::string_view format_id) {
+                const auto* value = payload.find("string_value");
+                const auto* address_value = payload.find("address");
+                if (value == nullptr || !value->is_string() || address_value == nullptr ||
+                    !address_value->is_string() || value->string().empty())
+                    return;
+                const auto& text = value->string();
+                const auto& address = address_value->string();
+                if (!query_matches(text + " " + address + " " + std::string{source_id}))
+                    return;
+                const auto id = "migration:" + std::string{format_id} + ":string:" + std::string{source_id};
+                add_result(object({{"id", id},
+                                   {"kind", "strings"},
+                                   {"entityKind", "strings"},
+                                   {"name", text},
+                                   {"detail", "string at " + address},
+                                   {"lastModified", std::int64_t{0}},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", address}})}}));
+            });
         }
         for (auto& [bucket, page] : pages) {
             static_cast<void>(bucket);

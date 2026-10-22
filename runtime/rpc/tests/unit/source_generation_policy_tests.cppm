@@ -7,6 +7,7 @@ module;
 export module recode.runtime.rpc.tests.source_generation_policy;
 
 import recode.runtime.rpc.tests;
+import recode.core;
 import std;
 
 namespace recode::runtime::rpc::tests {
@@ -29,6 +30,19 @@ TEST(SourceTreeGenerationPolicy, DefaultsToOnDemandGeneration) {
     EXPECT_FALSE(configuration.invalid_override);
     EXPECT_FALSE(source::should_generate_all_functions(1U, false, configuration.automatic_full_generation_limit));
     EXPECT_TRUE(source::should_generate_all_functions(1U, true, configuration.automatic_full_generation_limit));
+}
+
+/// Ensures only snapshots with durable code ranges enter decompilation progress; empty imported API declarations
+/// remain part of the workspace/search inventory but cannot produce source artifacts.
+TEST(SourceTreeGenerationPolicy, ExcludesFunctionsWithoutSavedBodiesFromSourceGeneration) {
+    core::FunctionSnapshot external_declaration;
+    core::FunctionSnapshot analyzed_function;
+    analyzed_function.body.add(core::AddressRange{
+        core::Address{core::AddressSpaceId{"ram"}, 0x1000U},
+        core::Address{core::AddressSpaceId{"ram"}, 0x1003U}});
+
+    EXPECT_FALSE(source::is_function_source_candidate(external_declaration));
+    EXPECT_TRUE(source::is_function_source_candidate(analyzed_function));
 }
 
 /// Verifies an executable-adjacent dotenv setting takes precedence over the working-directory dotenv fallback.

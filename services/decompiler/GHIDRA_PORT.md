@@ -50,6 +50,8 @@ Ghidra's `GHIDRA_SOURCE_DIR/Ghidra/Features/Decompiler/src/decompile/cpp/flow.cc
 
 The service contract now carries the canonical `ArchitectureDescription` through [`../../core/contracts/decompiler.cppm`](../../core/contracts/decompiler.cppm). [`decompiler_service.cppm`](decompiler_service.cppm) maps supplied address spaces/registers and uses the function entry space for memory and decoder requests; the legacy x86 description is only a compatibility fallback when callers provide no architecture snapshot.
 
+Migrated GZF snapshots may omit native listing rows, so `decode_function_transfer_candidates` scans exact body ranges and retains conditional as well as unconditional direct transfers. This lets [`QueryFunctionProvider`](decompiler_service.cppm) supply the body of a local helper reached by `JNZ`, after which [`src/decompiler_impl.cppm`](src/decompiler_impl.cppm) admits that exact child range for the branch. The native edge remains `CBRANCH`: Ghidra's [`PcodeEmit.dumpFlowOverride`](../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/PcodeEmit.java) emits conditional branch/return sequences for conditional-call semantics, while [`Override::CallReturn::performOverride`](../../Ghidra/Features/Decompiler/src/decompile/cpp/override.cc) explicitly rejects overriding `CBRANCH`. The edge-bounded child range therefore preserves the jump's tail-transfer semantics without widening across unrelated addresses. [`../../runtime/rpc/tests/integration/backend_service_project_tests.cppm`](../../runtime/rpc/tests/integration/backend_service_project_tests.cppm) verifies the GZF `memset` and `memcpy` routines and checks all 356 local function reports for missing-flow output. This fallback remains limited to verified local function entries; indirect transfers still require verified table or import evidence.
+
 ## Windows x86-64 Calling Convention Model
 
 The shared x86-64 fallback inventory in [`src/decompiler.cppm`](src/decompiler.cppm) matches the register offsets declared by the original [`ia.sinc`](../../Ghidra/Processors/x86/data/languages/ia.sinc): `RAX` through `RDI` occupy offsets `0x00` through `0x38`, `R8` through `R15` begin at `0x80`, and XMM0 through XMM15 use the language's `0x40` stride from `0x1200` (`XMM1` begins at `0x1240`). Each vector register contains four 4-byte lane aliases, so later XMM registers are not packed immediately after the preceding vector. The Windows ABI's four low-qword aliases (`XMM0_Qa` through `XMM3_Qa`) allow the model to select one XMM or general-purpose register by each argument's type and position.
@@ -83,6 +85,29 @@ The same adapter now names an ordinary indirect call only when the instruction's
 The event-model prerequisite is also covered: [`../../core/events/symbol_events.cppm`](../../core/events/symbol_events.cppm) writes the complete symbol classification and identity in schema v2, while [`../../runtime/projections/software_model_projection.cppm`](../../runtime/projections/software_model_projection.cppm) restores it during replay and keeps schema-v1 compatibility for stable legacy import/PDB IDs. [`../../runtime/tests/runtime_tests.cppm`](../../runtime/tests/runtime_tests.cppm) exercises both new-schema apply/replay and a legacy import event.
 
 This does not port Ghidra's general external-reference protocol, namespace resolution, external library function models, or every call/branch override. It covers named PE imports reached by a one-instruction unconditional `JMP` or an exact `CALLIND <- COPY(IAT slot)` pattern; imports without a project symbol/address, register-computed calls, and tail calls inside larger functions remain unresolved until their target ABI is available. The checked-in oracle reports omit explicit arguments from the three covered wrapper calls, while the native reports forward the available PDB wrapper arguments; this deliberate output difference preserves the ABI behavior established by each wrapper prototype. Tests retain the project's `int4` and `uint8` aliases.
+
+## Ordered Jump-Table Override Slots
+
+**Status: partial compatibility, with repeated selector destinations covered for structurally recovered switches.**
+Ghidra's Java [JumpTable.BasicOverride](../../Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/pcode/JumpTable.java)
+retains the destination list in order, and writeOverride records a label for every slot. The native
+[JumpBasicOverride::setAddresses, trialNorm, buildAddresses, and encode](../../Ghidra/Features/Decompiler/src/decompile/cpp/jumptable.cc)
+port otherwise indexes targets through a unique-address set and stops once every unique destination is observed. A
+table such as [A, B, C, A] can therefore lose its last selector when a provider installs only the deduplicated
+computed-reference edges.
+
+ReCode keeps the ordered slots beside the unique membership set in
+[src/interface_analysis.cppm](src/interface_analysis.cppm) and
+[src/jumptable.cppm](src/jumptable.cppm). Selector emulation must match each consecutive value to its corresponding
+slot before the override is accepted; cloning and native serialization retain the repeated slot as well. The
+provider-side bounded table reader in [decompiler_service.cppm](decompiler_service.cppm) supplies ordered slots only
+after proving the mask, reading the complete table bytes, and validating every unique target against the root
+function's returning ABI. The end-to-end duplicate-slot regression is in
+[tests/decompiler_datatests.cppm](tests/decompiler_datatests.cppm), and the GZF invoke_callback report comparison
+is in [backend_service_project_tests.cppm](../../runtime/rpc/tests/integration/backend_service_project_tests.cppm).
+This does not infer slot order from incomplete references, and a table without a recoverable selector still uses the
+existing conservative trivial fallback. The compiled native engine does not yet reproduce every Java override-label
+serialization detail outside this bounded selector path.
 
 ## Native Interface Organization
 

@@ -5414,6 +5414,22 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             if (child != bodies.end())
                 reached_entries.insert(child->entry);
         }
+        if (state_->context.flow) {
+            const auto flow = state_->context.flow->flow_at(owner.entry);
+            if (flow) {
+                // Persisted computed-jump edges can target separate saved functions; admit only those exact child
+                // intervals so switch arms reach their code without widening the owner's decoded body range.
+                for (const JumpTableDescription& table : flow->jump_tables) {
+                    for (const std::uint64_t target : table.target_addresses) {
+                        const auto child = std::ranges::find_if(bodies, [&](const FunctionDescription& candidate) {
+                            return candidate.entry == target && candidate.entry != owner.entry;
+                        });
+                        if (child != bodies.end())
+                            reached_entries.insert(child->entry);
+                    }
+                }
+            }
+        }
         ghidra::vector<ghidra::FlowRange>& reached_ranges = reached_ranges_by_entry[owner.entry];
         for (const std::uint64_t child_entry : reached_entries) {
             const auto child = std::ranges::find_if(bodies, [&](const FunctionDescription& candidate) {

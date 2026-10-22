@@ -217,6 +217,14 @@ struct FunctionGenerationConfiguration final {
     return generate_all || function_count <= automatic_limit;
 }
 
+/// Identifies function snapshots with saved machine-code coverage that can produce generated source artifacts.
+/// @param function Imported or analyzed function snapshot whose durable body ranges determine decompilability.
+/// @return True when the function has a nonempty persisted body; declarations and external API records remain in
+/// workspace/search models but are omitted from decompilation progress and generated-source inventories.
+[[nodiscard]] inline bool is_function_source_candidate(const core::FunctionSnapshot& function) noexcept {
+    return !function.body.empty();
+}
+
 /// Supplies one data-type-file binding and the canonical type records that should appear in that file.
 struct SourceTreeTypeFile final {
     /// Canonical identity, project-relative path, and order for this generated header.
@@ -336,6 +344,10 @@ public:
         std::filesystem::create_directories(root, error);
         if (error)
             throw RpcError{-32001, "Unable to create generated source root: " + error.message()};
+        // Stable empty roots let the editor open every project area before a background artifact has been written.
+        std::filesystem::create_directories(root / "types", error);
+        if (error)
+            throw RpcError{-32001, "Unable to create generated data type directory: " + error.message()};
         std::filesystem::create_directories(root / "functions", error);
         if (error)
             throw RpcError{-32001, "Unable to create generated function directory: " + error.message()};

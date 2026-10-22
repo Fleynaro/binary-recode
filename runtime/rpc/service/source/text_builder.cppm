@@ -16,6 +16,8 @@ namespace core = recode::core;
 struct GeneratedSourceTextContext final {
     /// Generated files that contain projected data type declarations.
     std::vector<core::DataTypeFileBinding> data_type_files;
+    /// Fast identity-to-header lookup built once so one-header-per-type projects do not scan the full catalog per edge.
+    std::unordered_map<std::string, std::string> type_file_paths_by_id;
     /// Callback that resolves a data-type identity to a descriptor borrowed from the active query snapshot.
     /// Returned pointers stay valid only while the snapshot or renderer-owned lookup cache remains alive.
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_type;
@@ -28,6 +30,40 @@ struct GeneratedSourceTextContext final {
 /// Produces deterministic C++ text for canonical type files and generated global declarations.
 class GeneratedSourceTextBuilder final {
 public:
+    /// Builds the dependency index shared by a generated-source rendering pass.
+    /// @param bindings Canonical type-file bindings whose members each point at their owning generated header.
+    /// @return Owning map from stable data-type identity to project-relative header path.
+    [[nodiscard]] static std::unordered_map<std::string, std::string> index_type_file_paths(
+        std::span<const core::DataTypeFileBinding> bindings) {
+        std::size_t membership_count{};
+        for (const auto& binding : bindings)
+            membership_count += binding.type_ids.size();
+        std::unordered_map<std::string, std::string> paths;
+        paths.reserve(membership_count);
+        for (const auto& binding : bindings)
+            for (const auto& type_id : binding.type_ids)
+                paths.try_emplace(type_id, binding.relative_path);
+        return paths;
+    }
+
+    /// Resolves a type's generated header in constant time, with a small-fixture fallback for direct builder callers.
+    /// @param context Rendering context containing bindings and an optional prebuilt identity index.
+    /// @param type_id Stable canonical data-type identity to locate.
+    /// @return Project-relative path when the type owns a generated header, or an empty optional otherwise.
+    [[nodiscard]] static std::optional<std::string_view> type_file_path(
+        const GeneratedSourceTextContext& context, std::string_view type_id) {
+        if (!context.type_file_paths_by_id.empty()) {
+            const auto found = context.type_file_paths_by_id.find(std::string{type_id});
+            if (found == context.type_file_paths_by_id.end())
+                return std::nullopt;
+            return found->second;
+        }
+        for (const auto& binding : context.data_type_files)
+            if (std::ranges::find(binding.type_ids, type_id) != binding.type_ids.end())
+                return binding.relative_path;
+        return std::nullopt;
+    }
+
     /// Renders canonical descriptors into the generated type header for one bound file.
     /// @param types Data type descriptors to validate or render.
     /// @param relative_path Project-relative path to use for the generated file.
@@ -177,21 +213,26 @@ public:
             if (!type_namespace.empty())
                 result += close_namespace(type_namespace);
         }
-        for (const auto& binding : context.data_type_files) {
-            if (binding.relative_path == relative_path)
-                continue;
-            const bool referenced =
-                std::ranges::any_of(binding.type_ids, [&](const auto& id) { return dependencies.contains(id); });
-            if (!referenced)
-                continue;
-            result += "\n#include \"" + std::filesystem::path(binding.relative_path).generic_string() + "\"";
-        }
+        std::set<std::string> include_paths;
+        for (const auto& dependency_id : dependencies)
+            if (const auto path = type_file_path(context, dependency_id); path && *path != relative_path)
+                include_paths.emplace(std::filesystem::path(*path).generic_string());
+        for (const auto& include_path : include_paths)
+            result += "\n#include \"" + include_path + "\"";
         result += "\n\n";
         std::set<std::string> emitted_source_declarations;
         for (const auto* type_pointer : ordered_types) {
             const auto& type = *type_pointer;
-            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array)
+            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array) {
+                // Pointer and array descriptors are real Ghidra catalog entries, but C++ expresses them as declarators;
+                // keeping a small annotated header makes their indexed source path resolve to a real project file.
+                result += "// <recode-type id=\"" + type.id + "\">\n// Ghidra " +
+                          std::string{type.kind == core::DataTypeKind::pointer ? "pointer" : "array"} +
+                          " type wrapper for " +
+                          (type.element_type.empty() ? std::string{"an unresolved element"} : type.element_type) +
+                          ".\n// </recode-type>\n\n";
                 continue;
+            }
             const auto type_namespace = TypeRendering::source_namespace_name(type.namespace_name);
             const auto type_name = TypeRendering::source_name(type);
             const auto declaration_key = type_namespace.empty() ? type_name : type_namespace + "::" + type_name;
@@ -433,11 +474,8 @@ public:
                     add_dependency(type->element_type, visited);
                     return;
                 }
-                for (const auto& binding : type_files)
-                    if (std::ranges::find(binding.type_ids, type->id) != binding.type_ids.end()) {
-                        dependencies.insert(std::filesystem::path(binding.relative_path).generic_string());
-                        break;
-                    }
+                if (const auto path = type_file_path(context, type->id))
+                    dependencies.insert(std::filesystem::path(*path).generic_string());
                 if (!type->element_type.empty())
                     add_dependency(type->element_type, visited);
                 if (type->function_signature) {
@@ -551,12 +589,8 @@ public:
                 type->kind == core::DataTypeKind::array)
                 continue;
 
-            for (const auto& binding : bindings) {
-                if (std::ranges::find(binding.type_ids, type->id) == binding.type_ids.end())
-                    continue;
-                include_paths.insert(std::filesystem::path(binding.relative_path).generic_string());
-                break;
-            }
+            if (const auto path = type_file_path(context, type->id))
+                include_paths.insert(std::filesystem::path(*path).generic_string());
         }
 
         for (const auto& binding : bindings) {

@@ -27,6 +27,13 @@ background batches; the returned inventory marks not-yet-written function files
 as `materialized: false`, and per-function C/header files are published as they
 complete. A status endpoint reports progress/errors, and the manifest lets later
 opens reuse the finished tree without re-decompilation.
+GZF migration explicitly publishes this tree before its RPC completes, creates
+the stable `types`, `functions`, and `globals` roots, stages the project-local
+Patch SDK, and starts background generation for the imported function inventory.
+Each datatype binding renders to its own category-preserving header; a shared
+identity-to-header index keeps cross-type include resolution bounded as the type
+catalog grows. Pointer and array wrapper headers document their canonical type
+identity so every imported type-file navigation path resolves to a real file.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
 rename and local-type overlays. Function-scoped parameter and local renames

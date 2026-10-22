@@ -4058,6 +4058,30 @@ TEST(DecompilerDatatests, PortedSwitchMaskAndMultiCaseSemantics) {
     expect_contains(mask_result.c_source, "case 3");
     expect_contains(mask_result.c_source, "selector");
 
+    // The fourth selector intentionally repeats case zero's destination; preserving that ordered slot is required to
+    // render all values of the masked selector instead of silently omitting case three.
+    std::vector<std::uint8_t> duplicate_image = mask_fixture.image;
+    std::vector<std::uint64_t> duplicate_targets = mask_fixture.targets;
+    duplicate_targets[3] = duplicate_targets[0];
+    write_fixture_u64(duplicate_image, 0x200U + 3U * sizeof(std::uint64_t), duplicate_targets[3]);
+    ProviderContext duplicate_metadata =
+        make_metadata({{mask_entry, "switch_duplicate_case", ""}},
+                      {integer_type("int32", 4, true)}, {{mask_entry, mask_prototype}});
+    FlowDescription duplicate_flow;
+    duplicate_flow.jump_tables.push_back(
+        JumpTableDescription{mask_entry + 4, duplicate_targets, std::nullopt, 0, 0});
+    duplicate_metadata.flow = std::make_shared<FlowTableProvider>(
+        std::vector<std::pair<std::uint64_t, FlowDescription>>{{mask_entry, duplicate_flow}});
+    const DecompilationResult duplicate_result = decompile_embedded(
+        mask_entry, std::move(duplicate_image), mask_fixture.function_size, "switch_duplicate_case",
+        std::move(duplicate_metadata));
+    expect_complete_analysis(duplicate_result);
+    expect_contains(duplicate_result.c_source, "default:");
+    expect_contains(duplicate_result.c_source, "case 1");
+    expect_contains(duplicate_result.c_source, "case 2");
+    expect_excludes(duplicate_result.c_source, "case 0");
+    expect_excludes(duplicate_result.c_source, "halt_missing");
+
     const std::uint64_t multi_entry = 0x482000;
     const JumpTableFixture multi_fixture = make_jump_table_fixture(multi_entry, 7, false, false);
     const PrototypeDescription multi_prototype =
