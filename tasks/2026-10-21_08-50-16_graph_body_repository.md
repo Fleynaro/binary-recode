@@ -1171,3 +1171,37 @@ This continuation took about 11 minutes 30 seconds from 02:51:58 through 03:03:2
 ### Final Outcome
 
 The copied string-key tree map is replaced with a borrowed sorted directory, lookup behavior is covered by exact nested-call route assertions, and the temporary storage is released at last use. Focused and complete Class Recovery VERIFY pass with unchanged snapshots and valid Mermaid reports. A checkpoint commit is being created before continuing the broader PSM residency work; P2 and P10 remain open.
+
+## Continuation Addendum (2026-10-22 03:04 UTC - in progress)
+
+### Task Statement
+
+Continue the PSM P2 residency audit from the callsite-index checkpoint. Audit the memory-stage STORE-to-context lookup, verify its identity/order and lookup semantics, and replace its per-key tree/vector allocations only if a compact flat index can preserve the same contexts and fallback behavior. Add focused test and telemetry coverage, update service/test documentation and the PSM ledger, run focused and complete Class Recovery VERIFY, then checkpoint and continue the larger PSM implementation.
+
+### Execution Timeline
+
+- 2026-10-22 03:04:36 UTC - Verified the callsite-index checkpoint is committed; started auditing STORE context indexing and last use.
+- 2026-10-22 03:05 UTC - Confirmed the old STORE map sorts and deduplicates context IDs per operation, and its only consumers are the discriminator-evidence and generic memory-route passes; selected a sorted flat pair vector with the same range semantics and a release immediately after the second consumer.
+
+### Implementation Details
+
+Replaced `map<operation occurrence, vector<context ID>>` with a sorted, deduplicated flat sequence of `(operation occurrence, context ID)` rows. The lexicographic pair order exactly reproduces the former operation-key traversal and each STORE's sorted unique context list. A documented range-lookup lambda uses lower/upper bounds, distinguishes hit from miss, and is shared by the discriminator-evidence and generic current-memory consumers. The vector is released immediately after the second consumer, once source alternatives own their durable context IDs. Span attributes and the completion log report candidate/pair counts, duplicates removed, old map nodes avoided, lookup outcomes, temporary capacity, strategy, and release. `ComposesNestedCalleeStoreFragmentsAcrossRoute` independently reconstructs original STORE contexts from source field rows and compares them exactly against both source fragments, alongside index and telemetry assertions. Updated the [Class Recovery README](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and [PSM ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+No semantic ambiguity was found. The former map first grouped by operation and then sorted/uniqued each context vector; sorting the flat pair by both integer IDs and removing adjacent equal pairs yields the same sequence without tree nodes or per-operation vector buffers. Its two lookup sites were verified as the only consumers, and the index remains immutable until both complete. Missing ranges keep the prior default-context fallback in the discriminator pass and add no context in the generic source projection. The nested fragment fixture confirmed both exact contexts, with all pre-existing report/snapshot assertions unchanged.
+
+### Validation
+
+- `git diff --check` - passed before focused validation; only expected LF-to-CRLF notices appeared.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryMemoryStateIntegration.ComposesNestedCalleeStoreFragmentsAcrossRoute` - passed the focused C++ case and Mermaid validation (CTest 26.76 seconds; C++ case 0.10 seconds, Mermaid 26.35 seconds). The cold feature-mode build reconfigured successfully and compiled 54 Ninja tasks; vcpkg found all dependencies already installed.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed the complete registered Class Recovery suite and Mermaid validation (CTest 44.95 seconds; C++ suite 18.40 seconds, Mermaid check 26.52 seconds). Ninja reported no work to build; snapshots matched.
+- No full-project suite, formatter, or static-analysis command was run.
+
+### Performance and Process Reflection
+
+This continuation took about 6 minutes 35 seconds from 03:04:36 through 03:11:11 UTC. Reviewing the old grouping/consumer contract took about 1 minute; implementation, test, docs, and report edits took roughly 1 minute 30 seconds; validation build and waits used about 3 minutes 50 seconds; final diff review used about 15 seconds. One focused and one full feature-mode wrapper invocation ran. The focused cold build rebuilt 54 tasks and took about 186 seconds end-to-end, including CMake/vcpkg checks and Mermaid validation; the complete incremental run took about 45 seconds. No failed commands, dependencies, retries, environment problems, worktree conflicts, or duplicated work occurred. Focused plus full service validation was selected because the index feeds both discriminator and current-memory stages. No unrelated full-project tests or formatting/static-analysis tools ran.
+
+### Final Outcome
+
+The STORE-context tree map and its per-operation vector buffers are replaced by one flat range index with exact context-order and fallback coverage. Focused and complete Class Recovery VERIFY both pass with snapshots and Mermaid reports unchanged. A checkpoint commit will be created before continuing the wider PSM residency audit; P2 and P10 remain open.

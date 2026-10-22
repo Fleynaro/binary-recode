@@ -1166,6 +1166,23 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                                                           {{24U, 32U}, {24U, 32U}}}));
     EXPECT_EQ(leaf_source->source_bit_mappings,
               (std::vector<SemanticMemoryValueBitMapping>{{{0U, 16U}, {8U, 24U}}}));
+    /// Reconstructs the legacy per-STORE context list directly from original field rows as an independent oracle.
+    /// @param operation_occurrence Durable occurrence ID of the STORE whose local contexts must be retained.
+    /// @return Ascending unique original write-context IDs, excluding caller-projected field copies.
+    /// @sideeffects None; this test oracle reads only the completed semantic model.
+    const auto expected_original_store_contexts = [&](std::uint32_t operation_occurrence) {
+        std::vector<std::uint32_t> contexts;
+        for (const auto& field : model.fields) {
+            if (field.is_write && !field.projection_source_field && !field.projection_call_occurrence &&
+                field.operation_occurrence == operation_occurrence)
+                contexts.push_back(field.context_id);
+        }
+        std::ranges::sort(contexts);
+        contexts.erase(std::unique(contexts.begin(), contexts.end()), contexts.end());
+        return contexts;
+    };
+    EXPECT_EQ(relay_source->context_ids, expected_original_store_contexts(*relay_store_occurrence));
+    EXPECT_EQ(leaf_source->context_ids, expected_original_store_contexts(*leaf_store_occurrence));
     ASSERT_TRUE(alternative.invocation_routes_complete);
     ASSERT_EQ(alternative.invocation_routes.size(), 2U);
     const auto caller_call_occurrence = find_model_occurrence(
@@ -1250,17 +1267,76 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         "class_recovery.memory_state.call_site_lookup.route_miss_count");
     const auto callsite_capacity = read_lookup_count(
         "class_recovery.memory_state.call_site_lookup.vector_capacity_bytes_before_release");
+    const auto store_context_candidates = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.candidate_row_count");
+    const auto store_context_rows = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.index_row_count");
+    const auto store_context_duplicates = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.duplicate_rows_removed");
+    const auto store_context_map_nodes_avoided = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.map_node_rows_avoided");
+    const auto store_context_capacity = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.vector_capacity_bytes_before_release");
+    const auto store_context_lookup_queries = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.lookup_query_count");
+    const auto store_context_lookup_hits = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.lookup_hit_count");
+    const auto store_context_lookup_misses = read_lookup_count(
+        "class_recovery.memory_state.store_context_index.lookup_miss_count");
     ASSERT_TRUE(callsite_candidates);
     ASSERT_TRUE(callsite_rows);
     ASSERT_TRUE(callsite_matches);
     ASSERT_TRUE(callsite_misses);
     ASSERT_TRUE(callsite_capacity);
+    ASSERT_TRUE(store_context_candidates);
+    ASSERT_TRUE(store_context_rows);
+    ASSERT_TRUE(store_context_duplicates);
+    ASSERT_TRUE(store_context_map_nodes_avoided);
+    ASSERT_TRUE(store_context_capacity);
+    ASSERT_TRUE(store_context_lookup_queries);
+    ASSERT_TRUE(store_context_lookup_hits);
+    ASSERT_TRUE(store_context_lookup_misses);
     EXPECT_EQ(*callsite_candidates, 2);
     EXPECT_EQ(*callsite_rows, 2);
     EXPECT_EQ(*callsite_matches, 2)
         << "The one complete two-hop resolver route must bind both call IDs through the borrowed index.";
     EXPECT_EQ(*callsite_misses, 0);
     EXPECT_GT(*callsite_capacity, 0);
+    std::set<std::pair<std::uint32_t, std::uint32_t>> expected_store_context_pairs;
+    std::set<std::uint32_t> expected_store_context_operations;
+    std::uint64_t expected_store_context_candidates{};
+    for (const auto& field : model.fields) {
+        if (!field.is_write || field.projection_source_field || field.projection_call_occurrence)
+            continue;
+        ++expected_store_context_candidates;
+        expected_store_context_pairs.emplace(field.operation_occurrence, field.context_id);
+        expected_store_context_operations.insert(field.operation_occurrence);
+    }
+    EXPECT_EQ(*store_context_candidates, static_cast<std::int64_t>(expected_store_context_candidates));
+    EXPECT_EQ(*store_context_rows, static_cast<std::int64_t>(expected_store_context_pairs.size()));
+    EXPECT_EQ(*store_context_duplicates,
+              *store_context_candidates - *store_context_rows);
+    EXPECT_EQ(*store_context_map_nodes_avoided,
+              static_cast<std::int64_t>(expected_store_context_operations.size()));
+    EXPECT_GT(*store_context_capacity, 0);
+    EXPECT_GE(*store_context_lookup_queries, 2);
+    EXPECT_GE(*store_context_lookup_hits, 2)
+        << "The two memory source STOREs must retain their original local context rows.";
+    EXPECT_LE(*store_context_lookup_hits + *store_context_lookup_misses, *store_context_lookup_queries);
+    const auto store_context_strategy = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.store_context_index.strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(store_context_strategy, memory_state_span->attributes.end());
+    const auto* store_context_strategy_value = std::get_if<std::string>(&store_context_strategy->value);
+    ASSERT_NE(store_context_strategy_value, nullptr);
+    EXPECT_EQ(*store_context_strategy_value, "sorted_flat_operation_context_pairs");
+    const auto store_context_released = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.store_context_index.released_after_use",
+        &telemetry::Field::key);
+    ASSERT_NE(store_context_released, memory_state_span->attributes.end());
+    const auto* store_context_released_value = std::get_if<bool>(&store_context_released->value);
+    ASSERT_NE(store_context_released_value, nullptr);
+    EXPECT_TRUE(*store_context_released_value);
     const auto callsite_strategy = std::ranges::find(
         memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.strategy",
         &telemetry::Field::key);
@@ -1283,11 +1359,29 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
             log.fields, "call_site_occurrence_lookup_route_match_count", &telemetry::Field::key);
         const auto misses = std::ranges::find(
             log.fields, "call_site_occurrence_lookup_route_miss_count", &telemetry::Field::key);
+        const auto context_hits = std::ranges::find(
+            log.fields, "store_context_index_lookup_hit_count", &telemetry::Field::key);
+        const auto context_misses = std::ranges::find(
+            log.fields, "store_context_index_lookup_miss_count", &telemetry::Field::key);
+        const auto context_strategy = std::ranges::find(
+            log.fields, "store_context_index_strategy", &telemetry::Field::key);
+        const auto context_release = std::ranges::find(
+            log.fields, "store_context_index_released_after_use", &telemetry::Field::key);
         return matches != log.fields.end() && std::get_if<std::int64_t>(&matches->value) != nullptr &&
                *std::get_if<std::int64_t>(&matches->value) == *callsite_matches &&
                misses != log.fields.end() && std::get_if<std::int64_t>(&misses->value) != nullptr &&
-               *std::get_if<std::int64_t>(&misses->value) == *callsite_misses;
-    })) << "The completion log must match the callsite lookup results observed on the memory-state span.";
+               *std::get_if<std::int64_t>(&misses->value) == *callsite_misses &&
+               context_hits != log.fields.end() && std::get_if<std::int64_t>(&context_hits->value) != nullptr &&
+               *std::get_if<std::int64_t>(&context_hits->value) == *store_context_lookup_hits &&
+               context_misses != log.fields.end() &&
+               std::get_if<std::int64_t>(&context_misses->value) != nullptr &&
+               *std::get_if<std::int64_t>(&context_misses->value) == *store_context_lookup_misses &&
+               context_strategy != log.fields.end() &&
+               std::get_if<std::string>(&context_strategy->value) != nullptr &&
+               *std::get_if<std::string>(&context_strategy->value) == "sorted_flat_operation_context_pairs" &&
+               context_release != log.fields.end() && std::get_if<bool>(&context_release->value) != nullptr &&
+               *std::get_if<bool>(&context_release->value);
+    })) << "The completion log must match both memory-route and STORE-context index results.";
 }
 
 /// Verifies a sparse local relay write composes with both caller-entry and nested leaf bytes.

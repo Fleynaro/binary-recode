@@ -12303,19 +12303,64 @@ public:
         // Keep object-view roots synchronized with pointer types learned in the second relation pass.
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
 
-        // Index original local STORE contexts once; projected copies belong to caller views and must not rewrite the
-        // source alternative's path. This avoids rescanning all field rows for each reaching-memory observation.
-        std::map<std::uint32_t, std::vector<std::uint32_t>> store_contexts_by_operation;
+        /// One flat row pairs a local STORE occurrence with one original typed field context.
+        /// Projected caller-view copies are excluded so they cannot rewrite the source alternative's local path.
+        struct StoreContextIndexEntry final {
+            /// Durable semantic operation occurrence of the original STORE.
+            std::uint32_t operation_occurrence{};
+            /// Typed local context that justified the original STORE observation.
+            std::uint32_t context_id{};
+        };
+        std::vector<StoreContextIndexEntry> store_contexts_by_operation;
+        std::uint64_t store_context_index_candidate_row_count{};
         for (const auto& field : model->fields) {
             if (!field.is_write || field.projection_source_field || field.projection_call_occurrence)
                 continue;
-            store_contexts_by_operation[field.operation_occurrence].push_back(field.context_id);
+            store_contexts_by_operation.push_back(
+                StoreContextIndexEntry{field.operation_occurrence, field.context_id});
+            add_saturated(store_context_index_candidate_row_count, 1U);
         }
-        for (auto& [operation_occurrence, context_ids] : store_contexts_by_operation) {
-            static_cast<void>(operation_occurrence);
-            std::ranges::sort(context_ids);
-            context_ids.erase(std::unique(context_ids.begin(), context_ids.end()), context_ids.end());
+        // Sorting by both durable IDs creates the same ascending, duplicate-free context lists as the former map.
+        std::ranges::sort(store_contexts_by_operation, [](const auto& left, const auto& right) {
+            return std::tie(left.operation_occurrence, left.context_id) <
+                   std::tie(right.operation_occurrence, right.context_id);
+        });
+        const auto duplicate_store_context_index_rows_removed = store_context_index_candidate_row_count -
+            static_cast<std::uint64_t>(store_contexts_by_operation.size());
+        const auto duplicate_store_context_range = std::ranges::unique(
+            store_contexts_by_operation, [](const auto& left, const auto& right) {
+                return left.operation_occurrence == right.operation_occurrence && left.context_id == right.context_id;
+            });
+        store_contexts_by_operation.erase(duplicate_store_context_range.begin(),
+                                          duplicate_store_context_range.end());
+        const auto unique_store_context_index_rows = store_contexts_by_operation.size();
+        std::uint64_t store_context_index_operation_count{};
+        for (auto current = store_contexts_by_operation.cbegin(); current != store_contexts_by_operation.cend();
+             ++current) {
+            if (current == store_contexts_by_operation.cbegin() ||
+                std::prev(current)->operation_occurrence != current->operation_occurrence)
+                add_saturated(store_context_index_operation_count, 1U);
         }
+        std::uint64_t store_context_index_lookup_query_count{};
+        std::uint64_t store_context_index_lookup_hit_count{};
+        std::uint64_t store_context_index_lookup_miss_count{};
+        /// Finds all sorted context rows for one STORE and accounts for the exact range lookup outcome.
+        /// @param operation_occurrence Durable semantic occurrence key of the STORE being projected.
+        /// @return Half-open range of contexts for the STORE; an empty range means no original field context exists.
+        /// @sideeffects Increments bounded lookup, hit, or miss telemetry counters without mutating the index.
+        const auto find_store_context_range = [&](std::uint32_t operation_occurrence) {
+            add_saturated(store_context_index_lookup_query_count, 1U);
+            const auto first = std::ranges::lower_bound(
+                store_contexts_by_operation.cbegin(), store_contexts_by_operation.cend(), operation_occurrence, {},
+                &StoreContextIndexEntry::operation_occurrence);
+            const auto last = std::ranges::upper_bound(
+                first, store_contexts_by_operation.cend(), operation_occurrence, {},
+                &StoreContextIndexEntry::operation_occurrence);
+            add_saturated(first == last ? store_context_index_lookup_miss_count
+                                        : store_context_index_lookup_hit_count,
+                          1U);
+            return std::pair{first, last};
+        };
 
         std::uint64_t contextual_guarded_load_preservation_count{};
         for (std::size_t parent_group = 0; parent_group < model->object_groups.size(); ++parent_group) {
@@ -12471,7 +12516,8 @@ public:
                                 }
                                 const auto alternative_guard = item_evidence.state_guard == "unknown"
                                     ? item_evidence.guard : item_evidence.state_guard;
-                                const auto store_contexts = store_contexts_by_operation.find(store_occurrence->second);
+                                const auto [store_context_begin, store_context_end] =
+                                    find_store_context_range(store_occurrence->second);
                                 std::vector<SemanticMemoryInvocationRoute> invocation_routes;
                                 invocation_routes.reserve(item_evidence.state_call_context_guards.size());
                                 // Global DFG accumulates guards as nested calls unwind, so reverse its inner-to-outer
@@ -12529,11 +12575,11 @@ public:
                                     if (existing_alternative == state_fact->alternatives.end())
                                         state_fact->alternatives.push_back(alternative);
                                 };
-                                if (store_contexts == store_contexts_by_operation.end())
+                                if (store_context_begin == store_context_end)
                                     append_state_alternative(std::numeric_limits<std::uint32_t>::max());
                                 else
-                                    for (const auto store_context_id : store_contexts->second)
-                                        append_state_alternative(store_context_id);
+                                    for (auto context = store_context_begin; context != store_context_end; ++context)
+                                        append_state_alternative(context->context_id);
                             }
                         }
                     }
@@ -13161,10 +13207,10 @@ public:
                         source->source_bit_mappings.insert(source->source_bit_mappings.end(),
                                                            source_to_memory->begin(), source_to_memory->end());
                     }
-                    if (const auto store_contexts = store_contexts_by_operation.find(store_occurrence->second);
-                        store_contexts != store_contexts_by_operation.end())
-                        source->context_ids.insert(source->context_ids.end(), store_contexts->second.begin(),
-                                                   store_contexts->second.end());
+                    const auto [store_context_begin, store_context_end] =
+                        find_store_context_range(store_occurrence->second);
+                    for (auto context = store_context_begin; context != store_context_end; ++context)
+                        source->context_ids.push_back(context->context_id);
                 }
                 if (state_alternative.sources.empty()) {
                     every_route_is_exact = false;
@@ -13371,6 +13417,30 @@ public:
         std::uint64_t call_site_occurrence_lookup_vector_capacity_bytes{};
         add_capacity_bytes(call_site_occurrence_lookup_vector_capacity_bytes,
                            call_occurrence_by_site.capacity(), sizeof(CallSiteOccurrenceIndexEntry));
+        std::uint64_t store_context_index_vector_capacity_bytes{};
+        add_capacity_bytes(store_context_index_vector_capacity_bytes, store_contexts_by_operation.capacity(),
+                           sizeof(StoreContextIndexEntry));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.candidate_row_count",
+                                    bounded_telemetry_count(store_context_index_candidate_row_count));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.index_row_count",
+                                    bounded_telemetry_count(unique_store_context_index_rows));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.duplicate_rows_removed",
+                                    bounded_telemetry_count(duplicate_store_context_index_rows_removed));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.map_node_rows_avoided",
+                                    bounded_telemetry_count(store_context_index_operation_count));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.vector_capacity_bytes_before_release",
+                                    bounded_telemetry_count(store_context_index_vector_capacity_bytes));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.lookup_query_count",
+                                    bounded_telemetry_count(store_context_index_lookup_query_count));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.lookup_hit_count",
+                                    bounded_telemetry_count(store_context_index_lookup_hit_count));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.lookup_miss_count",
+                                    bounded_telemetry_count(store_context_index_lookup_miss_count));
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.strategy",
+                                    "sorted_flat_operation_context_pairs");
+        // Memory sources now own the selected context IDs, so the temporary STORE/context pair index is dead.
+        std::vector<StoreContextIndexEntry>{}.swap(store_contexts_by_operation);
+        memory_state_span.attribute("class_recovery.memory_state.store_context_index.released_after_use", true);
         memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.candidate_count",
                                     bounded_telemetry_count(call_site_occurrence_lookup_candidate_count));
         memory_state_span.attribute("class_recovery.memory_state.call_site_lookup.index_row_count",
@@ -13463,7 +13533,26 @@ public:
                                         bounded_telemetry_count(call_site_occurrence_lookup_miss_count)},
                        telemetry::Field{"call_site_occurrence_lookup_strategy",
                                         "stable_sorted_borrowed_string_views"},
-                       telemetry::Field{"call_site_occurrence_lookup_released_after_use", true}});
+                       telemetry::Field{"call_site_occurrence_lookup_released_after_use", true},
+                       telemetry::Field{"store_context_index_candidate_row_count",
+                                        bounded_telemetry_count(store_context_index_candidate_row_count)},
+                       telemetry::Field{"store_context_index_index_row_count",
+                                        bounded_telemetry_count(unique_store_context_index_rows)},
+                       telemetry::Field{"store_context_index_duplicate_rows_removed",
+                                        bounded_telemetry_count(duplicate_store_context_index_rows_removed)},
+                       telemetry::Field{"store_context_index_map_node_rows_avoided",
+                                        bounded_telemetry_count(store_context_index_operation_count)},
+                       telemetry::Field{"store_context_index_vector_capacity_bytes_before_release",
+                                        bounded_telemetry_count(store_context_index_vector_capacity_bytes)},
+                       telemetry::Field{"store_context_index_lookup_query_count",
+                                        bounded_telemetry_count(store_context_index_lookup_query_count)},
+                       telemetry::Field{"store_context_index_lookup_hit_count",
+                                        bounded_telemetry_count(store_context_index_lookup_hit_count)},
+                       telemetry::Field{"store_context_index_lookup_miss_count",
+                                        bounded_telemetry_count(store_context_index_lookup_miss_count)},
+                       telemetry::Field{"store_context_index_strategy",
+                                        "sorted_flat_operation_context_pairs"},
+                       telemetry::Field{"store_context_index_released_after_use", true}});
 
         for (std::size_t group_index = 0; group_index < model->object_groups.size(); ++group_index) {
             auto& group = model->object_groups[group_index];

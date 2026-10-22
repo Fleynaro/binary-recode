@@ -42,6 +42,11 @@ directory rows and release strategy. Memory invocation routes use a stable sorte
 instead of a second tree map with copied string keys. Duplicate IDs retain the former first-call occurrence, lookups
 remain logarithmic, and the flat directory is released as soon as every resolved route has been translated to durable
 operation-occurrence indexes; the span and completion log report hit/miss counts and its temporary capacity.
+Original STORE context lookup likewise uses a sorted flat sequence of `(operation occurrence, context ID)` pairs
+instead of a tree node plus a separately allocated context vector for every STORE. Pair ordering preserves the old
+ascending unique context lists; two binary range lookups retain those contexts for discriminator and current-memory
+sources, after which the pair index is released. Telemetry records original field rows, unique pairs, eliminated map
+nodes, lookup outcomes, and the vector's pre-release capacity.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`
