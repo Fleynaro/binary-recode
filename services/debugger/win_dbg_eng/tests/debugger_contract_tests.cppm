@@ -378,16 +378,20 @@ TEST_F(DebuggerFixture, PauseInterruptsRunningExecution) {
     EXPECT_EQ(running_stop->kind, model::StopReasonKind::pause);
 }
 
-/// Verifies a second execution waiter is rejected instead of orphaning the first task.
+/// Verifies a duplicate execution waiter is rejected immediately instead of waiting behind the active DbgEng call.
 TEST_F(DebuggerFixture, DuplicateExecutionOperationIsRejected) {
     ASSERT_TRUE(session_->enable_breakpoint(entry_breakpoint_.id, false));
     auto first = std::async(std::launch::async, [&] {
         return session_->continue_execution(api::OperationContext{});
     });
     ASSERT_TRUE(wait_for_session_state(session_, model::SessionState::running));
+    const auto duplicate_started = std::chrono::steady_clock::now();
     const auto second_result = session_->continue_execution(api::OperationContext{});
+    const auto duplicate_elapsed = std::chrono::steady_clock::now() - duplicate_started;
     ASSERT_FALSE(second_result);
     EXPECT_EQ(second_result.error().code, core::DiagnosticCode::conflict);
+    // The active engine thread is blocked in WaitForEvent, so a duplicate must be rejected before entering its queue.
+    EXPECT_LT(duplicate_elapsed, std::chrono::seconds{1});
     const auto pause = session_->pause(api::OperationContext{});
     ASSERT_TRUE(pause) << pause.error().message;
     const auto first_result = first.get();

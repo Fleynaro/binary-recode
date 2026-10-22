@@ -8,13 +8,13 @@ export module recode.runtime.rpc.tests.generated_function_artifact;
 
 import recode.runtime.rpc.tests;
 import recode.runtime.rpc.tests.scoped_rpc_project;
-import recode.runtime.task_queue.decompilation_snapshot;
+import recode.runtime.decompilation_index.snapshot;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace protocol = recode::runtime::rpc::protocol;
 namespace core = recode::core;
-namespace task_queue = recode::runtime::task_queue;
+namespace decompilation_index = recode::runtime::decompilation_index;
 namespace source = recode::runtime::rpc::service::source;
 namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
@@ -396,7 +396,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, DurableNativeProvenanceSerializerRound
     edge.fallthrough_when_true = false;
     native.high_control_flow_edges.push_back(edge);
 
-    const auto serialized_input = task_queue::DecompilationSnapshotBuilder::rpc_build_input(native);
+    const auto serialized_input = decompilation_index::DecompilationSnapshotBuilder::rpc_build_input(native);
     const auto envelope = object({{"readRevision", std::int64_t{17}},
                                   {"rpcBuildInput", JsonValue::parse(serialized_input)}});
     const auto restored = source::GeneratedFunctionArtifactBuilder::restore_from_durable(function, envelope);

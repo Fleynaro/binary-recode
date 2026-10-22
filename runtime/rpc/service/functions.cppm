@@ -713,18 +713,27 @@ public:
             span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
 
             std::string durable_text;
-            const auto durable = context_.durable_source ? context_.durable_source(function) : std::nullopt;
-            if (!context_.facade && !durable)
+            std::string generated_text;
+            // Prefer the RPC artifact builder whenever it is wired: native durable C can be empty or omit current
+            // prototype and symbol overlays, while the builder reconciles those with SQLite-backed provenance.
+            const bool can_build_current_artifact = static_cast<bool>(context_.generated_source);
+            const auto durable = !can_build_current_artifact && context_.durable_source
+                                     ? context_.durable_source(function)
+                                     : std::nullopt;
+            if (!can_build_current_artifact && !durable)
                 throw RpcError{-32001, "No project is open"};
             const std::string* artifact{};
-            if (durable) {
+            if (!can_build_current_artifact) {
                 durable_text = *durable;
                 artifact = &durable_text;
                 cache_hit = true;
                 span.attribute("recode.decompiler.source_artifact.durable_hit", true);
             } else {
-                const auto& generated = context_.generated_source(function, cache_hit);
-                artifact = &generated;
+                // The callback returns by value; retain its bytes until the JSON response has copied them.
+                generated_text = context_.generated_source(function, cache_hit);
+                if (generated_text.empty())
+                    throw RpcError{-32001, "Generated function artifact has no C source for " + function_id};
+                artifact = &generated_text;
                 span.attribute("recode.decompiler.source_artifact.durable_hit", false);
             }
             span.attribute("recode.decompiler.source_artifact.cache_hit", cache_hit);

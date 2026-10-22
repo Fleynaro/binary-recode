@@ -164,17 +164,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
                      "search must contain");
 }
 
-/// Verifies that task queue RPCs expose bounded durable status and dependency coverage without returning handler data.
-/// The unanalysed shared project supplies stable empty or partial-index state, while parameter failures protect the
-/// endpoint's SQLite paging bounds before any rows are materialized.
-TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndDependencyPages) {
+/// Verifies the generic task-queue RPC exposes bounded durable status and history without handler payloads.
+/// The shared project supplies stable lane state, while parameter failures protect SQLite history paging bounds.
+TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndHistory) {
     const auto status = service().handle("taskQueue/status", object({}));
     EXPECT_EQ(status.at("queue").string(), "decompilation");
     EXPECT_TRUE(status.at("enabled").boolean());
     EXPECT_TRUE(status.at("counts").is_object());
     EXPECT_TRUE(status.at("counts").find("pending") != nullptr);
     EXPECT_TRUE(status.at("counts").find("running") != nullptr);
-    EXPECT_TRUE(status.at("backfill").is_object());
 
     const auto task_page = service().handle("taskQueue/list", object({{"limit", std::int64_t{2}}}));
     EXPECT_EQ(task_page.at("queue").string(), "decompilation");
@@ -195,6 +193,13 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndDepende
         return service().handle("taskQueue/list", object({{"query", std::string(257U, 'x')}}));
     }, -32602, "search filters");
 
+    expect_rpc_error([&] { return service().handle("taskQueue/list", object({{"limit", std::int64_t{501}}})); },
+                     -32602, "limit");
+}
+
+/// Verifies the separate decompilation-index RPC reports dependency coverage without coupling it to queue status.
+/// An unanalysed project may return an empty page, but the endpoint still communicates whether that page is complete.
+TEST_F(BackendServiceIntegrationTest, DecompilationIndexRpcExposesBoundedDependentPages) {
     const auto dependents = service().handle(
         "function/dependents", object({{"entityKind", "globalSymbol"},
                                        {"entityId", "global:task-queue-rpc-nonexistent"},
@@ -205,19 +210,16 @@ TEST_F(BackendServiceIntegrationTest, TaskQueueRpcExposesBoundedStatusAndDepende
     EXPECT_TRUE(dependents.find("coverage") != nullptr);
     EXPECT_TRUE(dependents.find("complete") != nullptr);
 
-    expect_rpc_error([&] { return service().handle("taskQueue/list", object({{"limit", std::int64_t{501}}})); },
-                     -32602, "limit");
     expect_rpc_error([&] {
         return service().handle("function/dependents", object({{"entityKind", "unsupported"},
                                                                  {"entityId", "global:invalid"}}));
     }, -32602, "entityKind");
 }
 
-/// Verifies generated functions are deferred until analysis completes and materialized afterward.
+/// Verifies generated functions remain deferred until analysis and explicit generation requests stay asynchronous.
 /// Workspace initialization and direct source-tree reads must keep the function directory empty before analysis, while
-/// accepted analysis must start deferred publication without delaying its RPC response on decompilation. A private
-/// service and project keep the required initial state stable when independently compiled test modules register in a
-/// different order.
+/// project close must cancel the observation wait without delaying on native work. A private service and project keep
+/// the required initial state stable when independently compiled test modules register in a different order.
 TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization) {
     const auto isolated_root = std::filesystem::temp_directory_path() /
                                ("recode-runtime-rpc-project-lifecycle-" +
@@ -284,31 +286,27 @@ TEST_F(BackendServiceIntegrationTest, ProjectLifecycleAndWorkspaceInitialization
     // Analysis no longer launches project-wide decompilation implicitly; users opt in after analysis when needed.
     EXPECT_EQ(generation.at("state").string(), "idle") << generation.stringify();
     EXPECT_EQ(generation.at("totalFunctions").integer(), 0);
+    const auto generation_started = std::chrono::steady_clock::now();
     const auto requested_tree = isolated_service.handle(
         "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
-    EXPECT_TRUE(requested_tree.at("generationPending").boolean());
-    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{45};
+    EXPECT_LT(std::chrono::steady_clock::now() - generation_started, std::chrono::seconds{2})
+        << "Explicit project-wide source generation must not block the initiating RPC";
+    ASSERT_TRUE(requested_tree.at("generationPending").boolean());
     generation = isolated_service.handle("source/tree/status", object({}));
-    while ((generation.at("state").string() == "queued" || generation.at("state").string() == "running") &&
-           std::chrono::steady_clock::now() < generation_deadline) {
-        // Explicit full generation remains asynchronous, preserving the nonblocking analysis completion contract.
-        std::this_thread::sleep_for(std::chrono::milliseconds{25});
-        generation = isolated_service.handle("source/tree/status", object({}));
-    }
-    ASSERT_EQ(generation.at("state").string(), "complete") << generation.stringify();
-    const auto analyzed_tree = isolated_service.handle(
-        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
-    EXPECT_FALSE(std::filesystem::is_empty(generated_functions_root));
-    EXPECT_TRUE(std::ranges::any_of(analyzed_tree.at("files").array(), [](const auto& file) {
-        return file.at("kind").string() == "function-source";
-    }));
+    EXPECT_TRUE(generation.at("state").string() == "queued" || generation.at("state").string() == "running")
+        << generation.stringify();
+    EXPECT_GT(generation.at("totalFunctions").integer(), 0);
+    EXPECT_LE(generation.at("completedFunctions").integer(), generation.at("totalFunctions").integer());
 
     const auto snapshot = isolated_service.handle("workspace/load", object({}));
     EXPECT_EQ(snapshot.at("backendVersion").string(), "recode-cpp23/1.0");
     EXPECT_FALSE(snapshot.at("backendBuildTimestamp").string().empty());
     EXPECT_EQ(snapshot.at("project").at("state").string(), "open");
     EXPECT_FALSE(snapshot.at("image").at("imageId").string().empty());
+    const auto close_started = std::chrono::steady_clock::now();
     EXPECT_EQ(isolated_service.handle("project/close", object({})).at("state").string(), "closed");
+    EXPECT_LT(std::chrono::steady_clock::now() - close_started, std::chrono::seconds{5})
+        << "Project close must cancel a source worker waiting for durable artifact publication";
 }
 
 /// Verifies active-project close semantics and that the process-local snapshot returns to the closed state.

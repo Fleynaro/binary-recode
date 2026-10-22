@@ -1,6 +1,6 @@
 ﻿// Module purpose: This module stores durable function dependencies and portable decompilation artifacts. Access paths
 // are normalized into ordered segments so nested fields, pointer steps, and array indexes have no fixed depth limit.
-export module recode.runtime.task_queue.dependency_index;
+export module recode.runtime.decompilation_index.index;
 
 import std;
 import recode.core;
@@ -158,7 +158,7 @@ private:
 
 } // namespace dependency_index_detail
 
-export namespace recode::runtime::task_queue {
+export namespace recode::runtime::decompilation_index {
 
 namespace core = recode::core;
 namespace storage = recode::runtime::storage;
@@ -1546,4 +1546,4 @@ private:
     std::string project_id_;
 };
 
-} // namespace recode::runtime::task_queue
+} // namespace recode::runtime::decompilation_index

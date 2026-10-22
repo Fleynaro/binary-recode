@@ -194,7 +194,9 @@ The runtime packages have distinct roles:
 - [`runtime/project/loading`](runtime/project/loading/README.md) owns PE-to-memory/event ingestion and initial instruction/function seeding.
 - [`runtime/project/analysis`](runtime/project/analysis/README.md) bridges the canonical scheduler and compatibility analyzer pipeline.
 - [`runtime/analysis`](runtime/analysis/README.md) owns analyzer ordering and trigger scheduling.
-- [`runtime/dispatcher`](runtime/dispatcher/README.md) routes typed runtime commands.
+- [`runtime/task_queue`](runtime/task_queue/README.md) owns generic durable task-lane state, history, claims, and dispatch.
+- [`runtime/decompilation_index`](runtime/decompilation_index/README.md) owns decompilation artifacts, source-derived dependencies, and index coverage.
+- [`runtime/dispatcher`](runtime/dispatcher/README.md) routes typed application commands through the shared worker pool; it is separate from durable task dispatch.
 - [`runtime/event_store`](runtime/event_store/README.md) encodes, appends, recovers, and replays durable event history.
 - [`runtime/projections`](runtime/projections/README.md) reduces committed events into read-only current project state.
 - [`runtime/storage`](runtime/storage/README.md) persists projection rows and checkpoints through SQLite.
@@ -254,8 +256,10 @@ The VS Code project is a separate sibling checkout. This backend exposes its int
 |---|---|
 | [`runtime/project`](runtime/project/README.md) | Project config/state/session/manager/runtime core; `loading/` owns initial binary ingestion; `analysis/` bridges canonical and legacy analysis; `tests/` covers project lifecycle. |
 | [`runtime/analysis`](runtime/analysis/README.md) | Canonical analyzer registry, dependency/priority order, event triggers, coalescing, and scheduler. |
+| [`runtime/task_queue`](runtime/task_queue/README.md) | Generic durable task persistence, named lanes, leases, retries, and worker dispatch. |
+| [`runtime/decompilation_index`](runtime/decompilation_index/README.md) | Decompilation artifacts, reverse dependency edges, coverage, and nested source access paths. |
 | [`runtime/workers`](runtime/workers/README.md) | Task wrappers, worker pool, cancellation, progress, context propagation, and queue backpressure. |
-| [`runtime/dispatcher`](runtime/dispatcher/README.md) | Typed command dispatch into project handlers. |
+| [`runtime/dispatcher`](runtime/dispatcher/README.md) | Typed command routing through the shared worker pool; not the durable task queue. |
 | [`runtime/event_store`](runtime/event_store/README.md) | Event codec, append-only framed log, recovery, and replay. |
 | [`runtime/event_bus`](runtime/event_bus/README.md) | In-process notification of already committed events. |
 | [`runtime/projections`](runtime/projections/README.md) | Event reducers, software-model queries, analysis/diagnostics views, commit coordination; `software_model/` separates read-only query operations. |

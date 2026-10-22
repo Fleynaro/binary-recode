@@ -160,10 +160,11 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     const auto global_search = service().handle(
         "search/global", object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "rpc-global"}}));
     ASSERT_FALSE(global_search.at("results").array().empty());
-    EXPECT_TRUE(std::ranges::any_of(global_search.at("results").array(), [](const auto& result) {
-        return result.at("kind").string() == "globals" && result.at("name").string().find("engine_state") !=
-                                                               std::string::npos;
-    }));
+    const auto engine_state_result = std::ranges::find_if(global_search.at("results").array(), [](const auto& result) {
+        return result.at("kind").string() == "globals" && result.at("name").string() == "engine_state";
+    });
+    ASSERT_NE(engine_state_result, global_search.at("results").array().end());
+    EXPECT_TRUE(engine_state_result->at("dependencyEntityId").string().starts_with("global.ram.0x"));
     const auto global_sql_search_count = std::ranges::count_if(captured_global_search.spans(), [](const auto& span) {
         return span.name == "storage.sqlite_entity_query.symbol_text_search";
     });

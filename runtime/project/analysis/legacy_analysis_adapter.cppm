@@ -326,6 +326,10 @@ public:
                 span.attribute("recode.analysis.pdb_universal_status", "sibling_not_found");
             }
         }
+        // Explicit profiles that run function-start discovery can revalidate body boundaries; symbol-only PDB
+        // profiles cannot, so their unrelated PE seeds must not replace already analyzed SQLite bodies.
+        const bool profile_reanalyzes_function_bodies =
+            complete_profile || legacy_context.options().function_start_search;
         // The exact sidecar path is intentionally omitted; source, enabled state, and the analyzer's own outcome
         // are enough to distinguish automatic defaulting from an explicitly selected profile.
         span.attribute("recode.analysis.profile_type", complete_profile ? "complete_default" : "explicit_selected");
@@ -510,6 +514,7 @@ public:
                     signature_types.try_emplace(type.id, std::move(type));
             std::size_t imported_signature_count{};
             std::size_t unsupported_signature_count{};
+            std::size_t preserved_canonical_function_body_count{};
             std::set<std::string> emitted_signature_type_ids;
             std::vector<std::uint32_t> pdb_signature_type_indices;
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
@@ -584,18 +589,28 @@ public:
                     promoted_mutations.push_back(core::events::type_file_state_changed(config.id, binding, correlation));
             }
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
-                core::FunctionSnapshot function;
-                function.key = core::FunctionKey{core::EntityId{core::make_identifier("function", entry)},
-                                                 core::Address{core::AddressSpaceId{"ram"}, entry}};
-                function.name = legacy_function.name.empty() ? "FUN_" + std::to_string(entry) : legacy_function.name;
+                const core::FunctionKey function_key{core::EntityId{core::make_identifier("function", entry)},
+                                                     core::Address{core::AddressSpaceId{"ram"}, entry}};
+                const auto current_function = snapshot.query ? snapshot.query->function_at(function_key.entry)
+                                                             : std::nullopt;
+                // A selected legacy analyzer is run in a fresh PE context, so unchanged exports can still carry
+                // one-byte loader seeds. Start from durable state and merge only facts that this partial pass adds.
+                core::FunctionSnapshot function =
+                    (!complete_profile && current_function) ? *current_function : core::FunctionSnapshot{};
+                function.key = function_key;
+                const std::string fallback_name = "FUN_" + std::to_string(entry);
+                const bool has_imported_name = !legacy_function.name.empty() &&
+                                               legacy_function.name != fallback_name &&
+                                               !legacy_function.name.starts_with("FUN_");
+                if (has_imported_name || function.name.empty())
+                    function.name = legacy_function.name.empty() ? fallback_name : legacy_function.name;
                 // PDB namespace ownership survives legacy promotion so the project and decompiler can keep a method
                 // basename distinct from its containing class or C++ namespace.
-                function.namespace_name = legacy_function.namespace_name;
-                function.analysis_status = "analyzed";
-                function.no_return = legacy_function.no_return;
-                const auto current_function = snapshot.query
-                                                  ? snapshot.query->function_at(function.key.entry)
-                                                  : std::nullopt;
+                if (!legacy_function.namespace_name.empty() || function.namespace_name.empty())
+                    function.namespace_name = legacy_function.namespace_name;
+                if (profile_reanalyzes_function_bodies || !current_function)
+                    function.analysis_status = "analyzed";
+                function.no_return = function.no_return || legacy_function.no_return;
                 if (current_function && current_function->signature &&
                     current_function->signature->source == "user") {
                     // A trusted PDB may refine analyzer output, but it must not replace an explicit user prototype.
@@ -626,47 +641,67 @@ public:
                         ++unsupported_signature_count;
                     }
                 }
-                for (const auto& range : legacy_function.body_ranges)
-                    function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, range.start},
-                                                         core::Address{core::AddressSpaceId{"ram"}, range.end}});
-                if (function.body.empty() && !legacy_function.body.empty())
-                    function.body.add(
-                        core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.begin()},
-                                           core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.rbegin()}});
-                for (const auto instruction_start : legacy_function.instruction_starts)
-                    function.instruction_starts.push_back(instruction_start);
+                const auto current_body_bytes = current_function ? function_body_byte_count(current_function->body) : 0U;
+                const auto legacy_body_bytes = static_cast<std::uint64_t>(legacy_function.body.size());
+                const bool legacy_body_is_more_complete =
+                    !current_function || profile_reanalyzes_function_bodies || current_body_bytes == 0U ||
+                    legacy_body_bytes > current_body_bytes ||
+                    (legacy_body_bytes == current_body_bytes &&
+                     (legacy_function.instruction_starts.size() > current_function->instruction_starts.size() ||
+                      legacy_function.blocks.size() > current_function->blocks.size()));
+                if (legacy_body_is_more_complete) {
+                    function.analysis_status = "analyzed";
+                    function.body = core::AddressRangeSet{};
+                    for (const auto& range : legacy_function.body_ranges)
+                        function.body.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, range.start},
+                                                             core::Address{core::AddressSpaceId{"ram"}, range.end}});
+                    if (function.body.empty() && !legacy_function.body.empty())
+                        function.body.add(core::AddressRange{
+                            core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.begin()},
+                            core::Address{core::AddressSpaceId{"ram"}, *legacy_function.body.rbegin()}});
+                    function.instruction_starts.assign(legacy_function.instruction_starts.begin(),
+                                                       legacy_function.instruction_starts.end());
+                    function.blocks.clear();
+                } else if (!profile_reanalyzes_function_bodies) {
+                    // A narrower partial-profile body is missing evidence, not a deletion of the analyzed function.
+                    ++preserved_canonical_function_body_count;
+                }
                 // Legacy successors name block starts; translate both edges to the same deterministic event IDs.
                 std::map<std::uint64_t, core::EntityId> block_ids_by_start;
-                for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
-                    const auto& legacy_block = legacy_function.blocks[block_index];
-                    const auto id =
-                        core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
-                    block_ids_by_start.try_emplace(legacy_block.start, id);
+                if (legacy_body_is_more_complete) {
+                    for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
+                        const auto& legacy_block = legacy_function.blocks[block_index];
+                        const auto id =
+                            core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
+                        block_ids_by_start.try_emplace(legacy_block.start, id);
+                    }
+                    for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
+                        const auto& legacy_block = legacy_function.blocks[block_index];
+                        core::BasicBlock block;
+                        block.id =
+                            core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
+                        block.kind =
+                            legacy_block.start == entry ? core::BasicBlockKind::entry : core::BasicBlockKind::normal;
+                        block.ranges.add(core::AddressRange{
+                            core::Address{core::AddressSpaceId{"ram"}, legacy_block.start},
+                            core::Address{core::AddressSpaceId{"ram"}, legacy_block.end}});
+                        for (const auto address : legacy_block.instructions)
+                            block.instruction_starts.push_back(address);
+                        for (const auto successor : legacy_block.successors)
+                            if (const auto found = block_ids_by_start.find(successor); found != block_ids_by_start.end())
+                                block.successors.push_back(found->second);
+                        for (const auto predecessor : legacy_block.predecessors)
+                            if (const auto found = block_ids_by_start.find(predecessor); found != block_ids_by_start.end())
+                                block.predecessors.push_back(found->second);
+                        if (block.successors.empty() && block.kind != core::BasicBlockKind::entry)
+                            block.kind = core::BasicBlockKind::exit;
+                        function.blocks.push_back(std::move(block));
+                    }
+                    if (!function.blocks.empty() && std::ranges::none_of(function.blocks, [](const auto& block) {
+                            return block.kind == core::BasicBlockKind::entry;
+                        }))
+                        function.blocks.front().kind = core::BasicBlockKind::entry;
                 }
-                for (std::size_t block_index = 0; block_index < legacy_function.blocks.size(); ++block_index) {
-                    const auto& legacy_block = legacy_function.blocks[block_index];
-                    core::BasicBlock block;
-                    block.id = core::EntityId{function.key.entity.value() + ".block." + std::to_string(block_index)};
-                    block.kind =
-                        legacy_block.start == entry ? core::BasicBlockKind::entry : core::BasicBlockKind::normal;
-                    block.ranges.add(core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, legacy_block.start},
-                                                        core::Address{core::AddressSpaceId{"ram"}, legacy_block.end}});
-                    for (const auto address : legacy_block.instructions)
-                        block.instruction_starts.push_back(address);
-                    for (const auto successor : legacy_block.successors)
-                        if (const auto found = block_ids_by_start.find(successor); found != block_ids_by_start.end())
-                            block.successors.push_back(found->second);
-                    for (const auto predecessor : legacy_block.predecessors)
-                        if (const auto found = block_ids_by_start.find(predecessor); found != block_ids_by_start.end())
-                            block.predecessors.push_back(found->second);
-                    if (block.successors.empty() && block.kind != core::BasicBlockKind::entry)
-                        block.kind = core::BasicBlockKind::exit;
-                    function.blocks.push_back(std::move(block));
-                }
-                if (!function.blocks.empty() && std::ranges::none_of(function.blocks, [](const auto& block) {
-                        return block.kind == core::BasicBlockKind::entry;
-                    }))
-                    function.blocks.front().kind = core::BasicBlockKind::entry;
                 if (!function.body.empty())
                     promoted_mutations.push_back(
                         core::events::function_state_changed(config.id, function, correlation, "legacy-analyzer"));
@@ -675,6 +710,8 @@ public:
                            static_cast<std::int64_t>(imported_signature_count));
             span.attribute("recode.analysis.pdb_function_signature_unsupported_count",
                            static_cast<std::int64_t>(unsupported_signature_count));
+            span.attribute("recode.analysis.preserved_canonical_function_body_count",
+                           static_cast<std::int64_t>(preserved_canonical_function_body_count));
             span.attribute("recode.analysis.pdb_signature_type_count",
                            static_cast<std::int64_t>(emitted_signature_type_ids.size()));
             if (imported_signature_count != 0U || unsupported_signature_count != 0U)
@@ -1892,6 +1929,23 @@ public:
                 return core::ReferenceAccess::read_write;
         }
         return core::ReferenceAccess::unspecified;
+    }
+
+    /// Counts every address represented by a normalized function-body range without wrapping at address-space limits.
+    /// @param body Canonical inclusive body ranges from the durable project snapshot.
+    /// @return Total body bytes, saturated at the maximum integer value when the represented extent overflows.
+    [[nodiscard]] static std::uint64_t function_body_byte_count(const core::AddressRangeSet& body) noexcept {
+        std::uint64_t total{};
+        for (const auto& range : body.ranges()) {
+            const auto difference = range.end.offset - range.start.offset;
+            if (difference == std::numeric_limits<std::uint64_t>::max())
+                return std::numeric_limits<std::uint64_t>::max();
+            const auto range_bytes = difference + 1U;
+            if (range_bytes > std::numeric_limits<std::uint64_t>::max() - total)
+                return std::numeric_limits<std::uint64_t>::max();
+            total += range_bytes;
+        }
+        return total;
     }
 
     /// Returns a stable versioned digest and enabled/disabled counts for every effective legacy option field.

@@ -31,9 +31,9 @@ import recode.runtime.project.loading.primary_binary_loader;
 import recode.runtime.project.analysis.coordinator;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.task_queue.sqlite_store;
-import recode.runtime.task_queue.dependency_index;
 import recode.runtime.task_queue.dispatcher;
-import recode.runtime.task_queue.decompilation_snapshot;
+import recode.runtime.decompilation_index.index;
+import recode.runtime.decompilation_index.snapshot;
 
 namespace project_session_detail {
 
@@ -108,32 +108,33 @@ namespace project_session_detail {
 /// @param previous Existing canonical descriptor, or null for a newly created type.
 /// @param replacement Replacement descriptor, or null for a removed type.
 /// @return Deduplicated type, changed field, and changed enumerator keys for reverse lookup.
-[[nodiscard]] std::vector<recode::runtime::task_queue::DependencyKey>
+[[nodiscard]] std::vector<recode::runtime::decompilation_index::DependencyKey>
 type_refresh_keys(const recode::core::DataTypeDescriptor* previous,
                   const recode::core::DataTypeDescriptor* replacement) {
-    namespace queue = recode::runtime::task_queue;
+    namespace decompilation_index = recode::runtime::decompilation_index;
     const auto* current = replacement != nullptr ? replacement : previous;
     if (current == nullptr || current->id.empty())
         return {};
-    const auto add_unique = [](std::vector<queue::DependencyKey>& keys, queue::DependencyKey candidate) {
+    const auto add_unique = [](std::vector<decompilation_index::DependencyKey>& keys,
+                               decompilation_index::DependencyKey candidate) {
         if (std::ranges::none_of(keys, [&](const auto& existing) {
                 return existing.entity_kind == candidate.entity_kind && existing.entity_id == candidate.entity_id &&
                        existing.facet == candidate.facet;
             }))
             keys.push_back(std::move(candidate));
     };
-    std::vector<queue::DependencyKey> keys;
+    std::vector<decompilation_index::DependencyKey> keys;
     const auto add_type = [&] {
-        add_unique(keys, {queue::DependencyEntityKind::data_type, current->id, {}});
+        add_unique(keys, {decompilation_index::DependencyEntityKind::data_type, current->id, {}});
     };
     if (previous == nullptr || replacement == nullptr) {
         add_type();
         for (const auto& field : current->fields)
             if (!field.id.empty())
-                add_unique(keys, {queue::DependencyEntityKind::structure_field, field.id, {}});
+                add_unique(keys, {decompilation_index::DependencyEntityKind::structure_field, field.id, {}});
         for (const auto& value : current->enum_values)
             if (!value.id.empty())
-                add_unique(keys, {queue::DependencyEntityKind::enum_value, value.id, {}});
+                add_unique(keys, {decompilation_index::DependencyEntityKind::enum_value, value.id, {}});
         return keys;
     }
 
@@ -165,11 +166,11 @@ type_refresh_keys(const recode::core::DataTypeDescriptor* previous,
     for (const auto& [identity, old_field] : old_fields) {
         const auto found = new_fields.find(identity);
         if (found == new_fields.end() || field_changed(*old_field, *found->second))
-            add_unique(keys, {queue::DependencyEntityKind::structure_field, identity, {}});
+            add_unique(keys, {decompilation_index::DependencyEntityKind::structure_field, identity, {}});
     }
     for (const auto& [identity, new_field] : new_fields)
         if (!old_fields.contains(identity))
-            add_unique(keys, {queue::DependencyEntityKind::structure_field, identity, {}});
+            add_unique(keys, {decompilation_index::DependencyEntityKind::structure_field, identity, {}});
 
     std::map<std::string, const recode::core::DataTypeEnumValue*, std::less<>> old_values;
     std::map<std::string, const recode::core::DataTypeEnumValue*, std::less<>> new_values;
@@ -182,22 +183,22 @@ type_refresh_keys(const recode::core::DataTypeDescriptor* previous,
     for (const auto& [identity, old_value] : old_values) {
         const auto found = new_values.find(identity);
         if (found == new_values.end() || enum_value_changed(*old_value, *found->second))
-            add_unique(keys, {queue::DependencyEntityKind::enum_value, identity, {}});
+            add_unique(keys, {decompilation_index::DependencyEntityKind::enum_value, identity, {}});
     }
     for (const auto& [identity, new_value] : new_values)
         if (!old_values.contains(identity))
-            add_unique(keys, {queue::DependencyEntityKind::enum_value, identity, {}});
+            add_unique(keys, {decompilation_index::DependencyEntityKind::enum_value, identity, {}});
     return keys;
 }
 
 /// Converts selected typed-data snapshots into stable object, address, and type invalidation keys.
 /// @param objects Candidate snapshots whose bytes, assigned type, or selected interpretation changed.
 /// @return Deduplicated keys that cover both symbol-based and pre-type address-based accesses.
-[[nodiscard]] std::vector<recode::runtime::task_queue::DependencyKey>
+[[nodiscard]] std::vector<recode::runtime::decompilation_index::DependencyKey>
 data_object_refresh_keys(std::span<const recode::core::DataObject> objects) {
-    namespace queue = recode::runtime::task_queue;
-    std::vector<queue::DependencyKey> keys;
-    const auto add_unique = [&keys](queue::DependencyKey candidate) {
+    namespace decompilation_index = recode::runtime::decompilation_index;
+    std::vector<decompilation_index::DependencyKey> keys;
+    const auto add_unique = [&keys](decompilation_index::DependencyKey candidate) {
         if (candidate.entity_id.empty())
             return;
         if (std::ranges::none_of(keys, [&](const auto& existing) {
@@ -207,10 +208,11 @@ data_object_refresh_keys(std::span<const recode::core::DataObject> objects) {
             keys.push_back(std::move(candidate));
     };
     for (const auto& object : objects) {
-        add_unique({queue::DependencyEntityKind::global_symbol, object.id.value(), {}});
-        add_unique({queue::DependencyEntityKind::memory_region, recode::core::format_address(object.range.start), {}});
+        add_unique({decompilation_index::DependencyEntityKind::global_symbol, object.id.value(), {}});
+        add_unique({decompilation_index::DependencyEntityKind::memory_region,
+                    recode::core::format_address(object.range.start), {}});
         if (object.type_state == recode::core::FactState::present && !object.type.value().empty())
-            add_unique({queue::DependencyEntityKind::data_type, object.type.value(), {}});
+            add_unique({decompilation_index::DependencyEntityKind::data_type, object.type.value(), {}});
     }
     return keys;
 }
@@ -231,6 +233,7 @@ namespace project_loading = recode::runtime::project::loading;
 namespace project_analysis = recode::runtime::project::analysis;
 namespace storage_objects = recode::runtime::storage::objects;
 namespace task_queue = recode::runtime::task_queue;
+namespace decompilation_index = recode::runtime::decompilation_index;
 
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
@@ -336,11 +339,15 @@ public:
         auto runtime_queue = task_queue::SqliteTaskQueue::open(runtime_sidecar_path);
         if (!runtime_queue)
             return fail_open("runtime_task_queue_open", runtime_queue.error());
-        const auto decompilation_workers = std::max<std::size_t>(1U, workers->worker_count());
+        // Background listing scopes share the bounded cache with interactive RPCs, so prevent one project from
+        // occupying every worker slot while still allowing two independent decompilations to make progress.
+        constexpr std::size_t maximum_background_decompilation_workers{2U};
+        const auto decompilation_workers = std::clamp(
+            workers->worker_count(), std::size_t{1U}, maximum_background_decompilation_workers);
         if (const auto configured = (*runtime_queue)->configure_queue(
                 "decompilation", static_cast<std::uint32_t>(decompilation_workers)); !configured)
             return fail_open("runtime_task_queue_configure", configured.error());
-        auto dependency_index = task_queue::SqliteDependencyIndex::open(config.directory / "runtime.sqlite",
+        auto dependency_index = decompilation_index::SqliteDependencyIndex::open(config.directory / "runtime.sqlite",
                                                                          config.id.value());
         if (!dependency_index)
             return fail_open("runtime_dependency_index_open", dependency_index.error());
@@ -549,7 +556,7 @@ public:
 
     /// Returns the durable project artifact/dependency index used by reads and mutation impact queries.
     /// @return Shared SQLite dependency index for this project sidecar.
-    [[nodiscard]] std::shared_ptr<task_queue::SqliteDependencyIndex> dependency_index() const noexcept {
+    [[nodiscard]] std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index() const noexcept {
         return dependency_index_;
     }
 
@@ -558,8 +565,8 @@ public:
     /// @param after_function_identity Exclusive cursor from the previous page, or empty for the first page.
     /// @param limit Maximum number of function identities returned, bounded by the index to 500.
     /// @return Dependent function IDs with coverage certainty and indexed revision.
-    [[nodiscard]] core::Result<task_queue::DependentFunctionPage>
-    dependent_functions(const task_queue::DependencyKey& key, std::string_view after_function_identity,
+    [[nodiscard]] core::Result<decompilation_index::DependentFunctionPage>
+    dependent_functions(const decompilation_index::DependencyKey& key, std::string_view after_function_identity,
                         std::uint32_t limit) const {
         if (!dependency_index_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -606,7 +613,7 @@ public:
     /// Reads a durable source/CFG/DFG result only when it matches the current pinned function input identity.
     /// @param function_identity Stable function ID selected by the current query model.
     /// @return Current matching artifact, empty on a cache miss or removed function, or a storage diagnostic.
-    [[nodiscard]] core::Result<std::optional<task_queue::FunctionArtifactEnvelope>>
+    [[nodiscard]] core::Result<std::optional<decompilation_index::FunctionArtifactEnvelope>>
     durable_artifact(std::string_view function_identity) const {
         if (!dependency_index_ || function_identity.empty())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -619,8 +626,8 @@ public:
         if (!function)
             return std::unexpected(function.error());
         if (!function->has_value())
-            return std::optional<task_queue::FunctionArtifactEnvelope>{};
-        const auto fingerprint = task_queue::DecompilationSnapshotBuilder::input_fingerprint(function->value());
+            return std::optional<decompilation_index::FunctionArtifactEnvelope>{};
+        const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function->value());
         return dependency_index_->get_artifact(function_identity, fingerprint);
     }
 
@@ -628,11 +635,13 @@ public:
     /// @param function_identity Stable function ID selected from the current project snapshot.
     /// @param timeout Maximum caller wait; durable work remains queued if this observation times out.
     /// @param force_refresh Whether to enqueue a successor even when a same-fingerprint artifact already exists.
-    /// @return Current native artifact, or an error describing queue, worker, timeout, or revision failure.
-    [[nodiscard]] core::Result<task_queue::FunctionArtifactEnvelope>
+    /// @param cancellation Caller-owned signal that ends only this wait; already-enqueued durable work remains available.
+    /// @return Current native artifact, or an error describing queue, worker, timeout, cancellation, or revision failure.
+    [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope>
     materialize_durable_artifact(std::string_view function_identity,
                                  std::chrono::milliseconds timeout = std::chrono::minutes{10},
-                                 bool force_refresh = false) {
+                                 bool force_refresh = false,
+                                 std::stop_token cancellation = {}) {
         if (function_identity.empty() || timeout <= std::chrono::milliseconds::zero())
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Durable artifact materialization requires a function and positive timeout"));
@@ -650,13 +659,17 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Function is unavailable for local decompilation"));
 
-        const auto fingerprint = task_queue::DecompilationSnapshotBuilder::input_fingerprint(selected->value());
+        const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value());
         if (!force_refresh) {
             if (const auto current = dependency_index_->get_artifact(function_identity, fingerprint); !current)
                 return std::unexpected(current.error());
             else if (current->has_value())
                 return std::move(current->value());
         }
+        if (cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Stopped waiting for durable function decompilation",
+                                                     "The durable task queue remains intact for a later reader."));
 
         // A pending request coalesces; a running request receives a successor so its older snapshot cannot race this
         // interactive read's desired generation or publish after a newer mutation.
@@ -688,6 +701,14 @@ public:
         span.attribute("recode.task.id", task_id);
 
         while (std::chrono::steady_clock::now() < deadline) {
+            // Project close joins the source worker, so cancellation must release this waiter while durable queue work
+            // remains available to another caller or a later project session.
+            if (cancellation.stop_requested()) {
+                span.result("cancelled");
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Stopped waiting for durable function decompilation",
+                                                         "The durable task queue remains intact for a later reader."));
+            }
             const auto latest = projection_->pinned_snapshot();
             if (!latest)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -699,7 +720,7 @@ public:
                 return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
                                                          "Function changed or disappeared while decompilation was queued"));
             const auto latest_fingerprint =
-                task_queue::DecompilationSnapshotBuilder::input_fingerprint(latest_function->value());
+                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(latest_function->value());
             if (latest_fingerprint != fingerprint)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict,
@@ -907,7 +928,7 @@ private:
                         if (row.function.external)
                             continue;
                         const auto identity = row.function.key.entity.value();
-                        const auto fingerprint = task_queue::DecompilationSnapshotBuilder::input_fingerprint(
+                        const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(
                             row.function);
                         staged_functions.emplace_back(identity, fingerprint);
                         fingerprints_by_identity.emplace(identity, fingerprint);
@@ -1034,14 +1055,45 @@ private:
                                                      "Durable decompilation was stopped before publication"));
         if (!native_result)
             return std::unexpected(native_result.error());
-        if (native_result->status != core::DecompilationStatus::complete)
-            return std::unexpected(core::Error::make(
-                native_result->status == core::DecompilationStatus::timeout ? core::DiagnosticCode::timeout
-                                                                           : core::DiagnosticCode::resource_unavailable,
-                "Native decompilation did not produce a complete durable artifact",
-                "The durable queue will retry the function using bounded backoff."));
+        if (native_result->status != core::DecompilationStatus::complete) {
+            const auto status_name = native_result->status == core::DecompilationStatus::timeout
+                                         ? std::string_view{"timeout"}
+                                         : native_result->status == core::DecompilationStatus::cancelled
+                                               ? std::string_view{"cancelled"}
+                                               : std::string_view{"failed"};
+            auto message = "Native decompilation returned " + std::string{status_name} +
+                           " without a complete durable artifact";
+            std::size_t diagnostic_count{};
+            for (const auto& diagnostic : native_result->diagnostics) {
+                if (diagnostic.message.empty())
+                    continue;
+                // Keep the durable task's retry history useful without copying unbounded provider output into SQLite.
+                if (diagnostic_count == 0U)
+                    message += ": ";
+                else
+                    message += "; ";
+                constexpr std::size_t diagnostic_message_limit{192U};
+                message.append(diagnostic.message.substr(0U, diagnostic_message_limit));
+                if (diagnostic.message.size() > diagnostic_message_limit)
+                    message += "...";
+                if (++diagnostic_count == 2U)
+                    break;
+            }
+            span.attribute("recode.decompiler.native_status", status_name);
+            span.attribute("recode.decompiler.diagnostic_count",
+                           static_cast<std::int64_t>(native_result->diagnostics.size()));
+            const auto code = native_result->status == core::DecompilationStatus::timeout
+                                  ? core::DiagnosticCode::timeout
+                                  : native_result->status == core::DecompilationStatus::cancelled
+                                        ? core::DiagnosticCode::cancelled
+                                        : core::DiagnosticCode::resource_unavailable;
+            const auto error = core::Error::make(code, std::move(message),
+                                                 "The durable queue will retry the function using bounded backoff.");
+            span.fail(error, "incomplete_native_result");
+            return std::unexpected(error);
+        }
 
-        const auto snapshot = task_queue::DecompilationSnapshotBuilder::build(
+        const auto snapshot = decompilation_index::DecompilationSnapshotBuilder::build(
             selected->value(), *native_result, *query_snapshot, static_cast<std::uint64_t>(task.task_id));
         if (!snapshot)
             return std::unexpected(snapshot.error());
@@ -1053,7 +1105,7 @@ private:
             telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
                                       "Dependency coverage could not be reconciled after artifact publication",
                                       reconciled.error());
-        const auto outcome = *publication == task_queue::ArtifactPublicationStatus::published ? "published" : "superseded";
+        const auto outcome = *publication == decompilation_index::ArtifactPublicationStatus::published ? "published" : "superseded";
         span.attribute("recode.dependency.count", static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
         span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
         span.result(outcome);
@@ -1773,7 +1825,7 @@ private:
                    std::shared_ptr<storage::SqliteProjectionStore> projection_store,
                    std::shared_ptr<projections::SoftwareModelProjection> projection,
                    std::shared_ptr<task_queue::SqliteTaskQueue> task_queue,
-                   std::shared_ptr<task_queue::SqliteDependencyIndex> dependency_index)
+                   std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index)
         : config_(std::move(config)), workers_(std::move(workers)), bus_(std::move(bus)), log_(std::move(log)),
           object_store_(std::move(object_store)), projection_store_(std::move(projection_store)),
           projection_(std::move(projection)), task_queue_(std::move(task_queue)),
@@ -2024,7 +2076,7 @@ private:
     /// @return Success after every affected page is durable, or an error that aborts the event append.
     [[nodiscard]] core::Result<void> prepare_mutation_refresh(
         core::Revision current_revision, std::span<const core::events::EventDraft> drafts,
-        const std::vector<task_queue::DependencyKey>& refresh_keys,
+        const std::vector<decompilation_index::DependencyKey>& refresh_keys,
         const std::vector<std::string>& direct_refresh_functions,
         const std::shared_ptr<std::optional<std::int64_t>>& gate_batch_id) {
         telemetry::Span span{"project.mutation_refresh.enqueue", telemetry::current_operation_id(),
@@ -2200,7 +2252,7 @@ private:
     /// @param direct_refresh_functions Functions changed directly by the mutation even if they have no inbound edge.
     [[nodiscard]] core::Result<core::contracts::AppendResult> commit(std::span<const core::events::EventDraft> drafts,
                                                                      std::optional<core::Revision> expected,
-                                                                     std::vector<task_queue::DependencyKey> refresh_keys = {},
+                                                                     std::vector<decompilation_index::DependencyKey> refresh_keys = {},
                                                                      std::vector<std::string> direct_refresh_functions = {}) {
         telemetry::Span span{"project.event_commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "event_bus"};
@@ -2259,7 +2311,7 @@ private:
     /// @return Compact final revision/count summary or a diagnostic that identifies a committed partial operation.
     [[nodiscard]] core::Result<core::contracts::ChunkedCommitSummary>
     commit_chunked(std::span<const core::events::EventDraft> drafts, std::optional<core::Revision> expected,
-                   std::vector<task_queue::DependencyKey> refresh_keys = {},
+                   std::vector<decompilation_index::DependencyKey> refresh_keys = {},
                    std::vector<std::string> direct_refresh_functions = {}) {
         telemetry::Span span{"project.event_commit_chunked", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "event_bus"};
@@ -2556,8 +2608,8 @@ private:
         const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation,
                                                                  command.source, request.id.value());
         const auto function_id = current->key.entity.value();
-        std::vector<task_queue::DependencyKey> refresh_keys{
-            {task_queue::DependencyEntityKind::function, function_id, {}}};
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::function, function_id, {}}};
         std::vector<std::string> direct_refresh_functions{function_id};
         const auto committed = commit(std::span{&draft, 1U}, request.expected_revision, std::move(refresh_keys),
                                       std::move(direct_refresh_functions));
@@ -2584,8 +2636,8 @@ private:
         const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation, "user",
                                                                 request.id.value());
         const auto function_id = current->key.entity.value();
-        std::vector<task_queue::DependencyKey> refresh_keys{
-            {task_queue::DependencyEntityKind::function, function_id, {}}};
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::function, function_id, {}}};
         std::vector<std::string> direct_refresh_functions{function_id};
         const auto committed = commit(std::span{&draft, 1}, request.expected_revision, std::move(refresh_keys),
                                       std::move(direct_refresh_functions));
@@ -2843,8 +2895,8 @@ private:
         // A fresh checkpoint is captured when a caller omitted its fence; commit_locked still serializes competing edits.
         const auto expected = request.expected_revision.value_or(projection_->checkpoint());
         const auto draft = core::events::instruction_override_changed(config_.id, value, request.correlation);
-        std::vector<task_queue::DependencyKey> refresh_keys{
-            {task_queue::DependencyEntityKind::memory_region, core::format_address(value.address), {}}};
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::memory_region, core::format_address(value.address), {}}};
         const auto committed = commit(std::span{&draft, 1U}, expected, std::move(refresh_keys));
         if (!committed)
             return std::unexpected(committed.error());
@@ -2865,8 +2917,8 @@ private:
         const auto draft = core::events::function_state_changed(config_.id, command.function, request.correlation,
                                                                  "user", request.id.value());
         const auto function_id = command.function.key.entity.value();
-        std::vector<task_queue::DependencyKey> refresh_keys{
-            {task_queue::DependencyEntityKind::function, function_id, {}}};
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::function, function_id, {}}};
         std::vector<std::string> direct_refresh_functions{function_id};
         const auto committed = commit(std::span{&draft, 1U}, request.expected_revision, std::move(refresh_keys),
                                       std::move(direct_refresh_functions));
@@ -2956,7 +3008,7 @@ private:
     /// Durable task state and dispatch gates for recoverable runtime work.
     std::shared_ptr<task_queue::SqliteTaskQueue> task_queue_;
     /// Durable artifacts and indexed dependency relationships for decompiled functions.
-    std::shared_ptr<task_queue::SqliteDependencyIndex> dependency_index_;
+    std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index_;
     /// Runtime-owned lane that claims durable work only after startup recovery reaches the project-visible boundary.
     std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
     /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.

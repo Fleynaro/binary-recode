@@ -184,8 +184,9 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     EXPECT_EQ(std::get<std::string>(result_attribute->value), "references_unavailable");
 }
 
-/// Verifies a revision-matching sidecar source artifact satisfies decompiler/get without entering the generator path.
-TEST(RuntimeRpcFunction, DecompilerGetReadsDurableSourceBeforeGenerating) {
+/// Verifies decompiler/get delegates artifact selection to the current builder when that contract is available.
+/// The builder owns durable SQLite reads and presentation reconciliation, so the service-level fallback stays unused.
+TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable) {
     core::FunctionSnapshot function{
         .key = core::FunctionKey{core::EntityId{"function.durable-source"},
                                  core::Address{core::AddressSpaceId{"ram"}, 0x1200U}},
@@ -201,6 +202,8 @@ TEST(RuntimeRpcFunction, DecompilerGetReadsDurableSourceBeforeGenerating) {
     std::map<std::string, std::string> parameter_symbol_names;
     std::uint64_t source_revision{};
     bool generator_called{};
+    bool durable_source_called{};
+    // Verify endpoint lookup uses the one stable identity owned by this fixture.
     const auto find_fixture_function = [&functions](std::string_view requested_id)
         -> const core::FunctionSnapshot& {
         EXPECT_EQ(requested_id, functions.front().key.entity.value());
@@ -222,7 +225,8 @@ TEST(RuntimeRpcFunction, DecompilerGetReadsDurableSourceBeforeGenerating) {
             cache_hit = false;
             return std::string{"void generated(void) {}"};
         },
-        .durable_source = [](const core::FunctionSnapshot&) {
+        .durable_source = [&durable_source_called](const core::FunctionSnapshot&) {
+            durable_source_called = true;
             return std::optional<std::string>{"void persisted(void) {}"};
         },
         .source_version = [] { return std::uint64_t{12}; },
@@ -231,9 +235,59 @@ TEST(RuntimeRpcFunction, DecompilerGetReadsDurableSourceBeforeGenerating) {
 
     const auto response = endpoint.decompiler_get(object({{"functionId", "function.durable-source"}}));
 
-    EXPECT_EQ(response.at("source").string(), "void persisted(void) {}");
+    EXPECT_EQ(response.at("source").string(), "void generated(void) {}");
     EXPECT_EQ(response.at("version").integer(), 12);
-    EXPECT_FALSE(generator_called);
+    EXPECT_TRUE(generator_called);
+    EXPECT_FALSE(durable_source_called);
+}
+
+/// Verifies a service without the current artifact builder can still return an existing durable source artifact.
+TEST(RuntimeRpcFunction, DecompilerGetFallsBackToDurableSourceWithoutCurrentArtifactBuilder) {
+    core::FunctionSnapshot function{
+        .key = core::FunctionKey{core::EntityId{"function.durable-fallback"},
+                                 core::Address{core::AddressSpaceId{"ram"}, 0x1300U}},
+        .name = "durable_fallback_fixture",
+    };
+    std::vector<core::FunctionSnapshot> functions{function};
+    std::vector<core::Instruction> instructions;
+    std::map<core::Address, std::size_t> instruction_positions;
+    const std::string image_id{"image.durable-fallback"};
+    std::uint64_t listing_version{};
+    const std::string project_id{"project.durable-fallback"};
+    std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+    std::map<std::string, std::string> parameter_symbol_names;
+    std::uint64_t source_revision{};
+    bool durable_source_called{};
+    // Verify endpoint lookup uses the one stable identity owned by this fixture.
+    const auto find_fixture_function = [&functions](std::string_view requested_id)
+        -> const core::FunctionSnapshot& {
+        EXPECT_EQ(requested_id, functions.front().key.entity.value());
+        return functions.front();
+    };
+    rpc_service::FunctionRpcContext context{
+        .functions = functions,
+        .instructions = instructions,
+        .instruction_index_by_address = instruction_positions,
+        .image_id = image_id,
+        .listing_version = listing_version,
+        .find_function = find_fixture_function,
+        .project_id = project_id,
+        .variable_renames = variable_renames,
+        .parameter_symbol_names = parameter_symbol_names,
+        .source_revision = source_revision,
+        .durable_source = [&durable_source_called](const core::FunctionSnapshot&) {
+            durable_source_called = true;
+            return std::optional<std::string>{"void persisted(void) {}"};
+        },
+        .source_version = [] { return std::uint64_t{13}; },
+    };
+    rpc_service::FunctionRpcService endpoint{std::move(context)};
+
+    const auto response = endpoint.decompiler_get(object({{"functionId", "function.durable-fallback"}}));
+
+    EXPECT_EQ(response.at("source").string(), "void persisted(void) {}");
+    EXPECT_EQ(response.at("version").integer(), 13);
+    EXPECT_TRUE(durable_source_called);
 }
 
 /// Verifies native High CFG slots and phi input ordinals survive the RPC graph projection and simplification.

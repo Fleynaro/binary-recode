@@ -608,6 +608,35 @@ TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProf
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
+/// Verifies the durable decompilation lane preserves worker and cache headroom when the shared runtime pool is larger.
+TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsBackgroundConcurrency) {
+    ProjectConfig config;
+    config.id = core::ProjectId{"durable-decompilation-worker-cap-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-decompilation-worker-cap-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{8U, 64U});
+    auto bus = std::make_shared<recode::runtime::event_bus::EventBus>();
+    auto opened = recode::runtime::project::ProjectSession::open(config, workers, bus);
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+
+    const auto configuration = session->runtime_task_configuration();
+    ASSERT_TRUE(configuration) << (configuration ? "" : configuration.error().message);
+    EXPECT_EQ(configuration->concurrency_limit, 2U);
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
 /// Verifies committed deltas schedule matching native work, ignore unrelated events, and stop at quiescence.
 /// The external observer counts durable analysis-run markers because the session deliberately keeps its scheduler
 /// mailbox private; a condition variable makes both the positive and negative checks bounded without polling.

@@ -203,7 +203,7 @@ struct QueueCounts final {
     std::uint64_t failed{};
     /// User- or project-cancelled tasks retained in history.
     std::uint64_t cancelled{};
-    /// Older decompilation generations prevented from publishing after a newer request arrived.
+    /// Stale task generations prevented from publishing after a newer request arrived.
     std::uint64_t superseded{};
 };
 

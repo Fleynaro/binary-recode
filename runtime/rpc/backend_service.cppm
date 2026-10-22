@@ -24,6 +24,7 @@ import recode.runtime.rpc.service.project;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.task_queue;
+import recode.runtime.rpc.service.decompilation_index;
 import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
@@ -66,6 +67,7 @@ using recode::runtime::rpc::service::RuntimePatchImplementation;
 using recode::runtime::rpc::service::SearchRpcContext;
 using recode::runtime::rpc::service::SearchRpcService;
 using recode::runtime::rpc::service::TaskQueueRpcService;
+using recode::runtime::rpc::service::DecompilationIndexRpcService;
 using recode::runtime::rpc::service::WorkspaceSnapshot;
 using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
@@ -355,7 +357,7 @@ public:
         if (method == "function/dependencies")
             return search_rpc_service().function_dependencies(params);
         if (method == "function/dependents")
-            return TaskQueueRpcService{project_state_.facade}.dependents(params);
+            return DecompilationIndexRpcService{project_state_.facade}.dependents(params);
         if (method == "taskQueue/status")
             return TaskQueueRpcService{project_state_.facade}.status(params);
         if (method == "taskQueue/list")

@@ -9,7 +9,8 @@ if(BUILD_TESTING)
             event_history_description_tests.cppm
             event_projection_runtime_tests.cppm
             event_store_runtime_tests.cppm
-            dependency_index_runtime_tests.cppm
+            decompilation_index_runtime_tests.cppm
+            decompilation_snapshot_runtime_tests.cppm
             instruction_chunk_tests.cppm
             object_store_runtime_tests.cppm
             external_input_currentness_tests.cppm

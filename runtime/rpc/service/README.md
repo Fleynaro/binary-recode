@@ -34,9 +34,10 @@ algorithms live in the `source/` child package.
   symbol references. It borrows canonical query snapshots and uses narrow callbacks
   for source maps, generated artifacts, marker synchronization, and debugger
   watchpoints.
-- [`task_queue.cppm`](task_queue.cppm) exposes compact queue counts, keyset task-history pages, and indexed
-  entity-to-function reverse lookups. It omits handler payloads and returns explicit index-coverage evidence so an
-  incomplete dependency page cannot be misread as exhaustive.
+- [`task_queue.cppm`](task_queue.cppm) exposes compact task-lane counts and keyset task-history pages without importing
+  decompilation-index types or coverage state.
+- [`decompilation_index.cppm`](decompilation_index.cppm) owns `function/dependents`, including entity identity parsing,
+  bounded reverse-index paging, and the explicit coverage evidence needed to distinguish an incomplete empty page.
 - [`listing.cppm`](listing.cppm) owns listing row projection and range/edge
   queries, bookmarks, breakpoint presentation, and settings. It borrows the
   canonical snapshots and marker/settings state; live debugger breakpoint

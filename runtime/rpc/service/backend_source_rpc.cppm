@@ -583,8 +583,10 @@ public:
                     break;
                 try {
                     // The runtime queue owns native execution and persists its complete artifact before this source
-                    // worker turns that result into editor files. Waiting outside state_mutex keeps RPC status live.
-                    const auto durable = facade->materialize_durable_artifact(function.key.entity.value());
+                    // worker turns that result into editor files. Waiting outside state_mutex keeps RPC status live,
+                    // and forwarding the token lets project close release this join without discarding durable work.
+                    const auto durable = facade->materialize_durable_artifact(
+                        function.key.entity.value(), std::chrono::minutes{10}, false, stop);
                     if (!durable)
                         throw RpcError{-32001, durable.error().message};
                 } catch (const std::exception& error) {
@@ -1155,13 +1157,31 @@ public:
         const auto cache_key = source_artifact_cache_key(function);
         if (!context_.project_state.facade)
             throw RpcError{-32001, "No project is open"};
-        const bool has_process_local_overlays = !context_.source_state.function_renames.empty() ||
-                                                !context_.source_state.variable_renames.empty() ||
+        const auto function_id = function.key.entity.value();
+        const auto function_prefix = function_id + ".";
+        const auto has_function_scoped_overlay = [&](const auto& values, std::string_view prefix) {
+            return std::ranges::any_of(values, [&](const auto& value) { return value.first.starts_with(prefix); });
+        };
+        // Durable RPC presentations do not include session-only symbol spelling. Scope these checks to the requested
+        // function so one edit does not force unrelated functions to rebuild from native decompilation.
+        const bool has_function_scoped_overlays = context_.source_state.function_renames.contains(function_id) ||
+                                                  has_function_scoped_overlay(context_.source_state.variable_renames,
+                                                                               function_prefix) ||
+                                                  has_function_scoped_overlay(
+                                                      context_.source_state.parameter_symbol_names,
+                                                      function_prefix + "parameter.") ||
+                                                  has_function_scoped_overlay(context_.source_state.local_symbol_names,
+                                                                               function_prefix + "local.") ||
+                                                  has_function_scoped_overlay(context_.source_state.local_type_overrides,
+                                                                               function_prefix + "local.") ||
+                                                  has_function_scoped_overlay(
+                                                      context_.source_state.local_variable_type_bindings,
+                                                      function_prefix + "local.") ||
+                                                  context_.source_state.local_type_signature_overrides.contains(
+                                                      function_id);
+        const bool has_process_local_overlays = has_function_scoped_overlays ||
                                                 !context_.source_state.global_renames.empty() ||
-                                                !context_.source_state.global_type_overrides.empty() ||
-                                                !context_.source_state.local_type_overrides.empty() ||
-                                                !context_.source_state.local_variable_type_bindings.empty() ||
-                                                !context_.source_state.local_type_signature_overrides.empty();
+                                                !context_.source_state.global_type_overrides.empty();
         if (has_process_local_overlays) {
             // The overlay map is process-local input and the canonical sidecar cannot validate this presentation.
             if (const auto cached = context_.source_state.repository.find_artifact(cache_key)) {
@@ -1187,12 +1207,22 @@ public:
                     const auto envelope = JsonValue::parse(durable->value().artifact_json);
                     const auto* presentation = envelope.find("rpcArtifact");
                     if (presentation != nullptr) {
-                        auto signature = function.signature;
-                        if (!signature)
-                            signature = parse_durable_signature(durable->value().inferred_prototype_json);
-                        auto artifact = source::GeneratedFunctionArtifact::from_json(*presentation, std::move(signature));
-                        return context_.source_state.repository.get_or_create_artifact(
-                            cache_key, [&] { return std::move(artifact); });
+                        if (!presentation->is_object())
+                            throw RpcError{-32000, "Durable generated-function presentation is malformed"};
+                        const auto* presented_source = presentation->find("source");
+                        if (presented_source == nullptr || !presented_source->is_string())
+                            throw RpcError{-32000, "Durable generated-function presentation has no source text"};
+                        if (!presented_source->string().empty()) {
+                            auto signature = function.signature;
+                            if (!signature)
+                                signature = parse_durable_signature(durable->value().inferred_prototype_json);
+                            auto artifact =
+                                source::GeneratedFunctionArtifact::from_json(*presentation, std::move(signature));
+                            return context_.source_state.repository.get_or_create_artifact(
+                                cache_key, [&] { return std::move(artifact); });
+                        }
+                        // Empty presentation text is not a usable source artifact. Rebuild it from the durable native
+                        // provenance below, which preserves SQLite as the input of record without serving a blank file.
                     }
                     // The durable task retains native provenance as well as display-only graph summaries. Defer RPC
                     // artifact construction until the project lookups below are captured, then rebuild from this copy.
@@ -1209,9 +1239,16 @@ public:
                 // the same queue so this read never bypasses generation fencing or races a running worker.
                 const auto materialized = context_.project_state.facade->materialize_durable_artifact(
                     function.key.entity.value(), std::chrono::minutes{10}, existing_artifact_needs_upgrade);
-                if (!materialized)
-                    throw RpcError{-32001, "Durable decompilation failed for " + function.key.entity.value() + ": " +
-                                               materialized.error().message};
+                if (!materialized) {
+                    // Keep the durable task's bounded failure detail visible at the RPC boundary; otherwise admission
+                    // and provider errors collapse into the same generic publication message during source requests.
+                    const auto& failure = materialized.error();
+                    auto message = "Durable decompilation failed for " + function.key.entity.value() + ": " +
+                                   failure.message;
+                    if (!failure.remediation.empty())
+                        message += " (" + failure.remediation + ")";
+                    throw RpcError{-32001, std::move(message)};
+                }
                 try {
                     durable_envelope = JsonValue::parse(materialized->artifact_json);
                     if (durable_envelope->find("rpcBuildInput") == nullptr)
@@ -1336,42 +1373,89 @@ public:
     /// @param entries Source-map entries to extend; this method appends one entry for each mapped parameter name.
     /// @param function Function that owns the parameter identities.
     /// @param source Generated declaration text used to calculate the token ranges.
-    /// @param signature Signature whose parameter order and types define stable ordinal IDs.
+    /// @param signature Signature whose parameter order and types define stable ordinal IDs, when available.
+    /// @param fallback_entries Native source-map entries that may retain recovered names when no signature was projected.
+    /// @return No value; appends parameter-name entries whose declarations occur in the selected source text.
     void append_function_parameter_name_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                                 std::string_view source,
-                                                const std::optional<core::FunctionSignature>& signature) const {
-        if (!signature || signature->parameters.empty())
+                                                const std::optional<core::FunctionSignature>& signature,
+                                                const JsonValue::Array* fallback_entries = nullptr) const {
+        std::vector<std::pair<std::string, std::optional<std::string>>> parameters;
+        if (signature) {
+            parameters.reserve(signature->parameters.size());
+            for (const auto& parameter : signature->parameters)
+                parameters.emplace_back(parameter.name, parameter.type.value());
+        } else if (fallback_entries != nullptr) {
+            // Native decompilation can expose stable parameter names before the project has a canonical signature.
+            // Reuse those artifact identities so the companion header remains navigable in that partial state.
+            const auto prefix = function.key.entity.value() + ".parameter.";
+            std::map<std::size_t, std::pair<std::string, std::optional<std::string>>> recovered_parameters;
+            for (const auto& candidate : *fallback_entries) {
+                const auto* entity_type = candidate.find("entityType");
+                const auto* entity_id = candidate.find("entityId");
+                const auto* name = candidate.find("name");
+                if (entity_type == nullptr || !entity_type->is_string() || entity_type->string() != "parameter" ||
+                    entity_id == nullptr || !entity_id->is_string() || !entity_id->string().starts_with(prefix) ||
+                    name == nullptr || !name->is_string())
+                    continue;
+                const auto ordinal_text = std::string_view{entity_id->string()}.substr(prefix.size());
+                std::size_t ordinal{};
+                const auto [ordinal_end, ordinal_error] =
+                    std::from_chars(ordinal_text.data(), ordinal_text.data() + ordinal_text.size(), ordinal);
+                if (ordinal_error != std::errc{} || ordinal_end != ordinal_text.data() + ordinal_text.size())
+                    continue;
+                std::optional<std::string> type_id;
+                if (const auto* type = candidate.find("typeId"); type != nullptr && type->is_string())
+                    type_id = type->string();
+                recovered_parameters.try_emplace(ordinal, name->string(), std::move(type_id));
+            }
+            parameters.reserve(recovered_parameters.size());
+            for (auto& [ordinal, parameter] : recovered_parameters) {
+                static_cast<void>(ordinal);
+                parameters.push_back(std::move(parameter));
+            }
+        }
+        if (parameters.empty())
             return;
         const auto name_offset = source.find(function.name);
         if (name_offset == std::string_view::npos)
             return;
         const auto open = source.find('(', name_offset + function.name.size());
-        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
+        if (open == std::string_view::npos)
+            return;
+        auto close = std::string_view::npos;
+        std::size_t parenthesis_depth{};
+        for (auto cursor = open; cursor < source.size(); ++cursor) {
+            if (source[cursor] == '(')
+                ++parenthesis_depth;
+            else if (source[cursor] == ')' && --parenthesis_depth == 0U) {
+                close = cursor;
+                break;
+            }
+        }
         if (open == std::string_view::npos || close == std::string_view::npos)
             return;
 
-        auto segment_start = open + 1U;
-        for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
-            const auto comma = source.find(',', segment_start);
-            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
-            const auto segment = source.substr(segment_start, segment_end - segment_start);
-            const auto& parameter = signature->parameters[index];
-            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-            const auto rename = context_.source_state.variable_renames.find(parameter_id);
-            const auto& effective_name =
-                rename == context_.source_state.variable_renames.end() ? parameter.name : rename->second.second;
-            if (const auto name_position = find_identifier(segment, effective_name)) {
-                const auto [start_line, start_character] = source_position(source, segment_start + *name_position);
-                const auto [end_line, end_character] =
-                    source_position(source, segment_start + *name_position + effective_name.size());
-                entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
-                                          {"entityType", "parameter"},
-                                          {"entityId", parameter_id},
-                                          {"name", effective_name},
-                                          {"typeId", parameter.type.value()},
-                                          {"ownerTypeId", function.key.entity.value()}}));
-            }
-            segment_start = segment_end + 1U;
+        auto name_search_offset = open + 1U;
+        std::size_t parameter_ordinal{};
+        for (const auto& [name, type_id] : parameters) {
+            const auto parameter_id =
+                function.key.entity.value() + ".parameter." + std::to_string(parameter_ordinal++);
+            const auto name_position = find_identifier(source.substr(0U, close), name, name_search_offset);
+            if (!name_position || *name_position < open + 1U)
+                continue;
+            const auto effective_name = name;
+            const auto [start_line, start_character] = source_position(source, *name_position);
+            const auto [end_line, end_character] = source_position(source, *name_position + effective_name.size());
+            JsonValue::Object entry{{"range", source_range(start_line, start_character, end_line, end_character)},
+                                    {"entityType", "parameter"},
+                                    {"entityId", parameter_id},
+                                    {"name", effective_name},
+                                    {"ownerTypeId", function.key.entity.value()}};
+            if (type_id)
+                entry.emplace("typeId", *type_id);
+            entries.push_back(JsonValue{std::move(entry)});
+            name_search_offset = *name_position + effective_name.size();
         }
     }
 
@@ -1399,6 +1483,12 @@ public:
             throw RpcError{-32001, "Generated function artifact could not be pinned for source-map generation"};
         if (std::filesystem::path(path).extension() == ".h") {
             const auto header = generated_function_header(function, artifact->source, artifact->signature);
+            auto signature = artifact->signature ? artifact->signature : function.signature;
+            if (!signature) {
+                // Some analyzed fixture functions have only native ABI text; recover the same lightweight signature
+                // used by prototype editing so header type tokens remain navigable without requiring a DB mutation.
+                signature = function_signature_for_source(function, artifact->source);
+            }
             const auto comments = artifact->signature ? function_comment_text(*artifact->signature) : std::string{};
             const auto comments_offset = comments.empty() ? std::string::npos : header.find(comments);
             const auto declaration_search_start =
@@ -1407,8 +1497,13 @@ public:
                 append_function_comment_entries(entries, function, *artifact->signature, header);
             }
             append_function_prototype_name_entry(entries, function, header, declaration_search_start);
-            append_function_signature_type_entries(entries, function, header, artifact->signature,
-                                                   declaration_search_start, true);
+            if (signature) {
+                append_function_signature_type_entries(entries, function, header, signature,
+                                                       declaration_search_start, true);
+            } else {
+                // Preserve source-map navigation while native decompilation has recovered names but no canonical ABI.
+                append_function_parameter_name_entries(entries, function, header, std::nullopt, &artifact->entries);
+            }
             append_function_prototype_range_entry(entries, function, header, declaration_search_start);
         } else {
             entries = artifact->entries;
@@ -1716,7 +1811,7 @@ public:
         return signature;
     }
 
-    /// Resolves a missing canonical ABI through the generated-artifact cache and retains the lightweight parsed result.
+    /// Resolves a missing canonical ABI from durable metadata or generated C and retains the lightweight parsed result.
     /// @param function Canonical function snapshot whose editable prototype is requested.
     /// @return Stored or recovered signature, or no value when native source has no complete prototype.
     /// @throws RpcError when native source generation cannot be queued or completed.
@@ -1743,9 +1838,13 @@ public:
                 throw RpcError{-32000, durable.error().message};
             if (durable->has_value()) {
                 auto signature = parse_durable_signature(durable->value().inferred_prototype_json);
-                context_.source_state.recovered_function_signatures.insert_or_assign(
-                    function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
-                return signature;
+                if (signature) {
+                    context_.source_state.recovered_function_signatures.insert_or_assign(
+                        function_id, BackendSourceState::CachedFunctionSignature{current_source_version, signature});
+                    return signature;
+                }
+                // Durable rows can have complete generated C but no inferred-prototype payload. Continue through the
+                // artifact parser so an absent optional column does not hide an ABI that the stored source still shows.
             }
         }
         // The artifact builder owns source-generation decompilation and stores its output in the bounded LRU. Metadata

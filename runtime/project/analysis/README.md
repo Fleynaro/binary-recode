@@ -20,4 +20,6 @@ Before scheduler execution, the coordinator captures one immutable `IProjectQuer
 
 PDB-backed signatures map supported CodeView spellings into canonical `FunctionSignature` values before function-state publication. Existing user-authored prototypes take precedence. Parameter storage follows the target calling convention because PDB procedure records provide types and convention but do not recover project storage locations.
 
+Explicit partial profiles start from fresh legacy PE state, which can contain one-byte seed functions outside the selected analyzer's scope. When a durable function already exists, the adapter merges imported names and signatures while retaining the richer canonical body, instruction starts, and blocks unless the result adds stronger body evidence. A profile that runs function-start discovery can revalidate body ranges, including narrower ranges; a symbol-only targeted PDB profile cannot and therefore preserves unrelated SQLite bodies. This keeps partial PDB imports from shrinking unrelated analyzed functions without changing complete portable analyzer output.
+
 Run `build.bat project --test` from the repository root to validate compilation, real executable analysis, direct entity persistence, and replay behavior.

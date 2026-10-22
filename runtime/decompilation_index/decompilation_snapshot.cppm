@@ -1,18 +1,17 @@
 // Module purpose: This module converts one successful native decompilation into portable JSON artifacts and stable
 // dependency edges. Its source access walker preserves every pointer, nested-field, and array-index step while marking
 // extraction partial whenever providers do not establish complete coverage.
-export module recode.runtime.task_queue.decompilation_snapshot;
+export module recode.runtime.decompilation_index.snapshot;
 
 import std;
 import recode.core;
 import recode.core.digest;
-import recode.runtime.task_queue.dependency_index;
+import recode.runtime.decompilation_index.index;
 import recode.observability.telemetry;
 
 namespace decompilation_snapshot_detail {
 
 namespace core = recode::core;
-namespace queue = recode::runtime::task_queue;
 
 /// Escapes one UTF-8 string according to JSON string rules without changing bytes above the control range.
 /// @param value Source text to encode without interpreting its contents.
@@ -465,7 +464,7 @@ namespace queue = recode::runtime::task_queue;
 
 } // namespace decompilation_snapshot_detail
 
-export namespace recode::runtime::task_queue {
+export namespace recode::runtime::decompilation_index {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
@@ -1006,8 +1005,8 @@ public:
                                           std::move(inferred_prototype), task_id};
         dependencies.input_fingerprint = fingerprint;
         dependencies.project_revision = decompilation.read_revision.value;
-        telemetry::Span span{"task_queue.snapshot.build", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "task_queue"};
+        telemetry::Span span{"decompilation_index.snapshot.build", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
         span.attribute("recode.function.id", function_identity);
         span.attribute("recode.dependency.field_access_site_count",
                        static_cast<std::int64_t>(field_facts->access_sites.size()));
@@ -1017,4 +1016,4 @@ public:
     }
 };
 
-} // namespace recode::runtime::task_queue
+} // namespace recode::runtime::decompilation_index

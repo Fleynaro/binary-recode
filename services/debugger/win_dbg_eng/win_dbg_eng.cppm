@@ -977,7 +977,7 @@ public:
     /// @return Translated stop reason, or an error if execution cannot begin or wait safely.
     [[nodiscard]] core::Result<model::StopReason>
     continue_execution(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_go, model::StopReasonKind::unknown); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -1000,7 +1000,7 @@ public:
     /// @param context Read-only cancellation and logical operation identity for this execution interval.
     /// @return Translated step stop, or a structured error when stepping cannot start.
     [[nodiscard]] core::Result<model::StopReason> step_into(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_step_into, model::StopReasonKind::step_complete); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -1010,7 +1010,7 @@ public:
     /// @param context Read-only cancellation and logical operation identity for this execution interval.
     /// @return Translated step stop, or a structured error when stepping cannot start.
     [[nodiscard]] core::Result<model::StopReason> step_over(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_step_over, model::StopReasonKind::step_complete); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -1022,7 +1022,7 @@ public:
     /// @return Translated stop reason or a validation/native execution error.
     [[nodiscard]] core::Result<model::StopReason> step_source_line(bool step_into,
                                                                    api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+        return enqueue_execution_wait<model::StopReason>(
             [this, step_into] { return begin_source_line_step(step_into); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -1034,7 +1034,7 @@ public:
     /// armed.
     /// @return Stop at the caller, or an error when no caller frame or breakpoint is available.
     [[nodiscard]] core::Result<model::StopReason> step_out(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_step_out(); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -2087,6 +2087,45 @@ private:
         };
         enqueue(std::move(command), promise, context_snapshot);
         return future.get();
+    }
+
+    /// Reserves the single active execution slot before queueing work behind DbgEng's blocking event wait.
+    /// @tparam Value Value produced after the target stops.
+    /// @tparam Begin Callable that starts the operation on the engine thread and returns a structured result.
+    /// @tparam Finish Callable that maps the observed stop reason to `Value`.
+    /// @param begin Operation-specific DbgEng start action; never runs on the caller thread.
+    /// @param finish Result conversion executed after `WaitForEvent` returns.
+    /// @param context Read-only cancellation query and logical identity propagated through the wait.
+    /// @return Result fulfilled at stop or a conflict when another execution wait already owns the slot.
+    /// @post The admission slot is released for success, error, or exception so subsequent steps can proceed.
+    template <class Value, class Begin, class Finish>
+    [[nodiscard]] core::Result<Value> enqueue_execution_wait(Begin begin, Finish finish,
+                                                             api::OperationContext context) {
+        const auto current_operation_id =
+            context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
+        telemetry::Span span{"debugger.execution.admission", current_operation_id, telemetry::SpanKind::internal,
+                             "debugger"};
+        bool expected = false;
+        // DbgEng's engine thread may be blocked in WaitForEvent, so a queued duplicate cannot reach the older
+        // `pending_` check until the first run ends; reject it on the caller thread before it enters that queue.
+        if (!execution_wait_admitted_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            span.result("rejected_duplicate");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "Another debugger execution operation is already waiting"));
+        }
+
+        try {
+            auto result = enqueue_wait<Value>(std::move(begin), std::move(finish), std::move(context));
+            // Keep the slot held until the stop result has been observed, then make the next run/step admissible.
+            execution_wait_admitted_.store(false, std::memory_order_release);
+            span.result(result ? "completed" : "failed");
+            return result;
+        } catch (...) {
+            // Allocation or promise setup may throw before a result exists; never strand the execution admission slot.
+            execution_wait_admitted_.store(false, std::memory_order_release);
+            span.fail("Debugger execution wait threw before returning a result");
+            throw;
+        }
     }
 
     /// Queues a pause request and attaches it to an existing DbgEng wait when the target is already running.
@@ -4799,6 +4838,8 @@ private:
     model::SessionOptions options_;
     /// Lock-free lifecycle snapshot published to API callers without entering DbgEng.
     std::atomic<model::SessionState> state_{model::SessionState::created};
+    /// Rejects duplicate run/step waits before they queue behind DbgEng's blocking event wait.
+    std::atomic_bool execution_wait_admitted_{};
     /// Stops queue admission and both worker loops during destruction.
     std::atomic_bool stopping_{};
     /// Sole owner of DbgEng interfaces and serialized native target operations.

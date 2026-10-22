@@ -5258,7 +5258,13 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
             if (address >= range_end || decoded->length > range_end - address) {
                 record_provider_contract_failure("provider_instruction_out_of_range",
                                                  "Decoded instruction exceeds its body range", address);
-                throw std::runtime_error("Provider returned an instruction outside the function range");
+                // Keep the exact bounded decode facts in the failure because this path can only reproduce after
+                // earlier project mutations have changed which persisted instruction candidate wins the query.
+                throw std::runtime_error(
+                    "Provider returned an instruction outside the function range (body=" + body.name +
+                    ", entry=" + detail::hex_offset(body.entry) + ", address=" + detail::hex_offset(address) +
+                    ", length=" + std::to_string(decoded->length) + ", range_end=" + detail::hex_offset(range_end) +
+                    ")");
             }
             return *decoded;
         };

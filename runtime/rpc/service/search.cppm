@@ -377,6 +377,7 @@ public:
                     add_result(object({{"id", id},
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
+                                       {"dependencyEntityId", "global." + global.space + "." + address_text},
                                        {"name", global.name},
                                        {"detail", "global variable at " + address_text},
                                        {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
@@ -415,6 +416,8 @@ public:
                     add_result(object({{"id", match.entity_id},
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
+                                       {"dependencyEntityId", "global." + match.address->space.name() + "." +
+                                                                  address_text},
                                        {"name", match.name},
                                        {"detail", "global variable at " + address_text},
                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
