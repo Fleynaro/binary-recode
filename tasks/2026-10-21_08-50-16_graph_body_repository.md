@@ -721,3 +721,42 @@ This continuation took about 8 minutes 24 seconds wall-clock: about 1.5 minutes 
 ### Final Outcome
 
 The duplicate per-function anchor directory is removed, all owner lookups binary-search the existing sorted work projection, OTel records the selected strategy, and focused plus full Class Recovery VERIFY pass. The initial MSVC ranges-concept failure is resolved and recorded. This reduces temporary whole-program staging overhead but leaves larger operation/value facts and model-owned query postings, cold Global DFG paths, P2 whole-build residency, and P10 spill/persistence work open. Save this checkpoint and continue the active PSM goal.
+
+## Continuation Addendum (2026-10-22 00:50-00:56 UTC)
+
+### Task Statement
+
+Continue P2 memory reduction by auditing temporary build-time lookup tables for actual consumers. Remove the per-SSA-value ordered map that is populated but never read, preserve the dense occurrence descriptors and the still-used `all_value_occurrences` list, update the plan/report, and rerun focused plus complete Class Recovery validation.
+
+### Execution Timeline
+
+- 2026-10-22 00:50 UTC - Began immediately after checkpoint `101b5d7c`; repository-wide source search confirmed `value_occurrence_by_key` has only its declaration and insertion sites, while the adjacent `all_value_occurrences` vector has active consumers.
+- 2026-10-22 00:51 UTC - Removed the unused map and key type; retained the compact descriptor iteration that populates `all_value_occurrences`.
+- 2026-10-22 00:51-00:54 UTC - Updated service documentation and ran the focused dense-identity VERIFY test; the wrapper rebuilt 53 dependent targets and passed.
+- 2026-10-22 00:55-00:56 UTC - Complete Class Recovery VERIFY and Mermaid validation passed with existing snapshots unchanged.
+
+### Implementation Details
+
+The service previously built `std::map<std::pair<uint32_t, GlobalDfgId>, uint32_t> value_occurrence_by_key` by iterating every local value descriptor, but repository search found no lookup or other read. `all_value_occurrences` remains in place because the subsequent grouping and interprocedural worklist stages consume it. The per-function dense occurrence descriptors remain the canonical ID-to-occurrence mapping. Removed the unused map/key and changed collection to append each existing descriptor entry's occurrence only.
+
+The nearby service documentation now states that no second ordered `(function index, value ID)` map is built. No new runtime behavior or instrumentation boundary was introduced; this removes an unconsumed build-time data structure. The existing `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` directly validates dense namespace behavior, followed by the complete Class Recovery suite.
+
+### Problems and Resolutions
+
+No compilation, test, snapshot, or Mermaid failures occurred. Source search established that the removed map had no consumers.
+
+### Validation
+
+- `rg -n "value_occurrence_by_key|ValueKey" services/class-recovery/src/class_recovery_service.cppm` - no matches after removal; the empty result was the intended audit outcome.
+- `git diff --check` - passed; Git emitted only expected LF-to-CRLF working-copy notices.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` - passed the filtered test executable (0.07 seconds) and Mermaid validation (22.83 seconds), total CTest time 23.07 seconds. The cold wrapper compiled 53 dependent targets and took approximately 2 minutes 57 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both entries: Class Recovery executable 14.67 seconds, Mermaid validation 23.73 seconds, total CTest time 38.43 seconds; wrapper elapsed approximately 39.1 seconds. All checked-in snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about six and a half minutes: roughly one minute for source audit and removal, around one minute for documentation/review, 2 minutes 57 seconds for the cold focused build, and 39.4 seconds for full VERIFY. The filtered wrapper and full Class Recovery wrapper each ran once and passed. The 53-target cold build is large relative to this dead-index cleanup; complete feature verification was still appropriate because dense occurrence ordering is foundational to every semantic grouping. No failed commands, tool/environment issues, agent/worktree conflicts, rebases, or duplicated work occurred. Reducing the module-test target fan-out remains the main way to speed future narrow checks.
+
+### Final Outcome
+
+The unused per-value ordered map has been removed while preserving dense value occurrence descriptors and the consumed occurrence list. Focused identity and full Class Recovery VERIFY pass, with reports and snapshots unchanged. This is a narrow P2 memory reduction; other fact vectors/indexes, Global DFG residency, P2 completion, and P10 spill/persistence remain open. Save the checkpoint and continue the active PSM goal.

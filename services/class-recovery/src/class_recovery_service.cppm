@@ -7834,14 +7834,11 @@ public:
                 "Initial graph indexing exceeded the configured work-item budget."});
         }
 
-        using ValueKey = std::pair<std::uint32_t, GlobalDfgId>;
-        std::map<ValueKey, std::uint32_t> value_occurrence_by_key;
         std::vector<std::uint32_t> all_value_occurrences;
         for (const auto& item : work) {
-            for (const auto& [value_id, occurrence] : item.value_occurrences) {
-                value_occurrence_by_key.emplace(ValueKey{item.function_index, value_id}, occurrence);
-                all_value_occurrences.push_back(occurrence);
-            }
+            // The dense descriptor already maps each local value ID to its occurrence; grouping needs only rows.
+            for (const auto& value_entry : item.value_occurrences)
+                all_value_occurrences.push_back(value_entry.second);
         }
         std::vector<std::size_t> exact_parent(model->occurrences.size());
         std::vector<std::size_t> domain_parent(model->occurrences.size());

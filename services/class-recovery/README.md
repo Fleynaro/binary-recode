@@ -111,7 +111,9 @@ operation resolve its stable anchor and stability directly through the occurrenc
 `class_recovery.build_durable_identity_index` span reports
 `class_recovery.identity_occurrence_index_descriptor_bytes`, the fixed descriptor footprint; it is independent of
 per-function node count and excludes model-owned identity strings. No per-node occurrence slots, duplicate
-anchor/stability tables, or unused value-anchor strings are retained in `FunctionWork`.
+anchor/stability tables, or unused value-anchor strings are retained in `FunctionWork`. Value grouping also walks
+these dense descriptors directly; it does not build a second ordered `(function index, value ID)` occurrence map that
+has no consumers.
 This projection is still proportional to the analyzed operation/value/memory corpus; fully bounded stage residency
 also requires further fact compression, release/reload of Global DFG canonical `source_inputs_`, and moving body
 reload work outside the service publication lock.
