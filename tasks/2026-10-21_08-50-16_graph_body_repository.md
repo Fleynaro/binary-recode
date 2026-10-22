@@ -1206,7 +1206,7 @@ This continuation took about 6 minutes 35 seconds from 03:04:36 through 03:11:11
 
 The STORE-context tree map and its per-operation vector buffers are replaced by one flat range index with exact context-order and fallback coverage. Focused and complete Class Recovery VERIFY both pass with snapshots and Mermaid reports unchanged. A checkpoint commit will be created before continuing the wider PSM residency audit; P2 and P10 remain open.
 
-## Continuation Addendum (2026-10-22 03:12 UTC - in progress)
+## Continuation Addendum (2026-10-22 03:12 UTC - checkpoint 68db5e1f)
 
 ### Task Statement
 
@@ -1219,6 +1219,7 @@ Continue the PSM P2 residency audit after the STORE-context-index checkpoint. In
 - 2026-10-22 03:16 UTC - Replaced the map-of-vectors with two compact sorted ordinal indexes and added a Low P-code receiver route that must hit both indexes.
 - 2026-10-22 03:19 UTC - Focused VERIFY passed, including the exact COPY route, signed +0x08 address step, +0x10 projected field coordinate, span counters, release marker, and lifecycle log.
 - 2026-10-22 03:21 UTC - Complete Class Recovery VERIFY and Mermaid report validation passed; reviewed the final diff and checked whitespace.
+- 2026-10-22 03:22 UTC - Committed the validated change as `68db5e1f perf(class-recovery): compact projection relation indexes`; the worktree was clean before starting the next audit.
 
 ### Implementation Details
 
@@ -1243,4 +1244,43 @@ This continuation took about 10 minutes from 03:12:02 to 03:21:57 UTC. Source au
 
 ### Final Outcome
 
-The incoming relation indexes now store compact relation ordinals, preserve the former traversal order and budget consumption, and release their storage after the last receiver walk. The new exact-copy-plus-adjustment regression passes with telemetry and log parity; complete Class Recovery VERIFY and Mermaid validation pass. This is one bounded temporary-index improvement only: broader P2 residency/scaling work and P10 persistence remain open, so the full PSM objective is not complete.
+The incoming relation indexes now store compact relation ordinals, preserve the former traversal order and budget consumption, and release their storage after the last receiver walk. The new exact-copy-plus-adjustment regression passes with telemetry and log parity; complete Class Recovery VERIFY and Mermaid validation pass. Checkpoint `68db5e1f` contains the validated implementation and documentation. This is one bounded temporary-index improvement only: broader P2 residency/scaling work and P10 persistence remain open, so the full PSM objective is not complete.
+
+## Continuation Addendum (2026-10-22 03:23 UTC - in progress)
+
+### Task Statement
+
+Continue the PSM P2 residency audit after checkpoint `68db5e1f`. Audit the field-projection `pointer_width_by_formal` index and replace its per-formal tree nodes with a compact index only if first-evidence selection, exact pointer-width matching, and last-use behavior remain unchanged. Add focused telemetry and test coverage, update documentation and the PSM ledger, run focused and complete Class Recovery VERIFY, commit the result, and continue the overall PSM objective.
+
+### Execution Timeline
+
+- 2026-10-22 03:23:12 UTC - Verified `68db5e1f` is the current commit with a clean worktree; began reviewing pointer-width evidence insertion order and consumers.
+- 2026-10-22 03:24 UTC - Confirmed all type-evidence producers finish before index construction and the evidence table is append-only during projection; located one binding-qualification lookup and one exact-copy predecessor lookup.
+- 2026-10-22 03:26 UTC - Replaced the formal-to-width tree map with sorted `(formal occurrence, evidence row)` handles, retaining the earliest evidence ordinal for duplicate formals; extended the existing receiver test with width and release telemetry checks.
+- 2026-10-22 03:28 UTC - Focused Class Recovery VERIFY passed the exact-copy/adjustor route and Mermaid validation.
+- 2026-10-22 03:29 UTC - Complete Class Recovery VERIFY and Mermaid validation passed; `git diff --check` passed.
+
+### Implementation Details
+
+The old `map<formal occurrence, pointer width>` had only two consumers and used `try_emplace`, so the first qualifying data-pointer evidence row for a formal won. Candidate evidence is now collected as an 8-byte `(formal occurrence, type-evidence row)` handle, sorted by `(formal occurrence, evidence row)`, and deduplicated by formal. A lower-bound lookup validates the indexed evidence row before returning its nonzero width. This precisely retains first-row selection without copying the width or retaining a map node. The source audit confirmed the type-evidence vector is fully populated before index construction and is not appended, sorted, or erased until after projection, so evidence-row ordinals stay valid. The compact index is released at the same last-use boundary as the incoming relation indexes.
+
+The field-projection span and a dedicated structured lifecycle event report candidate, unique, and duplicate rows; map nodes avoided; lookup hits/misses; vector capacity; and release. The existing Low P-code exact-copy-plus-adjustor test now checks that pointer-width evidence agrees with the formal call-binding width, that candidate rows equal retained plus duplicate rows, that the route performs successful width lookups, and that span/log counters agree. Updated the service README, source-module README, test inventory, and [PSM design ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+One source patch to update the adjacent release comment initially missed because the comment had already changed when the previous index was integrated. Re-read the exact source lines and applied the comment and telemetry-strategy rename against current text. No source compilation or test failure occurred.
+
+### Validation
+
+- `git diff --check` - passed; Git reported only expected LF-to-CRLF notices.
+- `\.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` - passed. CMake reconfigured and rebuilt 54 Ninja tasks; elapsed wrapper time was about 185 seconds. CTest passed the filtered C++ executable (0.08 seconds) and Mermaid validation (23.28 seconds), total 23.61 seconds.
+- `\.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed the complete Class Recovery C++ suite (14.46 seconds) and Mermaid validation (24.57 seconds); CTest total 39.06 seconds. Ninja reported no work to build.
+- No full-project suite, formatter, or static-analysis command was run.
+
+### Performance and Process Reflection
+
+This continuation took about 6 minutes 17 seconds from 03:23:12 through 03:29:29 UTC. The insertion-order/lifetime audit used roughly 1 minute 15 seconds; implementation, telemetry, test, documentation, and report work used about 1 minute 45 seconds; the focused cold wrapper took about 3 minutes 5 seconds; the complete incremental verification took about 39 seconds; and final review/reporting used about 15 seconds. One focused and one complete feature-mode invocation ran. The focused build reconfigured CMake and rebuilt 54 tasks; because the Windows runner yields after 30 seconds, six bounded continuation waits collected the remaining build and Mermaid output. The full incremental command needed one continuation wait. The only failed operation was a patch-context mismatch on a comment, corrected immediately without a build retry. No dependencies, environment setup, worktree conflict, or agent duplication occurred. Focused plus full service verification was justified because pointer qualification is shared by all field-projection receiver routes; unrelated project tests and format/static-analysis tools were skipped.
+
+### Final Outcome
+
+The formal pointer-width map is now a compact ordinal index with unchanged first-evidence and exact-width selection, covered by a Low P-code call-receiver regression and bounded span/log telemetry. Focused and complete Class Recovery VERIFY pass with Mermaid validation. The validated change is ready for checkpoint commit before continuing the PSM residency audit. Broader P2 bounds and P10 persistence remain open; the full PSM objective is not complete.

@@ -13823,11 +13823,63 @@ public:
                 first, rows.end(), destination, {}, &ProjectionIncomingRelationRow::destination_occurrence);
             return std::pair{first, last};
         };
-        std::map<std::uint32_t, std::uint32_t> pointer_width_by_formal;
+        /// Retains the first pointer-width evidence row selected for one formal occurrence.
+        /// The referenced fact remains in the model table; this range stores only two dense 32-bit ordinals.
+        struct PointerWidthEvidenceIndexRow final {
+            /// Formal value occurrence whose pointer width qualifies receiver bindings.
+            std::uint32_t formal_occurrence{};
+            /// First qualifying type-evidence row for this formal in original insertion order.
+            std::uint32_t evidence_index{};
+        };
+        std::uint64_t pointer_width_candidate_count{};
         for (const auto& evidence : model->type_evidence)
             if (evidence.subject_occurrence < model->occurrences.size() &&
                 evidence.kind == SemanticTypeKind::data_pointer && evidence.bit_width != 0U)
-                pointer_width_by_formal.try_emplace(evidence.subject_occurrence, evidence.bit_width);
+                ++pointer_width_candidate_count;
+        std::vector<PointerWidthEvidenceIndexRow> pointer_width_rows;
+        pointer_width_rows.reserve(static_cast<std::size_t>(pointer_width_candidate_count));
+        for (std::uint32_t evidence_index = 0U; evidence_index < model->type_evidence.size(); ++evidence_index) {
+            const auto& evidence = model->type_evidence[evidence_index];
+            if (evidence.subject_occurrence < model->occurrences.size() &&
+                evidence.kind == SemanticTypeKind::data_pointer && evidence.bit_width != 0U)
+                pointer_width_rows.push_back({evidence.subject_occurrence, evidence_index});
+        }
+        /// Sorts by formal then by source row so duplicate formals retain try_emplace's first evidence.
+        /// @param left First evidence handle to compare.
+        /// @param right Second evidence handle to compare.
+        /// @return True when left precedes right in the deterministic compact index.
+        const auto pointer_width_row_less = [](const PointerWidthEvidenceIndexRow& left,
+                                               const PointerWidthEvidenceIndexRow& right) {
+            return std::tie(left.formal_occurrence, left.evidence_index) <
+                   std::tie(right.formal_occurrence, right.evidence_index);
+        };
+        std::ranges::sort(pointer_width_rows, pointer_width_row_less);
+        const auto unique_pointer_width_end = std::unique(
+            pointer_width_rows.begin(), pointer_width_rows.end(),
+            [](const PointerWidthEvidenceIndexRow& left, const PointerWidthEvidenceIndexRow& right) {
+                return left.formal_occurrence == right.formal_occurrence;
+            });
+        const auto pointer_width_duplicate_count = static_cast<std::uint64_t>(
+            std::distance(unique_pointer_width_end, pointer_width_rows.end()));
+        pointer_width_rows.erase(unique_pointer_width_end, pointer_width_rows.end());
+        std::uint64_t pointer_width_lookup_count{};
+        std::uint64_t pointer_width_lookup_hit_count{};
+        std::uint64_t pointer_width_lookup_miss_count{};
+        /// Retrieves the preserved first pointer-width fact for one formal occurrence.
+        /// @param formal_occurrence Dense SSA occurrence used as the former map key.
+        /// @return Nonzero width from the first qualifying evidence row, or no value when absent or malformed.
+        const auto find_pointer_width = [&](std::uint32_t formal_occurrence) -> std::optional<std::uint32_t> {
+            const auto found = std::ranges::lower_bound(
+                pointer_width_rows, formal_occurrence, {}, &PointerWidthEvidenceIndexRow::formal_occurrence);
+            if (found == pointer_width_rows.end() || found->formal_occurrence != formal_occurrence ||
+                found->evidence_index >= model->type_evidence.size())
+                return std::nullopt;
+            const auto& evidence = model->type_evidence[found->evidence_index];
+            if (evidence.subject_occurrence != formal_occurrence ||
+                evidence.kind != SemanticTypeKind::data_pointer || evidence.bit_width == 0U)
+                return std::nullopt;
+            return evidence.bit_width;
+        };
         for (std::uint32_t relation_index = 0U; relation_index < model->relations.size(); ++relation_index) {
             const auto& binding = model->relations[relation_index];
             if (binding.kind != SemanticRelationKind::call_argument ||
@@ -13842,9 +13894,13 @@ public:
                 binding.source_bits->end_bit == 0U ||
                 binding.source_bits->end_bit != binding.destination_bits->end_bit)
                 continue;
-            const auto pointer_width = pointer_width_by_formal.find(binding.destination_occurrence);
-            if (pointer_width == pointer_width_by_formal.end() ||
-                binding.destination_bits->end_bit != pointer_width->second)
+            ++pointer_width_lookup_count;
+            const auto pointer_width = find_pointer_width(binding.destination_occurrence);
+            if (pointer_width)
+                ++pointer_width_lookup_hit_count;
+            else
+                ++pointer_width_lookup_miss_count;
+            if (!pointer_width || binding.destination_bits->end_bit != *pointer_width)
                 continue;
             projection_bindings_by_formal[binding.destination_occurrence].push_back(relation_index);
         }
@@ -14004,10 +14060,18 @@ public:
                     for (auto row = exact_first; row != exact_last; ++row) {
                         const auto& edge = model->relations[row->relation_index];
                         if (model->occurrences[edge.source_occurrence].function_index == caller_function &&
-                            edge.source_bits->begin_bit == 0U && edge.destination_bits->begin_bit == 0U &&
-                            edge.source_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence) &&
-                            edge.destination_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence))
-                            enqueue_parent(edge, state.displacement);
+                            edge.source_bits->begin_bit == 0U && edge.destination_bits->begin_bit == 0U) {
+                            ++pointer_width_lookup_count;
+                            const auto pointer_width = find_pointer_width(binding.destination_occurrence);
+                            if (pointer_width) {
+                                ++pointer_width_lookup_hit_count;
+                                if (edge.source_bits->end_bit == *pointer_width &&
+                                    edge.destination_bits->end_bit == *pointer_width)
+                                    enqueue_parent(edge, state.displacement);
+                            } else {
+                                ++pointer_width_lookup_miss_count;
+                            }
+                        }
                     }
                 } else {
                     ++exact_incoming_lookup_miss_count;
@@ -14188,18 +14252,23 @@ public:
                     break;
             }
         }
-        // Release these build-only indexes immediately after the address walk's last lookup. Their compact rows borrow
-        // only relation-table ordinals, so no queryable semantic fact or snapshot row depends on this allocation.
+        // Release these build-only indexes after the address walk's last lookup. Their compact rows borrow only fact
+        // table ordinals, so no queryable semantic fact or snapshot row depends on these staging allocations.
         const auto exact_incoming_capacity_bytes_before_release =
             exact_incoming.capacity() * sizeof(ProjectionIncomingRelationRow);
         const auto address_incoming_capacity_bytes_before_release =
             address_incoming.capacity() * sizeof(ProjectionIncomingRelationRow);
         const auto incoming_index_capacity_bytes_before_release =
             exact_incoming_capacity_bytes_before_release + address_incoming_capacity_bytes_before_release;
+        const auto pointer_width_capacity_bytes_before_release =
+            pointer_width_rows.capacity() * sizeof(PointerWidthEvidenceIndexRow);
+        const auto pointer_width_index_row_count = pointer_width_rows.size();
         std::vector<ProjectionIncomingRelationRow>{}.swap(exact_incoming);
         std::vector<ProjectionIncomingRelationRow>{}.swap(address_incoming);
+        std::vector<PointerWidthEvidenceIndexRow>{}.swap(pointer_width_rows);
         const bool incoming_relation_indexes_released = exact_incoming.capacity() == 0U &&
                                                         address_incoming.capacity() == 0U;
+        const bool pointer_width_index_released = pointer_width_rows.capacity() == 0U;
         projection_span.attribute("class_recovery.incoming_relation_index_strategy",
                                   "sorted_relation_index_ranges");
         projection_span.attribute("class_recovery.exact_incoming_relation_candidate_count",
@@ -14234,6 +14303,27 @@ public:
         projection_span.attribute("class_recovery.incoming_relation_index_released",
                                   incoming_relation_indexes_released);
         projection_span.attribute("class_recovery.incoming_relation_order_preserved", true);
+        projection_span.attribute("class_recovery.pointer_width_index_strategy",
+                                  "first_evidence_sorted_evidence_row_handles");
+        projection_span.attribute("class_recovery.pointer_width_candidate_count",
+                                  static_cast<std::int64_t>(pointer_width_candidate_count));
+        projection_span.attribute("class_recovery.pointer_width_index_row_count",
+                                  static_cast<std::int64_t>(pointer_width_index_row_count));
+        projection_span.attribute("class_recovery.pointer_width_duplicate_candidate_count",
+                                  static_cast<std::int64_t>(pointer_width_duplicate_count));
+        projection_span.attribute("class_recovery.pointer_width_index_map_nodes_avoided",
+                                  static_cast<std::int64_t>(pointer_width_candidate_count -
+                                                            pointer_width_duplicate_count));
+        projection_span.attribute("class_recovery.pointer_width_lookup_count",
+                                  static_cast<std::int64_t>(pointer_width_lookup_count));
+        projection_span.attribute("class_recovery.pointer_width_lookup_hit_count",
+                                  static_cast<std::int64_t>(pointer_width_lookup_hit_count));
+        projection_span.attribute("class_recovery.pointer_width_lookup_miss_count",
+                                  static_cast<std::int64_t>(pointer_width_lookup_miss_count));
+        projection_span.attribute("class_recovery.pointer_width_index_capacity_bytes_before_release",
+                                  static_cast<std::int64_t>(pointer_width_capacity_bytes_before_release));
+        projection_span.attribute("class_recovery.pointer_width_index_released",
+                                  pointer_width_index_released);
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery",
             "Built and released field-projection incoming-relation indexes",
@@ -14260,6 +14350,24 @@ public:
                                  static_cast<std::int64_t>(incoming_index_capacity_bytes_before_release)},
                 telemetry::Field{"storage_released", incoming_relation_indexes_released},
                 telemetry::Field{"relation_order_preserved", true}});
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery",
+            "Built and released field-projection pointer-width index",
+            std::array{
+                telemetry::Field{"strategy", std::string{"first_evidence_sorted_evidence_row_handles"}},
+                telemetry::Field{"candidate_count", static_cast<std::int64_t>(pointer_width_candidate_count)},
+                telemetry::Field{"index_row_count", static_cast<std::int64_t>(
+                    pointer_width_candidate_count - pointer_width_duplicate_count)},
+                telemetry::Field{"duplicate_candidate_count",
+                                 static_cast<std::int64_t>(pointer_width_duplicate_count)},
+                telemetry::Field{"map_nodes_avoided", static_cast<std::int64_t>(
+                    pointer_width_candidate_count - pointer_width_duplicate_count)},
+                telemetry::Field{"lookup_count", static_cast<std::int64_t>(pointer_width_lookup_count)},
+                telemetry::Field{"lookup_hits", static_cast<std::int64_t>(pointer_width_lookup_hit_count)},
+                telemetry::Field{"lookup_misses", static_cast<std::int64_t>(pointer_width_lookup_miss_count)},
+                telemetry::Field{"capacity_bytes_before_release",
+                                 static_cast<std::int64_t>(pointer_width_capacity_bytes_before_release)},
+                telemetry::Field{"storage_released", pointer_width_index_released}});
         projection_span.attribute("class_recovery.call_binding_count",
                                  static_cast<std::int64_t>(projection_binding_count));
         projection_span.attribute("class_recovery.walk_state_count",

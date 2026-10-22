@@ -53,6 +53,10 @@ per-destination relation order and therefore the bounded walk's worklist/budget 
 per-destination tree nodes and nested pointer vectors; both temporary indexes are released immediately after the final
 receiver walk. Projection spans and one lifecycle log report candidate rows, destination ranges, lookup outcomes,
 relation visits, avoided map nodes, pre-release capacity, and the ordering/release contract.
+The pointer-formal width directory used by the same stage is also a compact range index over original type-evidence
+row ordinals. Sorting by formal occurrence and then evidence-table row preserves `try_emplace` first-evidence selection;
+the first row remains authoritative if conflicting widths are present. It is released with the receiver indexes after
+the final worklist item, and telemetry exposes duplicates, lookup outcomes, capacity, and avoided tree nodes.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`

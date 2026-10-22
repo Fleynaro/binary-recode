@@ -1696,6 +1696,12 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
                relation.context_id == projected_field->context_id;
     });
     ASSERT_NE(receiver_binding, model.relations.end());
+    ASSERT_TRUE(receiver_binding->destination_bits.has_value());
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == receiver_binding->destination_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer &&
+               evidence.bit_width == receiver_binding->destination_bits->end_bit;
+    })) << "The selected formal width must agree with the exact receiver call-binding range.";
     const auto exact_copy = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
         return relation.kind == SemanticRelationKind::exact_bits && relation.destination_occurrence ==
                    receiver_binding->source_occurrence && relation.source_bits && relation.destination_bits &&
@@ -1766,6 +1772,22 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
         "class_recovery.address_incoming_lookup_miss_count");
     const auto temporary_bytes = integer_field_value(projection_span->attributes,
         "class_recovery.incoming_relation_index_capacity_bytes_before_release");
+    const auto pointer_width_candidates = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_candidate_count");
+    const auto pointer_width_rows = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_index_row_count");
+    const auto pointer_width_duplicates = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_duplicate_candidate_count");
+    const auto pointer_width_map_nodes_avoided = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_index_map_nodes_avoided");
+    const auto pointer_width_lookups = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_lookup_count");
+    const auto pointer_width_hits = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_lookup_hit_count");
+    const auto pointer_width_misses = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_lookup_miss_count");
+    const auto pointer_width_bytes = integer_field_value(projection_span->attributes,
+        "class_recovery.pointer_width_index_capacity_bytes_before_release");
     ASSERT_TRUE(exact_candidates.has_value());
     ASSERT_TRUE(address_candidates.has_value());
     ASSERT_TRUE(exact_hits.has_value());
@@ -1775,6 +1797,14 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     ASSERT_TRUE(address_lookups.has_value());
     ASSERT_TRUE(address_misses.has_value());
     ASSERT_TRUE(temporary_bytes.has_value());
+    ASSERT_TRUE(pointer_width_candidates.has_value());
+    ASSERT_TRUE(pointer_width_rows.has_value());
+    ASSERT_TRUE(pointer_width_duplicates.has_value());
+    ASSERT_TRUE(pointer_width_map_nodes_avoided.has_value());
+    ASSERT_TRUE(pointer_width_lookups.has_value());
+    ASSERT_TRUE(pointer_width_hits.has_value());
+    ASSERT_TRUE(pointer_width_misses.has_value());
+    ASSERT_TRUE(pointer_width_bytes.has_value());
     EXPECT_GT(*exact_candidates, 0);
     EXPECT_GT(*address_candidates, 0);
     EXPECT_GT(*exact_hits, 0) << "Backward receiver tracing must resolve the COPY predecessor range.";
@@ -1782,10 +1812,19 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     EXPECT_EQ(*exact_lookups, *exact_hits + *exact_misses);
     EXPECT_EQ(*address_lookups, *address_hits + *address_misses);
     EXPECT_GT(*temporary_bytes, 0);
+    EXPECT_GE(*pointer_width_candidates, *pointer_width_rows);
+    EXPECT_EQ(*pointer_width_rows + *pointer_width_duplicates, *pointer_width_candidates);
+    EXPECT_EQ(*pointer_width_map_nodes_avoided, *pointer_width_rows);
+    EXPECT_GT(*pointer_width_lookups, 0);
+    EXPECT_GT(*pointer_width_hits, 0) << "The call receiver must be qualified by its pointer-width evidence.";
+    EXPECT_EQ(*pointer_width_lookups, *pointer_width_hits + *pointer_width_misses);
+    EXPECT_GT(*pointer_width_bytes, 0);
     EXPECT_TRUE(has_boolean_attribute(*projection_span,
         "class_recovery.incoming_relation_order_preserved", true));
     EXPECT_TRUE(has_boolean_attribute(*projection_span,
         "class_recovery.incoming_relation_index_released", true));
+    EXPECT_TRUE(has_boolean_attribute(*projection_span,
+        "class_recovery.pointer_width_index_released", true));
 
     const auto index_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
@@ -1798,6 +1837,19 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     ASSERT_TRUE(logged_address_hits.has_value());
     EXPECT_EQ(*logged_exact_hits, *exact_hits);
     EXPECT_EQ(*logged_address_hits, *address_hits);
+
+    const auto pointer_width_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Built and released field-projection pointer-width index";
+    });
+    ASSERT_NE(pointer_width_log, logs.logs().end())
+        << "The first-evidence selection and temporary-index release must be visible in one lifecycle event.";
+    const auto logged_pointer_width_lookups = integer_field_value(pointer_width_log->fields, "lookup_count");
+    const auto logged_pointer_width_hits = integer_field_value(pointer_width_log->fields, "lookup_hits");
+    ASSERT_TRUE(logged_pointer_width_lookups.has_value());
+    ASSERT_TRUE(logged_pointer_width_hits.has_value());
+    EXPECT_EQ(*logged_pointer_width_lookups, *pointer_width_lookups);
+    EXPECT_EQ(*logged_pointer_width_hits, *pointer_width_hits);
 }
 
 /// Projects a callee field through a caller's indexed receiver without converting arithmetic into object equality.

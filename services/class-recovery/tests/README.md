@@ -306,7 +306,9 @@ documentation-only oracles and are never passed to the analyzer.
   backward through an exact register COPY and a contextual `+0x08` address adjustment, then checks the projected field
   at `+0x10`. It verifies that computed address arithmetic remains distinct from exact/same-object identity and that
   the compact incoming-relation range indexes preserve candidate order, exercise both lookup paths, report their
-  temporary capacity/release, and emit matching structured-log counters.
+  temporary capacity/release, and emit matching structured-log counters. The same route exercises the formal pointer
+  width index, checks its first-evidence deduplication arithmetic and successful width lookup, and verifies its release
+  telemetry and lifecycle-log parity.
 - [class_recovery_packed_demand_integration_tests.cppm](class_recovery_packed_demand_integration_tests.cppm)
   verifies that packed-value demand is propagated backward through width-preserving copies before Class Recovery
   selects memory reads for transparent range-flow queries. Its single eight-byte read feeds independent floating and
