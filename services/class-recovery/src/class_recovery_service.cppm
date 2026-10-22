@@ -8282,7 +8282,9 @@ public:
                 parents[std::max(left_root, right_root)] = std::min(left_root, right_root);
         };
         std::map<std::size_t, std::set<std::string>> domain_rules;
-        std::map<std::uint32_t, std::set<GlobalDfgId>> address_values_by_function;
+        // Function indexes are frozen dense positions, so keep each discovered address set in its sole indexed owner.
+        // This avoids one tree-map node per function and prevents copying the just-built set into a second owner.
+        std::vector<std::set<GlobalDfgId>> address_values_by_function(work.size());
         using CallInputCacheKey = std::tuple<std::string, std::string, std::uint64_t, std::uint32_t>;
         std::map<CallInputCacheKey, GlobalDfgResolutionResult> pointer_call_input_cache;
         std::map<std::uint32_t, std::vector<GlobalDfgId>> interprocedural_address_roots;
@@ -8422,7 +8424,7 @@ public:
             accumulate_handoff_count(dense_value_lookup_rows_avoided, graph.values.size());
             accumulate_handoff_count(dense_operation_lookup_rows_avoided, graph.operations.size());
 
-            std::set<GlobalDfgId> address_values;
+            auto& address_values = address_values_by_function[item.function_index];
             std::vector<GlobalDfgId> address_pending;
             for (const auto& access : graph.memory_accesses) {
                 if (access.address_value)
@@ -8539,8 +8541,6 @@ public:
                     }
                 }
             }
-            address_values_by_function.emplace(item.function_index, address_values);
-
             for (const auto& operation : graph.operations) {
                 if (!operation.output || operation.inputs.empty())
                     continue;
@@ -10199,9 +10199,10 @@ public:
                     const auto value_occurrence = item.value_occurrences.find(value_id);
                     if (value_occurrence == item.value_occurrences.end())
                         return;
-                    const auto address_values = address_values_by_function.find(item.function_index);
-                    if (address_values != address_values_by_function.end() &&
-                        address_values->second.contains(value_id))
+                    const auto* address_values = item.function_index < address_values_by_function.size()
+                                                     ? &address_values_by_function[item.function_index]
+                                                     : nullptr;
+                    if (address_values && address_values->contains(value_id))
                         return;
                     const auto value = std::ranges::find(graph.values, value_id, &GlobalDfgValue::id);
                     if (value == graph.values.end() || value->kind == GlobalDfgValueKind::constant)
@@ -10924,10 +10925,11 @@ public:
                             const auto support = operation_occurrence == item.operation_occurrences.end()
                                                      ? std::vector<std::uint32_t>{}
                                                      : std::vector<std::uint32_t>{operation_occurrence->second};
-                            const auto address_values = address_values_by_function.find(item.function_index);
-                            const bool address_role = operation.output &&
-                                address_values != address_values_by_function.end() &&
-                                address_values->second.contains(*operation.output);
+                            const auto* address_values = item.function_index < address_values_by_function.size()
+                                                             ? &address_values_by_function[item.function_index]
+                                                             : nullptr;
+                            const bool address_role = operation.output && address_values &&
+                                address_values->contains(*operation.output);
                             const auto transform = semantic_transformation(operation.low_pcode.opcode, address_role);
                             // Keep machine influence even when a higher-level policy also recognizes one continuing
                             // quantity. The two claims answer different queries and neither may replace the other.
@@ -11012,6 +11014,82 @@ public:
                 }
             }
         }
+
+        // Type inference and the local operation-relation scan have materialized every decision from this directory.
+        // Later call-target and memory stages use those durable facts, so drop the address-ID sets before they grow.
+        std::optional<telemetry::Span> address_value_directory_release_span;
+        address_value_directory_release_span.emplace(
+            "class_recovery.release_consumed_address_value_directory",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_address_value_function_count{};
+        std::uint64_t released_address_value_row_count{};
+        std::uint64_t estimated_released_address_value_bytes{};
+        add_capacity_bytes(estimated_released_address_value_bytes, address_values_by_function.capacity(),
+                           sizeof(std::set<GlobalDfgId>));
+        for (const auto& address_values : address_values_by_function) {
+            if (!address_values.empty())
+                add_saturated(released_address_value_function_count, 1U);
+            add_saturated(released_address_value_row_count,
+                          static_cast<std::uint64_t>(address_values.size()));
+            add_capacity_bytes(estimated_released_address_value_bytes, address_values.size(),
+                               sizeof(GlobalDfgId));
+        }
+        const auto released_address_value_function_row_count =
+            static_cast<std::uint64_t>(address_values_by_function.size());
+        std::vector<std::set<GlobalDfgId>>{}.swap(address_values_by_function);
+        std::uint64_t remaining_address_value_row_count{};
+        for (const auto& address_values : address_values_by_function)
+            add_saturated(remaining_address_value_row_count,
+                          static_cast<std::uint64_t>(address_values.size()));
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.function_row_count",
+            bounded_telemetry_count(released_address_value_function_row_count));
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.nonempty_function_count",
+            bounded_telemetry_count(released_address_value_function_count));
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.address_value_row_count",
+            bounded_telemetry_count(released_address_value_row_count));
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_released_address_value_bytes));
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.remaining_function_row_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(address_values_by_function.size())));
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.remaining_address_value_row_count",
+            bounded_telemetry_count(remaining_address_value_row_count));
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.strategy",
+            "swap_after_local_operation_relation_scan");
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.last_consumer",
+            "local_operation_relation_scan");
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.estimate_scope",
+            "outer_vector_capacity_and_id_payload_excludes_set_nodes");
+        address_value_directory_release_span->attribute(
+            "class_recovery.address_value_directory_release.tree_map_rows_avoided",
+            bounded_telemetry_count(released_address_value_function_row_count));
+        address_value_directory_release_span->result("released");
+        span.attribute("class_recovery.address_value_directory_release.address_value_row_count",
+                       bounded_telemetry_count(released_address_value_row_count));
+        span.attribute("class_recovery.address_value_directory_release.tree_map_rows_avoided",
+                       bounded_telemetry_count(released_address_value_function_row_count));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed address-value directory",
+            std::array{telemetry::Field{"function_row_count",
+                                        bounded_telemetry_count(released_address_value_function_row_count)},
+                       telemetry::Field{"nonempty_function_count",
+                                        bounded_telemetry_count(released_address_value_function_count)},
+                       telemetry::Field{"address_value_row_count",
+                                        bounded_telemetry_count(released_address_value_row_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_released_address_value_bytes)},
+                       telemetry::Field{"remaining_address_value_row_count",
+                                        bounded_telemetry_count(remaining_address_value_row_count)},
+                       telemetry::Field{"strategy", "swap_after_local_operation_relation_scan"}});
+        address_value_directory_release_span.reset();
 
         // Discover indirect targets from image facts and callee-produced memory effects before call binding.
         // Productive rounds publish a fresh query-local view so Global DFG can open additional call edges without

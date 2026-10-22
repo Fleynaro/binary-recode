@@ -86,6 +86,12 @@ semantic model.
   lookup, `class_recovery.release_consumed_preserved_call_effect_inputs` swaps out the map and reports row counts,
   a bounded bucket-plus-value-payload estimate, the last-consumer boundary, and zero remaining rows. The copied exact
   bit relations and their original MUST/MAY certainty are model facts and remain available to all later stages.
+- Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
+  with each discovery pass writing directly into its final set owner. This removes one map node per function and the
+  duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local
+  operation/PHI relations have consumed it, before dynamic-dispatch and memory-state expansion; the release
+  span/log report exact function/value rows, map rows avoided, zero remainder, and a bounded vector-plus-ID-payload
+  estimate that excludes implementation-specific set-node overhead.
 - [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
   sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a

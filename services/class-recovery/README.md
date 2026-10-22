@@ -123,6 +123,13 @@ lookup, before later pointer-relation and memory-state projections. The release 
 function count, exact row count, zero remaining rows, last-consumer stage, and an explicitly scoped estimate of bucket
 pointers plus key/value payload (excluding implementation-specific hash-node and allocator overhead). The exact-bit
 semantic relation, boundary, and resolver certainty are already materialized before release.
+Address-expression membership now uses a dense vector indexed by the frozen function position rather than a tree map.
+Discovery fills each set in place, eliminating the copied set and map node per function; both membership consumers
+retain the old out-of-range/missing behavior through an explicit bounds check. The vector of address-value sets is
+swapped out directly after local operation relations and PHI contexts are complete, before dynamic call discovery and
+the larger memory-state pass. Its release telemetry reports function/value counts, avoided map rows, zero remainder,
+and an explicitly limited outer-vector plus ID-payload estimate; per-set node links and allocator metadata are not
+included.
 Function-local unique-space alpha-renaming ranges are also retained as a sorted flat vector, keeping the first-use
 ordinal required for relocation-stable operation/value identities while avoiding one map node per temporary range.
 The short per-function map used to assign first-use ordinals is discarded before the function projection is retained;

@@ -8402,6 +8402,8 @@ TEST(ClassRecoveryStress, TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparat
 /// The field displacement inside the pointee remains exact, but the relation from the encoded offset to that object
 /// is explicitly unresolved because the runtime-relative target is data-dependent.
 TEST(ClassRecoveryStress, RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t entry = 0xA43000U;
     const std::string name{"relative_pointer_reader"};
     auto input = relative_pointer_reader(name, entry);
@@ -8480,6 +8482,76 @@ TEST(ClassRecoveryStress, RelativePointerKeepsEncodedOffsetAndPointeeViewSeparat
         return evidence.subject_occurrence == *pointer_occurrence &&
                evidence.kind == SemanticTypeKind::data_pointer;
     })) << "Address use identifies the computed relative target as a data pointer view.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::computed_dependency &&
+               relation.destination_occurrence == *pointer_occurrence &&
+               relation.transformation == SemanticTransformationKind::address_calculation;
+    })) << "Address-value membership must be consumed before its temporary directory is released.";
+
+    // The address relation and pointer role must remain durable after the address-ID directory is reclaimed.
+    const auto captured_spans = spans.spans();
+    const auto address_directory_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_address_value_directory",
+        &telemetry::CapturedSpanRecord::name);
+    const auto memory_projection_span = std::ranges::find(
+        captured_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(address_directory_release_span, captured_spans.end());
+    ASSERT_NE(memory_projection_span, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), address_directory_release_span),
+              std::ranges::distance(captured_spans.begin(), memory_projection_span))
+        << "Address-ID rows must be reclaimed after the local relation scan and before later memory projection.";
+    const auto release_metric = [&](std::string_view key) {
+        return std::ranges::find_if(address_directory_release_span->attributes,
+                                    [&](const telemetry::Field& field) { return field.key == key; });
+    };
+    const auto address_value_rows = release_metric(
+        "class_recovery.address_value_directory_release.address_value_row_count");
+    ASSERT_NE(address_value_rows, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&address_value_rows->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&address_value_rows->value), 0);
+    const auto function_rows = release_metric(
+        "class_recovery.address_value_directory_release.function_row_count");
+    ASSERT_NE(function_rows, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&function_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&function_rows->value), 1);
+    const auto nonempty_functions = release_metric(
+        "class_recovery.address_value_directory_release.nonempty_function_count");
+    ASSERT_NE(nonempty_functions, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&nonempty_functions->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&nonempty_functions->value), 1);
+    const auto map_rows_avoided = release_metric(
+        "class_recovery.address_value_directory_release.tree_map_rows_avoided");
+    ASSERT_NE(map_rows_avoided, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&map_rows_avoided->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&map_rows_avoided->value), 1);
+    const auto remaining_functions = release_metric(
+        "class_recovery.address_value_directory_release.remaining_function_row_count");
+    ASSERT_NE(remaining_functions, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_functions->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_functions->value), 0);
+    const auto remaining_values = release_metric(
+        "class_recovery.address_value_directory_release.remaining_address_value_row_count");
+    ASSERT_NE(remaining_values, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_values->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_values->value), 0);
+    const auto released_capacity = release_metric(
+        "class_recovery.address_value_directory_release.estimated_capacity_bytes");
+    ASSERT_NE(released_capacity, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_capacity->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&released_capacity->value), 0);
+    const auto last_consumer = release_metric("class_recovery.address_value_directory_release.last_consumer");
+    ASSERT_NE(last_consumer, address_directory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&last_consumer->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&last_consumer->value), "local_operation_relation_scan");
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" || log.message != "Released consumed address-value directory")
+            return false;
+        const auto remaining = std::ranges::find(log.fields, "remaining_address_value_row_count",
+                                                 &telemetry::Field::key);
+        return remaining != log.fields.end() && std::get_if<std::int64_t>(&remaining->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining->value) == 0;
+    })) << "The lifecycle log must confirm the address-value directory is empty after reclamation.";
+
     const auto owner_slot = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
         return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U;
     });

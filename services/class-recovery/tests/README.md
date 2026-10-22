@@ -102,6 +102,10 @@ documentation-only oracles and are never passed to the analyzer.
   retains its exact 64-bit relation and MAY certainty after the resolver-only predecessor map is released. It checks
   the map's nonempty row count, estimate, zero-row remainder, release-before-memory-stage ordering, and lifecycle-log
   parity. The
+  `ClassRecoveryStress.RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate` case also verifies that a computed
+  relative target keeps its `address_calculation` dependency and pointer role after its dense address-value directory
+  has been released; span order, address/function rows, avoided map rows, zero remainder, and lifecycle-log parity
+  protect the last-consumer boundary.
   `ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` case additionally verifies that value-group
   construction walks the dense per-function occurrence ranges directly, reports the corresponding avoided
   32-bit-row payload, and preserves the field evidence after the Global DFG body has been evicted. Its ABI-backed
