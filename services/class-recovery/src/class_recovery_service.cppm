@@ -14206,14 +14206,14 @@ public:
                                          telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "class_recovery");
         std::uint64_t normalized_guard_text_count{};
-        std::vector<const FunctionWork*> function_work_by_index(model->functions.size());
-        for (const auto& item : work)
-            if (item.function_index < function_work_by_index.size())
-                function_work_by_index[item.function_index] = &item;
+        const auto function_work_pointer_rows_avoided = static_cast<std::uint64_t>(model->functions.size());
+        // Function indices were frozen from the sorted work-vector position before occurrences were emitted, and
+        // model functions are appended in that same order. Valid model contexts therefore index work directly.
         const auto normalize_guard = [&](std::uint32_t function_index, std::string& guard) {
-            if (function_index < function_work_by_index.size() && function_work_by_index[function_index]) {
-                guard = normalize_unique_storage_text(
-                    std::move(guard), function_work_by_index[function_index]->unique_storage_slots);
+            if (function_index < model->functions.size() && function_index < work.size() &&
+                work[function_index].function_index == function_index) {
+                guard = normalize_unique_storage_text(std::move(guard),
+                                                      work[function_index].unique_storage_slots);
                 add_saturated(normalized_guard_text_count, 1U);
             }
         };
@@ -14237,7 +14237,7 @@ public:
                                       ? model->occurrences[relation.source_occurrence].function_index
                                       : std::numeric_limits<std::uint32_t>::max();
             if (relation.context_id < model->contexts.size() &&
-                model->contexts[relation.context_id].function_index < function_work_by_index.size())
+                model->contexts[relation.context_id].function_index < model->functions.size())
                 function_index = model->contexts[relation.context_id].function_index;
             normalize_guard(function_index, relation.guard);
         }
@@ -14249,6 +14249,11 @@ public:
         guard_normalization_span->attribute(
             "class_recovery.guard_normalization.function_work_count",
             bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
+        guard_normalization_span->attribute(
+            "class_recovery.guard_normalization.pointer_directory_entries_avoided",
+            bounded_telemetry_count(function_work_pointer_rows_avoided));
+        guard_normalization_span->attribute(
+            "class_recovery.guard_normalization.lookup_strategy", "checked_sorted_work_position");
         guard_normalization_span->attribute(
             "class_recovery.guard_normalization.remaining_graph_projection_count",
             bounded_telemetry_count(remaining_graph_projection_count));
@@ -14268,8 +14273,6 @@ public:
         std::uint64_t estimated_released_function_work_vector_bytes{};
         add_saturated(released_function_work_count, static_cast<std::uint64_t>(work.size()));
         add_capacity_bytes(estimated_released_function_work_vector_bytes, work.capacity(), sizeof(FunctionWork));
-        add_capacity_bytes(estimated_released_function_work_vector_bytes, function_work_by_index.capacity(),
-                           sizeof(const FunctionWork*));
         for (const auto& item : work) {
             add_saturated(released_projection_unique_storage_slot_count,
                           static_cast<std::uint64_t>(item.unique_storage_slots.size()));
@@ -14287,7 +14290,6 @@ public:
             bounded_telemetry_count(estimated_released_function_work_vector_bytes));
         function_work_release_span->attribute(
             "class_recovery.function_work_release.estimate_scope", "selected_vector_capacities_only");
-        std::vector<const FunctionWork*>{}.swap(function_work_by_index);
         std::vector<FunctionWork>{}.swap(work);
         function_work_release_span->attribute(
             "class_recovery.function_work_release.remaining_function_count",
@@ -14382,6 +14384,8 @@ public:
                        bounded_handoff_count(use_observation_result.dense_memory_access_lookup_rows_avoided));
         span.attribute("class_recovery.graph_lookup.call_boundary_pointer_rows_avoided",
                        bounded_handoff_count(use_observation_result.call_boundary_pointer_rows_avoided));
+        span.attribute("class_recovery.function_work_lookup.pointer_directory_entries_avoided",
+                       bounded_handoff_count(function_work_pointer_rows_avoided));
         span.attribute("class_recovery.machine_data_snapshot_version",
                        static_cast<std::int64_t>(model->machine_data_snapshot_version));
         span.attribute("class_recovery.field_count", static_cast<std::int64_t>(model->fields.size()));
@@ -14522,7 +14526,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 70>{
+            std::array<telemetry::Field, 71>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -14553,6 +14557,8 @@ public:
                                  bounded_handoff_count(use_observation_result.dense_memory_access_lookup_rows_avoided)},
                 telemetry::Field{"graph_lookup_call_boundary_pointer_rows_avoided",
                                  bounded_handoff_count(use_observation_result.call_boundary_pointer_rows_avoided)},
+                telemetry::Field{"function_work_lookup_pointer_directory_entries_avoided",
+                                 bounded_handoff_count(function_work_pointer_rows_avoided)},
                 telemetry::Field{"use_observation_count",
                                  static_cast<std::int64_t>(model->use_observations.size())},
                 telemetry::Field{"use_observation_budget_exhausted", use_observation_budget_exhausted},

@@ -83,7 +83,8 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryResidencyTest.GraphProjectionsAreReleasedBeforeGuardNormalization` regression compares released row
   counts to the exact source graph, checks that graph rows are gone before guard normalization while its alpha maps
   remain live, verifies field evidence and scan statistics survive, and confirms the work collection reaches zero
-  before query-index construction.
+  before query-index construction. It also verifies guard normalization uses checked positional work lookup and avoids
+  the former one-pointer-per-function directory in both stage and build telemetry.
   `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies three exact-address
   memory observations remain visible after the temporary per-function access-to-field join switches to a sorted flat
   pair vector; it also checks the compact-row and duplicate-ID telemetry. The

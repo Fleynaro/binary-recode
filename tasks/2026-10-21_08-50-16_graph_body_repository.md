@@ -1017,3 +1017,40 @@ This continuation took about 13 minutes 11 seconds from 01:59:53 through final r
 ### Final Outcome
 
 The use-observation pass now avoids both the temporary memory-access ID directory and the sparse call-boundary operation map. The latter is matched through an ordered streaming join proven by Global DFG construction; two external tail targets retain both call and branch roles in the regression. Focused and full Class Recovery VERIFY pass on the final code, including Mermaid validation and semantic snapshots. This checkpoint removes the currently identified pointer-valued lookup maps from the Class Recovery service source, but retained semantic indexes/facts, bounded whole-build P2 residency, P10 persistence/spill, and much of the PSM feature matrix remain open.
+
+## Continuation Addendum (2026-10-22 02:13 UTC - in progress)
+
+### Task Statement
+
+Continue the PSM implementation after checkpoint `cd185125`. Re-read the open P2 acceptance gates and current service lifetime/telemetry boundaries to identify the next material whole-build residency issue after temporary pointer lookup maps were removed. Select and implement a bounded reduction that preserves semantic output, add regression coverage and measurements, update the design ledger and documentation, then run focused and complete Class Recovery VERIFY before the next checkpoint.
+
+### Execution Timeline
+
+- 2026-10-22 02:13:48 UTC - Verified checkpoint `cd185125`; began auditing the open P2 acceptance gates and retained stage-local/model-owned allocations.
+- 2026-10-22 02:14-02:15 UTC - Found the remaining avoidable O(function count) `FunctionWork*` directory in guard normalization. Confirmed frozen function indices are sorted work positions and manifests are appended in that same order; bounded access by the published manifest range and checked the stored index before using each unique-storage alpha map.
+- 2026-10-22 02:15-02:19 UTC - Added stage/build/log telemetry and extended the graph-projection lifetime regression. The focused residency VERIFY passed; its wrapper reconfigured CMake and rebuilt 54 Ninja tasks.
+- 2026-10-22 02:19 UTC - Complete Class Recovery VERIFY passed both registered checks, including Mermaid validation and semantic snapshots.
+
+### Implementation Details
+
+Removed the temporary whole-program `vector<const FunctionWork*>` used only to resolve a function index during guard normalization. The builder assigns `FunctionWork::function_index` from the sorted vector position, and appends each corresponding `SemanticFunctionManifest` while visiting that same ordered vector. Guard normalization now uses checked positional access, bounded by both published functions and retained work rows, and verifies the row's stored index before reading its alpha map. This continues to work if an occurrence budget publishes only a prefix of the work inventory. Added exact avoided-row and lookup-strategy OTel attributes on the stage/build spans and the completion log, extended the residency test, and updated the [service README](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and [PSM ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+The first diff review found one stale vector-release statement after removing the directory. It was removed before compilation. The positional relationship was verified in the identity-index loop: `function_index` is frozen from the sorted work position and the model manifest is appended from that same row. No semantic output, compiler, test, or snapshot failure occurred. Git reported its usual LF-to-CRLF notices; `git diff --check` passed.
+
+### Validation
+
+- `git diff --check` - passed; only expected LF-to-CRLF working-copy notices appeared.
+- `rg -n "function_work_by_index" services/class-recovery/src/class_recovery_service.cppm` - no matches; the pointer directory and its release are absent.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryResidencyTest.GraphProjectionsAreReleasedBeforeGuardNormalization` - passed. The focused test took 0.06 seconds, Mermaid validation took 22.82 seconds, and CTest reported 23.08 seconds total. The wrapper rebuilt 54 Ninja tasks; elapsed command wall time was approximately 2 minutes 33 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both tests. Class Recovery took 13.39 seconds, Mermaid validation 21.04 seconds, and CTest reported 34.46 seconds total. The wrapper wall time was approximately 35 seconds and Ninja had no work to do; checked-in snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about 6 minutes from 02:13:48 to 02:19:50 UTC. Source invariant audit, code/test/documentation edits, and review used roughly 2.5 minutes. The focused wrapper ran once and took about 2 minutes 33 seconds, dominated by CMake regeneration and rebuilding its 54-target dependency set; the complete VERIFY wrapper ran once and took about 35 seconds with no rebuild. The test executable and Mermaid validation each ran twice, all passed. No failed build/test commands, environment issues, or worktree conflicts occurred; Git's line-ending notices were informational. Focused plus complete service checks were used because the change affects an O(function count) lookup and guard normalization. Full-project validation and formatter/static-analysis tools were intentionally skipped.
+
+### Final Outcome
+
+The guard-normalization function-pointer directory is removed, and normalized facts are covered by the existing residency regression with exact telemetry assertions. Focused and complete Class Recovery VERIFY pass. This saves one pointer row per published function and does not close P2: retained semantic facts/indexes, broader whole-build bounds, cancellation/lock-path work, and P10 persistence/spill remain open. Continue with another measured P2/P10 gate after committing this bounded checkpoint.

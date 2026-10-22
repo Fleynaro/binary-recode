@@ -137,6 +137,9 @@ per-function node count and excludes model-owned identity strings. No per-node o
 anchor/stability tables, or unused value-anchor strings are retained in `FunctionWork`. Value grouping also walks
 these dense descriptors directly; it does not build a second ordered `(function index, value ID)` occurrence map that
 has no consumers.
+Guard normalization indexes the sorted `FunctionWork` collection by its already-frozen positional function index,
+avoiding a second whole-program vector of `FunctionWork*` rows. The guard-normalization span and build completion
+telemetry report the exact pointer-directory entries avoided and the checked positional lookup strategy.
 This projection is still proportional to the analyzed operation/value/memory corpus; fully bounded stage residency
 also requires further fact compression, release/reload of Global DFG canonical `source_inputs_`, and moving body
 reload work outside the service publication lock.

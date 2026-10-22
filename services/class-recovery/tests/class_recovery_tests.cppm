@@ -6282,6 +6282,7 @@ TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldPro
 /// The model must retain its scanned rows and field facts after graph projections and then FunctionWork are reclaimed.
 TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormalization) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto input = absolute_memory_alias_fixture(0x80fca0U);
@@ -6364,6 +6365,45 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     const auto* projections_during_normalization = std::get_if<std::int64_t>(&normalized_projection_count->value);
     ASSERT_NE(projections_during_normalization, nullptr);
     EXPECT_EQ(*projections_during_normalization, 0);
+
+    const auto avoided_pointer_rows = std::ranges::find_if(
+        guard_normalization_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_normalization.pointer_directory_entries_avoided";
+        });
+    ASSERT_NE(avoided_pointer_rows, guard_normalization_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&avoided_pointer_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&avoided_pointer_rows->value),
+              static_cast<std::int64_t>((*model)->functions.size()))
+        << "The removed pointer directory would have one row for each published function.";
+    const auto lookup_strategy = std::ranges::find_if(
+        guard_normalization_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_normalization.lookup_strategy";
+        });
+    ASSERT_NE(lookup_strategy, guard_normalization_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&lookup_strategy->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&lookup_strategy->value), "checked_sorted_work_position");
+
+    const auto build_span = std::ranges::find(captured_spans, "class_recovery.build",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, captured_spans.end());
+    const auto build_avoided_rows = std::ranges::find_if(
+        build_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.function_work_lookup.pointer_directory_entries_avoided";
+        });
+    ASSERT_NE(build_avoided_rows, build_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&build_avoided_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&build_avoided_rows->value),
+              static_cast<std::int64_t>((*model)->functions.size()));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            !log.message.starts_with("Program Semantic Model build"))
+            return false;
+        const auto field = std::ranges::find(
+            log.fields, "function_work_lookup_pointer_directory_entries_avoided", &telemetry::Field::key);
+        return field != log.fields.end() && std::get_if<std::int64_t>(&field->value) != nullptr &&
+               *std::get_if<std::int64_t>(&field->value) ==
+                   static_cast<std::int64_t>((*model)->functions.size());
+    })) << "The completion log must report the same exact avoided work-pointer rows.";
 
     const auto remaining_work_field = std::ranges::find_if(
         function_work_release_span->attributes, [](const telemetry::Field& field) {
