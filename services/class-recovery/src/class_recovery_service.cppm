@@ -14616,6 +14616,125 @@ public:
                 pending_memory_writers.push_back(caller_index);
             }
         }
+        // The reverse call graph and propagation-only flags have no readers after this fixed point; retaining them
+        // through every field LOAD would overlap their potentially whole-program edge payload with growing facts.
+        std::optional<telemetry::Span> memory_writer_adjacency_release_span;
+        memory_writer_adjacency_release_span.emplace(
+            "class_recovery.release_consumed_memory_writer_adjacency",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t memory_writer_reverse_edge_count{};
+        std::uint64_t estimated_memory_writer_vector_capacity_bytes{};
+        add_capacity_bytes(estimated_memory_writer_vector_capacity_bytes, callers_by_callee.capacity(),
+                           sizeof(std::vector<std::uint32_t>));
+        for (const auto& callers : callers_by_callee) {
+            add_saturated(memory_writer_reverse_edge_count, static_cast<std::uint64_t>(callers.size()));
+            add_capacity_bytes(estimated_memory_writer_vector_capacity_bytes, callers.capacity(),
+                               sizeof(std::uint32_t));
+        }
+        const auto memory_writer_function_slot_count = static_cast<std::uint64_t>(callers_by_callee.size());
+        std::uint64_t may_write_function_count{};
+        std::uint64_t open_effect_function_count{};
+        for (std::size_t function_index = 0U; function_index < work.size(); ++function_index) {
+            if (function_may_write_memory[function_index])
+                add_saturated(may_write_function_count, 1U);
+            if (function_has_open_call_effect[function_index])
+                add_saturated(open_effect_function_count, 1U);
+        }
+        // vector<bool> capacity is measured in bits, unlike ordinary vector element counts.
+        const auto may_write_summary_capacity_bytes =
+            function_may_write_memory.capacity() / 8U + (function_may_write_memory.capacity() % 8U != 0U ? 1U : 0U);
+        const auto open_effect_summary_capacity_bytes = function_has_open_call_effect.capacity() / 8U +
+                                                        (function_has_open_call_effect.capacity() % 8U != 0U ? 1U : 0U);
+        add_saturated(estimated_memory_writer_vector_capacity_bytes,
+                      static_cast<std::uint64_t>(may_write_summary_capacity_bytes));
+        add_saturated(estimated_memory_writer_vector_capacity_bytes,
+                      static_cast<std::uint64_t>(open_effect_summary_capacity_bytes));
+        const auto memory_writer_queue_entry_count_at_release =
+            static_cast<std::uint64_t>(pending_memory_writers.size());
+        std::vector<std::vector<std::uint32_t>>{}.swap(callers_by_callee);
+        std::vector<bool>{}.swap(function_may_write_memory);
+        std::vector<bool>{}.swap(function_has_open_call_effect);
+        std::deque<std::uint32_t>{}.swap(pending_memory_writers);
+        const auto remaining_memory_writer_function_slot_count =
+            static_cast<std::uint64_t>(callers_by_callee.size());
+        std::uint64_t remaining_memory_writer_reverse_edge_count{};
+        for (const auto& callers : callers_by_callee)
+            add_saturated(remaining_memory_writer_reverse_edge_count,
+                          static_cast<std::uint64_t>(callers.size()));
+        std::uint64_t remaining_memory_writer_summary_slot_count{};
+        add_saturated(remaining_memory_writer_summary_slot_count,
+                      static_cast<std::uint64_t>(function_may_write_memory.size()));
+        add_saturated(remaining_memory_writer_summary_slot_count,
+                      static_cast<std::uint64_t>(function_has_open_call_effect.size()));
+        const auto remaining_memory_writer_queue_entry_count =
+            static_cast<std::uint64_t>(pending_memory_writers.size());
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.function_slot_count",
+            bounded_telemetry_count(memory_writer_function_slot_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.reverse_edge_count",
+            bounded_telemetry_count(memory_writer_reverse_edge_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.may_write_function_count",
+            bounded_telemetry_count(may_write_function_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.open_effect_function_count",
+            bounded_telemetry_count(open_effect_function_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_memory_writer_vector_capacity_bytes));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.worklist_entry_count_at_release",
+            bounded_telemetry_count(memory_writer_queue_entry_count_at_release));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.remaining_function_slot_count",
+            bounded_telemetry_count(remaining_memory_writer_function_slot_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.remaining_worklist_entry_count",
+            bounded_telemetry_count(remaining_memory_writer_queue_entry_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.remaining_reverse_edge_count",
+            bounded_telemetry_count(remaining_memory_writer_reverse_edge_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.remaining_summary_slot_count",
+            bounded_telemetry_count(remaining_memory_writer_summary_slot_count));
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.last_consumer",
+            "transitive_memory_writer_effect_propagation");
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.strategy", "swap_after_effect_worklist_drains");
+        memory_writer_adjacency_release_span->attribute(
+            "class_recovery.memory_writer_adjacency_release.estimate_scope",
+            "outer_and_inner_vector_capacity_and_boolean_bits_excludes_deque_blocks");
+        memory_writer_adjacency_release_span->result("released");
+        memory_state_span.attribute("class_recovery.memory_writer_adjacency_release.remaining_function_slot_count",
+                                    bounded_telemetry_count(remaining_memory_writer_function_slot_count));
+        memory_state_span.attribute("class_recovery.memory_writer_adjacency_release.reverse_edge_count",
+                                    bounded_telemetry_count(memory_writer_reverse_edge_count));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released memory-writer propagation adjacency",
+            std::array{telemetry::Field{"function_slot_count",
+                                        bounded_telemetry_count(memory_writer_function_slot_count)},
+                       telemetry::Field{"reverse_edge_count",
+                                        bounded_telemetry_count(memory_writer_reverse_edge_count)},
+                       telemetry::Field{"may_write_function_count", bounded_telemetry_count(may_write_function_count)},
+                       telemetry::Field{"open_effect_function_count",
+                                        bounded_telemetry_count(open_effect_function_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_memory_writer_vector_capacity_bytes)},
+                       telemetry::Field{"worklist_entry_count_at_release",
+                                        bounded_telemetry_count(memory_writer_queue_entry_count_at_release)},
+                       telemetry::Field{"remaining_function_slot_count",
+                                        bounded_telemetry_count(remaining_memory_writer_function_slot_count)},
+                       telemetry::Field{"remaining_worklist_entry_count",
+                                        bounded_telemetry_count(remaining_memory_writer_queue_entry_count)},
+                       telemetry::Field{"remaining_reverse_edge_count",
+                                        bounded_telemetry_count(remaining_memory_writer_reverse_edge_count)},
+                       telemetry::Field{"remaining_summary_slot_count",
+                                        bounded_telemetry_count(remaining_memory_writer_summary_slot_count)},
+                       telemetry::Field{"last_consumer", "transitive_memory_writer_effect_propagation"},
+                       telemetry::Field{"strategy", "swap_after_effect_worklist_drains"}});
+        memory_writer_adjacency_release_span.reset();
         /// Determines whether one ordinary LOAD can be affected by any local STORE without assuming distinct bases
         /// are disjoint. Exact same-base nonoverlapping ranges are the only writes excluded from a candidate query.
         /// @param function_index Work-list index owning the LOAD and its memory summary.

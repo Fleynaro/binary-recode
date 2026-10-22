@@ -174,6 +174,9 @@ documentation-only oracles and are never passed to the analyzer.
   checks flat-index row/dedup counts, map-node avoidance, lookup hit/miss telemetry, and release timing through the
   memory-state span and structured log. It now also proves the two-entry callsite-to-context staging map is released
   after both route hops retain their context IDs, with matching span/log counts and release-before-role-index order.
+  The same route checks that its two callee-to-caller may-write edges and the propagation-only bit vectors are
+  released after the fixed point, before memory-source resolution; their lifecycle span/log report populated edges,
+  the scoped capacity estimate, and zero residual slots without changing the two-hop STORE result.
   It also checks schema-v45 round-trip, composed-alternative telemetry, and paired reports at
   [the semantic model report](reports/semantic_model/InterproceduralMemoryFragmentsComposeOneRead.md) and
   [the raw Global DFG report](reports/global_dfg/memory/InterproceduralMemoryFragmentsComposeOneRead.md).

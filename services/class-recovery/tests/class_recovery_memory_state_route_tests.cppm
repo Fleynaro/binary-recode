@@ -1257,6 +1257,64 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         const auto* value = std::get_if<std::int64_t>(&attribute->value);
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
     };
+    const auto memory_writer_release_span = std::ranges::find(
+        spans.spans(), "class_recovery.release_consumed_memory_writer_adjacency",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_writer_release_span, spans.spans().end());
+    /// Reads a signed count from the captured lifecycle span and rejects absent or mistyped telemetry.
+    /// @param key Exact release attribute expected on the memory-writer adjacency span.
+    /// @return The integer attribute value, or no value when capture omitted or mistyped the field.
+    const auto memory_writer_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find_if(memory_writer_release_span->attributes,
+            [&](const telemetry::Field& candidate) { return candidate.key == key; });
+        if (attribute == memory_writer_release_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto memory_writer_edge_count = memory_writer_attribute(
+        "class_recovery.memory_writer_adjacency_release.reverse_edge_count");
+    const auto memory_writer_estimated_capacity = memory_writer_attribute(
+        "class_recovery.memory_writer_adjacency_release.estimated_capacity_bytes");
+    const auto memory_writer_remaining_slots = memory_writer_attribute(
+        "class_recovery.memory_writer_adjacency_release.remaining_function_slot_count");
+    const auto memory_writer_remaining_edges = memory_writer_attribute(
+        "class_recovery.memory_writer_adjacency_release.remaining_reverse_edge_count");
+    const auto memory_writer_remaining_summaries = memory_writer_attribute(
+        "class_recovery.memory_writer_adjacency_release.remaining_summary_slot_count");
+    ASSERT_TRUE(memory_writer_edge_count);
+    ASSERT_TRUE(memory_writer_estimated_capacity);
+    ASSERT_TRUE(memory_writer_remaining_slots);
+    ASSERT_TRUE(memory_writer_remaining_edges);
+    ASSERT_TRUE(memory_writer_remaining_summaries);
+    EXPECT_EQ(*memory_writer_edge_count, 2)
+        << "The two direct calls must survive reverse propagation before their temporary adjacency is released.";
+    EXPECT_GT(*memory_writer_estimated_capacity, 0);
+    EXPECT_EQ(*memory_writer_remaining_slots, 0);
+    EXPECT_EQ(*memory_writer_remaining_edges, 0);
+    EXPECT_EQ(*memory_writer_remaining_summaries, 0);
+    const auto may_write_functions = memory_writer_attribute(
+        "class_recovery.memory_writer_adjacency_release.may_write_function_count");
+    const auto worklist_entries_at_release = memory_writer_attribute(
+        "class_recovery.memory_writer_adjacency_release.worklist_entry_count_at_release");
+    ASSERT_TRUE(may_write_functions);
+    ASSERT_TRUE(worklist_entries_at_release);
+    EXPECT_EQ(*may_write_functions, 3);
+    EXPECT_EQ(*worklist_entries_at_release, 0);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released memory-writer propagation adjacency")
+            return false;
+        const auto edges = std::ranges::find(log.fields, "reverse_edge_count", &telemetry::Field::key);
+        const auto remaining = std::ranges::find(log.fields, "remaining_reverse_edge_count", &telemetry::Field::key);
+        const auto last_consumer = std::ranges::find(log.fields, "last_consumer", &telemetry::Field::key);
+        return edges != log.fields.end() && std::get_if<std::int64_t>(&edges->value) != nullptr &&
+               *std::get_if<std::int64_t>(&edges->value) == *memory_writer_edge_count &&
+               remaining != log.fields.end() && std::get_if<std::int64_t>(&remaining->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining->value) == *memory_writer_remaining_edges &&
+               last_consumer != log.fields.end() && std::get_if<std::string>(&last_consumer->value) != nullptr &&
+               *std::get_if<std::string>(&last_consumer->value) == "transitive_memory_writer_effect_propagation";
+    })) << "The release log must match the measured edge count and its last-consumer boundary.";
     const auto callsite_candidates = read_lookup_count(
         "class_recovery.memory_state.call_site_lookup.candidate_count");
     const auto callsite_rows = read_lookup_count(

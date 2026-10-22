@@ -81,6 +81,12 @@ semantic model.
   contextual discriminator pass, its final lookup site. It is then swapped out before current-memory analysis begins;
   `class_recovery.release_consumed_field_indexes` and its lifecycle log report released functions/rows, vector-capacity
   bytes, strategy, and a measured zero-row remainder. Durable field occurrences and group postings carry later work.
+ - The reverse callee-to-caller adjacency and propagation-only `may write`/open-effect flags end immediately after
+   transitive may-write propagation. The per-function interprocedural-writer result used by LOAD resolution remains
+   intact, while `class_recovery.release_consumed_memory_writer_adjacency` releases the consumed edge vectors, temporary
+   summary bit-vectors, and drained work deque before field-source alternatives accumulate. Its span/log record function
+   and edge counts, the last consumer, a scoped vector/bit capacity estimate, and zero remaining slots; deque blocks and
+   allocator metadata are excluded.
 - The sparse per-function map that rebases ABI-preserved stack-pointer call effects remains available to address
   resolution, invocation binding, and pointer-adjustment candidate discovery. Immediately after the latter's final
   lookup, `class_recovery.release_consumed_preserved_call_effect_inputs` swaps out the map and reports row counts,

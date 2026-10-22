@@ -131,6 +131,12 @@ estimate and records zero remaining rows after release. This reclamation occurs 
 and abstract-memory passes have consumed the raw rows. Later field projections use the semantic model's durable field
 and memory-state facts instead. This staged reclamation reduces overlap but does not bound all operation/value/edge
 facts or accumulated model evidence.
+After the transitive may-write fixed point is complete, the reverse callee-to-caller adjacency and propagation-only
+function flags are released before field LOAD resolution grows memory-source alternatives. The
+`class_recovery.release_consumed_memory_writer_adjacency` span and lifecycle log report function slots, reverse edges,
+propagated/open-effect function counts, the scoped outer/inner vector and bit-vector capacity estimate, and zero
+remaining slots. The per-function interprocedural-writer result that LOAD resolution still needs remains live through
+that pass; the released adjacency is never consulted again.
 The temporary per-function join from Global DFG memory-access IDs to initial field-observation rows is stored as a
 sorted flat vector of ID/row pairs. Binary search serves packed-flow and caller-context joins without one ordered-tree
 allocation per observed field. `class_recovery.compact_field_index` records row count, vector-capacity bytes, and
