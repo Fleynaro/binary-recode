@@ -87,6 +87,12 @@ semantic model.
    summary bit-vectors, and drained work deque before field-source alternatives accumulate. Its span/log record function
    and edge counts, the last consumer, a scoped vector/bit capacity estimate, and zero remaining slots; deque blocks and
    allocator metadata are excluded.
+- The nested per-function local STORE address summaries are released after the field LOAD candidate scan. That scan
+  uses their exact normalized space/base/range data to skip reads proven disjoint from local writes; later stages consume
+  the already-materialized memory-state model rows. The per-function interprocedural-writer count is captured before
+  its final bit-vector is released. `class_recovery.release_consumed_store_address_summaries` reports range/map rows,
+  store-function counts, a scoped bucket/key/value estimate, and zero remaining slots; map/tree-node allocator overhead
+  is excluded.
 - The sparse per-function map that rebases ABI-preserved stack-pointer call effects remains available to address
   resolution, invocation binding, and pointer-adjustment candidate discovery. Immediately after the latter's final
   lookup, `class_recovery.release_consumed_preserved_call_effect_inputs` swaps out the map and reports row counts,

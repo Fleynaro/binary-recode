@@ -137,6 +137,12 @@ function flags are released before field LOAD resolution grows memory-source alt
 propagated/open-effect function counts, the scoped outer/inner vector and bit-vector capacity estimate, and zero
 remaining slots. The per-function interprocedural-writer result that LOAD resolution still needs remains live through
 that pass; the released adjacency is never consulted again.
+After the final field LOAD has used the per-function local STORE address summaries, their nested space/base/range maps
+and store-presence flags are released before later projections build more indexes. Durable memory-state facts and the
+precomputed interprocedural-writer count survive this boundary. The
+`class_recovery.release_consumed_store_address_summaries` span and lifecycle log report space/base/range counts,
+store-function counts, a scoped map/bucket/key/value-payload estimate, and zero remaining container slots; allocator and
+tree-node overhead are excluded.
 The temporary per-function join from Global DFG memory-access IDs to initial field-observation rows is stored as a
 sorted flat vector of ID/row pairs. Binary search serves packed-flow and caller-context joins without one ordered-tree
 allocation per observed field. `class_recovery.compact_field_index` records row count, vector-capacity bytes, and

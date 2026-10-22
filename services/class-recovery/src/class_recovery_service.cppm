@@ -15322,6 +15322,206 @@ public:
                     "only for the listed source bit intervals.");
             }
         }
+        // Every LOAD candidate decision is durable now; downstream projections consume model facts rather than these
+        // per-function address-range trees, so release the nested summaries before staging later projection indexes.
+        const auto interprocedural_writer_function_count = static_cast<std::uint64_t>(std::ranges::count(
+            function_has_interprocedural_write, true));
+        std::optional<telemetry::Span> store_summary_release_span;
+        store_summary_release_span.emplace("class_recovery.release_consumed_store_address_summaries",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "class_recovery");
+        std::uint64_t store_space_entry_count{};
+        std::uint64_t exact_range_space_entry_count{};
+        std::uint64_t exact_range_base_entry_count{};
+        std::uint64_t exact_range_row_count{};
+        std::uint64_t maximum_width_space_entry_count{};
+        std::uint64_t maximum_width_base_entry_count{};
+        std::uint64_t unknown_store_space_entry_count{};
+        std::uint64_t local_store_function_count{};
+        std::uint64_t unscoped_store_function_count{};
+        std::uint64_t estimated_store_summary_bytes{};
+        add_capacity_bytes(estimated_store_summary_bytes, function_store_spaces.capacity(),
+                           sizeof(std::set<std::string>));
+        add_capacity_bytes(estimated_store_summary_bytes, function_exact_store_ranges.capacity(),
+                           sizeof(std::unordered_map<std::string, ExactStoreBasesBySpace>));
+        add_capacity_bytes(estimated_store_summary_bytes, function_maximum_store_widths.capacity(),
+                           sizeof(std::unordered_map<std::string,
+                                                     std::unordered_map<std::string, std::uint64_t>>));
+        add_capacity_bytes(estimated_store_summary_bytes, function_unknown_store_addresses.capacity(),
+                           sizeof(std::unordered_set<std::string>));
+        for (const auto& spaces : function_store_spaces) {
+            add_saturated(store_space_entry_count, static_cast<std::uint64_t>(spaces.size()));
+            add_capacity_bytes(estimated_store_summary_bytes, spaces.size(), sizeof(std::string));
+            for (const auto& space : spaces)
+                add_capacity_bytes(estimated_store_summary_bytes, space.capacity(), sizeof(char));
+        }
+        for (const auto& spaces : function_exact_store_ranges) {
+            add_capacity_bytes(estimated_store_summary_bytes, spaces.bucket_count(), sizeof(void*));
+            add_capacity_bytes(estimated_store_summary_bytes, spaces.size(),
+                               sizeof(std::pair<const std::string, ExactStoreBasesBySpace>));
+            for (const auto& [space, bases] : spaces) {
+                add_saturated(exact_range_space_entry_count, 1U);
+                add_capacity_bytes(estimated_store_summary_bytes, space.capacity(), sizeof(char));
+                add_capacity_bytes(estimated_store_summary_bytes, bases.bucket_count(), sizeof(void*));
+                add_capacity_bytes(estimated_store_summary_bytes, bases.size(),
+                                   sizeof(std::pair<const std::string, ExactStoreRanges>));
+                for (const auto& [base, ranges] : bases) {
+                    add_saturated(exact_range_base_entry_count, 1U);
+                    add_saturated(exact_range_row_count, static_cast<std::uint64_t>(ranges.size()));
+                    add_capacity_bytes(estimated_store_summary_bytes, base.capacity(), sizeof(char));
+                    add_capacity_bytes(estimated_store_summary_bytes, ranges.size(),
+                                       sizeof(std::pair<const std::int64_t, std::uint64_t>));
+                }
+            }
+        }
+        for (const auto& spaces : function_maximum_store_widths) {
+            add_capacity_bytes(estimated_store_summary_bytes, spaces.bucket_count(), sizeof(void*));
+            add_capacity_bytes(estimated_store_summary_bytes, spaces.size(),
+                               sizeof(std::pair<const std::string,
+                                                std::unordered_map<std::string, std::uint64_t>>));
+            for (const auto& [space, bases] : spaces) {
+                add_saturated(maximum_width_space_entry_count, 1U);
+                add_capacity_bytes(estimated_store_summary_bytes, space.capacity(), sizeof(char));
+                add_capacity_bytes(estimated_store_summary_bytes, bases.bucket_count(), sizeof(void*));
+                add_capacity_bytes(estimated_store_summary_bytes, bases.size(),
+                                   sizeof(std::pair<const std::string, std::uint64_t>));
+                add_saturated(maximum_width_base_entry_count, static_cast<std::uint64_t>(bases.size()));
+                for (const auto& [base, width] : bases) {
+                    (void)width;
+                    add_capacity_bytes(estimated_store_summary_bytes, base.capacity(), sizeof(char));
+                }
+            }
+        }
+        for (const auto& spaces : function_unknown_store_addresses) {
+            add_capacity_bytes(estimated_store_summary_bytes, spaces.bucket_count(), sizeof(void*));
+            add_capacity_bytes(estimated_store_summary_bytes, spaces.size(), sizeof(std::string));
+            add_saturated(unknown_store_space_entry_count, static_cast<std::uint64_t>(spaces.size()));
+            for (const auto& space : spaces)
+                add_capacity_bytes(estimated_store_summary_bytes, space.capacity(), sizeof(char));
+        }
+        for (std::size_t function_index = 0U; function_index < work.size(); ++function_index) {
+            if (function_has_store[function_index])
+                add_saturated(local_store_function_count, 1U);
+            if (function_has_unscoped_store[function_index])
+                add_saturated(unscoped_store_function_count, 1U);
+        }
+        add_capacity_bytes(estimated_store_summary_bytes, function_has_store.capacity() / 8U +
+                                                           (function_has_store.capacity() % 8U != 0U ? 1U : 0U),
+                           sizeof(char));
+        add_capacity_bytes(estimated_store_summary_bytes, function_has_unscoped_store.capacity() / 8U +
+                                                           (function_has_unscoped_store.capacity() % 8U != 0U ? 1U : 0U),
+                           sizeof(char));
+        add_capacity_bytes(estimated_store_summary_bytes, function_has_interprocedural_write.capacity() / 8U +
+                                                           (function_has_interprocedural_write.capacity() % 8U != 0U
+                                                                ? 1U
+                                                                : 0U),
+                           sizeof(char));
+        const auto store_summary_function_count = static_cast<std::uint64_t>(work.size());
+        std::vector<std::set<std::string>>{}.swap(function_store_spaces);
+        std::vector<std::unordered_map<std::string, ExactStoreBasesBySpace>>{}.swap(
+            function_exact_store_ranges);
+        std::vector<std::unordered_map<std::string, std::unordered_map<std::string, std::uint64_t>>>{}.swap(
+            function_maximum_store_widths);
+        std::vector<std::unordered_set<std::string>>{}.swap(function_unknown_store_addresses);
+        std::vector<bool>{}.swap(function_has_store);
+        std::vector<bool>{}.swap(function_has_unscoped_store);
+        std::vector<bool>{}.swap(function_has_interprocedural_write);
+        std::uint64_t remaining_store_summary_slot_count{};
+        add_saturated(remaining_store_summary_slot_count,
+                      static_cast<std::uint64_t>(function_store_spaces.size()));
+        add_saturated(remaining_store_summary_slot_count,
+                      static_cast<std::uint64_t>(function_exact_store_ranges.size()));
+        add_saturated(remaining_store_summary_slot_count,
+                      static_cast<std::uint64_t>(function_maximum_store_widths.size()));
+        add_saturated(remaining_store_summary_slot_count,
+                      static_cast<std::uint64_t>(function_unknown_store_addresses.size()));
+        add_saturated(remaining_store_summary_slot_count, static_cast<std::uint64_t>(function_has_store.size()));
+        add_saturated(remaining_store_summary_slot_count,
+                      static_cast<std::uint64_t>(function_has_unscoped_store.size()));
+        add_saturated(remaining_store_summary_slot_count,
+                      static_cast<std::uint64_t>(function_has_interprocedural_write.size()));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.function_count",
+            bounded_telemetry_count(store_summary_function_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.store_space_entry_count",
+            bounded_telemetry_count(store_space_entry_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.exact_range_space_entry_count",
+            bounded_telemetry_count(exact_range_space_entry_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.exact_range_base_entry_count",
+            bounded_telemetry_count(exact_range_base_entry_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.exact_range_row_count",
+            bounded_telemetry_count(exact_range_row_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.maximum_width_space_entry_count",
+            bounded_telemetry_count(maximum_width_space_entry_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.maximum_width_base_entry_count",
+            bounded_telemetry_count(maximum_width_base_entry_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.unknown_store_space_entry_count",
+            bounded_telemetry_count(unknown_store_space_entry_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.local_store_function_count",
+            bounded_telemetry_count(local_store_function_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.unscoped_store_function_count",
+            bounded_telemetry_count(unscoped_store_function_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.interprocedural_writer_function_count",
+            bounded_telemetry_count(interprocedural_writer_function_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.estimated_staging_bytes",
+            bounded_telemetry_count(estimated_store_summary_bytes));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.remaining_slot_count",
+            bounded_telemetry_count(remaining_store_summary_slot_count));
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.last_consumer", "field_memory_source_candidate_filter");
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.strategy", "swap_after_field_load_scan");
+        store_summary_release_span->attribute(
+            "class_recovery.store_address_summary_release.estimate_scope",
+            "vector_and_hash_buckets_plus_key_payload_and_map_values_excludes_tree_nodes_and_allocator_overhead");
+        store_summary_release_span->result("released");
+        memory_state_span.attribute("class_recovery.store_address_summary_release.remaining_slot_count",
+                                    bounded_telemetry_count(remaining_store_summary_slot_count));
+        memory_state_span.attribute("class_recovery.store_address_summary_release.estimated_staging_bytes",
+                                    bounded_telemetry_count(estimated_store_summary_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed local STORE address summaries",
+            std::array{telemetry::Field{"function_count", bounded_telemetry_count(store_summary_function_count)},
+                       telemetry::Field{"store_space_entry_count", bounded_telemetry_count(store_space_entry_count)},
+                       telemetry::Field{"exact_range_space_entry_count",
+                                        bounded_telemetry_count(exact_range_space_entry_count)},
+                       telemetry::Field{"exact_range_base_entry_count",
+                                        bounded_telemetry_count(exact_range_base_entry_count)},
+                       telemetry::Field{"exact_range_row_count", bounded_telemetry_count(exact_range_row_count)},
+                       telemetry::Field{"maximum_width_space_entry_count",
+                                        bounded_telemetry_count(maximum_width_space_entry_count)},
+                       telemetry::Field{"maximum_width_base_entry_count",
+                                        bounded_telemetry_count(maximum_width_base_entry_count)},
+                       telemetry::Field{"unknown_store_space_entry_count",
+                                        bounded_telemetry_count(unknown_store_space_entry_count)},
+                       telemetry::Field{"local_store_function_count",
+                                        bounded_telemetry_count(local_store_function_count)},
+                       telemetry::Field{"unscoped_store_function_count",
+                                        bounded_telemetry_count(unscoped_store_function_count)},
+                       telemetry::Field{"interprocedural_writer_function_count",
+                                        bounded_telemetry_count(interprocedural_writer_function_count)},
+                       telemetry::Field{"estimated_staging_bytes",
+                                        bounded_telemetry_count(estimated_store_summary_bytes)},
+                       telemetry::Field{"remaining_slot_count",
+                                        bounded_telemetry_count(remaining_store_summary_slot_count)},
+                       telemetry::Field{"last_consumer", "field_memory_source_candidate_filter"},
+                       telemetry::Field{"strategy", "swap_after_field_load_scan"},
+                       telemetry::Field{
+                           "estimate_scope",
+                           "vector_and_hash_buckets_plus_key_payload_and_map_values_excludes_tree_nodes_and_allocator_overhead"}});
+        store_summary_release_span.reset();
         std::uint64_t call_site_occurrence_lookup_vector_capacity_bytes{};
         add_capacity_bytes(call_site_occurrence_lookup_vector_capacity_bytes,
                            call_occurrence_by_site.capacity(), sizeof(CallSiteOccurrenceIndexEntry));
@@ -15387,8 +15587,7 @@ public:
         memory_state_span.attribute("class_recovery.memory_state_call_target_query_failure_count",
                                     static_cast<std::int64_t>(memory_call_target_query_failure_count));
         memory_state_span.attribute("class_recovery.memory_state_interprocedural_writer_function_count",
-                                    static_cast<std::int64_t>(std::ranges::count(
-                                        function_has_interprocedural_write, true)));
+                                    bounded_telemetry_count(interprocedural_writer_function_count));
         memory_state_span.result(memory_state_unresolved_count == 0U ? "complete" : "partial");
         telemetry::log_required(
             memory_state_unresolved_count == 0U ? telemetry::Severity::info : telemetry::Severity::warning,

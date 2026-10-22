@@ -177,7 +177,10 @@ documentation-only oracles and are never passed to the analyzer.
   The same route checks that its two callee-to-caller may-write edges and the propagation-only bit vectors are
   released after the fixed point, before memory-source resolution; their lifecycle span/log report populated edges,
   the scoped capacity estimate, and zero residual slots without changing the two-hop STORE result.
-  It also checks schema-v45 round-trip, composed-alternative telemetry, and paired reports at
+  It also checks that local STORE range summaries are populated and released after the LOAD-source candidate scan,
+  verifies the lifecycle estimate/log parity and zero remainder, and keeps the original interprocedural writer count
+  and composed memory alternative intact.
+   The fixture also checks schema-v45 round-trip, composed-alternative telemetry, and paired reports at
   [the semantic model report](reports/semantic_model/InterproceduralMemoryFragmentsComposeOneRead.md) and
   [the raw Global DFG report](reports/global_dfg/memory/InterproceduralMemoryFragmentsComposeOneRead.md).
   `ClassRecoveryMemoryStateIntegration.ComposesCallerRelayAndLeafFragmentsAcrossNestedRoute` extends this chain with

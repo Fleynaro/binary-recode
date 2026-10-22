@@ -1315,6 +1315,90 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                last_consumer != log.fields.end() && std::get_if<std::string>(&last_consumer->value) != nullptr &&
                *std::get_if<std::string>(&last_consumer->value) == "transitive_memory_writer_effect_propagation";
     })) << "The release log must match the measured edge count and its last-consumer boundary.";
+    const auto store_summary_release_span = std::ranges::find(
+        spans.spans(), "class_recovery.release_consumed_store_address_summaries",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(store_summary_release_span, spans.spans().end());
+    /// Reads an integer store-summary release metric and rejects missing or mistyped telemetry.
+    /// @param key Exact release attribute required by the local-store summary checks.
+    /// @return The integer value captured on the release span, or no value if it is absent or mistyped.
+    const auto store_summary_attribute = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find_if(store_summary_release_span->attributes,
+            [&](const telemetry::Field& candidate) { return candidate.key == key; });
+        if (attribute == store_summary_release_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto store_summary_spaces = store_summary_attribute(
+        "class_recovery.store_address_summary_release.store_space_entry_count");
+    const auto store_summary_ranges = store_summary_attribute(
+        "class_recovery.store_address_summary_release.exact_range_row_count");
+    const auto store_summary_unknown_spaces = store_summary_attribute(
+        "class_recovery.store_address_summary_release.unknown_store_space_entry_count");
+    const auto store_summary_unscoped_writers = store_summary_attribute(
+        "class_recovery.store_address_summary_release.unscoped_store_function_count");
+    const auto store_summary_local_writers = store_summary_attribute(
+        "class_recovery.store_address_summary_release.local_store_function_count");
+    const auto store_summary_interprocedural_writers = store_summary_attribute(
+        "class_recovery.store_address_summary_release.interprocedural_writer_function_count");
+    const auto store_summary_bytes = store_summary_attribute(
+        "class_recovery.store_address_summary_release.estimated_staging_bytes");
+    const auto store_summary_remaining = store_summary_attribute(
+        "class_recovery.store_address_summary_release.remaining_slot_count");
+    ASSERT_TRUE(store_summary_spaces);
+    ASSERT_TRUE(store_summary_ranges);
+    ASSERT_TRUE(store_summary_unknown_spaces);
+    ASSERT_TRUE(store_summary_unscoped_writers);
+    ASSERT_TRUE(store_summary_local_writers);
+    ASSERT_TRUE(store_summary_interprocedural_writers);
+    ASSERT_TRUE(store_summary_bytes);
+    ASSERT_TRUE(store_summary_remaining);
+    EXPECT_GT(*store_summary_spaces, 0);
+    EXPECT_TRUE(*store_summary_ranges > 0 || *store_summary_unknown_spaces > 0 ||
+                *store_summary_unscoped_writers > 0)
+        << "The nonempty writer fixture must publish either an exact range or a conservative address-space summary.";
+    EXPECT_GT(*store_summary_local_writers, 0);
+    EXPECT_EQ(*store_summary_interprocedural_writers, 2)
+        << "Only the caller and relay have an interprocedural writer; the leaf writes its own memory directly.";
+    EXPECT_GT(*store_summary_bytes, 0);
+    EXPECT_EQ(*store_summary_remaining, 0);
+    const auto store_summary_last_consumer = std::ranges::find(
+        store_summary_release_span->attributes, "class_recovery.store_address_summary_release.last_consumer",
+        &telemetry::Field::key);
+    ASSERT_NE(store_summary_last_consumer, store_summary_release_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(store_summary_last_consumer->value));
+    EXPECT_EQ(std::get<std::string>(store_summary_last_consumer->value), "field_memory_source_candidate_filter");
+    const auto store_summary_strategy = std::ranges::find(
+        store_summary_release_span->attributes, "class_recovery.store_address_summary_release.strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(store_summary_strategy, store_summary_release_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(store_summary_strategy->value));
+    EXPECT_EQ(std::get<std::string>(store_summary_strategy->value), "swap_after_field_load_scan");
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released consumed local STORE address summaries")
+            return false;
+        const auto spaces = std::ranges::find(log.fields, "store_space_entry_count", &telemetry::Field::key);
+        const auto estimated = std::ranges::find(log.fields, "estimated_staging_bytes", &telemetry::Field::key);
+        const auto remaining = std::ranges::find(log.fields, "remaining_slot_count", &telemetry::Field::key);
+        const auto last_consumer = std::ranges::find(log.fields, "last_consumer", &telemetry::Field::key);
+        const auto strategy = std::ranges::find(log.fields, "strategy", &telemetry::Field::key);
+        const auto estimate_scope = std::ranges::find(log.fields, "estimate_scope", &telemetry::Field::key);
+        return spaces != log.fields.end() && std::get_if<std::int64_t>(&spaces->value) != nullptr &&
+               *std::get_if<std::int64_t>(&spaces->value) == *store_summary_spaces &&
+               estimated != log.fields.end() && std::get_if<std::int64_t>(&estimated->value) != nullptr &&
+               *std::get_if<std::int64_t>(&estimated->value) == *store_summary_bytes &&
+               remaining != log.fields.end() && std::get_if<std::int64_t>(&remaining->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining->value) == *store_summary_remaining &&
+               last_consumer != log.fields.end() && std::get_if<std::string>(&last_consumer->value) != nullptr &&
+               *std::get_if<std::string>(&last_consumer->value) == "field_memory_source_candidate_filter" &&
+               strategy != log.fields.end() && std::get_if<std::string>(&strategy->value) != nullptr &&
+               *std::get_if<std::string>(&strategy->value) == "swap_after_field_load_scan" &&
+               estimate_scope != log.fields.end() && std::get_if<std::string>(&estimate_scope->value) != nullptr &&
+               *std::get_if<std::string>(&estimate_scope->value) ==
+                   "vector_and_hash_buckets_plus_key_payload_and_map_values_excludes_tree_nodes_and_allocator_overhead";
+    })) << "The lifecycle log must mirror the span after all local STORE summary rows are released.";
     const auto callsite_candidates = read_lookup_count(
         "class_recovery.memory_state.call_site_lookup.candidate_count");
     const auto callsite_rows = read_lookup_count(
