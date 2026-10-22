@@ -1,3 +1,4 @@
+// Module purpose: Provides a stable native project handle that adapts runtime operations for future language bindings.
 export module recode.bindings.cpp.project;
 
 import std;
@@ -5,6 +6,7 @@ import recode.core;
 import analyzer;
 import recode.runtime.api.project;
 import recode.runtime.project.config;
+import recode.runtime.workers.task;
 import recode.bindings.cpp.commands;
 import recode.bindings.cpp.queries;
 import recode.bindings.cpp.results;
@@ -36,8 +38,11 @@ public:
         return ProjectView{facade_->query()};
     }
 
-    /// Queues decompilation for one selected function.
-    [[nodiscard]] core::contracts::Task<core::Result<DecompilationResult>> decompile(core::FunctionKey function) {
+    /// Queues decompilation for one selected function using the runtime-owned asynchronous result contract.
+    /// @param function Stable identity or selected snapshot of the function to decompile.
+    /// @return Runtime task carrying the decompilation result; the caller controls when to wait or cancel.
+    [[nodiscard]] recode::runtime::workers::Task<core::Result<DecompilationResult>>
+    decompile(core::FunctionKey function) {
         return facade_->decompile(std::move(function));
     }
 

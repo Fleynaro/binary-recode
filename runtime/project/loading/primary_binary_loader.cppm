@@ -14,7 +14,6 @@ import recode.runtime.projections.software_model;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.runtime.storage.objects.store;
-import recode.runtime.workers.pool;
 import recode.service.decompiler;
 import recode.service.pe_loader;
 import recode.service.sleigh;
@@ -27,7 +26,6 @@ namespace legacy = recode::analyzer;
 namespace pe_service = recode::services::pe_loader;
 namespace sleigh_service = recode::services::sleigh;
 namespace decompiler_service = recode::services::decompiler;
-namespace runtime_workers = recode::runtime::workers;
 namespace project_projections = recode::runtime::projections;
 namespace telemetry = recode::observability::telemetry;
 namespace listing = recode::runtime::storage::listing;
@@ -42,7 +40,6 @@ public:
     /// @param state Project lifecycle status and revision updated by load failures and commits.
     /// @param next_operation Monotonic sequence used to create this session's event correlation identity.
     /// @param loader PE service that validates the artifact and opens the immutable memory image.
-    /// @param worker_pool Shared worker pool borrowed by the decoder and decompiler services.
     /// @param image_output Receives the opened PE image used by decoding and later project providers.
     /// @param decoder_output Receives the initialized Sleigh decoder used by later project operations.
     /// @param decompiler Receives the decompiler service after at least one function seed commits.
@@ -56,7 +53,6 @@ public:
     template <typename Commit, typename DecodeEntry>
     [[nodiscard]] static core::Result<LoadSummary>
     load(ProjectConfig& config, ProjectState& state, std::uint64_t& next_operation, pe_service::PeLoaderService& loader,
-         const std::shared_ptr<runtime_workers::WorkerPool>& worker_pool,
          std::shared_ptr<pe_service::PeImage>& image_output,
          std::shared_ptr<sleigh_service::SleighService>& decoder_output,
          std::shared_ptr<decompiler_service::DecompilerService>& decompiler,
@@ -203,7 +199,7 @@ public:
         decoder_open_span.attribute("recode.sleigh.sla_filename", sla_filename.empty() ? "unavailable" : sla_filename);
         decoder_open_span.attribute("recode.sleigh.language_id", architecture->language_id);
         decoder_open_span.attribute("recode.sleigh.compiler_spec_id", architecture->compiler_spec_id);
-        auto decoder = sleigh_service::SleighService::open(config.sleigh_specification, worker_pool);
+        auto decoder = sleigh_service::SleighService::open(config.sleigh_specification);
         if (!decoder) {
             decoder_open_span.fail(decoder.error(), "decoder_acquisition");
             span.fail(decoder.error(), "decoder_acquisition");
@@ -621,7 +617,7 @@ public:
         listing_commit_span.result("committed");
         if (function_count != 0U) {
             decompiler = std::make_shared<decompiler_service::DecompilerService>(config.sleigh_specification,
-                                                                                 projection, image_output, worker_pool);
+                                                                                 projection, image_output);
             state.status = ProjectStatus::ready;
             span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image_output->regions().size()));
             span.attribute("recode.sleigh.instruction_count", static_cast<std::int64_t>(decoded_instructions));

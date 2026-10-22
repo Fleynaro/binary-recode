@@ -13,7 +13,6 @@ import recode.core.contracts.memory_provider;
 import recode.core.contracts.pcode_decoder;
 import recode.observability.telemetry;
 import recode.runtime.projections.software_model;
-import recode.runtime.workers.pool;
 import recode.service.decompiler;
 
 namespace recode::services::decompiler::tests {
@@ -36,16 +35,13 @@ public:
                                                  "Setup-failure decoder must not be called"));
     }
 
-    /// Returns a ready empty batch because queued decoding is outside this synchronous setup test.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::DecodeBatchResult>>
+    /// Returns an empty batch because decoding is outside this synchronous setup test.
+    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult>
     decode_batch(const core::contracts::DecodeBatchRequest& request,
                  core::contracts::OperationContext context) const override {
         static_cast<void>(request);
         static_cast<void>(context);
-        auto promise = std::make_shared<std::promise<core::Result<core::contracts::DecodeBatchResult>>>();
-        auto future = promise->get_future().share();
-        promise->set_value(core::contracts::DecodeBatchResult{});
-        return {std::move(future), std::make_shared<core::contracts::OperationControl>()};
+        return core::contracts::DecodeBatchResult{};
     }
 };
 
@@ -84,7 +80,7 @@ TEST(DecompilerServiceProvider, PinsOneProjectQueryForAllRequestProviders) {
     request.providers.pcode = std::make_shared<SetupFailurePcodeDecoder>();
     request.providers.memory = std::make_shared<SetupFailureMemoryProvider>();
     request.providers.project = query;
-    DecompilerService service({}, query, request.providers.memory, nullptr);
+    DecompilerService service({}, query, request.providers.memory);
 
     // Empty body exits after the symbol and type providers run, avoiding unrelated native decode setup.
     const auto result = service.decompile_now(request);
@@ -113,7 +109,7 @@ TEST(DecompilerServiceProvider, ArchitectureInitializationFailureHasFallbackOutc
     architecture->registers.push_back(
         core::RegisterDescriptor{"RSP", core::StorageLocation{"register", 0, 8}});
     request.providers.architecture = std::move(architecture);
-    DecompilerService service({}, nullptr, nullptr, nullptr);
+    DecompilerService service({}, nullptr, nullptr);
 
     const auto result = service.decompile_now(request);
 
@@ -151,7 +147,7 @@ TEST(DecompilerServiceProvider, MissingMemoryProviderHasSingleRequiredErrorAndFa
     request.function.key.entity = core::EntityId{"missing-memory-provider"};
     request.function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0x1000U};
     request.function.name = "missing_memory_provider";
-    DecompilerService service({}, nullptr, nullptr, nullptr);
+    DecompilerService service({}, nullptr, nullptr);
 
     const auto result = service.decompile_now(request);
 

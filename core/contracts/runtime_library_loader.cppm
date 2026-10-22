@@ -14,7 +14,7 @@ public:
     virtual ~IRuntimeLibraryLoader() = default;
 
     /// Loads a library for the selected session/process and completes after its initializer returns.
-    [[nodiscard]] virtual Task<recode::core::Result<RuntimeLibraryLoadOutcome>>
+    [[nodiscard]] virtual recode::core::Result<RuntimeLibraryLoadOutcome>
     load_runtime_library(RuntimeLibraryLoadRequest request, OperationContext context) = 0;
 };
 

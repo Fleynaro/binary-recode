@@ -7,7 +7,6 @@ module;
 
 export module recode.service.sleigh.tests.configuration;
 
-import recode.runtime.workers.pool;
 import recode.service.sleigh;
 import std;
 
@@ -17,26 +16,24 @@ namespace {
 /// Verifies equivalent reopenings share a fingerprint and a different compiled language gets a distinct token.
 TEST(SleighServiceConfiguration, FingerprintTracksCompiledLanguageBytesWithoutUsingPath) {
     const auto specification_directory = std::filesystem::path{SLEIGH_RUNTIME_SPECIFICATION_DIR};
-    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
-        recode::runtime::workers::WorkerPoolConfig{1U, 1U});
     const auto x64_path = specification_directory / "x86-64.sla";
     const auto arm_path = specification_directory / "ARM8_le.sla";
 
-    const auto first_x64 = SleighService::open(x64_path, workers);
+    const auto first_x64 = SleighService::open(x64_path);
     ASSERT_TRUE(first_x64) << (first_x64 ? "" : first_x64.error().message);
     const auto first_identity = (*first_x64)->configuration_fingerprint();
     ASSERT_TRUE(first_identity) << (first_identity ? "" : first_identity.error().message);
     EXPECT_TRUE(first_identity->starts_with("sleigh-decoder-config-sha256-v1-"));
 
     // The path is a loading detail; exact bytes plus adapter semantics determine the reusable input identity.
-    const auto repeated_x64 = SleighService::open(x64_path, workers);
+    const auto repeated_x64 = SleighService::open(x64_path);
     ASSERT_TRUE(repeated_x64) << (repeated_x64 ? "" : repeated_x64.error().message);
     const auto repeated_identity = (*repeated_x64)->configuration_fingerprint();
     ASSERT_TRUE(repeated_identity) << (repeated_identity ? "" : repeated_identity.error().message);
     EXPECT_EQ(*repeated_identity, *first_identity);
 
     // A different compiled processor language must not retain the x64 decoder's read-set token.
-    const auto arm = SleighService::open(arm_path, workers);
+    const auto arm = SleighService::open(arm_path);
     ASSERT_TRUE(arm) << (arm ? "" : arm.error().message);
     const auto arm_identity = (*arm)->configuration_fingerprint();
     ASSERT_TRUE(arm_identity) << (arm_identity ? "" : arm_identity.error().message);
@@ -58,9 +55,7 @@ TEST(SleighServiceConfiguration, RuntimeCacheRejectsChangedBytesWithRestoredTime
     const auto original_timestamp = std::filesystem::last_write_time(copied_path, filesystem_error);
     ASSERT_FALSE(filesystem_error) << filesystem_error.message();
 
-    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
-        recode::runtime::workers::WorkerPoolConfig{1U, 1U});
-    const auto original = SleighService::open(copied_path, workers);
+    const auto original = SleighService::open(copied_path);
     ASSERT_TRUE(original) << (original ? "" : original.error().message);
 
     char first_byte{};
@@ -83,9 +78,8 @@ TEST(SleighServiceConfiguration, RuntimeCacheRejectsChangedBytesWithRestoredTime
 
     // The rewritten bytes are deliberately malformed; a content-keyed cache attempts to load them and fails instead
     // of returning the valid runtime that was previously associated with this path and its restored metadata.
-    const auto changed = SleighService::open(copied_path, workers);
+    const auto changed = SleighService::open(copied_path);
     EXPECT_FALSE(changed);
-    workers->shutdown();
     std::filesystem::remove_all(directory, filesystem_error);
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }

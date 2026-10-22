@@ -13,6 +13,7 @@ import recode.runtime.project.config;
 import recode.runtime.project.state;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.objects.store;
+import recode.runtime.workers.task;
 import recode.observability.telemetry;
 import recode.service.pe_loader;
 import recode.service.sleigh;
@@ -148,7 +149,7 @@ public:
         Commit&& commit,
         std::optional<core::events::EventBatch> trigger_batch = std::nullopt, bool include_legacy_profile = true,
         std::size_t stale_profile_retry_attempt = 0U,
-        std::shared_ptr<core::contracts::OperationControl> operation_control = {},
+        std::shared_ptr<recode::runtime::workers::OperationControl> operation_control = {},
         legacy::AnalysisProgressHandler progress_handler = {},
         std::shared_ptr<storage_objects::ObjectStore> object_store = {}) {
         span.attribute("recode.program.id", config.id.value());
@@ -382,7 +383,7 @@ public:
         };
         // The session shares this handle with close() so a closing project can stop queued analysis cooperatively.
         auto operation = operation_control ? std::move(operation_control)
-                                           : std::make_shared<core::contracts::OperationControl>();
+                                           : std::make_shared<recode::runtime::workers::OperationControl>();
         constexpr std::size_t maximum_stale_retries{2U};
         std::size_t stale_retry_count{};
         std::size_t failed_read_set_index{};
@@ -458,8 +459,12 @@ public:
             try {
                 report = scheduler.run(
                     snapshot, std::move(event_batch),
-                    core::contracts::OperationContext{config.id, snapshot.revision, operation->cancellation(),
-                                                      operation, operation_id});
+                    core::contracts::OperationContext{
+                        config.id, snapshot.revision,
+                        core::contracts::CancellationQuery{[operation] {
+                            return operation->cancellation().stop_requested();
+                        }},
+                        operation_id});
             } catch (const std::exception& error) {
                 report = std::unexpected(core::Error::make(
                     core::DiagnosticCode::unknown, "Dependency-aware analyzer scheduler raised an exception",

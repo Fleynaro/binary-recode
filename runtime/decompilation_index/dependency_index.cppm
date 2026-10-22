@@ -1,0 +1,1549 @@
+﻿// Module purpose: This module stores durable function dependencies and portable decompilation artifacts. Access paths
+// are normalized into ordered segments so nested fields, pointer steps, and array indexes have no fixed depth limit.
+export module recode.runtime.decompilation_index.index;
+
+import std;
+import recode.core;
+import recode.core.digest;
+import recode.observability.telemetry;
+import recode.runtime.storage.sqlite_connection;
+
+namespace dependency_index_detail {
+
+namespace core = recode::core;
+
+/// Parses an unsigned SQLite text value without accepting a signed, partial, or overflowing representation.
+/// @param text Decimal value returned by the runtime sidecar.
+/// @param label Bounded field label used in a storage diagnostic.
+/// @return Parsed value or a projection diagnostic for malformed persisted state.
+[[nodiscard]] core::Result<std::uint64_t> parse_u64(std::string_view text, std::string_view label) {
+    std::uint64_t value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime dependency database contains an invalid " +
+                                                     std::string(label)));
+    return value;
+}
+
+/// Parses one signed decimal SQLite value without accepting a partial representation.
+/// @param text Numeric text returned by the runtime sidecar.
+/// @param label Field label used to identify malformed persisted state.
+/// @return Parsed signed value or a projection diagnostic.
+[[nodiscard]] core::Result<std::int64_t> parse_i64(std::string_view text, std::string_view label) {
+    std::int64_t value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Runtime dependency database contains an invalid " +
+                                                     std::string(label)));
+    return value;
+}
+
+/// Converts a dependency entity discriminator to its stable SQLite spelling.
+/// @param kind Strongly typed entity category carried by an index row.
+/// @return Versioned storage spelling that remains stable across restarts.
+[[nodiscard]] constexpr std::string_view entity_kind_name(std::uint8_t kind) noexcept {
+    constexpr std::array names{"function", "global_symbol", "data_type", "structure_field", "enum_value",
+                               "function_parameter", "function_return", "memory_region", "call_target", "other"};
+    return kind < names.size() ? names[kind] : "other";
+}
+
+/// Converts an address-backed global ID into the memory-region spelling used by unresolved access edges.
+/// @param entity_id Stable global identity such as `global.ram.0x140017AB4`.
+/// @return Canonical `space:0xoffset` key, or no alias for non-address-backed or malformed identities.
+[[nodiscard]] std::optional<std::string> memory_region_alias_for_global_symbol(std::string_view entity_id) {
+    constexpr std::string_view prefix{"global."};
+    if (!entity_id.starts_with(prefix))
+        return std::nullopt;
+    const auto address_marker = entity_id.rfind(".0x") != std::string_view::npos ? entity_id.rfind(".0x")
+                                                                                : entity_id.rfind(".0X");
+    if (address_marker == std::string_view::npos || address_marker <= prefix.size() ||
+        address_marker + 3U >= entity_id.size())
+        return std::nullopt;
+
+    const auto address_digits = entity_id.substr(address_marker + 3U);
+    std::uint64_t offset{};
+    const auto [parsed_end, parse_error] = std::from_chars(address_digits.data(),
+                                                           address_digits.data() + address_digits.size(), offset, 16);
+    if (parse_error != std::errc{} || parsed_end != address_digits.data() + address_digits.size())
+        return std::nullopt;
+
+    std::array<char, 16U> formatted_offset{};
+    const auto [formatted_end, format_error] =
+        std::to_chars(formatted_offset.data(), formatted_offset.data() + formatted_offset.size(), offset, 16);
+    if (format_error != std::errc{})
+        return std::nullopt;
+    const auto space_name = entity_id.substr(prefix.size(), address_marker - prefix.size());
+    return std::string{space_name} + ":0x" + std::string{formatted_offset.data(), formatted_end};
+}
+
+/// Converts a dependency coverage discriminator to the stable SQLite spelling.
+/// @param coverage Coverage state supplied by the extractor.
+/// @return Persisted status that distinguishes certified rows from incomplete extraction.
+[[nodiscard]] constexpr std::string_view coverage_name(std::uint8_t coverage) noexcept {
+    constexpr std::array names{"complete", "partial", "unknown"};
+    return coverage < names.size() ? names[coverage] : "unknown";
+}
+
+/// Converts an access path discriminator to its stable SQLite spelling.
+/// @param kind Segment category within an ordered access expression.
+/// @return Persisted segment name understood by later schema versions.
+[[nodiscard]] constexpr std::string_view path_segment_name(std::uint8_t kind) noexcept {
+    constexpr std::array names{"field", "pointer_dereference", "array_index"};
+    return kind < names.size() ? names[kind] : "array_index";
+}
+
+/// Builds an unambiguous length-prefixed digest input from portable artifact components.
+/// @param artifact Serialized generated artifact JSON.
+/// @param cfg Serialized decoded CFG JSON.
+/// @param dfg Serialized high-P-Code/DFG JSON.
+/// @param inferred_prototype Serialized inferred prototype, or empty when absent.
+/// @return Canonical bytes whose SHA-256 detects incomplete or accidental artifact corruption.
+[[nodiscard]] std::string artifact_digest_material(std::string_view artifact, std::string_view cfg,
+                                                   std::string_view dfg, std::string_view inferred_prototype) {
+    std::string material{"recode-runtime-artifact-v1;"};
+    for (const auto value : {artifact, cfg, dfg, inferred_prototype}) {
+        material.append(std::to_string(value.size()));
+        material.push_back(':');
+        material.append(value);
+        material.push_back(';');
+    }
+    return material;
+}
+
+/// Owns a SQLite transaction and rolls it back unless artifact and index rows commit together.
+class Transaction final {
+public:
+    /// Takes ownership of the connection whose immediate transaction has already begun.
+    /// @param connection Open runtime sidecar connection with a live write transaction.
+    explicit Transaction(std::shared_ptr<recode::runtime::storage::SqliteConnection> connection)
+        : connection_(std::move(connection)) {}
+
+    /// Transfers rollback ownership so returning a transaction guard cannot duplicate cleanup.
+    /// @param other Guard whose open transaction and connection move to this object.
+    Transaction(Transaction&& other) noexcept
+        : connection_(std::move(other.connection_)), active_(std::exchange(other.active_, false)) {}
+
+    /// Rolls back an uncommitted publication transaction.
+    ~Transaction() {
+        if (active_)
+            static_cast<void>(connection_->execute("ROLLBACK;"));
+    }
+
+    /// Prevents duplicate transaction ownership.
+    Transaction(const Transaction&) = delete;
+
+    /// Prevents duplicate transaction ownership.
+    Transaction& operator=(const Transaction&) = delete;
+
+    /// Commits all rows in the current artifact/index replacement.
+    /// @return Success or the SQLite commit diagnostic; a failed commit remains eligible for rollback.
+    [[nodiscard]] core::Result<void> commit() {
+        if (!active_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Runtime dependency transaction is no longer active"));
+        if (const auto committed = connection_->execute("COMMIT;"); !committed)
+            return std::unexpected(committed.error());
+        active_ = false;
+        return {};
+    }
+
+private:
+    /// Connection that remains locked by this transaction guard.
+    std::shared_ptr<recode::runtime::storage::SqliteConnection> connection_;
+    /// Whether destruction still owns rollback responsibility.
+    bool active_{true};
+};
+
+} // namespace dependency_index_detail
+
+export namespace recode::runtime::decompilation_index {
+
+namespace core = recode::core;
+namespace storage = recode::runtime::storage;
+namespace telemetry = recode::observability::telemetry;
+
+/// Identifies the semantic category for one stable project entity dependency key.
+enum class DependencyEntityKind : std::uint8_t {
+    function,           ///< A called or addressed function identity.
+    global_symbol,      ///< A global symbol or pre-type raw-address identity.
+    data_type,          ///< A structure, union, typedef, array, or other data type.
+    structure_field,    ///< A stable field identity, independent of the containing object.
+    enum_value,         ///< A stable enumerator identity.
+    function_parameter, ///< A parameter identity scoped to a function signature.
+    function_return,    ///< The return-type facet of a function prototype.
+    memory_region,      ///< A mapped memory region affecting a function result.
+    call_target,        ///< A resolved or unresolved call-target identity.
+    other,              ///< An extension point for another supported dependency.
+};
+
+/// Identifies an ordered semantic step in a decompiler-derived access path.
+enum class AccessPathSegmentKind : std::uint8_t {
+    field,               ///< A stable structure or union field at this path depth.
+    pointer_dereference, ///< A pointer traversal step with no independent field identity.
+    array_index,         ///< An array traversal with a constant or dynamic index expression.
+};
+
+/// Records whether extraction proved all supported dependency classes for a decompiled function.
+enum class DependencyCoverage : std::uint8_t {
+    complete, ///< The extractor accounted for every supported semantic input to this artifact.
+    partial,  ///< Some inputs were identified, but at least one relevant source was unresolved.
+    unknown,  ///< The function has no trustworthy dependency extraction result.
+};
+
+/// Names one stable dependency used by a function, optionally narrowed to a semantic facet.
+struct DependencyKey final {
+    /// Stable entity category persisted in reverse lookup indexes.
+    DependencyEntityKind entity_kind{DependencyEntityKind::other};
+    /// Stable entity ID; display names and ephemeral addresses are not sufficient for typed entities.
+    std::string entity_id;
+    /// Optional facet such as read, write, type_use, call, address_use, or prototype.
+    std::string facet;
+};
+
+/// Describes one pointer, field, or array step in the expression that produced an access site.
+struct AccessPathSegment final {
+    /// Kind of semantic traversal represented by this ordered path segment.
+    AccessPathSegmentKind kind{AccessPathSegmentKind::field};
+    /// Stable field identity for field segments; empty for pointer and array segments.
+    std::string field_identity;
+    /// Constant decimal index or bounded dynamic expression identity for array segments.
+    std::string array_index;
+    /// Resolved type identity immediately after this path segment, when known.
+    std::string resolved_type_identity;
+    /// Compares segment values so duplicate dependency edges may safely share one site.
+    bool operator==(const AccessPathSegment&) const = default;
+};
+
+/// Preserves a full access expression independently from its root variable and resolved leaf type.
+struct DependencyAccessSite final {
+    /// Stable decompiler site identity, normally derived from instruction address and operation/markup ordinal.
+    std::string site_identity;
+    /// Root variable, global, or pointer identity before walking the ordered path.
+    std::string root_identity;
+    /// Every path segment in expression order; vector length has no fixed nesting limit.
+    std::vector<AccessPathSegment> path;
+    /// Resolved leaf type identity after all field, pointer, and array traversal, when known.
+    std::string resolved_leaf_type_identity;
+    /// Source/decompiler operation ordinal used to keep repeated accesses distinct and ordered.
+    std::uint32_t source_ordinal{};
+    /// Compares complete sites so one site can explain multiple dependency edges.
+    bool operator==(const DependencyAccessSite&) const = default;
+};
+
+/// Connects one dependency key to the access site and behavioral relation that caused it.
+struct FunctionDependency final {
+    /// Stable entity key whose mutation may affect this function artifact.
+    DependencyKey key;
+    /// Relation such as read, write, call, address_use, parameter_type, or return_type.
+    std::string relation;
+    /// Optional access site; non-memory dependencies may leave this empty.
+    std::optional<DependencyAccessSite> access_site;
+};
+
+/// Captures one function's dependency rows and extraction certainty for atomic index replacement.
+struct FunctionDependencySnapshot final {
+    /// Function identity whose prior dependency rows will be replaced.
+    std::string function_identity;
+    /// Input fingerprint shared with the artifact that produced these rows.
+    std::string input_fingerprint;
+    /// Project revision observed by the decompilation that produced the index.
+    std::uint64_t project_revision{};
+    /// Confidence marker that prevents empty results from being mistaken for complete coverage.
+    DependencyCoverage coverage{DependencyCoverage::unknown};
+    /// Dependency edges and their optional exact access sites.
+    std::vector<FunctionDependency> dependencies;
+};
+
+/// Carries serializable graph/source outputs produced by one native decompilation.
+struct FunctionArtifactEnvelope final {
+    /// Function identity that owns the latest artifact.
+    std::string function_identity;
+    /// Stable fingerprint of binary, architecture, prototype, types, and decompiler inputs.
+    std::string input_fingerprint;
+    /// Project revision visible to the decompiler while it captured immutable inputs.
+    std::uint64_t project_revision{};
+    /// Versioned generated source/markup and metadata JSON.
+    std::string artifact_json{"{}"};
+    /// Versioned decoded CFG JSON used by graph readers.
+    std::string cfg_json{"{}"};
+    /// Versioned High-P-Code/DFG JSON used by graph readers.
+    std::string dfg_json{"{}"};
+    /// Inferred prototype JSON, empty when the function has an explicit prototype or none was inferred.
+    std::string inferred_prototype_json;
+    /// Durable queue task identity used to prevent an older running generation replacing a later successor.
+    std::uint64_t task_id{};
+};
+
+/// Reports whether an atomic decompilation publication won its function generation fence.
+enum class ArtifactPublicationStatus : std::uint8_t {
+    published,  ///< Artifact, dependency rows, and current task completion committed together.
+    superseded, ///< A newer durable task existed, so this task was terminalized without replacing the artifact.
+};
+
+/// Returns a bounded page of functions using one dependency entity and the index coverage state.
+struct DependentFunctionPage final {
+    /// Stable function identities matching the reverse-index query, ordered for keyset pagination.
+    std::vector<std::string> function_identities;
+    /// Next exclusive function identity cursor, absent when the page is exhausted.
+    std::optional<std::string> next_cursor;
+    /// Coverage state for all known function dependency extractions in the project.
+    DependencyCoverage coverage{DependencyCoverage::unknown};
+    /// Revision through which the dependency coverage marker is current.
+    std::uint64_t indexed_revision{};
+};
+
+/// Aggregates dependency coverage without materializing per-function rows.
+struct DependencyCoverageSummary final {
+    /// Highest project revision for which the extractor/backfill claims coverage.
+    std::uint64_t indexed_revision{};
+    /// Function rows reported by the current project function enumeration.
+    std::uint64_t total_functions{};
+    /// Functions whose dependency extraction is certified complete.
+    std::uint64_t complete_functions{};
+    /// Functions with partial or unknown dependency extraction.
+    std::uint64_t incomplete_functions{};
+    /// True only when every current function has complete extraction through indexed_revision.
+    bool complete{};
+};
+
+/// Captures the persistent keyset position and lease for one resumable project dependency backfill.
+struct DependencyBackfillProgress final {
+    /// Version of the dependency extractor that populated the current index generations.
+    std::uint32_t extractor_version{1U};
+    /// Projection revision whose stable function search the current cursor belongs to.
+    std::uint64_t project_revision{};
+    /// Last-modified timestamp from the prior newest-first function page, absent before the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable function ID paired with the timestamp to continue a deterministic keyset page.
+    std::string cursor_function_identity;
+    /// Number of non-external function identities materialized in the backfill registry.
+    std::uint64_t total_functions{};
+    /// Whether at least one complete project enumeration has populated the durable registry.
+    bool registry_initialized{};
+    /// Whether enumeration has reached the end for the stored project revision.
+    bool enumeration_complete{};
+    /// Whether another live process currently owns the short backfill lease.
+    bool lease_active{};
+};
+
+/// Holds one bounded keyset page of functions whose dependency snapshots are not yet complete.
+struct UncoveredFunctionPage final {
+    /// Stable function identities with pending, partial, or unknown dependency coverage.
+    std::vector<std::string> function_identities;
+    /// Last identity in this page when another keyset page may follow.
+    std::optional<std::string> next_cursor;
+};
+
+/// Owns transactional artifact publication and indexed bidirectional function/entity dependency lookup.
+class SqliteDependencyIndex final {
+public:
+    /// Opens or creates the runtime sidecar and applies the dependency/artifact schema component version.
+    /// @param path Project-local runtime.sqlite sidecar path shared with durable task state.
+    /// @param project_id Stable project namespace used to scope reverse and forward dependency rows.
+    /// @return Shared durable index, or a diagnostic that does not modify events.log or projection.sqlite.
+    [[nodiscard]] static core::Result<std::shared_ptr<SqliteDependencyIndex>>
+    open(const std::filesystem::path& path, std::string project_id) {
+        if (project_id.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Dependency index requires a stable project identity"));
+        std::error_code filesystem_error;
+        const bool existing_file = std::filesystem::exists(path, filesystem_error);
+        if (filesystem_error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to inspect the runtime dependency sidecar",
+                                                     "Verify that the project directory and SQLite file are readable."));
+        if (existing_file) {
+            // Validate existing files through a read-only handle before WAL setup can modify another application's DB.
+            auto probe = storage::SqliteConnection::open_readonly(path);
+            if (!probe)
+                return std::unexpected(probe.error());
+            if (const auto identity = (*probe)->verify_runtime_sidecar_identity(); !identity)
+                return std::unexpected(identity.error());
+        }
+        auto connection = storage::SqliteConnection::open(path);
+        if (!connection)
+            return std::unexpected(connection.error());
+        if (const auto identity = (*connection)->ensure_runtime_sidecar_identity(); !identity)
+            return std::unexpected(identity.error());
+        auto index = std::shared_ptr<SqliteDependencyIndex>(
+            new SqliteDependencyIndex(std::move(*connection), std::move(project_id)));
+        if (const auto initialized = index->initialize_schema(); !initialized)
+            return std::unexpected(initialized.error());
+        return index;
+    }
+
+    /// Atomically replaces the current artifact, access paths, and function/entity edges.
+    /// @param artifact Portable source/CFG/DFG payloads for one function generation.
+    /// @param dependencies Dependency rows extracted from the same immutable decompilation result.
+    /// @return Success after one SQLite transaction commits, or an error that preserves the prior generation.
+    [[nodiscard]] core::Result<void> publish(FunctionArtifactEnvelope artifact,
+                                             FunctionDependencySnapshot dependencies) {
+        const auto result = publish_internal(std::move(artifact), std::move(dependencies), std::nullopt);
+        if (!result)
+            return std::unexpected(result.error());
+        if (*result != ArtifactPublicationStatus::published)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "A non-task artifact publication was unexpectedly superseded"));
+        return {};
+    }
+
+    /// Publishes one artifact and completes or supersedes its running queue row in the same SQLite transaction.
+    /// @param artifact Portable source/CFG/DFG payloads produced by the leased task.
+    /// @param dependencies Dependency rows extracted from the same immutable decompilation result.
+    /// @param lease_owner Owner token that must still hold the task's running lease.
+    /// @return Published or superseded disposition, or an error that preserves prior artifact and queue state.
+    [[nodiscard]] core::Result<ArtifactPublicationStatus>
+    publish_and_complete(FunctionArtifactEnvelope artifact, FunctionDependencySnapshot dependencies,
+                         std::string_view lease_owner) {
+        if (lease_owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Atomic artifact publication requires its queue lease owner"));
+        return publish_internal(std::move(artifact), std::move(dependencies), lease_owner);
+    }
+
+private:
+    /// Shares validation, generation fencing, graph replacement, and optional queue completion in one transaction.
+    /// @param artifact Portable source/CFG/DFG payloads for one function generation.
+    /// @param dependencies Dependency rows extracted from the same immutable decompilation result.
+    /// @param lease_owner When present, identifies the running queue row to fence and complete atomically.
+    /// @return Published or superseded disposition after commit, or a diagnostic that leaves prior rows intact.
+    [[nodiscard]] core::Result<ArtifactPublicationStatus>
+    publish_internal(FunctionArtifactEnvelope artifact, FunctionDependencySnapshot dependencies,
+                     std::optional<std::string_view> lease_owner) {
+        if (artifact.function_identity.empty() || artifact.input_fingerprint.empty() ||
+            artifact.function_identity != dependencies.function_identity ||
+            artifact.input_fingerprint != dependencies.input_fingerprint ||
+            artifact.project_revision != dependencies.project_revision ||
+            artifact.project_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            artifact.task_id == 0U ||
+            artifact.task_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Artifact and dependency generations must identify the same function, input, and project revision"));
+        if (const auto valid = validate_dependencies(dependencies); !valid)
+            return std::unexpected(valid.error());
+
+        const auto digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
+            artifact.artifact_json, artifact.cfg_json, artifact.dfg_json, artifact.inferred_prototype_json));
+        const auto now = std::to_string(now_milliseconds());
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        if (lease_owner) {
+            const std::array<std::string, 3> current_task_values{
+                std::to_string(artifact.task_id), artifact.function_identity, std::string(*lease_owner)};
+            const auto current_task = connection_->query_text_rows(
+                "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+                "AND task_kind='decompile_function' AND function_identity=? AND status='running' AND lease_owner=?;",
+                current_task_values);
+            if (!current_task)
+                return std::unexpected(current_task.error());
+            if (current_task->size() != 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "Decompilation task no longer owns its durable queue lease",
+                    "Allow the current lease owner or recovered successor to publish this function."));
+
+            const auto latest_task = connection_->query_text_rows(
+                "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
+                "AND task_kind='decompile_function' AND function_identity=?;",
+                std::array<std::string, 1>{artifact.function_identity});
+            if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
+                return std::unexpected(latest_task ? core::Error::make(
+                                                        core::DiagnosticCode::projection_failure,
+                                                        "Runtime queue generation query returned an invalid row")
+                                                   : latest_task.error());
+            const auto latest_task_id = dependency_index_detail::parse_u64(latest_task->front().front(),
+                                                                           "latest decompilation task identity");
+            if (!latest_task_id)
+                return std::unexpected(latest_task_id.error());
+            if (*latest_task_id > artifact.task_id) {
+                const auto now = std::to_string(now_milliseconds());
+                const auto superseded = connection_->execute_cached(
+                    "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
+                    "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
+                    "AND lease_owner=?;",
+                    std::array<std::string, 4>{now, now, std::to_string(artifact.task_id), std::string(*lease_owner)});
+                if (!superseded)
+                    return std::unexpected(superseded.error());
+                if (*superseded != 1)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::conflict, "Decompilation successor advanced while superseding stale work"));
+                if (const auto committed = transaction->commit(); !committed)
+                    return std::unexpected(committed.error());
+                telemetry::log(telemetry::Severity::info, "dependency_index",
+                               "A newer queued generation superseded an older decompilation result",
+                               std::array{telemetry::Field{"recode.function.id", artifact.function_identity},
+                                          telemetry::Field{"recode.task.id",
+                                                           static_cast<std::int64_t>(artifact.task_id)}});
+                return ArtifactPublicationStatus::superseded;
+            }
+        }
+        const std::array<std::string, 10> artifact_values{
+            artifact.function_identity, artifact.input_fingerprint, std::to_string(artifact.project_revision),
+            std::to_string(artifact.task_id), "1", artifact.artifact_json, artifact.cfg_json, artifact.dfg_json,
+            artifact.inferred_prototype_json, digest};
+        const auto saved = connection_->execute_cached(
+            "INSERT INTO function_artifacts(function_identity,input_fingerprint,project_revision,source_task_id,"
+            "schema_version,artifact_json,cfg_json,dfg_json,inferred_prototype_json,digest,updated_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(function_identity) DO UPDATE SET "
+            "input_fingerprint=excluded.input_fingerprint,project_revision=excluded.project_revision,"
+            "source_task_id=excluded.source_task_id,schema_version=excluded.schema_version,"
+            "artifact_json=excluded.artifact_json,cfg_json=excluded.cfg_json,dfg_json=excluded.dfg_json,"
+            "inferred_prototype_json=excluded.inferred_prototype_json,digest=excluded.digest,"
+            "updated_at_ms=excluded.updated_at_ms WHERE excluded.source_task_id>=function_artifacts.source_task_id;",
+            std::array<std::string, 11>{artifact_values[0], artifact_values[1], artifact_values[2], artifact_values[3],
+                                        artifact_values[4], artifact_values[5], artifact_values[6], artifact_values[7],
+                                        artifact_values[8], artifact_values[9], now});
+        if (!saved)
+            return std::unexpected(saved.error());
+        if (*saved == 0)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "An older decompilation task cannot replace a newer artifact",
+                "Let the queued successor finish; the previous artifact and dependency index remain current."));
+        if (const auto removed = delete_function_rows(artifact.function_identity); !removed)
+            return std::unexpected(removed.error());
+        if (const auto indexed = insert_dependency_rows(dependencies); !indexed)
+            return std::unexpected(indexed.error());
+        const auto backfill_status = std::string(dependency_index_detail::coverage_name(
+            static_cast<std::uint8_t>(dependencies.coverage)));
+        const auto indexed_function = connection_->execute_cached(
+            "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
+            "last_seen_project_revision,updated_at_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,function_identity) "
+            "DO UPDATE SET input_fingerprint=excluded.input_fingerprint,status=excluded.status,"
+            "last_seen_project_revision=excluded.last_seen_project_revision,updated_at_ms=excluded.updated_at_ms;",
+            std::array<std::string, 6>{project_id_, artifact.function_identity, artifact.input_fingerprint,
+                                       backfill_status, std::to_string(artifact.project_revision), now});
+        if (!indexed_function)
+            return std::unexpected(indexed_function.error());
+        if (lease_owner) {
+            const auto now = std::to_string(now_milliseconds());
+            const auto result_key = "artifact:" + artifact.function_identity + ":" + std::to_string(artifact.task_id);
+            const auto completed = connection_->execute_cached(
+                "UPDATE runtime_tasks SET input_fingerprint=?,requested_revision=?,status='completed',"
+                "lease_owner=NULL,lease_expires_at_ms=NULL,"
+                "completed_at_ms=?,updated_at_ms=?,result_key=? WHERE task_id=? AND status='running' AND lease_owner=?;",
+                std::array<std::string, 7>{artifact.input_fingerprint, std::to_string(artifact.project_revision), now, now,
+                                           result_key, std::to_string(artifact.task_id), std::string(*lease_owner)});
+            if (!completed)
+                return std::unexpected(completed.error());
+            if (*completed != 1)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "Decompilation queue lease changed before artifact completion"));
+        }
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        telemetry::log(telemetry::Severity::info, "dependency_index",
+                       "Decompilation artifact and dependencies published atomically",
+                       std::array{telemetry::Field{"recode.function.id", artifact.function_identity},
+                                  telemetry::Field{"recode.dependency.count",
+                                                   static_cast<std::int64_t>(dependencies.dependencies.size())},
+                                  telemetry::Field{"recode.dependency.coverage",
+                                                   std::string(dependency_index_detail::coverage_name(
+                                                       static_cast<std::uint8_t>(dependencies.coverage)))}});
+        return ArtifactPublicationStatus::published;
+    }
+
+public:
+
+    /// Stores a versioned RPC-ready function projection inside the durable artifact envelope.
+    /// @param function_identity Stable function ID whose presentation cache is being updated.
+    /// @param input_fingerprint Exact native input generation that the projection was built from.
+    /// @param presentation_json JSON object containing the generated source/graph DTO projection.
+    /// @return Success after a digest-preserving transaction, or a conflict if the generation is no longer current.
+    [[nodiscard]] core::Result<void> cache_presentation_artifact(std::string_view function_identity,
+                                                                  std::string_view input_fingerprint,
+                                                                  std::string_view presentation_json) {
+        if (function_identity.empty() || input_fingerprint.empty() || presentation_json.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Durable presentation caching requires a function, input generation, and JSON object"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto rows = connection_->query_text_rows(
+            "SELECT input_fingerprint,project_revision,source_task_id,schema_version,artifact_json,cfg_json,dfg_json,"
+            "inferred_prototype_json,digest FROM function_artifacts WHERE function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "No durable native artifact exists for RPC presentation caching"));
+        if (rows->front().size() != 9U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Runtime artifact row has an invalid shape"));
+        const auto& row = rows->front();
+        if (row[0] != input_fingerprint || row[3] != "1")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "RPC presentation belongs to a different or unsupported durable artifact generation"));
+        const auto source_task_id = dependency_index_detail::parse_u64(row[2], "artifact source task identity");
+        if (!source_task_id)
+            return std::unexpected(source_task_id.error());
+        const auto existing_digest = core::sha256_digest_hex(
+            dependency_index_detail::artifact_digest_material(row[4], row[5], row[6], row[7]));
+        if (existing_digest != row[8])
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Runtime artifact failed its digest check before RPC presentation update"));
+
+        const auto presentation_kind = connection_->query_text_rows(
+            "SELECT json_type(?);", std::array<std::string, 1>{std::string(presentation_json)});
+        if (!presentation_kind || presentation_kind->size() != 1U || presentation_kind->front().size() != 1U ||
+            presentation_kind->front().front() != "object")
+            return std::unexpected(presentation_kind ? core::Error::make(
+                                                           core::DiagnosticCode::invalid_argument,
+                                                           "RPC presentation cache must be a valid JSON object")
+                                                     : presentation_kind.error());
+
+        const auto latest_task = connection_->query_text_rows(
+            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
+            return std::unexpected(latest_task ? core::Error::make(
+                                                    core::DiagnosticCode::projection_failure,
+                                                    "Runtime presentation generation query returned an invalid row")
+                                               : latest_task.error());
+        const auto latest_task_id = dependency_index_detail::parse_u64(latest_task->front().front(),
+                                                                       "latest decompilation task identity");
+        if (!latest_task_id)
+            return std::unexpected(latest_task_id.error());
+        if (*latest_task_id > *source_task_id)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "A newer decompilation request invalidated RPC presentation caching"));
+
+        const auto projected = connection_->query_text_rows(
+            "SELECT json_set(?, '$.rpcArtifact', json(?));",
+            std::array<std::string, 2>{row[4], std::string(presentation_json)});
+        if (!projected || projected->size() != 1U || projected->front().size() != 1U)
+            return std::unexpected(projected ? core::Error::make(
+                                                  core::DiagnosticCode::projection_failure,
+                                                  "SQLite did not return the updated RPC presentation artifact")
+                                             : projected.error());
+        const auto& updated_artifact_json = projected->front().front();
+        const auto digest = core::sha256_digest_hex(dependency_index_detail::artifact_digest_material(
+            updated_artifact_json, row[5], row[6], row[7]));
+        const auto updated = connection_->execute_cached(
+            "UPDATE function_artifacts SET artifact_json=?,digest=?,updated_at_ms=? "
+            "WHERE function_identity=? AND input_fingerprint=? AND source_task_id=? AND schema_version=1;",
+            std::array<std::string, 6>{updated_artifact_json, digest, std::to_string(now_milliseconds()),
+                                       std::string(function_identity), std::string(input_fingerprint), row[2]});
+        if (!updated)
+            return std::unexpected(updated.error());
+        if (*updated != 1)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "Durable artifact generation changed during presentation caching"));
+        return transaction->commit();
+    }
+
+    /// Reads one durable artifact only when its current input fingerprint matches the requested generation.
+    /// @param function_identity Stable function ID to read.
+    /// @param input_fingerprint Exact binary/type/prototype/decompiler input fingerprint required by the caller.
+    /// @return Matching complete artifact, an empty optional on a cache miss/stale generation, or a storage error.
+    [[nodiscard]] core::Result<std::optional<FunctionArtifactEnvelope>>
+    get_artifact(std::string_view function_identity, std::string_view input_fingerprint) const {
+        if (function_identity.empty() || input_fingerprint.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Artifact reads require a function and input fingerprint"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT input_fingerprint,project_revision,source_task_id,schema_version,artifact_json,cfg_json,dfg_json,"
+            "inferred_prototype_json,digest FROM function_artifacts WHERE function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<FunctionArtifactEnvelope>{};
+        if (rows->front().size() != 9U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Runtime artifact row has an invalid shape"));
+        const auto& row = rows->front();
+        if (row[0] != input_fingerprint || row[3] != "1")
+            return std::optional<FunctionArtifactEnvelope>{};
+        const auto revision = dependency_index_detail::parse_u64(row[1], "artifact project revision");
+        const auto task_id = dependency_index_detail::parse_u64(row[2], "artifact source task identity");
+        if (!revision || !task_id)
+            return std::unexpected(!revision ? revision.error() : task_id.error());
+        const auto latest_task = connection_->query_text_rows(
+            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!latest_task || latest_task->size() != 1U || latest_task->front().size() != 1U)
+            return std::unexpected(latest_task ? core::Error::make(
+                                                    core::DiagnosticCode::projection_failure,
+                                                    "Runtime artifact generation query returned an invalid row")
+                                               : latest_task.error());
+        const auto latest_task_id = dependency_index_detail::parse_u64(latest_task->front().front(),
+                                                                       "latest decompilation task identity");
+        if (!latest_task_id)
+            return std::unexpected(latest_task_id.error());
+        // Any later durable request invalidates the old read immediately, including gated, retrying, or failed work.
+        if (*latest_task_id > *task_id)
+            return std::optional<FunctionArtifactEnvelope>{};
+        const auto expected_digest = core::sha256_digest_hex(
+            dependency_index_detail::artifact_digest_material(row[4], row[5], row[6], row[7]));
+        if (expected_digest != row[8])
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Runtime decompilation artifact failed its digest check",
+                "Requeue this function for decompilation; the sidecar artifact cannot be trusted."));
+        return std::optional<FunctionArtifactEnvelope>{FunctionArtifactEnvelope{
+            std::string(function_identity), row[0], *revision, row[4], row[5], row[6], row[7], *task_id}};
+    }
+
+    /// Returns a bounded keyset page using the reverse entity-to-function index.
+    /// @param key Stable entity key whose dependents are requested.
+    /// @param after_function_identity Exclusive cursor; an empty value begins at the first stable function identity.
+    /// @param limit Maximum returned functions, bounded to keep mutation fan-out memory proportional to the page.
+    /// @return Ordered matching function IDs and global coverage metadata, or a query/storage diagnostic.
+    [[nodiscard]] core::Result<DependentFunctionPage>
+    query_dependents(const DependencyKey& key, std::string_view after_function_identity,
+                     std::uint32_t limit) const {
+        if (key.entity_id.empty() || limit == 0U || limit > 500U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Dependency lookup requires an entity ID and limit 1..500"));
+        std::scoped_lock lock{mutex_};
+        const auto coverage = read_coverage_locked();
+        if (!coverage)
+            return std::unexpected(coverage.error());
+        const auto memory_region_alias = key.entity_kind == DependencyEntityKind::global_symbol
+                                             ? dependency_index_detail::memory_region_alias_for_global_symbol(
+                                                   key.entity_id)
+                                             : std::nullopt;
+        std::string sql =
+            "SELECT DISTINCT function_identity FROM function_dependencies WHERE project_id=? AND "
+            "((entity_kind=? AND entity_id=?)";
+        std::vector<std::string> values{
+            project_id_, std::string(dependency_index_detail::entity_kind_name(
+                             static_cast<std::uint8_t>(key.entity_kind))),
+            key.entity_id};
+        if (memory_region_alias) {
+            // Raw instruction references may retain the global's address but lack a resolved symbol identity.
+            sql += " OR (entity_kind='memory_region' AND entity_id=?)";
+            values.push_back(*memory_region_alias);
+        }
+        sql += ") ";
+        if (!key.facet.empty()) {
+            sql += "AND facet=? ";
+            values.push_back(key.facet);
+        }
+        // Read one look-ahead row so an exactly full final page does not advertise a cursor to an empty page.
+        sql += "AND function_identity>? ORDER BY function_identity ASC LIMIT ?;";
+        values.emplace_back(after_function_identity);
+        values.push_back(std::to_string(static_cast<std::uint64_t>(limit) + 1U));
+        const auto rows = connection_->query_text_rows(sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        DependentFunctionPage page;
+        page.coverage = coverage->complete ? DependencyCoverage::complete :
+                        coverage->incomplete_functions == 0U ? DependencyCoverage::partial :
+                                                               DependencyCoverage::unknown;
+        page.indexed_revision = coverage->indexed_revision;
+        const auto returned_count = std::min<std::size_t>(rows->size(), limit);
+        page.function_identities.reserve(returned_count);
+        for (std::size_t index = 0U; index < returned_count; ++index) {
+            const auto& row = (*rows)[index];
+            if (row.size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Dependency reverse-index row has an invalid shape"));
+            page.function_identities.push_back(row.front());
+        }
+        if (rows->size() > limit && !page.function_identities.empty())
+            page.next_cursor = page.function_identities.back();
+        return page;
+    }
+
+    /// Updates project-wide backfill coverage after a bounded enumeration or full index reconciliation.
+    /// @param project_revision Highest project revision whose function set and dependency results were observed.
+    /// @param total_functions Current function count in the project projection.
+    /// @param complete_functions Count with complete extraction through project_revision.
+    /// @return Success or a sidecar transaction/validation error.
+    [[nodiscard]] core::Result<void> set_coverage(std::uint64_t project_revision, std::uint64_t total_functions,
+                                                   std::uint64_t complete_functions) {
+        constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (project_revision > maximum || total_functions > maximum || complete_functions > total_functions)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Dependency coverage values exceed their supported range"));
+        const auto status = total_functions == 0U ? "unknown" :
+                            complete_functions == total_functions ? "complete" :
+                            complete_functions == 0U ? "unknown" :
+                                                       "partial";
+        std::scoped_lock lock{mutex_};
+        const auto stored = connection_->execute_cached(
+            "INSERT INTO dependency_project_coverage(singleton,indexed_revision,total_functions,complete_functions,"
+            "status,updated_at_ms) VALUES(1,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
+            "indexed_revision=excluded.indexed_revision,total_functions=excluded.total_functions,"
+            "complete_functions=excluded.complete_functions,status=excluded.status,"
+            "updated_at_ms=excluded.updated_at_ms;",
+            std::array<std::string, 5>{std::to_string(project_revision), std::to_string(total_functions),
+                                       std::to_string(complete_functions), status,
+                                       std::to_string(now_milliseconds())});
+        if (!stored)
+            return std::unexpected(stored.error());
+        return {};
+    }
+
+    /// Claims or resumes the versioned keyset backfill after safely expiring an abandoned process lease.
+    /// @param owner Unique live runtime session identity for this backfill worker.
+    /// @param project_revision Pinned project revision whose function set will be enumerated.
+    /// @param extractor_version Dependency extraction contract version required by current artifacts.
+    /// @param lease_duration Maximum time another process may wait before recovering an abandoned worker.
+    /// @return True when this owner holds the work lease; false when the scan is complete or another owner is live.
+    [[nodiscard]] core::Result<bool> claim_backfill(std::string_view owner, std::uint64_t project_revision,
+                                                     std::uint32_t extractor_version,
+                                                     std::chrono::milliseconds lease_duration =
+                                                         std::chrono::minutes{5}) {
+        constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (owner.empty() || extractor_version == 0U || project_revision > maximum ||
+            lease_duration <= std::chrono::milliseconds::zero())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Dependency backfill lease requires valid owner and version data"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto rows = connection_->query_text_rows(
+            "SELECT extractor_version,project_revision,cursor_last_modified_at,cursor_function_identity,total_functions,"
+            "enumeration_complete,lease_owner,lease_expires_at_ms FROM dependency_backfill_state WHERE project_id=?;",
+            std::array<std::string, 1>{project_id_});
+        if (!rows)
+            return std::unexpected(rows.error());
+        const auto now = now_milliseconds();
+        if (rows->empty()) {
+            const auto created = connection_->execute_cached(
+                "INSERT INTO dependency_backfill_state(project_id,extractor_version,project_revision,"
+                "cursor_last_modified_at,cursor_function_identity,total_functions,enumeration_complete,lease_owner,"
+                "lease_expires_at_ms,updated_at_ms) VALUES(?,?,?,NULL,'',0,0,?,?,?);",
+                std::array<std::string, 6>{project_id_, std::to_string(extractor_version),
+                                           std::to_string(project_revision), std::string(owner),
+                                           std::to_string(now + lease_duration.count()), std::to_string(now)});
+            if (!created)
+                return std::unexpected(created.error());
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return true;
+        }
+        if (rows->front().size() != 8U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Dependency backfill state row has an invalid shape"));
+        const auto stored_version = dependency_index_detail::parse_u64(rows->front()[0], "backfill extractor version");
+        const auto stored_revision = dependency_index_detail::parse_u64(rows->front()[1], "backfill project revision");
+        const auto total = dependency_index_detail::parse_u64(rows->front()[4], "backfill function count");
+        const auto completed = dependency_index_detail::parse_u64(rows->front()[5], "backfill completion flag");
+        const auto lease_expiry = dependency_index_detail::parse_i64(rows->front()[7], "backfill lease expiry");
+        if (!stored_version || !stored_revision || !total || !completed || !lease_expiry || *completed > 1U ||
+            *stored_version > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(!stored_version ? stored_version.error()
+                                   : !stored_revision ? stored_revision.error()
+                                   : !total          ? total.error()
+                                   : !completed      ? completed.error()
+                                   : !lease_expiry   ? lease_expiry.error()
+                                                     : core::Error::make(
+                                                           core::DiagnosticCode::projection_failure,
+                                                           "Dependency backfill state values are malformed"));
+        const bool extractor_changed = *stored_version != extractor_version;
+        const bool reset = extractor_changed || *stored_revision != project_revision;
+        if (reset) {
+            // A semantic extractor change invalidates every edge set; a project revision change only restarts
+            // enumeration so unchanged functions remain reusable and fingerprint changes stay selective.
+            if (extractor_changed) {
+                const auto invalidated = connection_->execute_cached(
+                    "UPDATE dependency_backfill_functions SET status='pending',updated_at_ms=? WHERE project_id=? "
+                    "AND status<>'removed';",
+                    std::array<std::string, 2>{std::to_string(now), project_id_});
+                if (!invalidated)
+                    return std::unexpected(invalidated.error());
+            }
+            const auto reset_state = connection_->execute_cached(
+                "UPDATE dependency_backfill_state SET extractor_version=?,project_revision=?,"
+                "cursor_last_modified_at=NULL,cursor_function_identity='',total_functions=0,enumeration_complete=0,"
+                "lease_owner=?,lease_expires_at_ms=?,updated_at_ms=? WHERE project_id=?;",
+                std::array<std::string, 6>{std::to_string(extractor_version), std::to_string(project_revision),
+                                           std::string(owner), std::to_string(now + lease_duration.count()),
+                                           std::to_string(now), project_id_});
+            if (!reset_state)
+                return std::unexpected(reset_state.error());
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return true;
+        }
+        if (*completed == 1U) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return false;
+        }
+        if (*lease_expiry > now && rows->front()[6] != owner) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return false;
+        }
+        const auto renewed = connection_->execute_cached(
+            "UPDATE dependency_backfill_state SET lease_owner=?,lease_expires_at_ms=?,updated_at_ms=? "
+            "WHERE project_id=? AND enumeration_complete=0;",
+            std::array<std::string, 4>{std::string(owner), std::to_string(now + lease_duration.count()),
+                                       std::to_string(now), project_id_});
+        if (!renewed)
+            return std::unexpected(renewed.error());
+        if (*renewed != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Dependency backfill lease changed during claim"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return true;
+    }
+
+    /// Reads the persistent revision, extractor, cursor, function count, completion, and current lease state.
+    /// @return One progress snapshot or an empty state before backfill has ever started.
+    [[nodiscard]] core::Result<std::optional<DependencyBackfillProgress>> backfill_progress() const {
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT extractor_version,project_revision,cursor_last_modified_at,cursor_function_identity,total_functions,"
+            "enumeration_complete,registry_initialized,lease_expires_at_ms FROM dependency_backfill_state WHERE project_id=?;",
+            std::array<std::string, 1>{project_id_});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<DependencyBackfillProgress>{};
+        if (rows->front().size() != 8U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Dependency backfill progress row has an invalid shape"));
+        const auto version = dependency_index_detail::parse_u64(rows->front()[0], "backfill extractor version");
+        const auto revision = dependency_index_detail::parse_u64(rows->front()[1], "backfill project revision");
+        const auto total = dependency_index_detail::parse_u64(rows->front()[4], "backfill function count");
+        const auto complete = dependency_index_detail::parse_u64(rows->front()[5], "backfill completion flag");
+        const auto initialized = dependency_index_detail::parse_u64(rows->front()[6], "backfill registry flag");
+        const auto expiry = dependency_index_detail::parse_i64(rows->front()[7], "backfill lease expiry");
+        if (!version || !revision || !total || !complete || !initialized || !expiry || *complete > 1U ||
+            *initialized > 1U ||
+            *version > std::numeric_limits<std::uint32_t>::max())
+            return std::unexpected(!version ? version.error()
+                                   : !revision ? revision.error()
+                                   : !total    ? total.error()
+                                   : !complete ? complete.error()
+                                   : !initialized ? initialized.error()
+                                   : !expiry   ? expiry.error()
+                                               : core::Error::make(
+                                                     core::DiagnosticCode::projection_failure,
+                                                     "Dependency backfill progress fields are malformed"));
+        DependencyBackfillProgress progress;
+        progress.extractor_version = static_cast<std::uint32_t>(*version);
+        progress.project_revision = *revision;
+        if (!rows->front()[2].empty()) {
+            const auto cursor = dependency_index_detail::parse_u64(rows->front()[2], "backfill timestamp cursor");
+            if (!cursor)
+                return std::unexpected(cursor.error());
+            progress.cursor_last_modified_at = *cursor;
+        }
+        progress.cursor_function_identity = rows->front()[3];
+        progress.total_functions = *total;
+        progress.registry_initialized = *initialized == 1U;
+        progress.enumeration_complete = *complete == 1U;
+        progress.lease_active = *expiry > now_milliseconds();
+        return std::optional<DependencyBackfillProgress>{std::move(progress)};
+    }
+
+    /// Stages one bounded set of stable function identities before queue insertion and cursor advancement.
+    /// @param owner Current process that holds the project backfill lease.
+    /// @param functions Function ID/fingerprint pairs returned by the pinned keyset page; external functions are omitted.
+    /// @return Identities whose current dependency rows are pending or incomplete, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<std::string>> stage_backfill_functions(
+        std::string_view owner, std::span<const std::pair<std::string, std::string>> functions) {
+        if (owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Staging dependency backfill requires its active lease owner"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto lease = connection_->query_text_rows(
+            "SELECT project_revision FROM dependency_backfill_state WHERE project_id=? AND lease_owner=? AND "
+            "lease_expires_at_ms>? AND enumeration_complete=0;",
+            std::array<std::string, 3>{project_id_, std::string(owner), std::to_string(now_milliseconds())});
+        if (!lease)
+            return std::unexpected(lease.error());
+        if (lease->size() != 1U || lease->front().size() != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Dependency backfill lease expired before page staging"));
+        const auto project_revision = dependency_index_detail::parse_u64(lease->front().front(),
+                                                                         "backfill staging revision");
+        if (!project_revision)
+            return std::unexpected(project_revision.error());
+        const auto now = std::to_string(now_milliseconds());
+        std::vector<std::string> unresolved;
+        unresolved.reserve(functions.size());
+        for (const auto& [function_identity, input_fingerprint] : functions) {
+            if (function_identity.empty() || input_fingerprint.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Backfill rows require stable function and input identities"));
+            const auto staged = connection_->execute_cached(
+                "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
+                "last_seen_project_revision,updated_at_ms) VALUES(?,?,?,'pending',?,?) "
+                "ON CONFLICT(project_id,function_identity) DO UPDATE SET "
+                "status=CASE WHEN dependency_backfill_functions.input_fingerprint<>excluded.input_fingerprint OR "
+                "dependency_backfill_functions.status='removed' THEN 'pending' ELSE dependency_backfill_functions.status "
+                "END,input_fingerprint=excluded.input_fingerprint,last_seen_project_revision="
+                "excluded.last_seen_project_revision,updated_at_ms=excluded.updated_at_ms;",
+                std::array<std::string, 5>{project_id_, function_identity, input_fingerprint,
+                                           std::to_string(*project_revision), now});
+            if (!staged)
+                return std::unexpected(staged.error());
+            const auto status = connection_->query_text_rows(
+                "SELECT status FROM dependency_backfill_functions WHERE project_id=? AND function_identity=?;",
+                std::array<std::string, 2>{project_id_, function_identity});
+            if (!status)
+                return std::unexpected(status.error());
+            if (status->size() != 1U || status->front().size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Staged dependency function status is unavailable"));
+            if (status->front().front() != "complete")
+                unresolved.push_back(function_identity);
+        }
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return unresolved;
+    }
+
+    /// Advances the durable keyset only after every function in the corresponding queue page was enqueued.
+    /// @param owner Current backfill lease owner.
+    /// @param last_modified_at Timestamp from the last function search row, absent only for an empty first page.
+    /// @param function_identity Stable entity ID paired with the timestamp cursor.
+    /// @param enumeration_complete Whether the pinned search returned the final page for this revision.
+    /// @return Success or a conflict/storage diagnostic that leaves the prior cursor intact.
+    [[nodiscard]] core::Result<void> advance_backfill(std::string_view owner,
+                                                      std::optional<std::uint64_t> last_modified_at,
+                                                      std::string_view function_identity,
+                                                      bool enumeration_complete) {
+        if (owner.empty() || (last_modified_at.has_value() != !function_identity.empty()) ||
+            (last_modified_at && *last_modified_at >
+                                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Dependency backfill cursor has an invalid keyset shape"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto now = now_milliseconds();
+        if (enumeration_complete) {
+            if (const auto removed = connection_->execute_cached(
+                    "UPDATE dependency_backfill_functions SET status='removed',updated_at_ms=? WHERE project_id=? "
+                    "AND status<>'removed' AND last_seen_project_revision<(SELECT project_revision FROM "
+                    "dependency_backfill_state WHERE project_id=?);",
+                    std::array<std::string, 3>{std::to_string(now), project_id_, project_id_});
+                !removed)
+                return std::unexpected(removed.error());
+            for (const auto table : {"dependency_path_segments", "dependency_access_sites", "function_dependencies",
+                                     "dependency_coverage"}) {
+                const auto pruned = connection_->execute_cached(
+                    "DELETE FROM " + std::string(table) + " WHERE project_id=? AND function_identity IN "
+                    "(SELECT function_identity FROM dependency_backfill_functions WHERE project_id=? AND "
+                    "status='removed' AND last_seen_project_revision<(SELECT project_revision FROM "
+                    "dependency_backfill_state WHERE project_id=?));",
+                    std::array<std::string, 3>{project_id_, project_id_, project_id_});
+                if (!pruned)
+                    return std::unexpected(pruned.error());
+            }
+            // Artifact rows use the database's single-project namespace and therefore have no project_id column.
+            const auto pruned_artifacts = connection_->execute_cached(
+                "DELETE FROM function_artifacts WHERE function_identity IN (SELECT function_identity FROM "
+                "dependency_backfill_functions WHERE project_id=? AND status='removed' AND "
+                "last_seen_project_revision<(SELECT project_revision FROM dependency_backfill_state WHERE project_id=?));",
+                std::array<std::string, 2>{project_id_, project_id_});
+            if (!pruned_artifacts)
+                return std::unexpected(pruned_artifacts.error());
+        }
+        const auto advanced = connection_->execute_cached(
+            "UPDATE dependency_backfill_state SET cursor_last_modified_at=NULLIF(?,''),cursor_function_identity=?,"
+            "total_functions=(SELECT count(*) FROM dependency_backfill_functions WHERE project_id=? AND status<>'removed'),"
+            "enumeration_complete=CAST(? AS INTEGER),registry_initialized=CASE WHEN CAST(? AS INTEGER)=1 THEN 1 "
+            "ELSE registry_initialized END,lease_owner=CASE WHEN CAST(? AS INTEGER)=1 THEN '' ELSE lease_owner END,"
+            "lease_expires_at_ms=CASE WHEN CAST(? AS INTEGER)=1 THEN 0 ELSE CAST(? AS INTEGER) END,"
+            "updated_at_ms=CAST(? AS INTEGER) "
+            "WHERE project_id=? AND lease_owner=? AND lease_expires_at_ms>CAST(? AS INTEGER) AND enumeration_complete=0;",
+            std::array<std::string, 12>{last_modified_at ? std::to_string(*last_modified_at) : std::string{},
+                                        std::string(function_identity), project_id_,
+                                        enumeration_complete ? "1" : "0", enumeration_complete ? "1" : "0",
+                                        enumeration_complete ? "1" : "0", enumeration_complete ? "1" : "0",
+                                        std::to_string(now + 5 * 60 * 1000), std::to_string(now), project_id_,
+                                        std::string(owner), std::to_string(now)});
+        if (!advanced)
+            return std::unexpected(advanced.error());
+        if (*advanced != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Dependency backfill lease expired before cursor advancement"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return {};
+    }
+
+    /// Marks a bounded set of mutation-affected functions unresolved before their gated jobs can run.
+    /// @param function_identities Stable function identities whose previous dependency generation is now stale.
+    /// @return Success or a storage error; pending rows remain conservative if event append later fails.
+    [[nodiscard]] core::Result<void> mark_functions_pending(std::span<const std::string> function_identities) {
+        if (function_identities.empty())
+            return {};
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto now = std::to_string(now_milliseconds());
+        for (const auto& function_identity : function_identities) {
+            if (function_identity.empty())
+                continue;
+            const auto pending = connection_->execute_cached(
+                "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
+                "updated_at_ms) VALUES(?,?,'','pending',?) ON CONFLICT(project_id,function_identity) DO UPDATE SET "
+                "status='pending',updated_at_ms=excluded.updated_at_ms;",
+                std::array<std::string, 3>{project_id_, function_identity, now});
+            if (!pending)
+                return std::unexpected(pending.error());
+        }
+        return transaction->commit();
+    }
+
+    /// Marks a removed function outside the backfill denominator without retaining stale reverse dependencies.
+    /// @param function_identity Stable function ID absent from the current pinned project model.
+    /// @return Success or a storage diagnostic.
+    [[nodiscard]] core::Result<void> mark_function_removed(std::string_view function_identity) {
+        if (function_identity.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Removed-function tracking requires a stable identity"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        if (const auto deleted = delete_function_rows(function_identity); !deleted)
+            return std::unexpected(deleted.error());
+        const auto marked = connection_->execute_cached(
+            "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
+            "updated_at_ms) VALUES(?,?,'','removed',?) ON CONFLICT(project_id,function_identity) DO UPDATE SET "
+            "status='removed',updated_at_ms=excluded.updated_at_ms;",
+            std::array<std::string, 3>{project_id_, std::string(function_identity),
+                                       std::to_string(now_milliseconds())});
+        if (!marked)
+            return std::unexpected(marked.error());
+        return transaction->commit();
+    }
+
+    /// Lists bounded pending, partial, and unknown function rows for conservative mutation fan-out.
+    /// @param after_function_identity Exclusive stable cursor from the previous page.
+    /// @param limit Maximum unresolved identities returned, from one through 500.
+    /// @return Ordered unresolved identities and an optional continuation cursor.
+    [[nodiscard]] core::Result<UncoveredFunctionPage>
+    uncovered_function_page(std::string_view after_function_identity, std::uint32_t limit) const {
+        if (limit == 0U || limit > 500U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Uncovered function page limit must be from 1 through 500"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT function_identity FROM dependency_backfill_functions WHERE project_id=? AND status<>'complete' "
+            "AND status<>'removed' AND function_identity>? ORDER BY function_identity ASC LIMIT ?;",
+            std::array<std::string, 3>{project_id_, std::string(after_function_identity), std::to_string(limit)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        UncoveredFunctionPage page;
+        page.function_identities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 1U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Uncovered dependency function row has an invalid shape"));
+            page.function_identities.push_back(row.front());
+        }
+        if (rows->size() == limit && !rows->empty())
+            page.next_cursor = rows->back().front();
+        return page;
+    }
+
+    /// Recomputes the coverage aggregate from the staged function registry after the queue reaches quiescence.
+    /// @param project_revision Current recovered project revision after all relevant durable jobs have published.
+    /// @return Updated project coverage, or storage/backfill progress diagnostics.
+    [[nodiscard]] core::Result<void> reconcile_coverage(std::uint64_t project_revision) {
+        const auto progress = backfill_progress();
+        if (!progress)
+            return std::unexpected(progress.error());
+        if (!progress->has_value() || !progress->value().enumeration_complete ||
+            progress->value().project_revision != project_revision)
+            return set_coverage(project_revision, 0U, 0U);
+        std::scoped_lock lock{mutex_};
+        const auto counts = connection_->query_text_rows(
+            "SELECT count(*),sum(CASE WHEN status='complete' THEN 1 ELSE 0 END) FROM "
+            "dependency_backfill_functions WHERE project_id=? AND status<>'removed';",
+            std::array<std::string, 1>{project_id_});
+        if (!counts)
+            return std::unexpected(counts.error());
+        if (counts->size() != 1U || counts->front().size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Backfill coverage aggregate returned an invalid row"));
+        const auto total = dependency_index_detail::parse_u64(counts->front()[0], "backfill total functions");
+        const auto complete = dependency_index_detail::parse_u64(counts->front()[1], "backfill complete functions");
+        if (!total || !complete)
+            return std::unexpected(!total ? total.error() : complete.error());
+        constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (project_revision > maximum)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Coverage revision exceeds SQLite's supported range"));
+        const auto status = *total == *complete ? "complete" : *complete == 0U ? "unknown" : "partial";
+        const auto stored = connection_->execute_cached(
+            "INSERT INTO dependency_project_coverage(singleton,indexed_revision,total_functions,complete_functions,"
+            "status,updated_at_ms) VALUES(1,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET "
+            "indexed_revision=excluded.indexed_revision,total_functions=excluded.total_functions,"
+            "complete_functions=excluded.complete_functions,status=excluded.status,"
+            "updated_at_ms=excluded.updated_at_ms;",
+            std::array<std::string, 5>{std::to_string(project_revision), std::to_string(*total),
+                                       std::to_string(*complete), status, std::to_string(now_milliseconds())});
+        if (!stored)
+            return std::unexpected(stored.error());
+        return {};
+    }
+
+    /// Releases a backfill lease after a bounded scan error so another live session can recover immediately.
+    /// @param owner Current process identity that owns the project backfill lease.
+    /// @return Success when the lease was cleared, or a storage diagnostic.
+    [[nodiscard]] core::Result<void> release_backfill(std::string_view owner) {
+        if (owner.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Releasing dependency backfill requires its lease owner"));
+        std::scoped_lock lock{mutex_};
+        const auto released = connection_->execute_cached(
+            "UPDATE dependency_backfill_state SET lease_owner='',lease_expires_at_ms=0,updated_at_ms=? "
+            "WHERE project_id=? AND lease_owner=? AND enumeration_complete=0;",
+            std::array<std::string, 3>{std::to_string(now_milliseconds()), project_id_, std::string(owner)});
+        if (!released)
+            return std::unexpected(released.error());
+        return {};
+    }
+
+    /// Reads the compact project-wide coverage watermark and function totals.
+    /// @return Coverage summary, with an unknown zero summary before backfill has run.
+    [[nodiscard]] core::Result<DependencyCoverageSummary> coverage() const {
+        std::scoped_lock lock{mutex_};
+        return read_coverage_locked();
+    }
+
+    /// Reconstructs every normalized access path stored for one function in source order.
+    /// @param function_identity Stable function ID whose access sites should be inspected.
+    /// @return Ordered access sites, including every nested field and array/pointer segment.
+    [[nodiscard]] core::Result<std::vector<DependencyAccessSite>>
+    access_sites(std::string_view function_identity) const {
+        if (function_identity.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Access-site reads require a function identity"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT site_identity,root_identity,resolved_leaf_type_identity,source_ordinal "
+            "FROM dependency_access_sites WHERE project_id=? AND function_identity=? "
+            "ORDER BY source_ordinal,site_identity;",
+            std::array<std::string, 2>{project_id_, std::string(function_identity)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        std::vector<DependencyAccessSite> result;
+        result.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Dependency access-site row has an invalid shape"));
+            const auto ordinal = dependency_index_detail::parse_u64(row[3], "access-site ordinal");
+            if (!ordinal || *ordinal > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(ordinal ? core::Error::make(core::DiagnosticCode::projection_failure,
+                                                                   "Access-site ordinal exceeds its supported range")
+                                               : ordinal.error());
+            DependencyAccessSite site{row[0], row[1], {}, row[2], static_cast<std::uint32_t>(*ordinal)};
+            const auto segments = connection_->query_text_rows(
+                "SELECT ordinal,segment_kind,field_identity,array_index,resolved_type_identity "
+                "FROM dependency_path_segments WHERE project_id=? AND function_identity=? AND site_identity=? "
+                "ORDER BY ordinal ASC;",
+                std::array<std::string, 3>{project_id_, std::string(function_identity), site.site_identity});
+            if (!segments)
+                return std::unexpected(segments.error());
+            for (std::size_t expected_ordinal = 0; expected_ordinal < segments->size(); ++expected_ordinal) {
+                const auto& segment = (*segments)[expected_ordinal];
+                if (segment.size() != 5U || segment[0] != std::to_string(expected_ordinal))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Dependency access path contains a missing segment"));
+                AccessPathSegmentKind kind;
+                if (segment[1] == "field")
+                    kind = AccessPathSegmentKind::field;
+                else if (segment[1] == "pointer_dereference")
+                    kind = AccessPathSegmentKind::pointer_dereference;
+                else if (segment[1] == "array_index")
+                    kind = AccessPathSegmentKind::array_index;
+                else
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                             "Dependency path contains an unsupported segment kind"));
+                site.path.push_back(AccessPathSegment{kind, segment[2], segment[3], segment[4]});
+            }
+            result.push_back(std::move(site));
+        }
+        return result;
+    }
+
+private:
+    /// Takes ownership of the runtime sidecar connection and stable project namespace.
+    /// @param connection Open SQLite runtime database with WAL/FULL durability.
+    /// @param project_id Project identity used in reverse dependency edges.
+    explicit SqliteDependencyIndex(std::shared_ptr<storage::SqliteConnection> connection, std::string project_id)
+        : connection_(std::move(connection)), project_id_(std::move(project_id)) {}
+
+    /// Applies the dependency/artifact schema without touching other independently versioned components.
+    /// @return Success or a schema/version diagnostic that leaves existing rows intact.
+    [[nodiscard]] core::Result<void> initialize_schema() {
+        if (const auto schema = connection_->execute(
+                "CREATE TABLE IF NOT EXISTS runtime_schema_versions(component TEXT PRIMARY KEY,version INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS function_artifacts(function_identity TEXT PRIMARY KEY,input_fingerprint TEXT "
+                "NOT NULL,project_revision INTEGER NOT NULL,source_task_id INTEGER NOT NULL,schema_version INTEGER NOT NULL,"
+                "artifact_json TEXT NOT NULL,cfg_json TEXT NOT NULL,dfg_json TEXT NOT NULL,inferred_prototype_json TEXT "
+                "NOT NULL,digest TEXT NOT NULL,updated_at_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS dependency_coverage(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
+                "input_fingerprint TEXT NOT NULL,project_revision INTEGER NOT NULL,coverage TEXT NOT NULL CHECK(coverage IN "
+                "('complete','partial','unknown')),PRIMARY KEY(project_id,function_identity));"
+                "CREATE TABLE IF NOT EXISTS function_dependencies(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
+                "input_fingerprint TEXT NOT NULL,entity_kind TEXT NOT NULL,entity_id TEXT NOT NULL,facet TEXT NOT NULL,"
+                "relation TEXT NOT NULL,site_identity TEXT NOT NULL DEFAULT '',PRIMARY KEY(project_id,function_identity,"
+                "entity_kind,entity_id,facet,relation,site_identity));"
+                "CREATE INDEX IF NOT EXISTS function_dependencies_reverse ON function_dependencies(project_id,entity_kind,"
+                "entity_id,facet,function_identity);"
+                "CREATE INDEX IF NOT EXISTS function_dependencies_forward ON function_dependencies(project_id,"
+                "function_identity,entity_kind,entity_id);"
+                "CREATE TABLE IF NOT EXISTS dependency_access_sites(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
+                "site_identity TEXT NOT NULL,root_identity TEXT NOT NULL,resolved_leaf_type_identity TEXT NOT NULL,"
+                "source_ordinal INTEGER NOT NULL,PRIMARY KEY(project_id,function_identity,site_identity));"
+                "CREATE TABLE IF NOT EXISTS dependency_path_segments(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
+                "site_identity TEXT NOT NULL,ordinal INTEGER NOT NULL,segment_kind TEXT NOT NULL,field_identity TEXT NOT NULL,"
+                "array_index TEXT NOT NULL,resolved_type_identity TEXT NOT NULL,PRIMARY KEY(project_id,function_identity,"
+                "site_identity,ordinal),FOREIGN KEY(project_id,function_identity,site_identity) REFERENCES "
+                "dependency_access_sites(project_id,function_identity,site_identity) ON DELETE CASCADE);"
+                "CREATE INDEX IF NOT EXISTS dependency_path_fields ON dependency_path_segments(project_id,field_identity,"
+                "function_identity,site_identity);"
+                "CREATE TABLE IF NOT EXISTS dependency_project_coverage(singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+                "indexed_revision INTEGER NOT NULL,total_functions INTEGER NOT NULL,complete_functions INTEGER NOT NULL,"
+                "status TEXT NOT NULL CHECK(status IN ('complete','partial','unknown')),updated_at_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS dependency_backfill_functions(project_id TEXT NOT NULL,function_identity TEXT "
+                "NOT NULL,input_fingerprint TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN "
+                "('pending','complete','partial','unknown','removed')),updated_at_ms INTEGER NOT NULL,"
+                "last_seen_project_revision INTEGER NOT NULL DEFAULT 0,"
+                "PRIMARY KEY(project_id,function_identity));"
+                "CREATE INDEX IF NOT EXISTS dependency_backfill_uncovered ON dependency_backfill_functions(project_id,"
+                "status,function_identity);"
+                "CREATE TABLE IF NOT EXISTS dependency_backfill_state(project_id TEXT PRIMARY KEY,extractor_version "
+                "INTEGER NOT NULL,project_revision INTEGER NOT NULL,cursor_last_modified_at INTEGER,"
+                "cursor_function_identity TEXT NOT NULL,total_functions INTEGER NOT NULL,enumeration_complete INTEGER "
+                "NOT NULL CHECK(enumeration_complete IN (0,1)),registry_initialized INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(registry_initialized IN (0,1)),lease_owner TEXT NOT NULL,lease_expires_at_ms INTEGER "
+                "NOT NULL,updated_at_ms INTEGER NOT NULL);");
+            !schema)
+            return std::unexpected(schema.error());
+        const auto version = connection_->query_text_rows(
+            "SELECT version FROM runtime_schema_versions WHERE component='dependency_index';");
+        if (!version)
+            return std::unexpected(version.error());
+        if (!version->empty()) {
+            const auto stored =
+                dependency_index_detail::parse_u64(version->front().front(), "dependency schema version");
+            if (!stored)
+                return std::unexpected(stored.error());
+            if (*stored > 4U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Runtime dependency schema is not supported",
+                    "Back up the project and open it with a backend that supports this sidecar version."));
+            if (*stored == 4U)
+                return {};
+            const auto columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_functions);");
+            if (!columns)
+                return std::unexpected(columns.error());
+            const bool has_last_seen_revision = std::ranges::any_of(*columns, [](const auto& row) {
+                return row.size() > 1U && row[1] == "last_seen_project_revision";
+            });
+            if (!has_last_seen_revision) {
+                const auto altered = connection_->execute_cached(
+                    "ALTER TABLE dependency_backfill_functions ADD COLUMN last_seen_project_revision INTEGER NOT NULL "
+                    "DEFAULT 0;");
+                if (!altered)
+                    return std::unexpected(altered.error());
+            }
+            const auto state_columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_state);");
+            if (!state_columns)
+                return std::unexpected(state_columns.error());
+            const bool has_registry_flag = std::ranges::any_of(*state_columns, [](const auto& row) {
+                return row.size() > 1U && row[1] == "registry_initialized";
+            });
+            if (!has_registry_flag) {
+                const auto altered = connection_->execute_cached(
+                    "ALTER TABLE dependency_backfill_state ADD COLUMN registry_initialized INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK(registry_initialized IN (0,1));");
+                if (!altered)
+                    return std::unexpected(altered.error());
+            }
+            const auto migrated = connection_->execute_cached(
+                "UPDATE runtime_schema_versions SET version='4' WHERE component='dependency_index';");
+            if (!migrated)
+                return std::unexpected(migrated.error());
+            return {};
+        }
+        if (const auto recorded = connection_->execute_cached(
+                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','4');");
+            !recorded)
+            return std::unexpected(recorded.error());
+        return {};
+    }
+
+    /// Begins one serialized SQLite writer transaction for artifact and dependency replacement.
+    /// @return Transaction guard or a sidecar begin error.
+    [[nodiscard]] core::Result<dependency_index_detail::Transaction> begin_transaction() {
+        if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun)
+            return std::unexpected(begun.error());
+        return dependency_index_detail::Transaction{connection_};
+    }
+
+    /// Validates stable identities and ensures every access path is stored in complete expression order.
+    /// @param snapshot Candidate dependency set to publish with its artifact.
+    /// @return Success when the snapshot can be represented without ambiguous or dangling access sites.
+    [[nodiscard]] static core::Result<void> validate_dependencies(const FunctionDependencySnapshot& snapshot) {
+        if (snapshot.function_identity.empty() || snapshot.input_fingerprint.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Dependency snapshots require function and input identities"));
+        if (snapshot.project_revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Dependency revision exceeds SQLite's supported range"));
+        std::unordered_map<std::string, DependencyAccessSite> sites;
+        for (const auto& dependency : snapshot.dependencies) {
+            if (dependency.key.entity_id.empty() || dependency.relation.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Dependency edges require a stable entity and relation"));
+            if (!dependency.access_site)
+                continue;
+            const auto& site = *dependency.access_site;
+            if (site.site_identity.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Access-site identities must be nonempty"));
+            if (const auto [iterator, inserted] = sites.emplace(site.site_identity, site);
+                !inserted && iterator->second != site)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A shared access-site identity cannot describe different ordered field paths"));
+            for (const auto& segment : site.path) {
+                if (segment.kind == AccessPathSegmentKind::field && segment.field_identity.empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Every field path segment requires its stable field ID"));
+                if (segment.kind != AccessPathSegmentKind::field && !segment.field_identity.empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Only field path segments may carry a field identity"));
+            }
+        }
+        return {};
+    }
+
+    /// Removes the prior access paths, dependency edges, and coverage marker for one function in the active transaction.
+    /// @param function_identity Function whose old generation is being superseded.
+    /// @return Success or the first SQLite deletion error.
+    [[nodiscard]] core::Result<void> delete_function_rows(std::string_view function_identity) {
+        const auto function = std::string(function_identity);
+        for (const auto table : {"dependency_path_segments", "dependency_access_sites", "function_dependencies",
+                                 "dependency_coverage"}) {
+            const auto deleted = connection_->execute_cached(
+                "DELETE FROM " + std::string(table) + " WHERE project_id=? AND function_identity=?;",
+                std::array<std::string, 2>{project_id_, function});
+            if (!deleted)
+                return std::unexpected(deleted.error());
+        }
+        return {};
+    }
+
+    /// Inserts edges and normalized ordered path segments for a new complete or explicitly incomplete snapshot.
+    /// @param snapshot Validated function dependency set belonging to the artifact being published.
+    /// @return Success or an insertion error that causes the caller's transaction to roll back.
+    [[nodiscard]] core::Result<void> insert_dependency_rows(const FunctionDependencySnapshot& snapshot) {
+        const auto coverage = connection_->execute_cached(
+            "INSERT INTO dependency_coverage(project_id,function_identity,input_fingerprint,project_revision,coverage) "
+            "VALUES(?,?,?,?,?);",
+            std::array<std::string, 5>{project_id_, snapshot.function_identity, snapshot.input_fingerprint,
+                                       std::to_string(snapshot.project_revision),
+                                       std::string(dependency_index_detail::coverage_name(
+                                           static_cast<std::uint8_t>(snapshot.coverage)))});
+        if (!coverage)
+            return std::unexpected(coverage.error());
+        for (const auto& dependency : snapshot.dependencies) {
+            const auto& site = dependency.access_site;
+            const std::string site_identity = site ? site->site_identity : std::string{};
+            const auto edge = connection_->execute_cached(
+                "INSERT OR IGNORE INTO function_dependencies(project_id,function_identity,input_fingerprint,entity_kind,"
+                "entity_id,facet,relation,site_identity) VALUES(?,?,?,?,?,?,?,?);",
+                std::array<std::string, 8>{
+                    project_id_, snapshot.function_identity, snapshot.input_fingerprint,
+                    std::string(dependency_index_detail::entity_kind_name(
+                        static_cast<std::uint8_t>(dependency.key.entity_kind))),
+                    dependency.key.entity_id, dependency.key.facet, dependency.relation, site_identity});
+            if (!edge)
+                return std::unexpected(edge.error());
+            if (!site)
+                continue;
+            const auto site_row = connection_->execute_cached(
+                "INSERT OR IGNORE INTO dependency_access_sites(project_id,function_identity,site_identity,root_identity,"
+                "resolved_leaf_type_identity,source_ordinal) VALUES(?,?,?,?,?,?);",
+                std::array<std::string, 6>{project_id_, snapshot.function_identity, site->site_identity,
+                                           site->root_identity, site->resolved_leaf_type_identity,
+                                           std::to_string(site->source_ordinal)});
+            if (!site_row)
+                return std::unexpected(site_row.error());
+            for (std::size_t ordinal = 0; ordinal < site->path.size(); ++ordinal) {
+                const auto& segment = site->path[ordinal];
+                const auto stored = connection_->execute_cached(
+                    "INSERT OR IGNORE INTO dependency_path_segments(project_id,function_identity,site_identity,ordinal,"
+                    "segment_kind,field_identity,array_index,resolved_type_identity) VALUES(?,?,?,?,?,?,?,?);",
+                    std::array<std::string, 8>{
+                        project_id_, snapshot.function_identity, site->site_identity, std::to_string(ordinal),
+                        std::string(dependency_index_detail::path_segment_name(
+                            static_cast<std::uint8_t>(segment.kind))),
+                        segment.field_identity, segment.array_index, segment.resolved_type_identity});
+                if (!stored)
+                    return std::unexpected(stored.error());
+            }
+        }
+        return {};
+    }
+
+    /// Reads the singleton coverage row and checks that the complete count does not exceed the function total.
+    /// @return Compact coverage totals, or a storage/shape diagnostic.
+    [[nodiscard]] core::Result<DependencyCoverageSummary> read_coverage_locked() const {
+        const auto rows = connection_->query_text_rows(
+            "SELECT indexed_revision,total_functions,complete_functions,status FROM dependency_project_coverage "
+            "WHERE singleton=1;");
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return DependencyCoverageSummary{};
+        if (rows->front().size() != 4U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Dependency coverage row has an invalid shape"));
+        const auto revision = dependency_index_detail::parse_u64(rows->front()[0], "coverage revision");
+        const auto total = dependency_index_detail::parse_u64(rows->front()[1], "total function count");
+        const auto complete = dependency_index_detail::parse_u64(rows->front()[2], "complete function count");
+        if (!revision || !total || !complete)
+            return std::unexpected(!revision ? revision.error() : !total ? total.error() : complete.error());
+        if (*complete > *total)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Dependency coverage counts exceed the current function count"));
+        return DependencyCoverageSummary{*revision, *total, *complete, *total - *complete,
+                                         rows->front()[3] == "complete" && *total == *complete};
+    }
+
+    /// Returns a nonnegative Unix-millisecond timestamp for artifact update metadata.
+    /// @return Current wall-clock milliseconds since the Unix epoch, or zero for a pre-epoch clock.
+    [[nodiscard]] static std::int64_t now_milliseconds() noexcept {
+        const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+        return std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+    }
+
+    /// Serializes multi-statement publication and reads on the shared SQLite connection.
+    mutable std::mutex mutex_;
+    /// SQLite connection for artifact envelopes and dependency relationships.
+    std::shared_ptr<storage::SqliteConnection> connection_;
+    /// Project namespace used to scope reverse and forward edge indexes in the sidecar.
+    std::string project_id_;
+};
+
+} // namespace recode::runtime::decompilation_index

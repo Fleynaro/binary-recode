@@ -135,20 +135,25 @@ protected:
         ASSERT_TRUE(setup_error_.empty()) << setup_error_;
     }
 
-    /// Uses the expanded static-CRT image for dense Listing, snapshot, PDB-name, function-report, source-map, and
-    /// local-type regressions.
+    /// Uses the expanded static-CRT image for dense Listing, snapshot, PDB-name, function-report, source-map, local-type,
+    /// and native source-edit regressions that require the exported entity-pointer prototype.
     /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
     /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
     static void select_fixture_for_current_test() {
         const auto* current_test = ::testing::UnitTest::GetInstance()->current_test_info();
         const std::string_view test_name = current_test == nullptr ? std::string_view{} : current_test->name();
-        // Dense Listing and PDB-specific regressions share the expanded image used to reproduce the screenshot data.
+        // These regressions need symbols and declarations present only in the expanded analyzer integration image.
         const bool needs_expanded_fixture =
             test_name.starts_with("SnapshotCreation") || test_name.starts_with("SnapshotLocalTypeAssignment") ||
             test_name.starts_with("GeneratedLocalArray") ||
             test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
             test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal") ||
-            test_name.starts_with("ListingMaterializesDenseInstructions");
+            test_name.starts_with("ListingMaterializesDenseInstructions") || test_name.starts_with("DependentLookup") ||
+            test_name == "SnapshotTargetMetadataRetainsUndefinedEightAbiWidth" ||
+            test_name == "GeneratedFunctionParameterRenameUsesStableSourceMapIdentity" ||
+            test_name == "RepeatedImplicitParameterRenamePreservesCanonicalName" ||
+            test_name == "GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity" ||
+            test_name == "OrdinaryFunctionPrototypeCanBeReplacedAndRestored";
         const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
         if (fixture_path_ == desired_fixture)
             return;
@@ -164,6 +169,7 @@ protected:
             // Analysis state belongs to the selected input image, so fixture changes must invalidate the suite cache.
             analyzed_ = false;
             analysis_error_.clear();
+            analyzed_snapshot_function_names_.clear();
         } catch (const std::exception& error) {
             setup_error_ = "Unable to select the integration fixture for the current test: " + std::string(error.what());
         } catch (...) {
@@ -195,6 +201,7 @@ protected:
             analyzed_ = false;
             analysis_error_.clear();
             analysis_result_ = JsonValue{};
+            analyzed_snapshot_function_names_.clear();
         } catch (const std::exception& error) {
             setup_error_ = "Unable to reopen project after close: " + std::string(error.what());
         }
@@ -296,8 +303,8 @@ protected:
     /// @return True when the requested function entries were analyzed with the snapshot-specific PDB profile.
     /// @throws std::exception If PDB lookup, RPC analysis, or project access fails.
     [[nodiscard]] static bool ensure_snapshot_functions_analyzed(std::span<const std::string_view> source_names) {
-        // The broad profile does not guarantee that every snapshot target has the exact PDB call graph needed for
-        // stable trace facts, so import these named procedures explicitly regardless of earlier test activity.
+        // The broad profile does not guarantee exact PDB facts; import only uncached targets and reuse successful
+        // imports while the same shared project remains open.
         analysis_error_.clear();
         if (source_names.empty()) {
             analysis_error_ = "Focused snapshot analysis requires at least one PDB procedure name";
@@ -307,16 +314,22 @@ protected:
             const PdbSymbolResolver symbols{fixture_path_};
             std::string function_rvas;
             for (const auto source_name : source_names) {
+                if (analyzed_snapshot_function_names_.contains(std::string{source_name}))
+                    continue;
                 if (!function_rvas.empty())
                     function_rvas.push_back(';');
                 function_rvas += std::format("0x{:X}", symbols.function_rva(source_name));
             }
+            if (function_rvas.empty())
+                return true;
             auto pdb_path = fixture_path_;
             pdb_path.replace_extension(".pdb");
             analysis_result_ = start_analysis_when_idle(
                 object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
                         {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()},
                                                                           {"functionRvas", function_rvas}})}})}}));
+            for (const auto source_name : source_names)
+                analyzed_snapshot_function_names_.emplace(source_name);
         } catch (const std::exception& error) {
             analysis_error_ = error.what();
         } catch (...) {
@@ -356,10 +369,16 @@ protected:
     /// @return `build/tests` beneath the function's generated source directory.
     /// @note Generated function basenames use `FUN_<uppercase absolute entry>`. Creating only this folder keeps
     /// snapshot tests from materializing every function's generated source file merely to prepare one test target.
-    /// @throws std::exception If function lookup fails or its entry address is missing or malformed.
+    /// @throws std::invalid_argument If the ID does not use the project's stable numeric function identity format.
     [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
-        const auto function = service().handle("function/get", object({{"functionId", std::string{function_id}}}));
-        const auto entry = std::stoull(function.at("entry").string(), nullptr, 0);
+        constexpr std::string_view identity_prefix{"function-"};
+        if (!function_id.starts_with(identity_prefix))
+            throw std::invalid_argument("Snapshot test directory requires a stable function identity");
+        const auto ordinal = function_id.substr(identity_prefix.size());
+        std::uint64_t entry{};
+        const auto [parsed_end, parse_error] = std::from_chars(ordinal.data(), ordinal.data() + ordinal.size(), entry);
+        if (parse_error != std::errc{} || parsed_end != ordinal.data() + ordinal.size())
+            throw std::invalid_argument("Snapshot test function identity has a malformed address suffix");
         return project_root_ / "recode" / "functions" / std::format("FUN_{:X}", entry) / "build" / "tests";
     }
 
@@ -574,6 +593,8 @@ protected:
     inline static JsonValue analysis_result_;
     /// Indicates that shared fixture analysis completed successfully.
     inline static bool analyzed_{};
+    /// PDB targets already imported into the currently open shared project.
+    inline static std::set<std::string> analyzed_snapshot_function_names_;
     /// Number of project reopen operations recorded by the fixture.
     inline static std::uint32_t reopen_count_{};
 };

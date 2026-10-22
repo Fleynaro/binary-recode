@@ -22,6 +22,7 @@ import recode.runtime.storage.projection;
 import recode.runtime.storage.retained_blob_store;
 import recode.observability.telemetry;
 import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
 import recode.test_report_snapshots;
 import std;
 namespace telemetry = recode::observability::telemetry;
@@ -35,7 +36,7 @@ TEST(RuntimeInfrastructureTest, WorkerPoolHonorsPriorityAndCancellation) {
     const core::ProjectId project{"worker-project"};
     std::atomic_int completed{};
     auto low =
-        pool.submit(project, core::contracts::WorkPriority::background, [&](core::contracts::CancellationToken token) {
+        pool.submit(project, workers::WorkPriority::background, [&](workers::CancellationToken token) {
             if (!token.stop_requested())
                 ++completed;
             return 7;
@@ -54,7 +55,7 @@ TEST(RuntimeInfrastructureTest, WorkerPoolCapacityWaiterWakesAfterDequeue) {
     std::promise<void> release_worker;
     auto release_signal = release_worker.get_future().share();
     auto active =
-        pool.submit(project, core::contracts::WorkPriority::background, [&](core::contracts::CancellationToken) {
+        pool.submit(project, workers::WorkPriority::background, [&](workers::CancellationToken) {
             worker_started.set_value();
             release_signal.wait();
             return 1;
@@ -68,8 +69,8 @@ TEST(RuntimeInfrastructureTest, WorkerPoolCapacityWaiterWakesAfterDequeue) {
         return;
     }
 
-    auto queued = pool.submit(project, core::contracts::WorkPriority::background,
-                              [](core::contracts::CancellationToken) { return 2; });
+    auto queued = pool.submit(project, workers::WorkPriority::background,
+                              [](workers::CancellationToken) { return 2; });
     if (!queued) {
         release_worker.set_value();
         FAIL() << queued.error().message;
@@ -77,11 +78,11 @@ TEST(RuntimeInfrastructureTest, WorkerPoolCapacityWaiterWakesAfterDequeue) {
 
     std::promise<void> waiter_finished;
     auto waiter_finished_signal = waiter_finished.get_future();
-    std::optional<core::contracts::Task<int>> deferred_task;
+    std::optional<workers::Task<int>> deferred_task;
     std::optional<core::Error> deferred_error;
     std::thread submitter([&] {
         auto deferred = pool.submit(
-            project, core::contracts::WorkPriority::background, [](core::contracts::CancellationToken) { return 3; },
+            project, workers::WorkPriority::background, [](workers::CancellationToken) { return 3; },
             telemetry::capture_context(), true);
         if (deferred)
             deferred_task.emplace(std::move(*deferred));
@@ -114,8 +115,8 @@ TEST(RuntimeInfrastructureTest, WorkerPoolPromotesDeferredSubmissionWhenQueueCap
     std::promise<void> worker_started;
     std::promise<void> release_worker;
     auto release_signal = release_worker.get_future().share();
-    auto active = pool.submit(project, core::contracts::WorkPriority::background,
-                              [&](core::contracts::CancellationToken) {
+    auto active = pool.submit(project, workers::WorkPriority::background,
+                              [&](workers::CancellationToken) {
                                   worker_started.set_value();
                                   release_signal.wait();
                                   return 1;
@@ -128,15 +129,15 @@ TEST(RuntimeInfrastructureTest, WorkerPoolPromotesDeferredSubmissionWhenQueueCap
         return;
     }
 
-    auto queued = pool.submit(project, core::contracts::WorkPriority::background,
-                              [](core::contracts::CancellationToken) { return 2; });
+    auto queued = pool.submit(project, workers::WorkPriority::background,
+                              [](workers::CancellationToken) { return 2; });
     if (!queued) {
         release_worker.set_value();
         FAIL() << queued.error().message;
         return;
     }
-    auto deferred = pool.submit(project, core::contracts::WorkPriority::background,
-                                [](core::contracts::CancellationToken) { return 3; }, telemetry::capture_context(),
+    auto deferred = pool.submit(project, workers::WorkPriority::background,
+                                [](workers::CancellationToken) { return 3; }, telemetry::capture_context(),
                                 false, true);
     if (!deferred) {
         release_worker.set_value();
@@ -162,7 +163,7 @@ TEST(RuntimeInfrastructureTest, WorkerPoolShutdownDrainsAcceptedQueue) {
     std::promise<void> release_worker;
     auto release_signal = release_worker.get_future().share();
     auto active =
-        pool.submit(project, core::contracts::WorkPriority::background, [&](core::contracts::CancellationToken) {
+        pool.submit(project, workers::WorkPriority::background, [&](workers::CancellationToken) {
             worker_started.set_value();
             release_signal.wait();
             return 1;
@@ -176,10 +177,10 @@ TEST(RuntimeInfrastructureTest, WorkerPoolShutdownDrainsAcceptedQueue) {
         return;
     }
 
-    auto first_queued = pool.submit(project, core::contracts::WorkPriority::background,
-                                    [](core::contracts::CancellationToken) { return 2; });
-    auto second_queued = pool.submit(project, core::contracts::WorkPriority::background,
-                                     [](core::contracts::CancellationToken) { return 3; });
+    auto first_queued = pool.submit(project, workers::WorkPriority::background,
+                                    [](workers::CancellationToken) { return 2; });
+    auto second_queued = pool.submit(project, workers::WorkPriority::background,
+                                     [](workers::CancellationToken) { return 3; });
     if (!first_queued || !second_queued) {
         release_worker.set_value();
         FAIL() << "The bounded queue rejected work before shutdown began";
@@ -191,8 +192,8 @@ TEST(RuntimeInfrastructureTest, WorkerPoolShutdownDrainsAcceptedQueue) {
     std::thread releaser([&] {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
         while (std::chrono::steady_clock::now() < deadline) {
-            const auto probe = pool.submit(project, core::contracts::WorkPriority::background,
-                                           [](core::contracts::CancellationToken) { return 4; });
+            const auto probe = pool.submit(project, workers::WorkPriority::background,
+                                           [](workers::CancellationToken) { return 4; });
             if (!probe && probe.error().code == core::DiagnosticCode::project_closed) {
                 shutdown_rejected_new_work.store(true);
                 break;
@@ -210,8 +211,8 @@ TEST(RuntimeInfrastructureTest, WorkerPoolShutdownDrainsAcceptedQueue) {
     EXPECT_EQ(second_queued->get(), 3);
     EXPECT_EQ(pool.queued(), 0U);
 
-    auto rejected = pool.submit(project, core::contracts::WorkPriority::background,
-                                [](core::contracts::CancellationToken) { return 4; });
+    auto rejected = pool.submit(project, workers::WorkPriority::background,
+                                [](workers::CancellationToken) { return 4; });
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error().code, core::DiagnosticCode::project_closed);
 }
@@ -227,8 +228,8 @@ TEST(RuntimeWorkerTelemetryTest, WorkerPoolRestoresCapturedTraceAndOperationCont
 
     workers::WorkerPool pool(workers::WorkerPoolConfig{1, 2});
     auto task = pool.submit(
-        core::ProjectId{"telemetry-project"}, core::contracts::WorkPriority::interactive,
-        [](core::contracts::CancellationToken) {
+        core::ProjectId{"telemetry-project"}, workers::WorkPriority::interactive,
+        [](workers::CancellationToken) {
             telemetry::Span child{"worker.context.verify"};
             return std::pair{telemetry::current_operation_id().value(), child.trace_id()};
         },

@@ -14,6 +14,298 @@ export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
 
+namespace function_artifact_decoder_detail {
+
+namespace rpc = recode::runtime::rpc;
+
+/// Parses one portable unsigned integer encoded as a decimal string or nonnegative JSON integer.
+/// @param value Serialized value to parse.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed unsigned value.
+/// @throws std::runtime_error when the value is absent, partial, negative, or out of range.
+[[nodiscard]] std::uint64_t parse_u64(const rpc::JsonValue& value, std::string_view label) {
+    if (value.is_integer()) {
+        const auto number = value.integer();
+        if (number < 0)
+            throw std::runtime_error("Durable decompilation contains a negative " + std::string(label));
+        return static_cast<std::uint64_t>(number);
+    }
+    if (!value.is_string())
+        throw std::runtime_error("Durable decompilation " + std::string(label) + " must be an unsigned integer");
+    const auto& text = value.string();
+    std::uint64_t parsed{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (error != std::errc{} || end != text.data() + text.size())
+        throw std::runtime_error("Durable decompilation contains an invalid " + std::string(label));
+    return parsed;
+}
+
+/// Parses one JSON integer into a 32-bit field after checking its signed representation.
+/// @param value Serialized integer to parse.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed 32-bit value.
+/// @throws std::runtime_error when the value is negative or exceeds the target field.
+[[nodiscard]] std::uint32_t parse_u32(const rpc::JsonValue& value, std::string_view label) {
+    const auto parsed = parse_u64(value, label);
+    if (parsed > std::numeric_limits<std::uint32_t>::max())
+        throw std::runtime_error("Durable decompilation contains an out-of-range " + std::string(label));
+    return static_cast<std::uint32_t>(parsed);
+}
+
+/// Parses an optional unsigned integer while preserving JSON null as the absent state.
+/// @param value Serialized optional value.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed integer or no value.
+[[nodiscard]] std::optional<std::uint64_t> parse_optional_u64(const rpc::JsonValue& value,
+                                                               std::string_view label) {
+    return value.is_null() ? std::nullopt : std::optional<std::uint64_t>{parse_u64(value, label)};
+}
+
+/// Parses an optional 32-bit integer while preserving JSON null as the absent state.
+/// @param value Serialized optional value.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed integer or no value.
+[[nodiscard]] std::optional<std::uint32_t> parse_optional_u32(const rpc::JsonValue& value,
+                                                               std::string_view label) {
+    return value.is_null() ? std::nullopt : std::optional<std::uint32_t>{parse_u32(value, label)};
+}
+
+/// Parses one documented variable-fact certainty spelling used in durable source-builder inputs.
+/// @param value Serialized fact-state spelling.
+/// @return Matching core fact state.
+/// @throws std::runtime_error when the spelling is not part of the versioned vocabulary.
+[[nodiscard]] core::FactState parse_fact_state(const rpc::JsonValue& value) {
+    if (!value.is_string())
+        throw std::runtime_error("Durable decompilation fact state must be a string");
+    if (value.string() == "unknown")
+        return core::FactState::unknown;
+    if (value.string() == "unavailable")
+        return core::FactState::unavailable;
+    if (value.string() == "empty")
+        return core::FactState::empty;
+    if (value.string() == "present")
+        return core::FactState::present;
+    throw std::runtime_error("Durable decompilation contains an unsupported fact state");
+}
+
+/// Parses a required JSON boolean without accepting integer-like substitutes.
+/// @param value Serialized flag.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Boolean flag.
+[[nodiscard]] bool parse_bool(const rpc::JsonValue& value, std::string_view label) {
+    if (!value.is_boolean())
+        throw std::runtime_error("Durable decompilation " + std::string(label) + " must be a boolean");
+    return value.boolean();
+}
+
+/// Parses a nullable JSON boolean for native flags whose absence is semantically meaningful.
+/// @param value Serialized optional flag.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Boolean value or no value.
+[[nodiscard]] std::optional<bool> parse_optional_bool(const rpc::JsonValue& value, std::string_view label) {
+    if (value.is_null())
+        return std::nullopt;
+    return parse_bool(value, label);
+}
+
+/// Restores one sequence of 64-bit identities from the portable decimal-string array.
+/// @param value JSON array of operation or markup identities.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Ordered identities as captured by the native result.
+[[nodiscard]] std::vector<std::uint64_t> parse_u64_array(const rpc::JsonValue& value, std::string_view label) {
+    if (!value.is_array())
+        throw std::runtime_error("Durable decompilation " + std::string(label) + " must be an array");
+    std::vector<std::uint64_t> result;
+    result.reserve(value.array().size());
+    for (const auto& item : value.array())
+        result.push_back(parse_u64(item, label));
+    return result;
+}
+
+/// Restores a data-flow variable using stable identities and the exact captured storage/live-range facts.
+/// @param value JSON object representing one recovered native variable.
+/// @return Owned variable description with no native pointer dependencies.
+[[nodiscard]] core::VariableDescription parse_variable(const rpc::JsonValue& value) {
+    if (!value.is_object())
+        throw std::runtime_error("Durable decompilation variable must be an object");
+    core::VariableDescription variable;
+    variable.id = core::EntityId{value.at("id").string()};
+    variable.name_state = parse_fact_state(value.at("nameState"));
+    variable.name = value.at("name").string();
+    variable.type_state = parse_fact_state(value.at("typeState"));
+    variable.type = core::DataTypeId{value.at("type").string()};
+    variable.storage_state = parse_fact_state(value.at("storageState"));
+    for (const auto& piece : value.at("storage").array())
+        variable.storage.pieces.emplace_back(piece.at("space").string(), parse_u64(piece.at("offset"), "storage offset"),
+                                             parse_u32(piece.at("size"), "storage size"));
+    variable.live_ranges_state = parse_fact_state(value.at("liveRangesState"));
+    for (const auto& range : value.at("liveRanges").array())
+        variable.live_ranges.push_back(core::AddressRange{
+            core::Address{core::AddressSpaceId{range.at("startSpace").string()},
+                         parse_u64(range.at("startOffset"), "live-range start")},
+            core::Address{core::AddressSpaceId{range.at("endSpace").string()},
+                         parse_u64(range.at("endOffset"), "live-range end")}});
+    variable.source = value.at("source").string();
+    variable.isolated = parse_bool(value.at("isolated"), "variable isolated flag");
+    variable.committed = parse_bool(value.at("committed"), "variable committed flag");
+    variable.first_use_address = parse_optional_u64(value.at("firstUseAddress"), "variable first-use address");
+    return variable;
+}
+
+/// Restores the source-builder subset of one complete native result from a durable artifact envelope.
+/// @param function Current canonical function snapshot that owns the immutable native evidence.
+/// @param envelope Durable artifact JSON object with the versioned `rpcBuildInput` member.
+/// @return Reconstructed complete result fields needed by `GeneratedFunctionArtifactBuilder`.
+/// @throws std::runtime_error when the envelope is malformed or uses an unsupported build-input version.
+[[nodiscard]] core::Decompilation restore(const core::FunctionSnapshot& function, const rpc::JsonValue& envelope) {
+    if (!envelope.is_object())
+        throw std::runtime_error("Durable function artifact must be a JSON object");
+    const auto* input = envelope.find("rpcBuildInput");
+    if (input == nullptr || !input->is_object() || !input->find("version") ||
+        !input->at("version").is_integer() || input->at("version").integer() != 1)
+        throw std::runtime_error("Durable function artifact has no supported RPC build input");
+    core::Decompilation result;
+    result.function = function.key;
+    result.read_revision = core::Revision{parse_u64(envelope.at("readRevision"), "read revision")};
+    result.status = core::DecompilationStatus::complete;
+    result.c_source = input->at("cSource").string();
+    result.high_pcode = input->at("highPcode").string();
+
+    for (const auto& value : input->at("markupNodes").array()) {
+        core::DecompilationMarkupNode node;
+        node.id = parse_u64(value.at("id"), "markup node identity");
+        node.element = value.at("element").string();
+        node.content = value.at("content").string();
+        node.selectable = parse_bool(value.at("selectable"), "markup selectable flag");
+        node.parent_id = parse_optional_u64(value.at("parentId"), "markup parent identity");
+        node.statement_id = parse_optional_u64(value.at("statementId"), "markup statement identity");
+        node.varnode_ref = parse_optional_u32(value.at("varnodeRef"), "markup varnode reference");
+        if (!value.at("fieldOffset").is_null()) {
+            if (!value.at("fieldOffset").is_integer())
+                throw std::runtime_error("Durable decompilation field offset must be an integer or null");
+            node.field_offset = value.at("fieldOffset").integer();
+        }
+        node.primary_operation_ref = parse_optional_u64(value.at("primaryOperationRef"), "markup operation reference");
+        node.operation_refs = parse_u64_array(value.at("operationRefs"), "markup operation references");
+        node.originating_addresses = parse_u64_array(value.at("originatingAddresses"), "markup source addresses");
+        result.markup_nodes.push_back(std::move(node));
+    }
+
+    for (const auto& value : input->at("varnodes").array()) {
+        core::DecompilationVarnodeProvenance varnode;
+        varnode.create_index = parse_u32(value.at("createIndex"), "varnode creation index");
+        varnode.space = value.at("space").string();
+        varnode.offset = parse_u64(value.at("offset"), "varnode offset");
+        varnode.size = parse_u32(value.at("size"), "varnode size");
+        varnode.defining_op = parse_optional_u64(value.at("definingOp"), "varnode definition");
+        varnode.high_variable_name = value.at("name").string();
+        varnode.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "varnode markup identities");
+        varnode.referenced_operation = parse_optional_u64(value.at("referencedOperation"), "referenced operation");
+        varnode.stable_symbol_identity = value.at("symbolIdentity").string();
+        varnode.symbol_first_use_address =
+            parse_optional_u64(value.at("symbolFirstUseAddress"), "symbol first-use address");
+        result.varnode_provenance.push_back(std::move(varnode));
+    }
+
+    for (const auto& value : input->at("pcodeOperations").array()) {
+        core::DecompilationPcodeOperationProvenance operation;
+        operation.sequence = parse_u64(value.at("sequence"), "P-code sequence");
+        operation.opcode = value.at("opcode").string();
+        operation.opcode_value = parse_u32(value.at("opcodeValue"), "P-code opcode value");
+        operation.address_space = value.at("addressSpace").string();
+        operation.address = parse_u64(value.at("address"), "P-code address");
+        operation.output_varnode = parse_optional_u32(value.at("outputVarnode"), "P-code output varnode");
+        for (const auto& input_id : value.at("inputVarnodes").array())
+            operation.input_varnodes.push_back(parse_u32(input_id, "P-code input varnode"));
+        operation.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "P-code markup identities");
+        operation.parent_block = parse_optional_u32(value.at("parentBlock"), "P-code parent block");
+        for (const auto& phi_value : value.at("phiInputs").array()) {
+            core::DecompilationPhiInputProvenance phi;
+            phi.operand_ordinal = parse_u32(phi_value.at("operandOrdinal"), "phi operand ordinal");
+            phi.predecessor_block = parse_optional_u32(phi_value.at("predecessorBlock"), "phi predecessor block");
+            phi.predecessor_outgoing_ordinal =
+                parse_optional_u32(phi_value.at("predecessorOutgoingOrdinal"), "phi outgoing ordinal");
+            phi.incoming_ordinal = parse_optional_u32(phi_value.at("incomingOrdinal"), "phi incoming ordinal");
+            operation.phi_inputs.push_back(std::move(phi));
+        }
+        if (!value.at("memorySpace").is_null())
+            operation.memory_space = value.at("memorySpace").string();
+        if (!value.at("callTargetSpace").is_null())
+            operation.call_target_space = value.at("callTargetSpace").string();
+        operation.call_target_address = parse_optional_u64(value.at("callTargetAddress"), "callee address");
+        result.pcode_provenance.push_back(std::move(operation));
+    }
+
+    for (const auto& value : input->at("instructionProvenance").array()) {
+        core::DecompilationInstructionProvenance instruction;
+        instruction.address_space = value.at("addressSpace").string();
+        instruction.address = parse_u64(value.at("address"), "instruction address");
+        instruction.length = parse_u32(value.at("length"), "instruction length");
+        instruction.pcode_operations = parse_u64_array(value.at("pcodeOperations"), "instruction P-code references");
+        instruction.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "instruction markup identities");
+        result.instruction_provenance.push_back(std::move(instruction));
+    }
+
+    for (const auto& value : input->at("debugMappings").array()) {
+        core::DecompilationDebugInstructionMapping mapping;
+        mapping.address = parse_u64(value.at("address"), "debug instruction address");
+        mapping.length = parse_u32(value.at("length"), "debug instruction length");
+        mapping.source_anchor_id = parse_u64(value.at("sourceAnchorId"), "debug source anchor");
+        const auto& kind = value.at("kind").string();
+        if (kind == "semantic")
+            mapping.kind = core::DecompilationDebugMappingKind::semantic;
+        else if (kind == "dataFlow")
+            mapping.kind = core::DecompilationDebugMappingKind::data_flow;
+        else if (kind == "coverage")
+            mapping.kind = core::DecompilationDebugMappingKind::coverage;
+        else
+            throw std::runtime_error("Durable decompilation contains an unsupported debug mapping kind");
+        result.debug_instruction_mappings.push_back(mapping);
+    }
+
+    for (const auto& value : input->at("recoveredVariables").array())
+        result.recovered_variables.push_back(parse_variable(value));
+
+    for (const auto& value : input->at("controlFlowBlocks").array()) {
+        core::DecompilationHighControlFlowBlock block;
+        block.id = parse_u32(value.at("id"), "CFG block identity");
+        block.address_space = value.at("addressSpace").string();
+        block.entry_address = parse_optional_u64(value.at("entryAddress"), "CFG block entry address");
+        result.high_control_flow_blocks.push_back(std::move(block));
+    }
+
+    for (const auto& value : input->at("controlFlowEdges").array()) {
+        core::DecompilationHighControlFlowEdge edge;
+        edge.source_block = parse_u32(value.at("sourceBlock"), "CFG source block");
+        edge.target_block = parse_u32(value.at("targetBlock"), "CFG target block");
+        edge.outgoing_ordinal = parse_u32(value.at("outgoingOrdinal"), "CFG outgoing ordinal");
+        edge.incoming_ordinal = parse_u32(value.at("incomingOrdinal"), "CFG incoming ordinal");
+        edge.back_edge = parse_bool(value.at("backEdge"), "CFG back-edge flag");
+        edge.loop_edge = parse_bool(value.at("loopEdge"), "CFG loop-edge flag");
+        edge.irreducible = parse_bool(value.at("irreducible"), "CFG irreducible flag");
+        edge.goto_edge = parse_bool(value.at("gotoEdge"), "CFG goto-edge flag");
+        edge.loop_exit = parse_bool(value.at("loopExit"), "CFG loop-exit flag");
+        edge.default_switch = parse_bool(value.at("defaultSwitch"), "CFG default-switch flag");
+        const auto& condition = value.at("conditionState").string();
+        if (condition == "unknown")
+            edge.condition_state = core::DecompilationHighControlFlowConditionState::unknown;
+        else if (condition == "noCondition")
+            edge.condition_state = core::DecompilationHighControlFlowConditionState::no_condition;
+        else if (condition == "cbranch")
+            edge.condition_state = core::DecompilationHighControlFlowConditionState::cbranch;
+        else
+            throw std::runtime_error("Durable decompilation contains an unsupported CFG condition state");
+        edge.branch_condition_value = parse_optional_u32(value.at("branchConditionValue"), "CFG condition varnode");
+        edge.native_true_edge = parse_optional_bool(value.at("nativeTrueEdge"), "CFG native true-edge flag");
+        edge.condition_boolean_flip = parse_optional_bool(value.at("conditionBooleanFlip"), "CFG boolean flip flag");
+        edge.fallthrough_when_true = parse_optional_bool(value.at("fallthroughWhenTrue"), "CFG fallthrough polarity");
+        result.high_control_flow_edges.push_back(std::move(edge));
+    }
+    return result;
+}
+
+} // namespace function_artifact_decoder_detail
+
 /// Supplies project-owned snapshots, overlays, and callbacks for one synchronous artifact build.
 /// All spans and references are borrowed until `GeneratedFunctionArtifactBuilder::build` returns.
 struct GeneratedFunctionArtifactBuildContext final {
@@ -70,6 +362,29 @@ struct GeneratedFunctionArtifactBuildContext final {
 /// Converts one completed native decompilation into the immutable generated source and mapping artifact.
 class GeneratedFunctionArtifactBuilder final {
 public:
+    /// Restores the native evidence subset required by RPC artifact and generated-test snapshot builders.
+    /// @param function Current canonical function snapshot owning the durable artifact.
+    /// @param durable_envelope Parsed durable native-artifact JSON object.
+    /// @return Reconstructed complete native result fields consumed by RPC-level builders.
+    /// @throws std::exception when the versioned source-builder input is malformed or unsupported.
+    [[nodiscard]] static core::Decompilation restore_from_durable(const core::FunctionSnapshot& function,
+                                                                  const JsonValue& durable_envelope) {
+        return function_artifact_decoder_detail::restore(function, durable_envelope);
+    }
+
+    /// Rebuilds a complete RPC presentation from provenance retained with the durable native artifact.
+    /// @param function Current canonical function snapshot selected by the project query.
+    /// @param durable_envelope Versioned native artifact object read from the runtime SQLite sidecar.
+    /// @param context Operation context carrying type/register resolution and source-map callbacks.
+    /// @return Generated source, High-Pcode DTOs, local bindings, and navigation mappings.
+    /// @throws std::exception when the durable build input is absent, malformed, or unsupported.
+    [[nodiscard]] static GeneratedFunctionArtifact
+    build_from_durable(const core::FunctionSnapshot& function, const JsonValue& durable_envelope,
+                       const GeneratedFunctionArtifactBuildContext& context) {
+        const auto restored = restore_from_durable(function, durable_envelope);
+        return build(function, restored, context);
+    }
+
     /// Builds generated text, P-Code DTOs, recovered local-variable storage, source mappings, and symbol entries.
     /// @param function Function identity or snapshot to process.
     /// @param decompilation Decompilation result used to build the generated function artifact.

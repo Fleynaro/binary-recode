@@ -86,7 +86,7 @@ using ProjectionRecoveryProgressCallback = std::function<void(const ProjectionRe
 /// Controls cancellation and optional progress reporting for a bounded projection recovery.
 struct ProjectionRecoveryOptions final {
     /// Stop request checked before recovery and between streamed history events and batches.
-    core::contracts::CancellationToken cancellation;
+    core::contracts::CancellationQuery cancellation;
     /// Optional callback invoked after a complete batch; exceptions fail recovery with a diagnostic.
     ProjectionRecoveryProgressCallback progress;
 };
@@ -121,6 +121,15 @@ struct ProjectionRecoverySummary final {
 }
 
 /// Coordinates append, projection apply, checkpoint persistence, and publication.
+/// Supplies runtime-owned work hooks at the serialized event-log durability boundary.
+struct ProjectionCommitHooks final {
+    /// Runs after validation and optimistic revision checking but before events.log is appended.
+    std::function<core::Result<void>(core::Revision, std::span<const core::events::EventDraft>)> before_append;
+    /// Runs after a known append/projection boundary; implementations may release a durable dispatch gate.
+    std::function<core::Result<void>(std::string_view)> after_boundary;
+};
+
+/// Coordinates append, projection apply, checkpoint persistence, and publication.
 class ProjectionCoordinator final {
 public:
     /// Takes ownership of the project-scoped infrastructure interfaces.
@@ -141,12 +150,12 @@ public:
     /// @param expected Expected current project revision for optimistic concurrency.
     [[nodiscard]] core::Result<core::contracts::AppendResult>
     commit(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts,
-           std::optional<core::Revision> expected = std::nullopt) {
+           std::optional<core::Revision> expected = std::nullopt, ProjectionCommitHooks hooks = {}) {
         const auto lock_wait_started = std::chrono::steady_clock::now();
         std::unique_lock lock(mutex_);
         const auto lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - lock_wait_started);
-        return commit_locked(project, drafts, expected, lock_wait);
+        return commit_locked(project, drafts, expected, lock_wait, hooks);
     }
 
     /// Commits a large logical operation as ordered bounded frames under one serialized writer lane.
@@ -156,7 +165,7 @@ public:
     /// @return Compact summary after all chunks publish, or a retryable partial-operation diagnostic.
     [[nodiscard]] core::Result<core::contracts::ChunkedCommitSummary>
     commit_chunked(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts,
-                   std::optional<core::Revision> expected = std::nullopt) {
+                   std::optional<core::Revision> expected = std::nullopt, ProjectionCommitHooks hooks = {}) {
         telemetry::Span span{"projection.commit_chunked", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "projections"};
         span.attribute("recode.project.id", project.value());
@@ -178,7 +187,7 @@ public:
         core::contracts::ChunkedCommitSummary summary{*current, *current, 0U, 0U};
         if (drafts.empty()) {
             // Preserve the ordinary append path's validation and no-op semantics without inventing a physical chunk.
-            const auto committed = commit_locked(project, drafts, expected, lock_wait);
+            const auto committed = commit_locked(project, drafts, expected, lock_wait, hooks);
             if (!committed) {
                 span.fail(committed.error(), "empty_commit");
                 return std::unexpected(committed.error());
@@ -207,7 +216,7 @@ public:
             const auto chunk = drafts.subspan(chunk_start, offset - chunk_start);
             const auto chunk_expected = summary.chunk_count == 0U ? expected : std::nullopt;
             const auto chunk_lock_wait = summary.chunk_count == 0U ? lock_wait : std::chrono::milliseconds{0};
-            auto committed = commit_locked(project, chunk, chunk_expected, chunk_lock_wait);
+            auto committed = commit_locked(project, chunk, chunk_expected, chunk_lock_wait, hooks);
             if (!committed) {
                 auto error = committed.error();
                 if (summary.chunk_count != 0U) {
@@ -263,7 +272,8 @@ private:
     /// @return Append result after projection visibility and event notification, or a stage-specific diagnostic.
     [[nodiscard]] core::Result<core::contracts::AppendResult>
     commit_locked(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts,
-                  std::optional<core::Revision> expected, std::chrono::milliseconds lock_wait) {
+                  std::optional<core::Revision> expected, std::chrono::milliseconds lock_wait,
+                  const ProjectionCommitHooks& hooks = {}) {
         telemetry::Span span{"projection.commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "projections"};
         span.attribute("recode.project.id", project.value());
@@ -291,11 +301,25 @@ private:
                                       "revision_check", false, span));
         if (expected)
             span.attribute("recode.project.revision.expected", static_cast<std::int64_t>(expected->value));
+        // Persist runtime refresh requests before the authoritative append while the project writer lock prevents
+        // another mutation from interleaving its dependency snapshot or revision with this batch.
+        if (hooks.before_append) {
+            if (const auto prepared = hooks.before_append(*current, drafts); !prepared)
+                return std::unexpected(record_commit_failure(prepared.error(), "before_append_hook", false, span));
+        }
         telemetry::Span append_span{"projection.commit.append", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "projections"};
         auto append = store_->append(project, drafts);
         if (!append) {
             append_span.fail(append.error().message);
+            // The project event did not become authoritative, so releasing this batch permits only harmless extra
+            // work. If gate release itself fails, startup recovery will release it after replaying the log.
+            if (hooks.after_boundary) {
+                if (const auto released = hooks.after_boundary("append_failed"); !released)
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "task_queue",
+                                              "Unable to release refresh work after an event append failure",
+                                              released.error());
+            }
             return std::unexpected(record_commit_failure(append.error(), "append", false, span));
         }
         append_span.attribute("recode.projection.commit.returned_event_count",
@@ -338,6 +362,20 @@ private:
             return std::unexpected(record_commit_failure(applied.error(), "projection_apply", true, span));
         }
         apply_span.result("applied");
+        // A handler may now capture the committed query revision. Notification delivery is independent of project
+        // state visibility, so the queue gate opens after durable and in-memory projection application.
+        if (hooks.after_boundary) {
+            if (const auto released = hooks.after_boundary("projection_visible"); !released) {
+                auto error = released.error();
+                error.code = core::DiagnosticCode::committed_projection_pending;
+                error.message = "Project state is committed, but queued refresh work could not be released: " +
+                                released.error().message;
+                error.remediation = "Reopen the project to recover the durable task gate after event-log replay.";
+                span.attribute("recode.projection.commit.publication_boundary", "projection_visible");
+                span.fail(error, "release_task_gate");
+                return std::unexpected(std::move(error));
+            }
+        }
         // The event bus owns callback details; this phase reports only whether the commit reached notification.
         telemetry::Span notify_span{"projection.commit.notify", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "event_bus"};

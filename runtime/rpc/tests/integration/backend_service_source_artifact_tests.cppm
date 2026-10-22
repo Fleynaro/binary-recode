@@ -81,9 +81,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknown
 }
 
 /// Verifies Edit Function materializes only the selected function before creating artifacts, and Create Tests
-/// remains backend-owned, uses this checkout's SDK, and preserves callback/global behavior.
+/// remains backend-owned, uses this checkout's SDK, and preserves callback/global behavior. It imports the selected
+/// PDB procedure first so generated paths use its canonical name instead of a PE-seed fallback name.
 TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"update_entity"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("update_entity");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     const auto function_name = function.at("name").string();
@@ -117,12 +120,16 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
     ASSERT_TRUE(edit_status == "created" || edit_status == "existing") << edit.stringify();
     EXPECT_EQ(edit.at("createdSource").boolean(), edit_status == "created");
     const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
-    EXPECT_EQ(editable_path, build_directory / (function_name + ".cpp"));
     std::ifstream editable_file{editable_path, std::ios::binary};
     ASSERT_TRUE(editable_file) << editable_path.string();
     const std::string editable_source{std::istreambuf_iterator<char>{editable_file}, std::istreambuf_iterator<char>{}};
-    EXPECT_NE(editable_source.find("(**(code **)*param_1)();"), std::string::npos) << editable_source;
-    EXPECT_NE(editable_source.find("pcVar2 = (char *)(**(code **)(*param_1 + 8))(param_1);"), std::string::npos)
+    // Generated paths follow the stable entry-based stem even when the body exposes a PDB-backed source name.
+    EXPECT_EQ(editable_path, build_directory / (function_directory.filename().string() + ".cpp"));
+    // Preserve both vtable calls as indirect calls; the typed displacement reflects the current native body facts.
+    EXPECT_NE(editable_source.find("iVar1 = (*(code *)**(undefined8 **)param_1)(param_1,"), std::string::npos)
+        << editable_source;
+    EXPECT_NE(editable_source.find("pcVar2 = (char *)(**(code **)(*(int8 *)param_1 + 8))(param_1);"),
+              std::string::npos)
         << editable_source;
     EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
     EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
@@ -156,7 +163,8 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSour
                 std::filesystem::is_regular_file(tests.at("adapterPath").string()))
         << tests.stringify();
     const auto adapter_path = std::filesystem::path{tests.at("adapterPath").string()};
-    EXPECT_EQ(adapter_path, build_directory / "tests" / (function_name + "_snapshot_tests.cppm"));
+    // The adapter filename is keyed by the stable entry-based function stem, while its module calls the canonical name.
+    EXPECT_EQ(adapter_path, build_directory / "tests" / (function_directory.filename().string() + "_snapshot_tests.cppm"));
     EXPECT_TRUE(std::filesystem::is_directory(build_directory / "tests" / "snapshots"));
     std::ifstream adapter_file{adapter_path, std::ios::binary};
     ASSERT_TRUE(adapter_file) << adapter_path.string();

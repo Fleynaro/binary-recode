@@ -30,8 +30,11 @@ import std;
 namespace recode::runtime::rpc::tests {
 namespace {
 /// Verifies a complete edited prototype regenerates the function header and restores shared fixture state.
+/// The selected fixture's PDB import supplies the ABI that the ordinary native decompiler projection cannot infer.
 TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndRestored) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const std::array<std::string_view, 1> pdb_targets{"update_entity_pointer"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
     const auto snapshot = service().handle("workspace/load", object({}));
     const auto function_id = function_id_for_export("update_entity_pointer");
     const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
@@ -112,7 +115,9 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     EXPECT_EQ(current.at("prototype").at("parameters").array()[1].at("id").string(), "second");
     EXPECT_EQ(current.at("prototype").at("parameters").array()[2].at("id").string(), "third");
 
-    const auto source_tree = service().handle("source/tree", object({{"generateAll", true}}));
+    // This assertion covers one edited function, so materialize its source directly instead of queueing every fixture function.
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = service().handle("source/tree", object({}));
     const auto header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
     });

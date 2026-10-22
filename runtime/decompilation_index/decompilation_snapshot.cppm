@@ -1,0 +1,1019 @@
+// Module purpose: This module converts one successful native decompilation into portable JSON artifacts and stable
+// dependency edges. Its source access walker preserves every pointer, nested-field, and array-index step while marking
+// extraction partial whenever providers do not establish complete coverage.
+export module recode.runtime.decompilation_index.snapshot;
+
+import std;
+import recode.core;
+import recode.core.digest;
+import recode.runtime.decompilation_index.index;
+import recode.observability.telemetry;
+
+namespace decompilation_snapshot_detail {
+
+namespace core = recode::core;
+
+/// Escapes one UTF-8 string according to JSON string rules without changing bytes above the control range.
+/// @param value Source text to encode without interpreting its contents.
+/// @return A quoted JSON string safe for the durable artifact envelope.
+[[nodiscard]] std::string quote_json(std::string_view value) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string output;
+    output.reserve(value.size() + 2U);
+    output.push_back('"');
+    for (const unsigned char byte : value) {
+        switch (byte) {
+            case '"':
+                output += "\\\"";
+                break;
+            case '\\':
+                output += "\\\\";
+                break;
+            case '\b':
+                output += "\\b";
+                break;
+            case '\f':
+                output += "\\f";
+                break;
+            case '\n':
+                output += "\\n";
+                break;
+            case '\r':
+                output += "\\r";
+                break;
+            case '\t':
+                output += "\\t";
+                break;
+            default:
+                if (byte < 0x20U) {
+                    output += "\\u00";
+                    output.push_back(digits[byte >> 4U]);
+                    output.push_back(digits[byte & 0x0fU]);
+                } else {
+                    output.push_back(static_cast<char>(byte));
+                }
+        }
+    }
+    output.push_back('"');
+    return output;
+}
+
+/// Serializes the source-builder inputs that cannot be reconstructed from display-only CFG/DFG summaries.
+/// @param decompilation Complete native result whose provenance must remain available after the worker exits.
+/// @return Versioned JSON object sufficient to rebuild generated source, High-Pcode DTOs, and instruction mappings.
+[[nodiscard]] std::string rpc_build_input_json(const core::Decompilation& decompilation) {
+    const auto optional_u64 = [](const std::optional<std::uint64_t>& value) {
+        return value ? quote_json(std::to_string(*value)) : std::string{"null"};
+    };
+    const auto optional_u32 = [](const std::optional<std::uint32_t>& value) {
+        return value ? std::to_string(*value) : std::string{"null"};
+    };
+    const auto optional_bool = [](const std::optional<bool>& value) {
+        return value ? (*value ? std::string{"true"} : std::string{"false"}) : std::string{"null"};
+    };
+    const auto fact_state = [](core::FactState state) -> std::string_view {
+        switch (state) {
+        case core::FactState::unknown:
+            return "unknown";
+        case core::FactState::unavailable:
+            return "unavailable";
+        case core::FactState::empty:
+            return "empty";
+        case core::FactState::present:
+            return "present";
+        }
+        return "unknown";
+    };
+    const auto append_u64_array = [](std::string& output, const auto& values) {
+        output.push_back('[');
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            if (index != 0U)
+                output.push_back(',');
+            output += quote_json(std::to_string(values[index]));
+        }
+        output.push_back(']');
+    };
+
+    std::string output{"{\"version\":1,\"cSource\":"};
+    output += quote_json(decompilation.c_source);
+    output += ",\"highPcode\":" + quote_json(decompilation.high_pcode) + ",\"markupNodes\":[";
+    for (std::size_t index = 0; index < decompilation.markup_nodes.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& node = decompilation.markup_nodes[index];
+        output += "{\"id\":" + quote_json(std::to_string(node.id));
+        output += ",\"element\":" + quote_json(node.element) + ",\"content\":" + quote_json(node.content);
+        output += ",\"selectable\":" + std::string(node.selectable ? "true" : "false");
+        output += ",\"parentId\":" + optional_u64(node.parent_id);
+        output += ",\"statementId\":" + optional_u64(node.statement_id);
+        output += ",\"varnodeRef\":" + optional_u32(node.varnode_ref);
+        output += ",\"fieldOffset\":" + (node.field_offset ? std::to_string(*node.field_offset) : "null");
+        output += ",\"primaryOperationRef\":" + optional_u64(node.primary_operation_ref);
+        output += ",\"operationRefs\":";
+        append_u64_array(output, node.operation_refs);
+        output += ",\"originatingAddresses\":";
+        append_u64_array(output, node.originating_addresses);
+        output.push_back('}');
+    }
+    output += "],\"varnodes\":[";
+    for (std::size_t index = 0; index < decompilation.varnode_provenance.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& varnode = decompilation.varnode_provenance[index];
+        output += "{\"createIndex\":" + std::to_string(varnode.create_index);
+        output += ",\"space\":" + quote_json(varnode.space);
+        output += ",\"offset\":" + quote_json(std::to_string(varnode.offset));
+        output += ",\"size\":" + std::to_string(varnode.size);
+        output += ",\"definingOp\":" + optional_u64(varnode.defining_op);
+        output += ",\"name\":" + quote_json(varnode.high_variable_name) + ",\"clangNodeIds\":";
+        append_u64_array(output, varnode.clang_node_ids);
+        output += ",\"referencedOperation\":" + optional_u64(varnode.referenced_operation);
+        output += ",\"symbolIdentity\":" + quote_json(varnode.stable_symbol_identity);
+        output += ",\"symbolFirstUseAddress\":" + optional_u64(varnode.symbol_first_use_address) + "}";
+    }
+    output += "],\"pcodeOperations\":[";
+    for (std::size_t index = 0; index < decompilation.pcode_provenance.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& operation = decompilation.pcode_provenance[index];
+        output += "{\"sequence\":" + quote_json(std::to_string(operation.sequence));
+        output += ",\"opcode\":" + quote_json(operation.opcode);
+        output += ",\"opcodeValue\":" + std::to_string(operation.opcode_value);
+        output += ",\"addressSpace\":" + quote_json(operation.address_space);
+        output += ",\"address\":" + quote_json(std::to_string(operation.address));
+        output += ",\"outputVarnode\":" + optional_u32(operation.output_varnode) + ",\"inputVarnodes\":[";
+        for (std::size_t input = 0; input < operation.input_varnodes.size(); ++input) {
+            if (input != 0U)
+                output.push_back(',');
+            output += std::to_string(operation.input_varnodes[input]);
+        }
+        output += "],\"clangNodeIds\":";
+        append_u64_array(output, operation.clang_node_ids);
+        output += ",\"parentBlock\":" + optional_u32(operation.parent_block) + ",\"phiInputs\":[";
+        for (std::size_t phi_index = 0; phi_index < operation.phi_inputs.size(); ++phi_index) {
+            if (phi_index != 0U)
+                output.push_back(',');
+            const auto& phi = operation.phi_inputs[phi_index];
+            output += "{\"operandOrdinal\":" + std::to_string(phi.operand_ordinal);
+            output += ",\"predecessorBlock\":" + optional_u32(phi.predecessor_block);
+            output += ",\"predecessorOutgoingOrdinal\":" + optional_u32(phi.predecessor_outgoing_ordinal);
+            output += ",\"incomingOrdinal\":" + optional_u32(phi.incoming_ordinal) + "}";
+        }
+        output += "],\"memorySpace\":" + (operation.memory_space ? quote_json(*operation.memory_space) : "null");
+        output += ",\"callTargetSpace\":" +
+                  (operation.call_target_space ? quote_json(*operation.call_target_space) : "null");
+        output += ",\"callTargetAddress\":" + optional_u64(operation.call_target_address) + "}";
+    }
+    output += "],\"instructionProvenance\":[";
+    for (std::size_t index = 0; index < decompilation.instruction_provenance.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& instruction = decompilation.instruction_provenance[index];
+        output += "{\"addressSpace\":" + quote_json(instruction.address_space);
+        output += ",\"address\":" + quote_json(std::to_string(instruction.address));
+        output += ",\"length\":" + std::to_string(instruction.length) + ",\"pcodeOperations\":[";
+        for (std::size_t op_index = 0; op_index < instruction.pcode_operations.size(); ++op_index) {
+            if (op_index != 0U)
+                output.push_back(',');
+            output += quote_json(std::to_string(instruction.pcode_operations[op_index]));
+        }
+        output += "],\"clangNodeIds\":";
+        append_u64_array(output, instruction.clang_node_ids);
+        output.push_back('}');
+    }
+    output += "],\"debugMappings\":[";
+    for (std::size_t index = 0; index < decompilation.debug_instruction_mappings.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& mapping = decompilation.debug_instruction_mappings[index];
+        const auto kind = mapping.kind == core::DecompilationDebugMappingKind::semantic ? "semantic"
+                          : mapping.kind == core::DecompilationDebugMappingKind::data_flow ? "dataFlow"
+                                                                                             : "coverage";
+        output += "{\"address\":" + quote_json(std::to_string(mapping.address));
+        output += ",\"length\":" + std::to_string(mapping.length);
+        output += ",\"sourceAnchorId\":" + quote_json(std::to_string(mapping.source_anchor_id));
+        output += ",\"kind\":" + quote_json(kind) + "}";
+    }
+    output += "],\"recoveredVariables\":[";
+    for (std::size_t index = 0; index < decompilation.recovered_variables.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& variable = decompilation.recovered_variables[index];
+        output += "{\"id\":" + quote_json(variable.id.value());
+        output += ",\"nameState\":" + quote_json(fact_state(variable.name_state));
+        output += ",\"name\":" + quote_json(variable.name);
+        output += ",\"typeState\":" + quote_json(fact_state(variable.type_state));
+        output += ",\"type\":" + quote_json(variable.type.value());
+        output += ",\"storageState\":" + quote_json(fact_state(variable.storage_state)) + ",\"storage\":[";
+        for (std::size_t piece_index = 0; piece_index < variable.storage.pieces.size(); ++piece_index) {
+            if (piece_index != 0U)
+                output.push_back(',');
+            const auto& piece = variable.storage.pieces[piece_index];
+            output += "{\"space\":" + quote_json(piece.space.name());
+            output += ",\"offset\":" + quote_json(std::to_string(piece.offset));
+            output += ",\"size\":" + std::to_string(piece.size) + "}";
+        }
+        output += "],\"liveRangesState\":" + quote_json(fact_state(variable.live_ranges_state)) +
+                  ",\"liveRanges\":[";
+        for (std::size_t range_index = 0; range_index < variable.live_ranges.size(); ++range_index) {
+            if (range_index != 0U)
+                output.push_back(',');
+            const auto& range = variable.live_ranges[range_index];
+            output += "{\"startSpace\":" + quote_json(range.start.space.name());
+            output += ",\"startOffset\":" + quote_json(std::to_string(range.start.offset));
+            output += ",\"endSpace\":" + quote_json(range.end.space.name());
+            output += ",\"endOffset\":" + quote_json(std::to_string(range.end.offset)) + "}";
+        }
+        output += "],\"source\":" + quote_json(variable.source);
+        output += ",\"isolated\":" + std::string(variable.isolated ? "true" : "false");
+        output += ",\"committed\":" + std::string(variable.committed ? "true" : "false");
+        output += ",\"firstUseAddress\":" + optional_u64(variable.first_use_address) + "}";
+    }
+    output += "],\"controlFlowBlocks\":[";
+    for (std::size_t index = 0; index < decompilation.high_control_flow_blocks.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& block = decompilation.high_control_flow_blocks[index];
+        output += "{\"id\":" + std::to_string(block.id);
+        output += ",\"addressSpace\":" + quote_json(block.address_space);
+        output += ",\"entryAddress\":" + optional_u64(block.entry_address) + "}";
+    }
+    output += "],\"controlFlowEdges\":[";
+    for (std::size_t index = 0; index < decompilation.high_control_flow_edges.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& edge = decompilation.high_control_flow_edges[index];
+        output += "{\"sourceBlock\":" + std::to_string(edge.source_block);
+        output += ",\"targetBlock\":" + std::to_string(edge.target_block);
+        output += ",\"outgoingOrdinal\":" + std::to_string(edge.outgoing_ordinal);
+        output += ",\"incomingOrdinal\":" + std::to_string(edge.incoming_ordinal);
+        output += ",\"backEdge\":" + std::string(edge.back_edge ? "true" : "false");
+        output += ",\"loopEdge\":" + std::string(edge.loop_edge ? "true" : "false");
+        output += ",\"irreducible\":" + std::string(edge.irreducible ? "true" : "false");
+        output += ",\"gotoEdge\":" + std::string(edge.goto_edge ? "true" : "false");
+        output += ",\"loopExit\":" + std::string(edge.loop_exit ? "true" : "false");
+        output += ",\"defaultSwitch\":" + std::string(edge.default_switch ? "true" : "false");
+        output += ",\"conditionState\":" + quote_json(core::high_control_flow_condition_state_name(edge.condition_state));
+        output += ",\"branchConditionValue\":" + optional_u32(edge.branch_condition_value);
+        output += ",\"nativeTrueEdge\":" + optional_bool(edge.native_true_edge);
+        output += ",\"conditionBooleanFlip\":" + optional_bool(edge.condition_boolean_flip);
+        output += ",\"fallthroughWhenTrue\":" + optional_bool(edge.fallthrough_when_true) + "}";
+    }
+    output += "]}";
+    return output;
+}
+
+/// Returns true for the ASCII identifier characters emitted by the generated C printer.
+/// @param value Character inspected by the small source access scanner.
+/// @return Whether the character can begin or continue a C identifier.
+[[nodiscard]] constexpr bool identifier_start(char value) noexcept {
+    return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_';
+}
+
+/// Returns true for a C identifier character after its first byte.
+/// @param value Character inspected by the small source access scanner.
+/// @return Whether the character can continue a C identifier.
+[[nodiscard]] constexpr bool identifier_part(char value) noexcept {
+    return identifier_start(value) || (value >= '0' && value <= '9');
+}
+
+/// Blanks comments and literals while preserving newlines and source offsets for access-site identities.
+/// @param source Generated C source whose non-code text should not create false member accesses.
+/// @return Same-length source where comments and literal contents are spaces except line breaks.
+[[nodiscard]] std::string mask_comments_and_literals(std::string_view source) {
+    std::string masked{source};
+    enum class State : std::uint8_t {
+        /// Ordinary generated C code where access paths may begin.
+        code,
+        /// A line comment whose contents must not be interpreted as member access.
+        line_comment,
+        /// A block comment whose contents must not be interpreted as member access.
+        block_comment,
+        /// A double-quoted string whose contents must not be interpreted as member access.
+        string_literal,
+        /// A single-quoted C character literal whose contents must not be interpreted as member access.
+        character_literal,
+        /// A Ghidra backtick/apostrophe pseudo-symbol token, rather than a C literal.
+        quoted_identifier,
+    };
+    State state{State::code};
+    bool escaped{};
+    for (std::size_t index = 0; index < masked.size(); ++index) {
+        const char current = masked[index];
+        const char next = index + 1U < masked.size() ? masked[index + 1U] : '\0';
+        if (state == State::line_comment) {
+            if (current == '\n')
+                state = State::code;
+            else
+                masked[index] = ' ';
+            continue;
+        }
+        if (state == State::block_comment) {
+            if (current != '\n')
+                masked[index] = ' ';
+            if (current == '*' && next == '/') {
+                masked[index + 1U] = ' ';
+                ++index;
+                state = State::code;
+            }
+            continue;
+        }
+        if (state == State::quoted_identifier) {
+            // Ghidra terminates these pseudo-identifiers with an apostrophe; an unmatched line ending must not hide
+            // subsequent source statements even if a malformed token omitted that delimiter.
+            if (current == '\n')
+                state = State::code;
+            else
+                masked[index] = ' ';
+            if (current == '\'')
+                state = State::code;
+            continue;
+        }
+        if (state == State::string_literal || state == State::character_literal) {
+            const auto prior_state = state;
+            if (current != '\n')
+                masked[index] = ' ';
+            if (escaped) {
+                escaped = false;
+            } else if (current == '\\') {
+                escaped = true;
+            } else if ((prior_state == State::string_literal && current == '"') ||
+                       (prior_state == State::character_literal && current == '\'')) {
+                state = State::code;
+            }
+            continue;
+        }
+        if (current == '/' && next == '/') {
+            masked[index] = ' ';
+            masked[index + 1U] = ' ';
+            ++index;
+            state = State::line_comment;
+        } else if (current == '/' && next == '*') {
+            masked[index] = ' ';
+            masked[index + 1U] = ' ';
+            ++index;
+            state = State::block_comment;
+        } else if (current == '"') {
+            masked[index] = ' ';
+            state = State::string_literal;
+        } else if (current == '`') {
+            const auto closing_quote = source.find('\'', index + 1U);
+            const auto line_break = source.find('\n', index + 1U);
+            // Ghidra's `symbol' spelling is a printer token, not a C character literal; masking just this token
+            // preserves later C statements such as field writes that occur on the next line.
+            if (closing_quote != std::string_view::npos &&
+                (line_break == std::string_view::npos || closing_quote < line_break)) {
+                masked[index] = ' ';
+                state = State::quoted_identifier;
+            }
+        } else if (current == '\'') {
+            masked[index] = ' ';
+            state = State::character_literal;
+        }
+    }
+    return masked;
+}
+
+/// Removes only typedef wrappers and rejects cycles rather than imposing a field-depth cutoff.
+/// @param type_id Current canonical type identity to resolve.
+/// @param types Type descriptors cached for this one extraction pass.
+/// @return Concrete non-typedef descriptor, or null for a missing/cyclic type chain.
+[[nodiscard]] const core::DataTypeDescriptor* unwrap_typedef(
+    std::string_view type_id, const std::map<std::string, const core::DataTypeDescriptor*, std::less<>>& types) {
+    std::set<std::string, std::less<>> visited;
+    while (!type_id.empty() && visited.insert(std::string(type_id)).second) {
+        const auto found = types.find(type_id);
+        if (found == types.end())
+            return nullptr;
+        if (found->second->kind != core::DataTypeKind::typedef_type)
+            return found->second;
+        type_id = found->second->element_type;
+    }
+    return nullptr;
+}
+
+/// Canonicalizes a constant decimal or hexadecimal array index and bounds dynamic text retained for diagnostics.
+/// @param expression Source expression between matching array brackets.
+/// @return Canonical decimal constant, or a bounded expression identity for a dynamic index.
+[[nodiscard]] std::string normalize_array_index(std::string_view expression) {
+    while (!expression.empty() && std::isspace(static_cast<unsigned char>(expression.front())) != 0)
+        expression.remove_prefix(1U);
+    while (!expression.empty() && std::isspace(static_cast<unsigned char>(expression.back())) != 0)
+        expression.remove_suffix(1U);
+    if (!expression.empty()) {
+        std::uint64_t value{};
+        int base = 10;
+        auto digits = expression;
+        if (digits.size() > 2U && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+            digits.remove_prefix(2U);
+            base = 16;
+        }
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value, base);
+        if (error == std::errc{} && end == digits.data() + digits.size())
+            return std::to_string(value);
+    }
+    constexpr std::size_t maximum_dynamic_expression_bytes = 64U;
+    std::string normalized{"dynamic:"};
+    normalized.append(expression.substr(0U, maximum_dynamic_expression_bytes));
+    return normalized;
+}
+
+/// Renders one recovered function signature in a small versioned JSON form for prototype reads after restart.
+/// @param signature Recovered or explicit signature captured by the native decompilation.
+/// @return JSON object with return, ordered parameters, calling convention, and behavior flags.
+[[nodiscard]] std::string signature_json(const core::FunctionSignature& signature) {
+    std::string output{"{\"returnType\":"};
+    output += quote_json(signature.return_type.value());
+    output += ",\"callingConvention\":" + quote_json(signature.calling_convention.name);
+    output += ",\"noReturn\":" + std::string(signature.no_return ? "true" : "false");
+    output += ",\"variadic\":" + std::string(signature.variadic ? "true" : "false");
+    output += ",\"inline\":" + std::string(signature.inline_hint ? "true" : "false");
+    output += ",\"thisCall\":" + std::string(signature.this_call ? "true" : "false");
+    output += ",\"source\":" + quote_json(signature.source) + ",\"parameters\":[";
+    for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+        if (index != 0U)
+            output.push_back(',');
+        const auto& parameter = signature.parameters[index];
+        output += "{\"id\":" + quote_json(parameter.id);
+        output += ",\"name\":" + quote_json(parameter.name);
+        output += ",\"type\":" + quote_json(parameter.type.value());
+        output += ",\"ordinal\":" + std::to_string(parameter.ordinal);
+        output += ",\"indirect\":" + std::string(parameter.indirect ? "true" : "false") + "}";
+    }
+    output += "]}";
+    return output;
+}
+
+/// Builds function-local fingerprint material without coupling unrelated project revisions to this artifact.
+/// @param function Identity, address, body, prototype, and local facts supplied to native execution.
+/// @return Versioned input bytes suitable for SHA-256 hashing; dependency-triggered successor tasks invalidate old
+/// artifacts independently of the project-wide revision counter.
+[[nodiscard]] std::string fingerprint_material(const core::FunctionSnapshot& function) {
+    std::string material{"decompilation-input-v2;"};
+    material += function.key.entity.value() + ';' + function.key.entry.space.name() + ';' +
+                std::to_string(function.key.entry.offset) + ';' + function.name + ';';
+    for (const auto& range : function.body.ranges())
+        material += range.start.space.name() + ':' + std::to_string(range.start.offset) + ':' +
+                    std::to_string(range.end.offset) + ';';
+    if (function.signature)
+        material += signature_json(*function.signature);
+    for (const auto& variable : function.variables)
+        material += variable.id.value() + ':' + variable.name + ':' + variable.type.value() + ';';
+    return material;
+}
+
+} // namespace decompilation_snapshot_detail
+
+export namespace recode::runtime::decompilation_index {
+
+namespace core = recode::core;
+namespace telemetry = recode::observability::telemetry;
+
+/// Names a function-scoped variable and its canonical source type for access-path extraction.
+struct DependencyVariableType final {
+    /// Stable function-local or parameter identity used as the access-site root.
+    std::string stable_identity;
+    /// Source-level spelling used by generated C member expressions.
+    std::string source_name;
+    /// Canonical type identity before pointer, array, or typedef traversal.
+    std::string type_identity;
+};
+
+/// Returns all stable field and type dependencies resolved from one function's generated member expressions.
+struct ExtractedFieldDependencies final {
+    /// One ordered access site for each resolved member chain in generated source.
+    std::vector<DependencyAccessSite> access_sites;
+    /// One reverse-index edge per function/entity/site relationship.
+    std::vector<FunctionDependency> dependencies;
+    /// Completeness remains partial when generated text cannot resolve every memory access category.
+    DependencyCoverage coverage{DependencyCoverage::partial};
+};
+
+/// Extracts arbitrary-depth field, pointer, and array paths from generated source using canonical type identities.
+class DecompilationDependencyExtractor final {
+public:
+    /// Resolves generated member chains such as `p->field1->field2[23]` without a fixed nesting limit.
+    /// @param function_identity Stable owner identity used to create deterministic per-source access sites.
+    /// @param generated_source Native C body whose non-code text is ignored by the scanner.
+    /// @param types Canonical descriptors available at the captured project revision.
+    /// @param variables Stable names and type roots for parameters and locals in the same result.
+    /// @return All resolved field paths and indexed edges; unresolved syntax remains visible as partial coverage.
+    [[nodiscard]] static core::Result<ExtractedFieldDependencies>
+    extract_source_field_paths(std::string_view function_identity, std::string_view generated_source,
+                              std::span<const core::DataTypeDescriptor> types,
+                              std::span<const DependencyVariableType> variables) {
+        if (function_identity.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Field dependency extraction requires a function identity"));
+        std::map<std::string, const core::DataTypeDescriptor*, std::less<>> types_by_identity;
+        for (const auto& type : types)
+            if (!type.id.empty())
+                types_by_identity.emplace(type.id, &type);
+        std::map<std::string, const DependencyVariableType*, std::less<>> variables_by_name;
+        std::set<std::string, std::less<>> ambiguous_variable_names;
+        for (const auto& variable : variables)
+            if (!variable.source_name.empty() && !variable.type_identity.empty()) {
+                const auto [found, inserted] = variables_by_name.try_emplace(variable.source_name, &variable);
+                // Decompiler snapshots may repeat one parameter as a canonical argument and a recovered local;
+                // retaining the first same-typed binding keeps its stable root without discarding valid field uses.
+                if (!inserted && found->second->type_identity != variable.type_identity)
+                    ambiguous_variable_names.insert(variable.source_name);
+            }
+
+        auto source = decompilation_snapshot_detail::mask_comments_and_literals(generated_source);
+        std::size_t body_start = source.find('{');
+        if (body_start != std::string::npos)
+            ++body_start;
+        else
+            body_start = 0U;
+        ExtractedFieldDependencies extracted;
+        bool unresolved_member_chain{};
+        std::uint32_t source_ordinal{};
+        for (std::size_t offset = body_start; offset < source.size();) {
+            if (!decompilation_snapshot_detail::identifier_start(source[offset])) {
+                ++offset;
+                continue;
+            }
+            const auto identifier_start = offset;
+            while (offset < source.size() && decompilation_snapshot_detail::identifier_part(source[offset]))
+                ++offset;
+            const auto identifier = std::string_view{source}.substr(identifier_start, offset - identifier_start);
+            const auto root = variables_by_name.find(identifier);
+            if (root == variables_by_name.end() || ambiguous_variable_names.contains(identifier)) {
+                auto possible_member = offset;
+                while (possible_member < source.size() &&
+                       std::isspace(static_cast<unsigned char>(source[possible_member])) != 0)
+                    ++possible_member;
+                // Unmapped/ambiguous roots followed by member syntax are unresolved dependencies, not zero matches.
+                if ((possible_member < source.size() && source[possible_member] == '.') ||
+                    (possible_member + 1U < source.size() && source[possible_member] == '-' &&
+                     source[possible_member + 1U] == '>'))
+                    unresolved_member_chain = true;
+                continue;
+            }
+
+            auto cursor = offset;
+            auto current_type = root->second->type_identity;
+            std::vector<AccessPathSegment> path;
+            std::vector<std::string> field_identities;
+            std::string leaf_type;
+            std::size_t member_operator_count{};
+            for (;;) {
+                while (cursor < source.size() && std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
+                    ++cursor;
+                if (cursor < source.size() && source[cursor] == '[') {
+                    const auto open = cursor++;
+                    std::size_t nesting = 1U;
+                    while (cursor < source.size() && nesting != 0U) {
+                        if (source[cursor] == '[')
+                            ++nesting;
+                        else if (source[cursor] == ']')
+                            --nesting;
+                        if (nesting != 0U)
+                            ++cursor;
+                    }
+                    if (nesting != 0U)
+                        break;
+                    const auto expression = std::string_view{source}.substr(open + 1U, cursor - open - 1U);
+                    ++cursor;
+                    const auto* concrete = decompilation_snapshot_detail::unwrap_typedef(current_type, types_by_identity);
+                    if (concrete == nullptr ||
+                        (concrete->kind != core::DataTypeKind::array && concrete->kind != core::DataTypeKind::pointer))
+                        break;
+                    current_type = concrete->element_type;
+                    path.push_back(AccessPathSegment{AccessPathSegmentKind::array_index, {},
+                                                     decompilation_snapshot_detail::normalize_array_index(expression),
+                                                     current_type});
+                    leaf_type = current_type;
+                    continue;
+                }
+
+                if (cursor + 1U < source.size() && source[cursor] == '-' && source[cursor + 1U] == '>') {
+                    cursor += 2U;
+                    ++member_operator_count;
+                    std::set<std::string, std::less<>> visited;
+                    const core::DataTypeDescriptor* pointer_type{};
+                    while (!current_type.empty() && visited.insert(current_type).second) {
+                        const auto found = types_by_identity.find(current_type);
+                        if (found == types_by_identity.end())
+                            break;
+                        if (found->second->kind == core::DataTypeKind::typedef_type) {
+                            current_type = found->second->element_type;
+                            continue;
+                        }
+                        pointer_type = found->second;
+                        break;
+                    }
+                    if (pointer_type == nullptr || pointer_type->kind != core::DataTypeKind::pointer)
+                        break;
+                    current_type = pointer_type->element_type;
+                    path.push_back(AccessPathSegment{AccessPathSegmentKind::pointer_dereference, {}, {}, current_type});
+                    leaf_type = current_type;
+                } else if (cursor < source.size() && source[cursor] == '.') {
+                    ++cursor;
+                    ++member_operator_count;
+                } else {
+                    break;
+                }
+                while (cursor < source.size() && std::isspace(static_cast<unsigned char>(source[cursor])) != 0)
+                    ++cursor;
+                if (cursor >= source.size() || !decompilation_snapshot_detail::identifier_start(source[cursor]))
+                    break;
+                const auto field_start = cursor;
+                while (cursor < source.size() && decompilation_snapshot_detail::identifier_part(source[cursor]))
+                    ++cursor;
+                const auto field_name = std::string_view{source}.substr(field_start, cursor - field_start);
+                const auto* aggregate = decompilation_snapshot_detail::unwrap_typedef(current_type, types_by_identity);
+                if (aggregate == nullptr ||
+                    (aggregate->kind != core::DataTypeKind::structure &&
+                     aggregate->kind != core::DataTypeKind::union_type))
+                    break;
+                const core::DataTypeField* selected_field{};
+                for (const auto& field : aggregate->fields) {
+                    if (field.name != field_name)
+                        continue;
+                    if (selected_field != nullptr) {
+                        selected_field = nullptr;
+                        break;
+                    }
+                    selected_field = &field;
+                }
+                if (selected_field == nullptr || selected_field->id.empty())
+                    break;
+                current_type = selected_field->type_id;
+                leaf_type = current_type;
+                path.push_back(AccessPathSegment{AccessPathSegmentKind::field, selected_field->id, {}, current_type});
+                field_identities.push_back(selected_field->id);
+            }
+
+            // The chain has already been interpreted from its root; skip its member names so same-spelled locals
+            // cannot create duplicate or false access sites while preserving scanning after the expression.
+            offset = std::max(offset, cursor);
+            if (member_operator_count != field_identities.size())
+                unresolved_member_chain = true;
+            if (field_identities.empty())
+                continue;
+            const auto site_identity = std::string(function_identity) + ":source:" + std::to_string(identifier_start);
+            DependencyAccessSite site{site_identity, root->second->stable_identity, std::move(path), leaf_type,
+                                      source_ordinal++};
+            extracted.access_sites.push_back(site);
+            for (const auto& field_id : field_identities)
+                extracted.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::structure_field, field_id, {}}, "field_access", site});
+            if (!leaf_type.empty())
+                extracted.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::data_type, leaf_type, {}}, "field_value_type", site});
+        }
+        extracted.coverage = unresolved_member_chain ? DependencyCoverage::partial : DependencyCoverage::complete;
+        return extracted;
+    }
+};
+
+/// Couples durable native source/graph JSON to the dependency snapshot extracted from the same input revision.
+struct DurableDecompilationSnapshot final {
+    /// Portable JSON artifact and CFG/DFG representations published with the dependency rows.
+    FunctionArtifactEnvelope artifact;
+    /// Stable function/entity relationships and coverage produced by the source/native evidence extractor.
+    FunctionDependencySnapshot dependencies;
+};
+
+/// Builds one versioned SQLite-ready artifact and its matching stable dependency snapshot.
+class DecompilationSnapshotBuilder final {
+public:
+    /// Serializes the RPC-facing subset of native provenance independently for round-trip and cache validation.
+    /// @param decompilation Complete native result whose source-builder input should be retained.
+    /// @return Versioned JSON object nested inside each durable artifact envelope.
+    [[nodiscard]] static std::string rpc_build_input(const core::Decompilation& decompilation) {
+        return decompilation_snapshot_detail::rpc_build_input_json(decompilation);
+    }
+
+    /// Computes the versioned identity used by artifact cache reads for one function snapshot.
+    /// @param function Current canonical function data captured by the query layer.
+    /// @return SHA-256 fingerprint for function-local inputs; project revision is persisted separately for provenance.
+    [[nodiscard]] static std::string input_fingerprint(const core::FunctionSnapshot& function) {
+        return core::sha256_digest_hex(decompilation_snapshot_detail::fingerprint_material(function));
+    }
+
+    /// Serializes one complete native result and extracts all dependencies supported by its captured facts.
+    /// @param function Exact revision-pinned function snapshot submitted to the native decompiler.
+    /// @param decompilation Complete native result returned for that same function and revision.
+    /// @param query Revision-pinned project query used for canonical types and target identities.
+    /// @param task_id Durable task identity used to reject older running output.
+    /// @return A matching portable artifact/dependency pair, or a validation/provider diagnostic.
+    [[nodiscard]] static core::Result<DurableDecompilationSnapshot>
+    build(const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
+          const core::contracts::IProjectQuery& query, std::uint64_t task_id) {
+        if (task_id == 0U || decompilation.status != core::DecompilationStatus::complete ||
+            decompilation.function.entity != function.key.entity ||
+            decompilation.read_revision != query.current_revision())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Durable decompilation snapshot requires a complete result from its current pinned function revision"));
+
+        const auto function_identity = function.key.entity.value();
+        const auto fingerprint = input_fingerprint(function);
+        std::vector<DependencyVariableType> variable_types;
+        if (function.signature) {
+            for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                const auto& parameter = function.signature->parameters[index];
+                const auto stable_id = parameter.id.empty()
+                                           ? function_identity + ".parameter." + std::to_string(parameter.ordinal)
+                                           : parameter.id;
+                variable_types.push_back({stable_id, parameter.name, parameter.type.value()});
+            }
+        }
+        for (const auto& variable : function.variables)
+            if (variable.type_state == core::FactState::present && !variable.name.empty())
+                variable_types.push_back({variable.id.value(), variable.name, variable.type.value()});
+        for (const auto& variable : decompilation.recovered_variables)
+            if (!variable.name.empty() && variable.type_state == core::FactState::present)
+                variable_types.push_back({variable.id.value(), variable.name, variable.type.value()});
+
+        const auto types = query.data_types();
+        FunctionDependencySnapshot dependencies{function_identity, fingerprint, decompilation.read_revision.value,
+                                                 DependencyCoverage::partial, {}};
+        dependencies.dependencies.push_back(FunctionDependency{
+            {DependencyEntityKind::function, function_identity, {}}, "function_body", std::nullopt});
+        bool extraction_complete = true;
+        std::set<std::string, std::less<>> resolvable_memory_sites;
+        const auto instructions = query.instructions_in(function.body);
+        for (const auto& instruction : instructions) {
+            const auto references = query.references_from_checked(instruction.key.address);
+            if (!references) {
+                // A storage failure prevents claiming a complete reference-derived global/access inventory.
+                extraction_complete = false;
+                continue;
+            }
+            for (const auto& reference : *references) {
+                const auto kind = core::effective_reference_kind(reference);
+                const bool data_reference = kind == core::ReferenceKind::data || kind == core::ReferenceKind::read ||
+                                            kind == core::ReferenceKind::write ||
+                                            kind == core::ReferenceKind::read_write ||
+                                            kind == core::ReferenceKind::read_indirect ||
+                                            kind == core::ReferenceKind::write_indirect ||
+                                            kind == core::ReferenceKind::read_write_indirect ||
+                                            kind == core::ReferenceKind::data_indirect;
+                if (!data_reference)
+                    continue;
+                const auto site_identity = function_identity + ":reference:" +
+                                           core::format_address(instruction.key.address);
+                DependencyAccessSite site{site_identity, {}, {}, {}, 0U};
+                if (reference.target_entity) {
+                    const auto entity_id = reference.target_entity->value();
+                    resolvable_memory_sites.insert(core::format_address(instruction.key.address));
+                    dependencies.dependencies.push_back(FunctionDependency{
+                        {DependencyEntityKind::global_symbol, entity_id, {}}, "memory_reference", site});
+                    if (const auto symbol = query.symbol_by_identity(entity_id);
+                        symbol && symbol->data_type && !symbol->name.empty())
+                        variable_types.push_back(
+                            {symbol->id.value(), symbol->name, symbol->data_type->value()});
+                    continue;
+                }
+                if (reference.target) {
+                    const auto address_identity = core::format_address(*reference.target);
+                    dependencies.dependencies.push_back(FunctionDependency{
+                        {DependencyEntityKind::memory_region, address_identity, {}}, "memory_reference", site});
+                }
+            }
+        }
+
+        const auto field_facts = DecompilationDependencyExtractor::extract_source_field_paths(
+            function_identity, decompilation.c_source, types, variable_types);
+        if (!field_facts)
+            return std::unexpected(field_facts.error());
+        extraction_complete = extraction_complete && field_facts->coverage == DependencyCoverage::complete;
+        /// Adds a source type and every canonical pointee/element/typedef target so selecting an aggregate in Global
+        /// Search finds consumers whose function signature refers to that aggregate through a derived type.
+        /// @param type_id Canonical source type identity recorded by the signature or local-variable model.
+        /// @param relation Stable edge relation that explains why this function uses the type chain.
+        const auto add_type = [&](std::string_view type_id, std::string relation) {
+            std::set<std::string, std::less<>> visited;
+            std::string current_type_id{type_id};
+            while (!current_type_id.empty() && visited.insert(current_type_id).second) {
+                dependencies.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::data_type, current_type_id, {}}, relation, std::nullopt});
+                const auto current = std::ranges::find(types, current_type_id, &core::DataTypeDescriptor::id);
+                // Only derived wrappers expose another direct type identity; traversing a structure's fields here
+                // would turn a type-use query into a whole-graph dependency walk.
+                if (current == types.end() ||
+                    (current->kind != core::DataTypeKind::pointer && current->kind != core::DataTypeKind::array &&
+                     current->kind != core::DataTypeKind::typedef_type))
+                    break;
+                current_type_id = current->element_type;
+            }
+        };
+        const auto effective_signature = function.signature ? function.signature : decompilation.recovered_signature;
+        if (effective_signature) {
+            add_type(effective_signature->return_type.value(), "function_return_type");
+            dependencies.dependencies.push_back(FunctionDependency{
+                {DependencyEntityKind::function_return, function_identity, "return_type"}, "function_return_type",
+                std::nullopt});
+            for (std::size_t index = 0; index < effective_signature->parameters.size(); ++index) {
+                const auto& parameter = effective_signature->parameters[index];
+                add_type(parameter.type.value(), "function_parameter_type");
+                const auto parameter_id = parameter.id.empty() ? std::to_string(parameter.ordinal) : parameter.id;
+                dependencies.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::function_parameter, function_identity + ".parameter." + parameter_id,
+                     "prototype"},
+                    "function_parameter_type", std::nullopt});
+            }
+        }
+        for (const auto& variable : function.variables)
+            if (variable.type_state == core::FactState::present)
+                add_type(variable.type.value(), "function_local_type");
+        dependencies.dependencies.insert(dependencies.dependencies.end(), field_facts->dependencies.begin(),
+                                         field_facts->dependencies.end());
+
+        // Unique enum spellings give exact value edges; an ambiguous spelling keeps coverage partial rather than
+        // attributing a literal or local identifier to an arbitrary enum member.
+        const auto masked_source = decompilation_snapshot_detail::mask_comments_and_literals(decompilation.c_source);
+        std::map<std::string, std::vector<std::string>, std::less<>> enum_values_by_name;
+        for (const auto& type : types)
+            if (type.kind == core::DataTypeKind::enumeration)
+                for (const auto& value : type.enum_values)
+                    if (!value.id.empty() && !value.name.empty())
+                        enum_values_by_name[value.name].push_back(value.id);
+        for (std::size_t offset = 0; offset < masked_source.size();) {
+            if (!decompilation_snapshot_detail::identifier_start(masked_source[offset])) {
+                ++offset;
+                continue;
+            }
+            const auto start = offset++;
+            while (offset < masked_source.size() && decompilation_snapshot_detail::identifier_part(masked_source[offset]))
+                ++offset;
+            const auto name = std::string_view{masked_source}.substr(start, offset - start);
+            const auto matches = enum_values_by_name.find(name);
+            if (matches == enum_values_by_name.end())
+                continue;
+            if (matches->second.size() == 1U) {
+                dependencies.dependencies.push_back(FunctionDependency{
+                    {DependencyEntityKind::enum_value, matches->second.front(), {}}, "enum_value_name", std::nullopt});
+            } else {
+                extraction_complete = false;
+            }
+        }
+
+        for (const auto& operation : decompilation.pcode_provenance) {
+            const bool memory_operation = operation.opcode == "LOAD" || operation.opcode == "STORE" ||
+                                         operation.memory_space.has_value();
+            if (memory_operation && !resolvable_memory_sites.contains(
+                                        core::format_address(core::Address{
+                                            core::AddressSpaceId{operation.address_space}, operation.address})))
+                extraction_complete = false;
+            const bool call_operation = operation.opcode == "CALL" || operation.opcode == "CALLIND";
+            if (call_operation && (!operation.call_target_address || !operation.call_target_space)) {
+                extraction_complete = false;
+                continue;
+            }
+            if (operation.call_target_address && operation.call_target_space) {
+                const core::Address call_target{core::AddressSpaceId{*operation.call_target_space},
+                                                *operation.call_target_address};
+                const auto candidates = query.function_candidates_at(call_target);
+                if (!candidates) {
+                    extraction_complete = false;
+                    continue;
+                }
+                if (candidates->empty()) {
+                    dependencies.dependencies.push_back(FunctionDependency{
+                        {DependencyEntityKind::call_target, core::format_address(call_target), {}},
+                        "unresolved_direct_call", std::nullopt});
+                    extraction_complete = false;
+                }
+                for (const auto& candidate : *candidates)
+                    dependencies.dependencies.push_back(FunctionDependency{
+                        {DependencyEntityKind::function, candidate.key.entity.value(), {}}, "direct_call", std::nullopt});
+            }
+        }
+        if (decompilation.pcode_provenance.empty() && !instructions.empty())
+            extraction_complete = false;
+        dependencies.coverage = extraction_complete ? DependencyCoverage::complete : DependencyCoverage::partial;
+
+        std::string artifact_json{"{\"schemaVersion\":1,\"functionId\":"};
+        artifact_json += decompilation_snapshot_detail::quote_json(function_identity);
+        artifact_json += ",\"readRevision\":" + std::to_string(decompilation.read_revision.value);
+        artifact_json += ",\"source\":" + decompilation_snapshot_detail::quote_json(decompilation.c_source);
+        artifact_json += ",\"highPcode\":" + decompilation_snapshot_detail::quote_json(decompilation.high_pcode);
+        artifact_json += ",\"controlFlowText\":" +
+                         decompilation_snapshot_detail::quote_json(decompilation.control_flow_text);
+        artifact_json += ",\"recoveredSignature\":";
+        artifact_json += decompilation.recovered_signature
+                             ? decompilation_snapshot_detail::signature_json(*decompilation.recovered_signature)
+                             : "null";
+        artifact_json += ",\"markup\":[";
+        for (std::size_t index = 0; index < decompilation.markup_nodes.size(); ++index) {
+            if (index != 0U)
+                artifact_json.push_back(',');
+            const auto& node = decompilation.markup_nodes[index];
+            artifact_json += "{\"id\":" + std::to_string(node.id);
+            artifact_json += ",\"element\":" + decompilation_snapshot_detail::quote_json(node.element);
+            artifact_json += ",\"content\":" + decompilation_snapshot_detail::quote_json(node.content);
+            artifact_json += ",\"selectable\":" + std::string(node.selectable ? "true" : "false");
+            artifact_json += ",\"parentId\":" +
+                             (node.parent_id ? std::to_string(*node.parent_id) : std::string{"null"});
+            artifact_json += ",\"statementId\":" +
+                             (node.statement_id ? std::to_string(*node.statement_id) : std::string{"null"});
+            artifact_json += ",\"varnodeRef\":" +
+                             (node.varnode_ref ? std::to_string(*node.varnode_ref) : std::string{"null"});
+            artifact_json += ",\"fieldOffset\":" +
+                             (node.field_offset ? std::to_string(*node.field_offset) : std::string{"null"});
+            artifact_json += ",\"originatingAddresses\":[";
+            for (std::size_t address_index = 0; address_index < node.originating_addresses.size(); ++address_index) {
+                if (address_index != 0U)
+                    artifact_json.push_back(',');
+                artifact_json += std::to_string(node.originating_addresses[address_index]);
+            }
+            artifact_json += "]}";
+        }
+        artifact_json += "],\"rpcBuildInput\":" + decompilation_snapshot_detail::rpc_build_input_json(decompilation) + "}";
+
+        std::string cfg_json{"{\"schemaVersion\":1,\"blocks\":["};
+        for (std::size_t index = 0; index < decompilation.high_control_flow_blocks.size(); ++index) {
+            if (index != 0U)
+                cfg_json.push_back(',');
+            const auto& block = decompilation.high_control_flow_blocks[index];
+            cfg_json += "{\"id\":" + std::to_string(block.id);
+            cfg_json += ",\"addressSpace\":" + decompilation_snapshot_detail::quote_json(block.address_space);
+            cfg_json += ",\"entryAddress\":" +
+                        (block.entry_address ? std::to_string(*block.entry_address) : std::string{"null"}) + "}";
+        }
+        cfg_json += "],\"edges\":[";
+        for (std::size_t index = 0; index < decompilation.high_control_flow_edges.size(); ++index) {
+            if (index != 0U)
+                cfg_json.push_back(',');
+            const auto& edge = decompilation.high_control_flow_edges[index];
+            cfg_json += "{\"source\":" + std::to_string(edge.source_block);
+            cfg_json += ",\"target\":" + std::to_string(edge.target_block);
+            cfg_json += ",\"outgoingOrdinal\":" + std::to_string(edge.outgoing_ordinal);
+            cfg_json += ",\"incomingOrdinal\":" + std::to_string(edge.incoming_ordinal);
+            cfg_json += ",\"backEdge\":" + std::string(edge.back_edge ? "true" : "false");
+            cfg_json += ",\"loopEdge\":" + std::string(edge.loop_edge ? "true" : "false");
+            cfg_json += ",\"gotoEdge\":" + std::string(edge.goto_edge ? "true" : "false");
+            cfg_json += ",\"conditionState\":" + decompilation_snapshot_detail::quote_json(
+                            core::high_control_flow_condition_state_name(edge.condition_state)) + "}";
+        }
+        cfg_json += "]}";
+
+        std::string dfg_json{"{\"schemaVersion\":1,\"operations\":["};
+        for (std::size_t index = 0; index < decompilation.pcode_provenance.size(); ++index) {
+            if (index != 0U)
+                dfg_json.push_back(',');
+            const auto& operation = decompilation.pcode_provenance[index];
+            dfg_json += "{\"sequence\":" + std::to_string(operation.sequence);
+            dfg_json += ",\"opcode\":" + decompilation_snapshot_detail::quote_json(operation.opcode);
+            dfg_json += ",\"opcodeValue\":" + std::to_string(operation.opcode_value);
+            dfg_json += ",\"addressSpace\":" + decompilation_snapshot_detail::quote_json(operation.address_space);
+            dfg_json += ",\"address\":" + std::to_string(operation.address);
+            dfg_json += ",\"outputVarnode\":" +
+                        (operation.output_varnode ? std::to_string(*operation.output_varnode) : std::string{"null"});
+            dfg_json += ",\"inputs\":[";
+            for (std::size_t input_index = 0; input_index < operation.input_varnodes.size(); ++input_index) {
+                if (input_index != 0U)
+                    dfg_json.push_back(',');
+                dfg_json += std::to_string(operation.input_varnodes[input_index]);
+            }
+            dfg_json += "],\"memorySpace\":" +
+                        (operation.memory_space ? decompilation_snapshot_detail::quote_json(*operation.memory_space)
+                                                : std::string{"null"});
+            dfg_json += ",\"callTargetSpace\":" +
+                        (operation.call_target_space
+                             ? decompilation_snapshot_detail::quote_json(*operation.call_target_space)
+                             : std::string{"null"});
+            dfg_json += ",\"callTargetAddress\":" +
+                        (operation.call_target_address ? std::to_string(*operation.call_target_address)
+                                                       : std::string{"null"}) + "}";
+        }
+        dfg_json += "],\"varnodes\":[";
+        for (std::size_t index = 0; index < decompilation.varnode_provenance.size(); ++index) {
+            if (index != 0U)
+                dfg_json.push_back(',');
+            const auto& varnode = decompilation.varnode_provenance[index];
+            dfg_json += "{\"id\":" + std::to_string(varnode.create_index);
+            dfg_json += ",\"space\":" + decompilation_snapshot_detail::quote_json(varnode.space);
+            dfg_json += ",\"offset\":" + std::to_string(varnode.offset);
+            dfg_json += ",\"size\":" + std::to_string(varnode.size);
+            dfg_json += ",\"name\":" + decompilation_snapshot_detail::quote_json(varnode.high_variable_name);
+            dfg_json += ",\"symbolIdentity\":" +
+                        decompilation_snapshot_detail::quote_json(varnode.stable_symbol_identity) + "}";
+        }
+        dfg_json += "]}";
+
+        std::string inferred_prototype;
+        if (decompilation.recovered_signature)
+            inferred_prototype = decompilation_snapshot_detail::signature_json(*decompilation.recovered_signature);
+        FunctionArtifactEnvelope artifact{function_identity, fingerprint, decompilation.read_revision.value,
+                                          std::move(artifact_json), std::move(cfg_json), std::move(dfg_json),
+                                          std::move(inferred_prototype), task_id};
+        dependencies.input_fingerprint = fingerprint;
+        dependencies.project_revision = decompilation.read_revision.value;
+        telemetry::Span span{"decompilation_index.snapshot.build", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompilation_index"};
+        span.attribute("recode.function.id", function_identity);
+        span.attribute("recode.dependency.field_access_site_count",
+                       static_cast<std::int64_t>(field_facts->access_sites.size()));
+        span.attribute("recode.dependency.coverage", "partial");
+        span.result("serialized");
+        return DurableDecompilationSnapshot{std::move(artifact), std::move(dependencies)};
+    }
+};
+
+} // namespace recode::runtime::decompilation_index

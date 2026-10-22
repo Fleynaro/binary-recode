@@ -60,8 +60,7 @@ void expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerComple
     core::contracts::AnalysisSnapshot snapshot;
     snapshot.project = core::ProjectId{"scheduler-incomplete-" + suffix};
     snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+    core::contracts::OperationContext context{snapshot.project, revision, {},
                                               core::OperationId{"scheduler-incomplete-operation-" + suffix}};
 
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
@@ -122,8 +121,7 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsOutputWithoutTypedReadSe
     core::contracts::AnalysisSnapshot snapshot;
     snapshot.project = core::ProjectId{"scheduler-missing-read-set-project"};
     snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+    core::contracts::OperationContext context{snapshot.project, revision, {},
                                               core::OperationId{"scheduler-missing-read-set-operation"}};
 
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
@@ -148,8 +146,7 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsStaleAnalyzerRevision) {
     core::contracts::AnalysisSnapshot snapshot;
     snapshot.project = core::ProjectId{"scheduler-stale-project"};
     snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+    core::contracts::OperationContext context{snapshot.project, revision, {},
                                               core::OperationId{"scheduler-stale-operation"}};
 
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
@@ -169,71 +166,25 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerDiscardsOutputWhenCancelled) {
     descriptor.stable_id = "test.scheduler.cancel";
     descriptor.scope = core::contracts::AnalysisScope::project;
     auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(
-        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result), true)));
+    auto cancellation_state = std::make_shared<std::atomic_bool>(false);
+    ASSERT_TRUE(registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
+        std::move(descriptor), std::move(analyzer_result),
+        [cancellation_state] { cancellation_state->store(true, std::memory_order_release); })));
     auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
     analysis::AnalysisScheduler scheduler{registry, workers};
     core::contracts::AnalysisSnapshot snapshot;
     snapshot.project = core::ProjectId{"scheduler-cancel-project"};
     snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-cancel-operation"}};
+    core::contracts::OperationContext context{
+        snapshot.project, revision,
+        core::contracts::CancellationQuery{[cancellation_state] {
+            return cancellation_state->load(std::memory_order_acquire);
+        }},
+        core::OperationId{"scheduler-cancel-operation"}};
 
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
     ASSERT_FALSE(report);
     EXPECT_EQ(report.error().code, core::DiagnosticCode::cancelled);
-    workers->shutdown();
-}
-
-/// Verifies an analyzer cannot bypass result validation by returning an empty task handle.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsInvalidTask) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    core::contracts::AnalyzerDescriptor descriptor;
-    descriptor.stable_id = "test.scheduler.invalid-task";
-    descriptor.scope = core::contracts::AnalysisScope::project;
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(
-        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result), false, true)));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-invalid-task-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-invalid-task-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_FALSE(report);
-    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
-    workers->shutdown();
-}
-
-/// Verifies an exception from the analyzer future becomes a stable scheduler error instead of escaping the runtime.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerContainsTaskException) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    core::contracts::AnalyzerDescriptor descriptor;
-    descriptor.stable_id = "test.scheduler.task-exception";
-    descriptor.scope = core::contracts::AnalysisScope::project;
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(
-        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result), false, false, true)));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-task-exception-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-task-exception-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_FALSE(report);
-    EXPECT_EQ(report.error().code, core::DiagnosticCode::unknown);
-    EXPECT_EQ(report.error().message, "Analyzer task raised an exception");
     workers->shutdown();
 }
 
@@ -246,20 +197,19 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerContainsAnalyzerException) {
     descriptor.scope = core::contracts::AnalysisScope::project;
     auto registry = std::make_shared<analysis::AnalyzerRegistry>();
     ASSERT_TRUE(registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
-        std::move(descriptor), std::move(analyzer_result), false, false, false, true)));
+        std::move(descriptor), std::move(analyzer_result), std::function<void()>{}, true)));
     auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
     analysis::AnalysisScheduler scheduler{registry, workers};
     core::contracts::AnalysisSnapshot snapshot;
     snapshot.project = core::ProjectId{"scheduler-analyzer-exception-project"};
     snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+    core::contracts::OperationContext context{snapshot.project, revision, {},
                                               core::OperationId{"scheduler-analyzer-exception-operation"}};
 
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
     ASSERT_FALSE(report);
     EXPECT_EQ(report.error().code, core::DiagnosticCode::unknown);
-    EXPECT_EQ(report.error().message, "Analyzer threw before returning its task");
+    EXPECT_EQ(report.error().message, "Analyzer threw during synchronous execution");
     workers->shutdown();
 }
 
@@ -289,8 +239,7 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerFailureDiscardsEarlierResults) 
     core::contracts::AnalysisSnapshot snapshot;
     snapshot.project = core::ProjectId{"scheduler-failure-project"};
     snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
+    core::contracts::OperationContext context{snapshot.project, revision, {},
                                               core::OperationId{"scheduler-failure-operation"}};
 
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));

@@ -159,8 +159,6 @@ public:
                         core::CorrelationId{"rpc-set-return-type-correlation-" + id},
                         std::nullopt,
                         context.facade->query()->current_revision(),
-                        core::contracts::ExecutionMode::inline_mode,
-                        core::contracts::WorkPriority::interactive,
                         core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
                     const auto committed = context.facade->execute(request);
                     if (!committed)
@@ -196,10 +194,10 @@ public:
                         continue;
                     std::optional<core::FunctionSignature> recovered_signature = function.signature;
                     if (!recovered_signature) {
-                        const auto decompiled = context.facade->decompile(function.key).get();
-                        if (!decompiled || decompiled->c_source.empty())
+                        const auto artifact = context.generated_function_artifact(function);
+                        if (!artifact || artifact->source.empty())
                             throw RpcError{-32602, "Function parameter has no recoverable signature: " + id};
-                        recovered_signature = context.function_signature_for_source(function, decompiled->c_source);
+                        recovered_signature = context.function_signature_for_source(function, artifact->source);
                         if (!recovered_signature)
                             throw RpcError{-32602, "Function parameter signature could not be recovered: " + id};
                     }
@@ -214,8 +212,6 @@ public:
                         core::CorrelationId{"rpc-set-parameter-type-correlation-" + id},
                         std::nullopt,
                         context.facade->query()->current_revision(),
-                        core::contracts::ExecutionMode::inline_mode,
-                        core::contracts::WorkPriority::interactive,
                         core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
                     const auto committed = context.facade->execute(request);
                     if (!committed)
@@ -556,9 +552,9 @@ public:
                     continue;
                 auto signature = function.signature;
                 if (!signature) {
-                    const auto decompiled = context.facade->decompile(function.key).get();
-                    if (decompiled && !decompiled->c_source.empty())
-                        signature = context.function_signature_for_source(function, decompiled->c_source);
+                    const auto artifact = context.generated_function_artifact(function);
+                    if (artifact && !artifact->source.empty())
+                        signature = context.function_signature_for_source(function, artifact->source);
                 }
                 if (!signature)
                     throw RpcError{-32602, "Function comment target has no recoverable signature: " + id};
@@ -581,8 +577,6 @@ public:
                     core::CorrelationId{"rpc-set-function-comment-correlation-" + id},
                     std::nullopt,
                     context.facade->query()->current_revision(),
-                    core::contracts::ExecutionMode::inline_mode,
-                    core::contracts::WorkPriority::interactive,
                     core::contracts::AssignFunctionSignature{function.key, std::move(*signature)}};
                 const auto committed = context.facade->execute(request);
                 if (!committed)
@@ -832,8 +826,6 @@ public:
                             core::CorrelationId{"rpc-rename-correlation-" + id},
                             std::nullopt,
                             context.facade->query()->current_revision(),
-                            core::contracts::ExecutionMode::inline_mode,
-                            core::contracts::WorkPriority::interactive,
                             core::contracts::RenameFunction{function.key, name, "user"}};
                         const auto committed = context.facade->execute(request);
                         if (!committed)
@@ -1058,8 +1050,6 @@ private:
             core::CorrelationId{"rpc-source-variable-correlation-" + selected.id.value()},
             std::nullopt,
             revision,
-            core::contracts::ExecutionMode::inline_mode,
-            core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionVariables{function.key, std::move(variables)}};
         const auto committed = context.facade->execute(request);
         if (!committed)
@@ -1118,8 +1108,6 @@ private:
             core::CorrelationId{"rpc-source-parameter-rename-correlation-" + std::string{parameter_id}},
             std::nullopt,
             revision,
-            core::contracts::ExecutionMode::inline_mode,
-            core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionSignature{function->key, std::move(*signature)}};
         const auto committed = context.facade->execute(request);
         if (!committed)

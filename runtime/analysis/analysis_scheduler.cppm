@@ -236,81 +236,51 @@ public:
                            telemetry::Field{"recode.analysis.work_cache_hit", work_cache_hit},
                            telemetry::Field{"recode.analysis.work_coalesced", work_coalesced},
                            telemetry::Field{"recode.analysis.work_key_present", !input->work_key.empty()}});
-            core::contracts::Task<core::Result<core::contracts::AnalyzerResult>> task;
-            if (work_cache_hit || work_coalesced) {
-                task = ready_task(core::contracts::AnalyzerResult{snapshot.revision}, context.operation);
-            } else {
+            core::Result<core::contracts::AnalyzerResult> result =
+                core::contracts::AnalyzerResult{snapshot.revision};
+            if (!work_cache_hit && !work_coalesced) {
+                if (context.cancellation.stop_requested()) {
+                    analyzer_span.result("cancelled");
+                    span.result("cancelled");
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::cancelled, "Analysis was cancelled before analyzer execution"));
+                }
                 try {
-                    task = analyzer->analyze(*input, context);
+                    // Analyzer services return domain results synchronously; this scheduler already runs on runtime
+                    // execution capacity and remains the owner of admission, cancellation, and output validation.
+                    result = analyzer->analyze(*input, context);
                 } catch (const std::exception& error) {
-                    // Analyzer entry points are plugin boundaries and must not let implementation exceptions escape.
-                    analyzer_span.fail("Analyzer threw before returning its task");
-                    span.fail("Scheduled analyzer threw before returning its task");
+                    // Analyzer entry points are service boundaries and must not leak implementation exceptions.
+                    analyzer_span.fail("Analyzer threw during synchronous execution");
+                    span.fail("Scheduled analyzer threw during synchronous execution");
                     telemetry::log(
-                        telemetry::Severity::error, "analysis",
-                        "Analyzer threw while creating its result task",
+                        telemetry::Severity::error, "analysis", "Analyzer threw during synchronous execution",
                         std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                    telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
-                                   telemetry::Field{"recode.analysis.failure_stage", std::string{"task_creation"}},
+                                   telemetry::Field{"recode.analysis.failure_stage", std::string{"execution"}},
                                    telemetry::Field{"recode.error.type", std::string{"std::exception"}},
                                    telemetry::Field{"recode.error.message", std::string{error.what()}.substr(0U, 512U)}});
                     return std::unexpected(core::Error::make(core::DiagnosticCode::unknown,
-                                                             "Analyzer threw before returning its task",
+                                                             "Analyzer threw during synchronous execution",
                                                              "Inspect the analyzer logs, then retry analysis."));
                 } catch (...) {
-                    analyzer_span.fail("Analyzer threw a non-standard exception before returning its task");
-                    span.fail("Scheduled analyzer threw before returning its task");
+                    analyzer_span.fail("Analyzer threw a non-standard exception during synchronous execution");
+                    span.fail("Scheduled analyzer threw during synchronous execution");
                     telemetry::log(
                         telemetry::Severity::error, "analysis",
-                        "Analyzer threw a non-standard exception while creating its result task",
+                        "Analyzer threw a non-standard exception during synchronous execution",
                         std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                    telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
-                                   telemetry::Field{"recode.analysis.failure_stage", std::string{"task_creation"}},
+                                   telemetry::Field{"recode.analysis.failure_stage", std::string{"execution"}},
                                    telemetry::Field{"recode.error.type", std::string{"non_standard_exception"}}});
                     return std::unexpected(core::Error::make(
                         core::DiagnosticCode::unknown,
-                        "Analyzer threw a non-standard exception before returning its result task",
+                        "Analyzer threw a non-standard exception during synchronous execution",
                         "Inspect the analyzer logs, then retry analysis."));
                 }
             }
-            if (!task.valid()) {
-                analyzer_span.fail("Analyzer returned an invalid task");
-                span.fail("Scheduled analyzer returned an invalid task");
-                telemetry::log(
-                    telemetry::Severity::error, "analysis", "Analyzer returned an invalid result task",
-                    std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
-                               telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
-                               telemetry::Field{"recode.analysis.failure_stage", std::string{"task_validation"}}});
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::invalid_argument, "Analyzer returned an invalid task"));
-            }
-            auto result = [&]() -> core::Result<core::contracts::AnalyzerResult> {
-                try {
-                    return task.get();
-                } catch (const std::exception& error) {
-                    // The worker owns exception details; the project-facing diagnostic remains bounded and stable.
-                    telemetry::log(
-                        telemetry::Severity::error, "analysis",
-                        "Analyzer task raised an exception while producing a result",
-                        std::array{
-                            telemetry::Field{"recode.program.id", snapshot.project.value()},
-                            telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
-                            telemetry::Field{"recode.analysis.failure_stage", std::string{"task_execution"}},
-                            telemetry::Field{"recode.error.type", std::string{"std::exception"}},
-                            telemetry::Field{"recode.error.message", std::string{error.what()}.substr(0U, 512U)}});
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::unknown, "Analyzer task raised an exception",
-                                          "Inspect the analyzer and worker logs, then retry analysis."));
-                } catch (...) {
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::unknown, "Analyzer task raised a non-standard exception",
-                        "Inspect the analyzer and worker logs, then retry analysis."));
-                }
-            }();
-            const auto task_control = task.control();
-            // A successful task value is still unusable if either its parent run or task was cancelled while it ran.
-            if (context.cancellation.stop_requested() ||
-                (task_control && task_control->status() == core::contracts::OperationStatus::cancelled)) {
+            // The runtime cancellation source remains authoritative after the synchronous service returns.
+            if (context.cancellation.stop_requested()) {
                 analyzer_span.result("cancelled");
                 span.result("cancelled");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
@@ -581,20 +551,6 @@ private:
         /// Shared state required to notify followers even after registry removal.
         std::shared_ptr<ReusableWorkFlight> flight_;
     };
-
-    /// Creates a ready task for a validated cached result while retaining the caller's operation state.
-    /// @param result Analyzer result reconstructed from the exact completed read-only work key.
-    /// @param operation Caller operation whose cancellation remains authoritative for this scheduler invocation.
-    /// @return A valid shared-future task with the supplied result already available.
-    [[nodiscard]] static core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
-    ready_task(core::contracts::AnalyzerResult result,
-               std::shared_ptr<core::contracts::OperationControl> operation) {
-        auto promise = std::make_shared<std::promise<core::Result<core::contracts::AnalyzerResult>>>();
-        auto future = promise->get_future().share();
-        promise->set_value(std::move(result));
-        return core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>{std::move(future),
-                                                                                    std::move(operation)};
-    }
 
     /// Looks up a completed work marker only for descriptors that opted into pure read-only reuse.
     /// @param descriptor Registered policy controlling whether this analyzer may reuse work.

@@ -16,6 +16,7 @@ import recode.runtime.project.state;
 import recode.runtime.projections.software_model;
 import recode.observability.telemetry;
 import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
 import analyzer;
 import std;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
@@ -143,7 +144,7 @@ TEST(AnalysisCoordinatorRetry, ClosingProjectClosesStartedRunAsCancelled) {
     auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
         recode::runtime::workers::WorkerPoolConfig{1U, 1U});
     recode::runtime::analysis::AnalysisScheduler scheduler{registry, workers};
-    auto operation = std::make_shared<core::contracts::OperationControl>();
+    auto operation = std::make_shared<recode::runtime::workers::OperationControl>();
 
     /// Commits lifecycle events while emulating ProjectSession's journal-preserving close sequence.
     /// @param drafts Ordered event batch the coordinator wants to make durable.

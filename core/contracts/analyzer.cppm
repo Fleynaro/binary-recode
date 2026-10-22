@@ -83,8 +83,6 @@ struct AnalyzerDescriptor {
     EventTriggerSet triggers;
     /// Analyzer identifiers that must run before this analyzer.
     std::vector<std::string> prerequisites;
-    /// Execution mode preferred by this analyzer.
-    ExecutionMode preferred_mode{ExecutionMode::queued};
     /// Analysis or project scope covered by this value.
     AnalysisScope scope{AnalysisScope::project};
     /// Policy controlling when or how the operation runs.
@@ -279,18 +277,18 @@ public:
     /// Returns immutable scheduler metadata.
     [[nodiscard]] virtual AnalyzerDescriptor descriptor() const = 0;
 
-    /// Performs read-only work and returns ordinary mutation proposals for commit-lane validation.
+    /// Performs read-only work and returns ordinary mutation proposals for runtime commit-lane validation.
     /// @param snapshot Immutable project snapshot at the revision being analyzed.
     /// @param event_batch Committed events used to determine which analyzers are triggered.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<AnalyzerResult>>
+    [[nodiscard]] virtual Result<AnalyzerResult>
     analyze(const AnalysisSnapshot& snapshot, events::EventBatch event_batch, OperationContext context) = 0;
 
     /// Adapts the owned per-analyzer input contract to implementations that still use the original snapshot API.
     /// @param input Snapshot, dirty events, scope, and declared partition slice materialized for this analyzer.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    /// @return Analyzer task; the adapter preserves the legacy implementation's lifetime and result contract.
-    [[nodiscard]] virtual Task<Result<AnalyzerResult>> analyze(const AnalyzerInput& input, OperationContext context) {
+    /// @return Analyzer proposals or a domain diagnostic; the adapter preserves the owned input contract.
+    [[nodiscard]] virtual Result<AnalyzerResult> analyze(const AnalyzerInput& input, OperationContext context) {
         return analyze(input.snapshot, input.events ? *input.events : events::EventBatch{}, std::move(context));
     }
 };

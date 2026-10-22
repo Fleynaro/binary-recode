@@ -151,8 +151,13 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
         "C:\\project\\recode\\functions\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path("functions/FUN_ABCD/FUN_ABCD.h", function,
                                                                               ".cpp"));
-
     const auto project_root = std::filesystem::temp_directory_path() / "recode-source-path-check";
+    const auto function_path = project_root / "recode" / "functions" / "FUN_ABCD" / "FUN_ABCD.cpp";
+    EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
+        function_path.generic_string(), project_root.generic_string()));
+    EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path_shape(
+        "types/pdb/Entity.h", project_root.generic_string()));
+
     const auto global_header =
         project_root / "recode" / source::GeneratedSourceRepository::global_header_relative_path();
     EXPECT_EQ(source::GeneratedSourceRepository::global_header_relative_path().generic_string(), "globals/default.h");
@@ -164,6 +169,17 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
     std::ranges::replace(windows_global_header, '/', '\\');
     EXPECT_TRUE(
         source::GeneratedSourceRepository::is_global_header_path(windows_global_header, project_root.generic_string()));
+    const auto type_header = project_root / "recode" / "types" / "pdb" / "Entity.h";
+    EXPECT_EQ(source::GeneratedSourceRepository::type_header_relative_path(type_header.generic_string(),
+                                                                           project_root.generic_string()),
+              std::optional<std::string>{"types/pdb/Entity.h"});
+    auto windows_type_header = type_header.generic_string();
+    std::ranges::replace(windows_type_header, '/', '\\');
+    EXPECT_EQ(source::GeneratedSourceRepository::type_header_relative_path(windows_type_header,
+                                                                           project_root.generic_string()),
+              std::optional<std::string>{"types/pdb/Entity.h"});
+    EXPECT_FALSE(source::GeneratedSourceRepository::type_header_relative_path("types/../outside.h",
+                                                                              project_root.generic_string()));
 }
 
 /// Verifies source-tree reconciliation removes stale generated files and preserves active paths.

@@ -79,11 +79,10 @@ public:
 
     /// Applies a batch atomically and journals only rows changed by its event reducers.
     /// @param events Committed event envelopes considered by this operation.
-    /// @param cancellation Cooperative stop request observed before and between event reducers; an empty token never
-    /// requests cancellation.
+    /// @param cancellation Read-only runtime stop query observed before and between event reducers.
     /// @return Success after the complete revision transition, or a diagnostic after rolling the entire batch back.
     [[nodiscard]] core::Result<void> apply_batch(std::span<const core::events::EventEnvelope> events,
-                                                core::contracts::CancellationToken cancellation = {}) override {
+                                                core::contracts::CancellationQuery cancellation = {}) override {
         telemetry::Span span{"projection.apply_batch", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "analysis"};
         span.attribute("recode.project.id", project_.value());
@@ -222,7 +221,7 @@ public:
     /// @pre The caller serializes projection lifecycle changes; the projection mutex remains held for the full scan.
     [[nodiscard]] core::Result<void> rebuild_stream(
         const core::contracts::EventHistoryReader& read_history,
-        core::contracts::CancellationToken cancellation = {}) override {
+        core::contracts::CancellationQuery cancellation = {}) override {
         telemetry::Span span{"projection.rebuild_stream", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
         span.attribute("recode.project.id", project_.value());
@@ -1107,6 +1106,32 @@ public:
         return model_query::SoftwareModelQuery::function_at(query_context(), address);
     }
 
+    /// Returns the current function snapshot using the indexed stable entity identity.
+    /// @param entity_id Stable function identity supplied by a durable runtime task.
+    /// @return Current snapshot, no value for a removed function, or an SQLite/event integrity diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::FunctionSnapshot>>
+    function_by_identity(std::string_view entity_id) const override {
+        if (const auto query = entity_query_handle(); query) {
+            const auto event = (*query)->function_by_identity(entity_id);
+            if (!event) {
+                log_entity_query_failure("function_by_identity", event.error());
+                if (pinned_entity_query_)
+                    return std::unexpected(event.error());
+            } else if (!*event) {
+                return std::optional<core::FunctionSnapshot>{};
+            } else {
+                auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                    **event, [](const auto& model) { return model.functions(); });
+                if (decoded)
+                    return std::optional<core::FunctionSnapshot>{std::move(*decoded)};
+                log_entity_query_failure("function_by_identity_decode", decoded.error());
+                if (pinned_entity_query_)
+                    return std::unexpected(decoded.error());
+            }
+        }
+        return model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
+    }
+
     /// Returns all active function identities at an entry without forcing callers to scan the project collection.
     /// @param address Entry address whose current candidate snapshots are requested.
     /// @return Entry-ordered candidates, or a SQLite, event-hydration, or decode diagnostic.
@@ -1277,26 +1302,19 @@ public:
             log_listing_query_failure("instructions", query.error());
             query_succeeded = false;
         } else {
-            std::size_t offset{};
-            while (true) {
-                auto page = (*query)->page(offset, core::contracts::maximum_listing_query_page_size,
-                                           core::contracts::ListingQueryDirection::forward, {},
-                                           core::contracts::QueryAccessPattern::sequential_scan);
-                if (!page) {
-                    log_listing_query_failure("instructions", page.error());
-                    query_succeeded = false;
-                    break;
-                }
-                // Refresh rebuilds the complete compatibility vector once, so its traversal must not fill or promote
-                // the interactive listing LRU and displace scope groups needed by visible Listing pages.
-                for (auto& record : page->records) {
+            // A one-pass storage scan loads each dense scope once while this canonical compatibility vector is built.
+            const auto scanned = (*query)->for_each_candidate(
+                [&selected](core::contracts::ListingQueryRecord&& record) -> core::Result<void> {
                     auto& current = selected[record.instruction.key.address];
+                    // The chunk publication sequence decides whether a candidate supersedes a legacy row or an older
+                    // alternative at the same address.
                     if (record.publication_sequence >= current.first)
                         current = {record.publication_sequence, std::move(record.instruction)};
-                }
-                offset += page->records.size();
-                if (!page->has_more || page->records.empty())
-                    break;
+                    return {};
+                });
+            if (!scanned) {
+                log_listing_query_failure("instructions", scanned.error());
+                query_succeeded = false;
             }
         }
         std::vector<core::Instruction> result;
@@ -1576,6 +1594,33 @@ public:
     [[nodiscard]] std::vector<core::Symbol> symbols() const override {
         return read_all_enumeration_rows<core::Symbol>(core::contracts::ProjectModelEnumerationKind::symbols,
                                                        "symbols");
+    }
+
+    /// Resolves one stable symbol row through the current entity-event index when the pinned query supports it.
+    /// @param id Stable symbol entity identity from a data reference or dependency root.
+    /// @return Matching row, no value when absent, or the projection fallback when the indexed reader is unavailable.
+    [[nodiscard]] std::optional<core::Symbol> symbol_by_identity(std::string_view id) const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto event = (*entity_query)->entity_event(core::contracts::ProjectModelEnumerationKind::symbols, id);
+            if (!event) {
+                log_entity_query_failure("symbol_by_identity", event.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else if (*event) {
+                auto decoded = decode_entity_row<core::Symbol>(
+                    **event, [](const auto& model) { return model.symbols(); });
+                if (decoded)
+                    return std::move(*decoded);
+                log_entity_query_failure("symbol_by_identity_decode", decoded.error());
+                if (pinned_entity_query_)
+                    return std::nullopt;
+            } else {
+                return std::nullopt;
+            }
+        }
+        const auto current = model_query::SoftwareModelQuery::symbols(query_context());
+        const auto found = std::ranges::find(current, id, [](const auto& symbol) { return symbol.id.value(); });
+        return found == current.end() ? std::nullopt : std::optional<core::Symbol>{*found};
     }
 
     /// Returns all mapped regions in stable entity order.

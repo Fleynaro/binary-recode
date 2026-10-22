@@ -4,9 +4,9 @@ export module recode.runtime.workers.pool;
 
 import std;
 
-import recode.core.contracts.operation;
 import recode.core.diagnostics;
 import recode.core.identifiers;
+import recode.runtime.workers.task;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
@@ -14,8 +14,6 @@ namespace telemetry = recode::observability::telemetry;
 export namespace recode::runtime::workers {
 
 namespace core = recode::core;
-namespace contracts = recode::core::contracts;
-using core::contracts::WorkPriority;
 
 /// Describes bounded shared-pool construction and shutdown behavior.
 struct WorkerPoolConfig {
@@ -69,9 +67,9 @@ public:
     [[nodiscard]] auto submit(core::ProjectId project, WorkPriority priority, Callable&& callable,
                               telemetry::ContextSnapshot context = telemetry::capture_context(),
                               bool wait_for_capacity = false, bool defer_if_full = false)
-        -> core::Result<contracts::Task<std::invoke_result_t<Callable, contracts::CancellationToken>>> {
-        using ResultType = std::invoke_result_t<Callable, contracts::CancellationToken>;
-        auto control = std::make_shared<contracts::OperationControl>();
+        -> core::Result<Task<std::invoke_result_t<Callable, CancellationToken>>> {
+        using ResultType = std::invoke_result_t<Callable, CancellationToken>;
+        auto control = std::make_shared<OperationControl>();
         auto promise = std::make_shared<std::promise<ResultType>>();
         auto future = promise->get_future().share();
         const auto enqueued_at = std::make_shared<std::chrono::steady_clock::time_point>();
@@ -90,23 +88,23 @@ public:
             span.attribute("recode.worker.task_sequence", static_cast<std::int64_t>(queue_sequence->load()));
             span.attribute("recode.worker.task_category", "callable");
             if (control->cancellation().stop_requested()) {
-                control->set_status(contracts::OperationStatus::cancelled);
+                control->set_status(OperationStatus::cancelled);
                 span.result("cancelled");
                 span.event("worker.cancelled_before_start");
                 promise->set_exception(
                     std::make_exception_ptr(std::runtime_error("Operation was cancelled before start")));
                 return;
             }
-            control->set_status(contracts::OperationStatus::running);
+            control->set_status(OperationStatus::running);
             try {
                 if constexpr (std::is_void_v<ResultType>) {
-                    if constexpr (std::is_invocable_v<Callable, contracts::CancellationToken>)
+                    if constexpr (std::is_invocable_v<Callable, CancellationToken>)
                         std::invoke(callable, control->cancellation());
                     else
                         std::invoke(callable);
                     control->set_status(control->cancellation().stop_requested()
-                                            ? contracts::OperationStatus::cancelled
-                                            : contracts::OperationStatus::completed);
+                                            ? OperationStatus::cancelled
+                                            : OperationStatus::completed);
                     span.result(control->cancellation().stop_requested() ? "cancelled" : "ok");
                     promise->set_value();
                 } else {
@@ -114,14 +112,14 @@ public:
                     // ready. Otherwise wait()/get() can observe a ready result
                     // while status() still reports running.
                     auto value = [&] {
-                        if constexpr (std::is_invocable_v<Callable, contracts::CancellationToken>)
+                        if constexpr (std::is_invocable_v<Callable, CancellationToken>)
                             return std::invoke(callable, control->cancellation());
                         else
                             return std::invoke(callable);
                     }();
                     control->set_status(control->cancellation().stop_requested()
-                                            ? contracts::OperationStatus::cancelled
-                                            : contracts::OperationStatus::completed);
+                                            ? OperationStatus::cancelled
+                                            : OperationStatus::completed);
                     // A future can resolve normally while its domain Result contains an error; keep callable
                     // completion separate from the algorithm's returned success/failure contract.
                     if constexpr (requires {
@@ -150,7 +148,7 @@ public:
                     return;
                 }
             } catch (const std::exception& error) {
-                control->set_status(contracts::OperationStatus::failed);
+                control->set_status(OperationStatus::failed);
                 span.exception("std.exception", error.what());
                 telemetry::log(telemetry::Severity::error, "worker_pool", "Queued operation failed",
                                std::array{telemetry::Field{"recode.error.type", std::string{"std.exception"}},
@@ -159,7 +157,7 @@ public:
                                                            static_cast<std::int64_t>(queue_sequence->load())}});
                 promise->set_exception(std::current_exception());
             } catch (...) {
-                control->set_status(contracts::OperationStatus::failed);
+                control->set_status(OperationStatus::failed);
                 span.exception("unknown", "Queued operation failed with a non-standard exception");
                 telemetry::log(telemetry::Severity::error, "worker_pool",
                                "Queued operation failed with a non-standard exception",
@@ -239,7 +237,7 @@ public:
             }
         }
         condition_.notify_one();
-        return contracts::Task<ResultType>{std::move(future), std::move(control)};
+        return Task<ResultType>{std::move(future), std::move(control)};
     }
 
     /// Returns the number of queued, not yet running operations.
@@ -348,7 +346,7 @@ private:
         /// Work function invoked by a worker after the item leaves the queue.
         std::function<void(std::size_t)> function;
         /// Shared state used to cancel the task and observe its status.
-        std::shared_ptr<contracts::OperationControl> control;
+        std::shared_ptr<OperationControl> control;
         /// Context captured or propagated by this operation.
         telemetry::ContextSnapshot context;
         /// Time at which this work item entered the queue.

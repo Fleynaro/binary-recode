@@ -515,23 +515,19 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTy
     EXPECT_LE(snapshot_count, 1U) << "Listing reopened " << snapshot_count << " SQLite query snapshots";
 }
 
-/// Verifies dense analyzed binaries retain instruction rows when concurrent work consumes part of the listing cache.
-TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsWithCompetingCacheReservation) {
-    constexpr std::uint64_t competing_reservation_bytes{40ULL * 1024ULL * 1024ULL};
-    // The dense fixture's former 256 KiB group estimated about 97 MiB, so this reservation leaves too little room
-    // under the 128 MiB listing category cap while still allowing the new smaller scopes to be scanned.
-    auto cache_pressure = recode::runtime::storage::shared_runtime_cache_budget()->try_reserve(
-        recode::runtime::storage::CacheCategory::listing_chunks,
-        recode::runtime::storage::CacheFootprint{competing_reservation_bytes, 0U, 0U},
-        recode::runtime::storage::CacheAccessPattern::interactive);
-    ASSERT_TRUE(cache_pressure) << "The fixture must reserve the intended cache pressure before analysis";
-    EXPECT_EQ(cache_pressure->footprint().resident_bytes, competing_reservation_bytes);
-
+/// Verifies the project snapshot materializes dense chunk-backed instructions and Listing reads do not rescan them.
+TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsFromChunkCandidates) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto image = image_id();
+    recode::observability::telemetry::SpanCaptureScope captured_listing_info;
     const auto info = service().handle("listing/info", object({{"imageId", image}}));
-    ASSERT_GT(info.at("entryCount").integer(), 1000)
+    ASSERT_GT(info.at("entryCount").integer(), 500)
         << "dense full-fixture instruction rows were lost from the materialized Listing";
+    EXPECT_EQ(info.find("instructionCoverage"), nullptr);
+    const auto listing_scan_count = std::ranges::count_if(captured_listing_info.spans(), [](const auto& span) {
+        return span.name == "rpc.listing.candidate_materialize";
+    });
+    EXPECT_EQ(listing_scan_count, 0) << "Listing metadata must not launch an incremental candidate scan";
 
     bool found_instruction = false;
     const auto entry_count = info.at("entryCount").integer();

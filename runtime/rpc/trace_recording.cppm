@@ -377,7 +377,8 @@ private:
         }
     }
 
-    /// Runs one provider task, enforces duration, samples size, and publishes a terminal session state.
+    /// Runs one synchronous provider service on a runtime-owned thread, enforces duration, samples size, and publishes
+    /// a terminal session state.
     void run(model::RecordingRequest request, contracts::OperationContext context,
              const telemetry::ContextSnapshot& parent, const std::string& session_id) {
         telemetry::ContextScope active_context{parent};
@@ -391,11 +392,28 @@ private:
                                       ? model::RecordingState::launching
                                       : model::RecordingState::attaching;
         }
-        auto task =
-            recorder_->record(std::move(request), std::move(context), [this, session_id](model::RecorderEvent event) {
-                update_event(session_id, std::move(event));
-            });
-        while (!task.wait_for(std::chrono::milliseconds(250))) {
+        auto completion = std::make_shared<std::promise<core::Result<model::RecordingResult>>>();
+        auto future = completion->get_future();
+        auto recorder = recorder_;
+        std::jthread provider_worker{
+            [recorder = std::move(recorder), request = std::move(request), context = std::move(context),
+             event_sink = [this, session_id](model::RecorderEvent event) {
+                 update_event(session_id, std::move(event));
+             },
+             completion](std::stop_token) mutable {
+                try {
+                    completion->set_value(recorder->record(std::move(request), std::move(context),
+                                                           std::move(event_sink)));
+                } catch (const std::exception& exception) {
+                    completion->set_value(std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure,
+                        "The trace recorder service raised an exception: " + std::string(exception.what()))));
+                } catch (...) {
+                    completion->set_value(std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure, "The trace recorder service failed unexpectedly.")));
+                }
+            }};
+        while (future.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
             bool duration_expired = false;
             bool stop_retry_required = false;
             model::CompletionReason pending_reason = model::CompletionReason::manual_stop;
@@ -435,7 +453,8 @@ private:
                                    "Trace recorder stop request is still pending");
             }
         }
-        auto result = task.get();
+        auto result = future.get();
+        provider_worker.join();
         const auto completed_at = std::chrono::steady_clock::now();
         model::RecordingState terminal_state = model::RecordingState::failed;
         {

@@ -8,11 +8,13 @@ export module recode.runtime.rpc.tests.generated_function_artifact;
 
 import recode.runtime.rpc.tests;
 import recode.runtime.rpc.tests.scoped_rpc_project;
+import recode.runtime.decompilation_index.snapshot;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace protocol = recode::runtime::rpc::protocol;
 namespace core = recode::core;
+namespace decompilation_index = recode::runtime::decompilation_index;
 namespace source = recode::runtime::rpc::service::source;
 namespace debugger_dto = recode::runtime::rpc::debugger::dto;
 namespace debugger_model = recode::core::debugger;
@@ -24,10 +26,11 @@ namespace {
 /// @param function Canonical function snapshot whose name and optional signature should appear in the artifact.
 /// @param decompilation Native C source that may still contain an address-derived fallback name.
 /// @param data_types Optional project types needed to resolve member accesses while building source-map entries.
+/// @param durable_envelope Optional persisted native artifact used to verify cold-session reconstruction.
 /// @return Generated source after the production text builder reconciles its declaration.
 [[nodiscard]] source::GeneratedFunctionArtifact build_named_function_artifact(
     const core::FunctionSnapshot& function, const core::Decompilation& decompilation,
-    std::span<const core::DataTypeDescriptor> data_types = {}) {
+    std::span<const core::DataTypeDescriptor> data_types = {}, const JsonValue* durable_envelope = nullptr) {
     const std::vector<core::DataObject> data_objects;
     const std::vector<core::Symbol> symbols;
     const std::map<std::string, std::pair<std::string, std::string>> variable_renames;
@@ -106,7 +109,10 @@ namespace {
                                          const std::optional<core::FunctionSignature>&, std::string_view,
                                          std::size_t) {},
     };
-    return source::GeneratedFunctionArtifactBuilder::build(function, decompilation, build_context);
+    return durable_envelope != nullptr
+               ? source::GeneratedFunctionArtifactBuilder::build_from_durable(function, *durable_envelope,
+                                                                                build_context)
+               : source::GeneratedFunctionArtifactBuilder::build(function, decompilation, build_context);
 }
 /// Ensures a recovered project name replaces the native address label in generated function source.
 TEST(RuntimeRpcGeneratedFunctionArtifact, UsesCanonicalNameInPlaceOfNativeAddressLabel) {
@@ -181,6 +187,230 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, MapsTypedMemberUsesWithoutNativeFieldM
                          entry.at("entityId").string() == "field.ped.health";
               }),
               1U);
+}
+
+/// Verifies the durable presentation schema preserves source graphs, stable symbols, local ABI storage, and mappings.
+TEST(RuntimeRpcGeneratedFunctionArtifact, DurableJsonRoundTripRestoresEveryPresentationField) {
+    const core::AddressSpaceId ram{"ram"};
+    source::GeneratedFunctionArtifact artifact;
+    artifact.source = "int calculate(void) { return 7; }";
+    artifact.high_pcode = "RETURN 7";
+    artifact.high_pcode_operations.push_back(object({{"sequence", std::int64_t{4}}, {"opcode", "RETURN"}}));
+    artifact.high_pcode_values.push_back(object({{"id", std::int64_t{19}}, {"name", "result"}}));
+    artifact.high_pcode_local_variables.push_back(object({{"id", "local.result"}, {"type", "type.int4"}}));
+    artifact.high_pcode_instructions.push_back(object({{"address", "0x140001000"}}));
+    artifact.high_control_flow_blocks.push_back(object({{"id", std::int64_t{1}}, {"start", "0x140001000"}}));
+    artifact.high_control_flow_edges.push_back(
+        object({{"source", std::int64_t{1}}, {"target", std::int64_t{2}}}));
+    artifact.high_pcode_source_nodes.push_back(object({{"node", std::int64_t{7}}, {"address", "0x140001000"}}));
+    artifact.globals.push_back(source::GeneratedGlobalSymbol{"global.counter", "counter", "type.int4", "ram",
+                                                              0x140001040U, 4U});
+    artifact.entries.push_back(object({{"entityType", "function"}, {"entityId", "function:calculate"}}));
+    artifact.instruction_mappings.push_back(
+        object({{"instruction", "0x140001000"}, {"line", std::int64_t{1}}}));
+    artifact.instruction_coverage_mappings.push_back(object({{"start", "0x140001000"}, {"end", "0x140001004"}}));
+
+    core::VariableDescription local;
+    local.id = core::EntityId{"function:calculate.local.result"};
+    local.name_state = core::FactState::present;
+    local.name = "result";
+    local.type_state = core::FactState::present;
+    local.type = core::DataTypeId{"type.int4"};
+    local.storage_state = core::FactState::present;
+    local.storage.pieces.emplace_back(core::AddressSpaceId{"stack"}, 0x20U, 4U);
+    local.live_ranges_state = core::FactState::present;
+    local.live_ranges.push_back(core::AddressRange{core::Address{ram, 0x140001000U},
+                                                   core::Address{ram, 0x140001004U}});
+    local.source = "native";
+    local.isolated = true;
+    local.committed = false;
+    local.first_use_address = 0x140001001U;
+    artifact.local_symbol_bindings.emplace("function:calculate.local.result", local);
+
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{"type.int4"};
+    signature.calling_convention.name = "cdecl";
+    signature.source = "durable_inferred";
+
+    const auto serialized = artifact.to_json().stringify();
+    const auto decoded = JsonValue::parse(serialized);
+    const auto restored = source::GeneratedFunctionArtifact::from_json(decoded, signature);
+    const auto serialize_array = [](const JsonValue::Array& values) { return JsonValue{values}.stringify(); };
+
+    EXPECT_EQ(restored.source, artifact.source);
+    EXPECT_EQ(restored.high_pcode, artifact.high_pcode);
+    EXPECT_EQ(serialize_array(restored.high_pcode_operations), serialize_array(artifact.high_pcode_operations));
+    EXPECT_EQ(serialize_array(restored.high_pcode_values), serialize_array(artifact.high_pcode_values));
+    EXPECT_EQ(serialize_array(restored.high_pcode_local_variables), serialize_array(artifact.high_pcode_local_variables));
+    EXPECT_EQ(serialize_array(restored.high_pcode_instructions), serialize_array(artifact.high_pcode_instructions));
+    EXPECT_EQ(serialize_array(restored.high_control_flow_blocks), serialize_array(artifact.high_control_flow_blocks));
+    EXPECT_EQ(serialize_array(restored.high_control_flow_edges), serialize_array(artifact.high_control_flow_edges));
+    EXPECT_EQ(serialize_array(restored.high_pcode_source_nodes), serialize_array(artifact.high_pcode_source_nodes));
+    ASSERT_EQ(restored.globals.size(), 1U);
+    EXPECT_EQ(restored.globals.front().address, artifact.globals.front().address);
+    EXPECT_EQ(serialize_array(restored.entries), serialize_array(artifact.entries));
+    EXPECT_EQ(serialize_array(restored.instruction_mappings), serialize_array(artifact.instruction_mappings));
+    EXPECT_EQ(serialize_array(restored.instruction_coverage_mappings),
+              serialize_array(artifact.instruction_coverage_mappings));
+    ASSERT_TRUE(restored.signature.has_value());
+    EXPECT_EQ(restored.signature->return_type, signature.return_type);
+    ASSERT_EQ(restored.local_symbol_bindings.size(), 1U);
+    const auto& restored_local = restored.local_symbol_bindings.at("function:calculate.local.result");
+    EXPECT_EQ(restored_local.name, local.name);
+    EXPECT_EQ(restored_local.type, local.type);
+    EXPECT_EQ(restored_local.storage.pieces, local.storage.pieces);
+    EXPECT_EQ(restored_local.live_ranges, local.live_ranges);
+    EXPECT_EQ(restored_local.first_use_address, local.first_use_address);
+    EXPECT_TRUE(restored_local.isolated);
+}
+
+/// Verifies a cold RPC source build restores saved native provenance instead of requiring a decompiler result.
+TEST(RuntimeRpcGeneratedFunctionArtifact, RebuildsSourceMapsAndHighPcodeFromDurableNativeProvenance) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"durable-native-function"}, core::Address{ram, 0x140001000U}};
+    function.name = "durable_native_function";
+    const auto durable_input = object({
+        {"version", std::int64_t{1}},
+        {"cSource", "int FUN_140001000(void) { return 7; }"},
+        {"highPcode", "r0 = COPY r1\nRETURN r0"},
+        {"markupNodes", JsonValue::Array{
+            object({{"id", "10"}, {"element", "statement"}, {"content", "return 7;"},
+                    {"selectable", true}, {"parentId", JsonValue{}}, {"statementId", "9"},
+                    {"varnodeRef", JsonValue{}}, {"fieldOffset", JsonValue{}},
+                    {"primaryOperationRef", JsonValue{}}, {"operationRefs", JsonValue::Array{}},
+                    {"originatingAddresses", JsonValue::Array{}}})}},
+        {"varnodes", JsonValue::Array{
+            object({{"createIndex", std::int64_t{1}}, {"space", "register"}, {"offset", "4"},
+                    {"size", std::int64_t{4}}, {"definingOp", "1"}, {"name", "result"},
+                    {"clangNodeIds", JsonValue::Array{std::int64_t{9}}}, {"referencedOperation", JsonValue{}},
+                    {"symbolIdentity", "durable-native-function.local.result"},
+                    {"symbolFirstUseAddress", "5368713220"}}),
+            object({{"createIndex", std::int64_t{2}}, {"space", "register"}, {"offset", "8"},
+                    {"size", std::int64_t{4}}, {"definingOp", JsonValue{}}, {"name", "input"},
+                    {"clangNodeIds", JsonValue::Array{}}, {"referencedOperation", JsonValue{}},
+                    {"symbolIdentity", ""}, {"symbolFirstUseAddress", JsonValue{}}})}},
+        {"pcodeOperations", JsonValue::Array{
+            object({{"sequence", "1"}, {"opcode", "COPY"}, {"opcodeValue", std::int64_t{1}},
+                    {"addressSpace", "ram"}, {"address", "5368713216"}, {"outputVarnode", std::int64_t{1}},
+                    {"inputVarnodes", JsonValue::Array{std::int64_t{2}}}, {"clangNodeIds", JsonValue::Array{std::int64_t{9}}},
+                    {"parentBlock", std::int64_t{0}}, {"phiInputs", JsonValue::Array{}},
+                    {"memorySpace", JsonValue{}}, {"callTargetSpace", JsonValue{}}, {"callTargetAddress", JsonValue{}}})}},
+        {"instructionProvenance", JsonValue::Array{
+            object({{"addressSpace", "ram"}, {"address", "5368713216"}, {"length", std::int64_t{1}},
+                    {"pcodeOperations", JsonValue::Array{"1"}}, {"clangNodeIds", JsonValue::Array{std::int64_t{9}}}})}},
+        {"debugMappings", JsonValue::Array{
+            object({{"address", "5368713216"}, {"length", std::int64_t{1}},
+                    {"sourceAnchorId", "9"}, {"kind", "semantic"}})}},
+        {"recoveredVariables", JsonValue::Array{
+            object({{"id", "durable-native-function.local.result"}, {"nameState", "present"}, {"name", "result"},
+                    {"typeState", "present"}, {"type", "type.int4"}, {"storageState", "present"},
+                    {"storage", JsonValue::Array{object({{"space", "register"}, {"offset", "4"},
+                                                          {"size", std::int64_t{4}}})}},
+                    {"liveRangesState", "empty"}, {"liveRanges", JsonValue::Array{}}, {"source", "native"},
+                    {"isolated", true}, {"committed", false}, {"firstUseAddress", "5368713220"}})}},
+        {"controlFlowBlocks", JsonValue::Array{
+            object({{"id", std::int64_t{0}}, {"addressSpace", "ram"}, {"entryAddress", "5368713216"}})}},
+        {"controlFlowEdges", JsonValue::Array{}}});
+    const auto envelope = object({{"readRevision", std::int64_t{4}}, {"rpcBuildInput", durable_input}});
+    const core::Decompilation unused_native_result;
+
+    const auto artifact = build_named_function_artifact(function, unused_native_result, {}, &envelope);
+
+    EXPECT_NE(artifact.source.find("durable_native_function"), std::string::npos);
+    ASSERT_EQ(artifact.high_pcode_operations.size(), 1U);
+    ASSERT_EQ(artifact.high_pcode_values.size(), 2U);
+    ASSERT_EQ(artifact.high_pcode_instructions.size(), 1U);
+    ASSERT_EQ(artifact.instruction_mappings.size(), 1U);
+    ASSERT_EQ(artifact.local_symbol_bindings.size(), 1U);
+    EXPECT_EQ(artifact.local_symbol_bindings.begin()->second.name, "result");
+}
+
+/// Verifies the production durable serializer and RPC decoder preserve full operation and CFG provenance.
+TEST(RuntimeRpcGeneratedFunctionArtifact, DurableNativeProvenanceSerializerRoundTripsBuilderInputs) {
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"durable-provenance-roundtrip"}, core::Address{ram, 0x140001000U}};
+    core::Decompilation native;
+    native.function = function.key;
+    native.read_revision = core::Revision{17U};
+    native.status = core::DecompilationStatus::complete;
+    native.c_source = "int FUN_140001000(void) { return 1; }";
+    native.high_pcode = "r0 = COPY r1";
+    core::DecompilationMarkupNode markup;
+    markup.id = 7U;
+    markup.element = "statement";
+    markup.content = "return 1;";
+    markup.selectable = true;
+    markup.statement_id = 6U;
+    markup.operation_refs = {3U, 4U};
+    markup.originating_addresses = {0x140001000U};
+    native.markup_nodes.push_back(markup);
+    core::DecompilationPcodeOperationProvenance operation;
+    operation.sequence = 3U;
+    operation.opcode = "MULTIEQUAL";
+    operation.opcode_value = 15U;
+    operation.address_space = "ram";
+    operation.address = 0x140001000U;
+    operation.output_varnode = 1U;
+    operation.input_varnodes = {2U, 3U};
+    operation.clang_node_ids = {7U};
+    operation.parent_block = 1U;
+    operation.phi_inputs.push_back(core::DecompilationPhiInputProvenance{
+        .operand_ordinal = 0U, .predecessor_block = 0U, .predecessor_outgoing_ordinal = 1U, .incoming_ordinal = 0U});
+    operation.memory_space = "ram";
+    native.pcode_provenance.push_back(operation);
+    core::DecompilationVarnodeProvenance varnode;
+    varnode.create_index = 1U;
+    varnode.space = "register";
+    varnode.offset = std::numeric_limits<std::uint64_t>::max();
+    varnode.size = 8U;
+    varnode.defining_op = 3U;
+    varnode.high_variable_name = "wide_value";
+    varnode.clang_node_ids = {7U};
+    varnode.referenced_operation = 4U;
+    varnode.stable_symbol_identity = "durable-provenance-roundtrip.local.wide_value";
+    varnode.symbol_first_use_address = std::numeric_limits<std::uint64_t>::max() - 1U;
+    native.varnode_provenance.push_back(varnode);
+    native.instruction_provenance.push_back(core::DecompilationInstructionProvenance{
+        .address_space = "ram", .address = 0x140001000U, .length = 4U, .pcode_operations = {3U},
+        .clang_node_ids = {7U}});
+    native.debug_instruction_mappings.push_back(core::DecompilationDebugInstructionMapping{
+        .address = 0x140001000U, .length = 4U, .source_anchor_id = 6U,
+        .kind = core::DecompilationDebugMappingKind::coverage});
+    native.high_control_flow_blocks.push_back(core::DecompilationHighControlFlowBlock{
+        .id = 1U, .address_space = "ram", .entry_address = 0x140001000U});
+    core::DecompilationHighControlFlowEdge edge;
+    edge.source_block = 0U;
+    edge.target_block = 1U;
+    edge.back_edge = true;
+    edge.loop_edge = true;
+    edge.irreducible = true;
+    edge.goto_edge = true;
+    edge.loop_exit = true;
+    edge.default_switch = true;
+    edge.condition_state = core::DecompilationHighControlFlowConditionState::cbranch;
+    edge.branch_condition_value = 9U;
+    edge.native_true_edge = false;
+    edge.condition_boolean_flip = true;
+    edge.fallthrough_when_true = false;
+    native.high_control_flow_edges.push_back(edge);
+
+    const auto serialized_input = decompilation_index::DecompilationSnapshotBuilder::rpc_build_input(native);
+    const auto envelope = object({{"readRevision", std::int64_t{17}},
+                                  {"rpcBuildInput", JsonValue::parse(serialized_input)}});
+    const auto restored = source::GeneratedFunctionArtifactBuilder::restore_from_durable(function, envelope);
+
+    ASSERT_EQ(restored.markup_nodes.size(), 1U);
+    EXPECT_EQ(restored.markup_nodes.front().operation_refs, markup.operation_refs);
+    ASSERT_EQ(restored.pcode_provenance.size(), 1U);
+    EXPECT_EQ(restored.pcode_provenance.front().phi_inputs, operation.phi_inputs);
+    EXPECT_EQ(restored.pcode_provenance.front().memory_space, operation.memory_space);
+    ASSERT_EQ(restored.varnode_provenance.size(), 1U);
+    EXPECT_EQ(restored.varnode_provenance.front().offset, varnode.offset);
+    EXPECT_EQ(restored.varnode_provenance.front().symbol_first_use_address, varnode.symbol_first_use_address);
+    EXPECT_EQ(restored.debug_instruction_mappings.front().kind, core::DecompilationDebugMappingKind::coverage);
+    EXPECT_EQ(restored.high_control_flow_edges.front(), edge);
 }
 
 /// Ensures a known project name is retained in generated C even when no analyzed signature is available.

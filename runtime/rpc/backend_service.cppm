@@ -24,6 +24,8 @@ import recode.runtime.rpc.service.events;
 import recode.runtime.rpc.service.project;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
+import recode.runtime.rpc.service.task_queue;
+import recode.runtime.rpc.service.decompilation_index;
 import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.pcode_snapshot_rpc;
@@ -67,6 +69,8 @@ using recode::runtime::rpc::service::RuntimePatchFunctionSource;
 using recode::runtime::rpc::service::RuntimePatchImplementation;
 using recode::runtime::rpc::service::SearchRpcContext;
 using recode::runtime::rpc::service::SearchRpcService;
+using recode::runtime::rpc::service::TaskQueueRpcService;
+using recode::runtime::rpc::service::DecompilationIndexRpcService;
 using recode::runtime::rpc::service::WorkspaceSnapshot;
 using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
@@ -370,6 +374,12 @@ public:
             return search_rpc_service().search_delete(params);
         if (method == "function/dependencies")
             return search_rpc_service().function_dependencies(params);
+        if (method == "function/dependents")
+            return DecompilationIndexRpcService{project_state_.facade}.dependents(params);
+        if (method == "taskQueue/status")
+            return TaskQueueRpcService{project_state_.facade}.status(params);
+        if (method == "taskQueue/list")
+            return TaskQueueRpcService{project_state_.facade}.list(params);
         if (method == "symbol/references")
             return search_rpc_service().symbol_references(params);
         throw RpcError{-32601, "Unknown method: " + std::string(method)};
@@ -1453,9 +1463,20 @@ private:
         // Scoped source edits retain the global inventory; full model replacement clears derived state with artifacts.
         if (!preserve_source_artifacts)
             source_state_.repository.clear_generated_global_symbols();
-        std::size_t next_function = 0;
-        for (std::size_t instruction_index = 0; instruction_index < query_state_.instructions.size();
-             ++instruction_index) {
+        rebuild_listing_rows();
+        // Keep the document identity and revision current even while a newly opened project has no decoded rows yet.
+        // Listing callers use these values to request the first page and to detect stale background snapshots.
+        query_state_.image_id = "image." + project_state_.descriptor.id;
+        listing_state_.listing_version = query->current_revision().value;
+    }
+
+    /// Rebuilds the stable logical Listing order from functions, canonical instructions, and standalone symbols.
+    /// Instruction snapshots can originate from the legacy project model or the chunk-backed candidate index.
+    /// @post Every row is address-sorted, with function headers preceding same-address instructions.
+    void rebuild_listing_rows() {
+        query_state_.listing_rows.clear();
+        std::size_t next_function{};
+        for (std::size_t instruction_index{}; instruction_index < query_state_.instructions.size(); ++instruction_index) {
             const auto& instruction = query_state_.instructions[instruction_index];
             while (next_function < query_state_.functions.size() &&
                    query_state_.functions[next_function].key.entry.offset <= instruction.key.address.offset) {
@@ -1468,7 +1489,7 @@ private:
             query_state_.listing_rows.push_back(ListingRow{true, query_state_.instructions.size(), next_function});
             ++next_function;
         }
-        for (std::size_t symbol_index = 0; symbol_index < query_state_.symbols.size(); ++symbol_index) {
+        for (std::size_t symbol_index{}; symbol_index < query_state_.symbols.size(); ++symbol_index) {
             const auto& symbol = query_state_.symbols[symbol_index];
             if (!symbol.address)
                 continue;
@@ -1496,15 +1517,10 @@ private:
             return left.data_row < right.data_row;
         });
         query_state_.instruction_positions.assign(query_state_.instructions.size(), query_state_.listing_rows.size());
-        for (std::size_t position = 0; position < query_state_.listing_rows.size(); ++position) {
+        for (std::size_t position{}; position < query_state_.listing_rows.size(); ++position) {
             const auto& row = query_state_.listing_rows[position];
-            if (!row.function_header && !row.data_row &&
-                row.instruction_index < query_state_.instruction_positions.size())
+            if (!row.function_header && !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
                 query_state_.instruction_positions[row.instruction_index] = position;
-        }
-        if (!query_state_.instructions.empty()) {
-            query_state_.image_id = "image." + project_state_.descriptor.id;
-            listing_state_.listing_version = query->current_revision().value;
         }
     }
 
@@ -2098,6 +2114,28 @@ private:
                         throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
                     return artifact->source;
                 },
+            .durable_source = [this](const core::FunctionSnapshot& function) -> std::optional<std::string> {
+                // Durable native C predates process-local editor overlays, so only a pristine source view may reuse it.
+                const bool has_process_local_overlays = !source_state_.function_renames.empty() ||
+                                                        !source_state_.variable_renames.empty() ||
+                                                        !source_state_.global_renames.empty() ||
+                                                        !source_state_.global_type_overrides.empty() ||
+                                                        !source_state_.local_type_overrides.empty() ||
+                                                        !source_state_.local_variable_type_bindings.empty() ||
+                                                        !source_state_.local_type_signature_overrides.empty();
+                if (has_process_local_overlays || !project_state_.facade)
+                    return std::nullopt;
+                const auto stored = project_state_.facade->durable_artifact(function.key.entity.value());
+                if (!stored)
+                    throw RpcError{-32000, stored.error().message};
+                if (!stored->has_value())
+                    return std::nullopt;
+                const auto document = JsonValue::parse(stored->value().artifact_json);
+                const auto* source = document.find("source");
+                if (source == nullptr || !source->is_string())
+                    throw RpcError{-32000, "Durable function artifact has no supported generated-source field"};
+                return source->string();
+            },
             .source_version = [this] { return source_rpc_.source_version(); },
             .high_pcode_artifact = [this, project_query](const core::FunctionSnapshot& function)
                 -> source::GeneratedArtifactHandle {

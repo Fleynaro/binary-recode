@@ -1,6 +1,6 @@
 // Module purpose: This module resolves active listing chunk publications from SQLite and reads only the scope groups
 // needed for bounded, revision-pinned instruction queries. It keeps candidate alternatives in immutable chunk objects
-// while avoiding a second per-instruction SQL table or a project-wide vector of decoded instruction values.
+// and supports one-pass compatibility materialization without a second project-wide candidate vector.
 // High-level RPC, projection-materialization, and decompiler callers own spans; this hot provider avoids one span per
 // range page because analyzers and function decompilers issue many such reads within one already traced operation.
 export module recode.runtime.storage.sqlite_listing_query;
@@ -82,7 +82,8 @@ namespace sqlite_listing_query_detail {
 } // namespace sqlite_listing_query_detail
 
 /// Reads chunk-backed listing candidates through a project checkpoint-pinned SQLite transaction.
-/// It keeps a byte-bounded least-recently-used cache of aligned scope groups; callers receive at most 512 decoded rows.
+/// It keeps a byte-bounded least-recently-used cache of aligned scope groups; positional page callers receive at most
+/// 512 decoded rows, while compatibility materialization visits each active scope once and releases it before moving on.
 class SqliteListingQuery final {
 public:
     /// Binds an immutable SQLite reader to the object store and project revision it represents.
@@ -187,6 +188,72 @@ public:
         if (const auto valid = contracts::validate_listing_query_page(result, offset, limit); !valid)
             return fail(valid.error(), "validate_page_result");
         return result;
+    }
+
+    /// Visits the complete active candidate stream while loading each scope group only once.
+    /// @param visitor Callback receiving each resolved candidate by rvalue; it may update a caller-owned address map.
+    /// @param cancellation Cooperative stop request checked before scopes and individual candidates are processed.
+    /// @return Success after every active candidate is visited, or the first storage, validation, callback, or
+    /// cancellation diagnostic. No candidate group survives the call through this scan path.
+    [[nodiscard]] core::Result<void> for_each_candidate(
+        const std::function<core::Result<void>(contracts::ListingQueryRecord&&)>& visitor,
+        std::stop_token cancellation = {}) const {
+        std::scoped_lock lock(cache_mutex_);
+        if (!visitor)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "A full Listing scan requires a candidate visitor"));
+        if (cancellation.stop_requested())
+            return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        auto manifest = load_manifest(cancellation);
+        if (!manifest)
+            return std::unexpected(manifest.error());
+        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
+            return std::unexpected(overlays.error());
+        const auto expected_total = total_count(*manifest);
+        if (!expected_total)
+            return std::unexpected(expected_total.error());
+
+        std::size_t visited_count{};
+        std::size_t group_index{};
+        while (group_index < manifest->size()) {
+            if (cancellation.stop_requested())
+                return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+            const auto group_begin = group_begin_index(*manifest, group_index, false);
+            const auto group_end = group_end_index(*manifest, group_index, false);
+            const auto expected_group_count = scope_group_candidate_count(*manifest, group_begin, group_end);
+            if (!expected_group_count)
+                return std::unexpected(expected_group_count.error());
+
+            // A complete snapshot needs one active group at a time; page-by-page scans otherwise reload a dense group
+            // for every 512 rows because sequential reads intentionally bypass the interactive LRU.
+            auto group = load_group(*manifest, group_begin, group_end, cancellation,
+                                    contracts::QueryAccessPattern::sequential_scan);
+            if (!group)
+                return std::unexpected(group.error());
+            if ((*group)->records.size() != *expected_group_count)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Listing chunk counts disagree with the active manifest"));
+
+            for (const auto& record : (*group)->records) {
+                if (cancellation.stop_requested())
+                    return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+                auto candidate = decode_record(**group, record, contracts::QueryAccessPattern::sequential_scan);
+                if (!candidate)
+                    return std::unexpected(candidate.error());
+                auto visited = visitor(std::move(*candidate));
+                if (!visited)
+                    return std::unexpected(visited.error());
+                if (visited_count == std::numeric_limits<std::size_t>::max())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "Listing candidate count exceeds the supported index"));
+                ++visited_count;
+            }
+            group_index = group_end + 1U;
+        }
+        if (visited_count != *expected_total)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Listing full scan did not visit its advertised candidate count"));
+        return {};
     }
 
     /// Returns one bounded range page while preserving address-space identity and alternative boundaries.
@@ -1171,25 +1238,72 @@ private:
         const auto cache_access = access == contracts::QueryAccessPattern::sequential_scan
                                       ? CacheAccessPattern::sequential_scan
                                       : CacheAccessPattern::interactive;
-        auto resident_budget = cache_budget_->try_reserve(
-            CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
-            cache_access);
-        while (!resident_budget &&
-               (access == contracts::QueryAccessPattern::sequential_scan || eligible_for_local_cache) &&
-               !recent_scope_keys_.empty()) {
-            // Transient scans may evict their own cold groups so retained bytes do not starve bounded scan admission.
-            const auto evicted_key = std::move(recent_scope_keys_.back());
-            recent_scope_keys_.pop_back();
-            const auto evicted = cached_groups_.find(evicted_key);
-            if (evicted != cached_groups_.end()) {
+        // A one-shot compatibility snapshot has no subsequent UI retry, so sequential reads get a bounded two-second
+        // window for concurrent decompiler leases to drain; interactive pages retain their shorter latency bound.
+        constexpr std::size_t maximum_interactive_cache_admission_retries{12U};
+        constexpr std::size_t maximum_sequential_cache_admission_retries{80U};
+        constexpr auto cache_admission_retry_delay = std::chrono::milliseconds{25};
+        const auto maximum_cache_admission_retries =
+            access == contracts::QueryAccessPattern::sequential_scan
+                ? maximum_sequential_cache_admission_retries
+                : maximum_interactive_cache_admission_retries;
+        const auto retry_started = std::chrono::steady_clock::now();
+        std::size_t cache_admission_retry_count{};
+        const auto evict_cold_local_groups = [&] {
+            while (!recent_scope_keys_.empty()) {
+                // This query may release only its own LRU leases; another pinned revision owns its cache independently.
+                const auto evicted_key = std::move(recent_scope_keys_.back());
+                recent_scope_keys_.pop_back();
+                const auto evicted = cached_groups_.find(evicted_key);
+                if (evicted == cached_groups_.end())
+                    continue;
                 cached_scope_bytes_ -= evicted->second->encoded_byte_length;
                 cached_decoded_bytes_ -= evicted->second->decoded_byte_length;
                 cached_groups_.erase(evicted);
             }
+        };
+        auto resident_budget = cache_budget_->try_reserve(
+            CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
+            cache_access);
+        const auto limits = cache_budget_->limits();
+        const auto listing_category_index = static_cast<std::size_t>(CacheCategory::listing_chunks);
+        const auto sequential_reserve = access == contracts::QueryAccessPattern::sequential_scan
+                                           ? limits.interactive_reserve_bytes
+                                           : std::uint64_t{};
+        const bool can_fit_when_other_leases_release =
+            estimated_resident_bytes <= limits.category_limits[listing_category_index].resident_bytes &&
+            sequential_reserve <= limits.total_resident_bytes &&
+            estimated_resident_bytes <= limits.total_resident_bytes - sequential_reserve;
+        // Decompiler workers and interactive Listing pages share one process budget. If another revision briefly
+        // owns the available leases, wait for that bounded work to release them instead of converting contention
+        // into an apparently successful but instruction-empty compatibility snapshot.
+        while (!resident_budget && can_fit_when_other_leases_release &&
+               cache_admission_retry_count < maximum_cache_admission_retries && !cancellation.stop_requested()) {
+            if (access == contracts::QueryAccessPattern::sequential_scan || eligible_for_local_cache)
+                evict_cold_local_groups();
+            std::this_thread::sleep_for(cache_admission_retry_delay);
+            if (cancellation.stop_requested())
+                break;
+            ++cache_admission_retry_count;
             resident_budget = cache_budget_->try_reserve(
-                CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U},
-                cache_access);
+                CacheCategory::listing_chunks, CacheFootprint{estimated_resident_bytes, 0U, 0U}, cache_access);
         }
+        if (!resident_budget && cancellation.stop_requested())
+            return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+        const auto admission_wait = std::chrono::steady_clock::now() - retry_started;
+        const auto admission_wait_ms = static_cast<std::int64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(admission_wait).count());
+        if (resident_budget && cache_admission_retry_count != 0U)
+            telemetry::log(telemetry::Severity::debug, "storage",
+                           "Listing scope admitted after shared cache pressure cleared",
+                           std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
+                                      telemetry::Field{"recode.cache.access_pattern",
+                                                       std::string{access == contracts::QueryAccessPattern::sequential_scan
+                                                                       ? "sequential_scan"
+                                                                       : "interactive"}},
+                                      telemetry::Field{"recode.cache.admission_retry_count",
+                                                       static_cast<std::int64_t>(cache_admission_retry_count)},
+                                      telemetry::Field{"recode.cache.admission_wait_ms", admission_wait_ms}});
         if (!resident_budget) {
             // Returning a pressure diagnostic is safer than decoding an unaccounted scope beyond the shared cap.
             const auto reported_bytes = std::min<std::uint64_t>(
@@ -1199,6 +1313,9 @@ private:
                 std::array{telemetry::Field{"recode.cache.category", std::string{"listing_chunks"}},
                            telemetry::Field{"recode.cache.requested_resident_bytes",
                                             static_cast<std::int64_t>(reported_bytes)},
+                           telemetry::Field{"recode.cache.admission_retry_count",
+                                            static_cast<std::int64_t>(cache_admission_retry_count)},
+                           telemetry::Field{"recode.cache.admission_wait_ms", admission_wait_ms},
                            telemetry::Field{"recode.cache.access_pattern",
                                             std::string{access == contracts::QueryAccessPattern::sequential_scan
                                                             ? "sequential_scan"

@@ -76,8 +76,8 @@ public:
         return std::vector<model::ProcessDescriptor>{};
     }
 
-    /// Creates one shared asynchronous result and emits initialization before optional recording progress.
-    [[nodiscard]] contracts::Task<core::Result<model::RecordingResult>>
+    /// Blocks its runtime-owned caller until stop completes the provider result and emits lifecycle transitions.
+    [[nodiscard]] core::Result<model::RecordingResult>
     record(model::RecordingRequest request, contracts::OperationContext,
            contracts::RecorderEventSink event_sink) override {
         {
@@ -88,9 +88,7 @@ public:
                 started_changed_.wait(lock, [this] { return release_record_start_; });
         }
         auto promise = std::make_shared<std::promise<core::Result<model::RecordingResult>>>();
-        auto future = promise->get_future().share();
-        auto control = std::make_shared<contracts::OperationControl>();
-        control->set_status(contracts::OperationStatus::running);
+        auto future = promise->get_future();
         {
             std::scoped_lock lock(mutex_);
             request_ = std::move(request);
@@ -110,7 +108,7 @@ public:
         } else {
             event_sink({model::RecordingState::recording, 4242U, {}});
         }
-        return {std::move(future), std::move(control)};
+        return future.get();
     }
 
     /// Counts and completes the provider stop once while optionally holding it for a race test.

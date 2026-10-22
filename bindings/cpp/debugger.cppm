@@ -1,3 +1,4 @@
+// Module purpose: Adapts the backend-independent debugger session contract to concise native binding handles.
 export module recode.bindings.cpp.debugger;
 
 import std;
@@ -31,40 +32,54 @@ public:
         return session_->state();
     }
 
-    /// Launches a process through the generic asynchronous contract.
-    [[nodiscard]] api::Task<core::Result<model::Process>> launch(model::LaunchRequest request,
-                                                                 api::OperationContext context = {}) {
+    /// Launches a process through the generic blocking contract.
+    /// @param request Executable, arguments, and optional launch environment for the target process.
+    /// @param context Cancellation and logical operation metadata propagated to the backend.
+    /// @return Launched process snapshot or the structured validation/native failure.
+    [[nodiscard]] core::Result<model::Process> launch(model::LaunchRequest request, api::OperationContext context = {}) {
         return session_->launch(std::move(request), std::move(context));
     }
 
-    /// Attaches to a process through the generic asynchronous contract.
-    [[nodiscard]] api::Task<core::Result<model::Process>> attach(model::AttachRequest request,
-                                                                 api::OperationContext context = {}) {
+    /// Attaches to a process through the generic blocking contract.
+    /// @param request Target process identity and attach policy.
+    /// @param context Cancellation and logical operation metadata propagated to the backend.
+    /// @return Attached process snapshot or the structured validation/native failure.
+    [[nodiscard]] core::Result<model::Process> attach(model::AttachRequest request, api::OperationContext context = {}) {
         return session_->attach(std::move(request), std::move(context));
     }
 
     /// Continues execution until the next generic stop event.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> continue_execution(api::OperationContext context = {}) {
+    /// @param context Cancellation and logical operation metadata propagated to the backend.
+    /// @return Stop reason or a structured execution failure.
+    [[nodiscard]] core::Result<model::StopReason> continue_execution(api::OperationContext context = {}) {
         return session_->continue_execution(std::move(context));
     }
 
     /// Requests a target pause and waits for the actual stopped state.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> pause(api::OperationContext context = {}) {
+    /// @param context Cancellation and logical operation metadata propagated to the backend.
+    /// @return Stop reason or a structured pause failure.
+    [[nodiscard]] core::Result<model::StopReason> pause(api::OperationContext context = {}) {
         return session_->pause(std::move(context));
     }
 
     /// Performs one step-into operation.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_into(api::OperationContext context = {}) {
+    /// @param context Cancellation and logical operation metadata propagated to the backend.
+    /// @return Step stop reason or a structured execution failure.
+    [[nodiscard]] core::Result<model::StopReason> step_into(api::OperationContext context = {}) {
         return session_->step_into(std::move(context));
     }
 
     /// Performs one step-over operation.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_over(api::OperationContext context = {}) {
+    /// @param context Cancellation and logical operation metadata propagated to the backend.
+    /// @return Step stop reason or a structured execution failure.
+    [[nodiscard]] core::Result<model::StopReason> step_over(api::OperationContext context = {}) {
         return session_->step_over(std::move(context));
     }
 
     /// Performs one step-out operation.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_out(api::OperationContext context = {}) {
+    /// @param context Cancellation and logical operation metadata propagated to the backend.
+    /// @return Step stop reason or a structured execution failure.
+    [[nodiscard]] core::Result<model::StopReason> step_out(api::OperationContext context = {}) {
         return session_->step_out(std::move(context));
     }
 

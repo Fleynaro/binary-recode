@@ -5,6 +5,11 @@ production and source-map consumers. `GeneratedSourceRepository` owns the
 process-local function-artifact cache, a source-versioned on-disk completion
 manifest, its derived global-symbol snapshot, stable function-path rules,
 temporary-file publication, permission restoration, and generated-root cleanup.
+Clean generated-source reads validate the current native artifact through the
+durable sidecar before consulting the process-local cache. A cached handle is
+therefore only a presentation optimization and cannot bypass a newer task
+generation published by another backend process. Process-local source/type
+overlays remain scoped to their owning backend session.
 `GeneratedSourceTextBuilder` owns type, global, and
 function-header rendering. Function declarations use the canonical project
 function name even when native output falls back to an address-derived label,

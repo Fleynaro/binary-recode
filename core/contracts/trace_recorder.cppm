@@ -32,7 +32,7 @@ public:
     [[nodiscard]] virtual Result<std::vector<trace_recording::ProcessDescriptor>> processes() const = 0;
 
     /// Starts one recording and reports initialization, recording, and finalization events.
-    [[nodiscard]] virtual Task<Result<trace_recording::RecordingResult>>
+    [[nodiscard]] virtual Result<trace_recording::RecordingResult>
     record(trace_recording::RecordingRequest request, OperationContext context, RecorderEventSink event_sink) = 0;
 
     /// Stops active capture while allowing the target process to continue when supported.

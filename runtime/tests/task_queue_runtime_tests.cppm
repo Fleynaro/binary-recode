@@ -1,0 +1,950 @@
+// Module purpose: Verifies durable task coalescing, dispatch gates, leases, and state transitions against an isolated
+// SQLite sidecar so queue recovery guarantees are tested without starting native decompilation.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+
+export module recode.runtime.tests.task_queue;
+
+import recode.core;
+import recode.runtime.task_queue.dispatcher;
+import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.storage.sqlite_connection;
+import recode.runtime.tests.persistence_child_process;
+import std;
+
+namespace recode::runtime::tests {
+namespace task_queue = recode::runtime::task_queue;
+
+#ifdef _WIN32
+namespace {
+/// Extracts the optional per-child manifest from a filtered runtime-test command line.
+/// @return Manifest path when this process was launched as a queue worker, or no value for an ordinary test run.
+[[nodiscard]] std::optional<std::filesystem::path> task_queue_worker_manifest_from_command_line() {
+    constexpr std::wstring_view marker{L"--task-queue-worker-manifest="};
+    const std::wstring_view command_line{GetCommandLineW()};
+    const auto marker_position = command_line.find(marker);
+    if (marker_position == std::wstring_view::npos)
+        return std::nullopt;
+
+    auto path_begin = marker_position + marker.size();
+    const auto quoted = path_begin < command_line.size() && command_line[path_begin] == L'"';
+    if (quoted)
+        ++path_begin;
+    const auto path_end = quoted ? command_line.find(L'"', path_begin) : command_line.find(L' ', path_begin);
+    const auto bounded_path_end = path_end == std::wstring_view::npos ? command_line.size() : path_end;
+    if (bounded_path_end <= path_begin)
+        return std::nullopt;
+    return std::filesystem::path{command_line.substr(path_begin, bounded_path_end - path_begin)};
+}
+} // namespace
+#endif
+
+/// Owns a unique temporary directory and removes its SQLite sidecar after each test.
+class ScopedTaskQueueDirectory final {
+public:
+    /// Creates a test-only directory whose name includes a monotonic nonce.
+    /// @param label Short test label used to make leftover paths diagnosable.
+    explicit ScopedTaskQueueDirectory(std::string_view label) {
+        static std::atomic_uint64_t sequence{};
+        path_ = std::filesystem::temp_directory_path() /
+                ("recode-task-queue-" + std::string(label) + "-" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+                 std::to_string(sequence.fetch_add(1U)));
+        std::filesystem::create_directories(path_);
+    }
+
+    /// Removes the temporary directory after all queue handles are destroyed.
+    ~ScopedTaskQueueDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+    /// Returns the isolated directory used by this test.
+    /// @return Owned path for the temporary runtime sidecar.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    /// Temporary path owned by this test helper.
+    std::filesystem::path path_;
+};
+
+/// Verifies an unreleased mutation gate keeps durable work unclaimable until the event/projection boundary is ready.
+TEST(RuntimeTaskQueue, GatedTasksCannotRunBeforeTheirMutationBoundary) {
+    ScopedTaskQueueDirectory directory{"gate"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+    auto gate = (*store)->create_gated_batch("session-one", 14U);
+    ASSERT_TRUE(gate) << (gate ? "" : gate.error().message);
+
+    const task_queue::TaskRequest request{"decompilation", "decompile_function", "function-A", "function-A",
+                                          R"({"functionId":"function-A"})", "input-a", 14U, 10, *gate};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), 1U);
+    const auto blocked = (*store)->claim_next("decompilation", "worker-one", std::chrono::seconds{30});
+    ASSERT_TRUE(blocked) << (blocked ? "" : blocked.error().message);
+    EXPECT_FALSE(blocked->has_value());
+
+    ASSERT_TRUE((*store)->release_batch(*gate));
+    const auto claimed = (*store)->claim_next("decompilation", "worker-one", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    EXPECT_EQ(claimed->value().task_id, enqueued->front().task_id);
+    EXPECT_EQ(claimed->value().status, "running");
+}
+
+/// Verifies pending-task coalescing replaces an already released gate with the newer mutation's gate.
+TEST(RuntimeTaskQueue, CoalescedMutationRefreshStaysGatedByTheNewestBatch) {
+    ScopedTaskQueueDirectory directory{"replace-gate"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    const auto first_gate = (*store)->create_gated_batch("session-one", 14U);
+    ASSERT_TRUE(first_gate) << (first_gate ? "" : first_gate.error().message);
+    task_queue::TaskRequest first{"decompilation", "decompile_function", "function-gated", "function-gated",
+                                  "{\"revision\":14}", "input-14", 14U, 10, *first_gate};
+    const auto initial = (*store)->enqueue_page(std::span{&first, 1U});
+    ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+    ASSERT_TRUE((*store)->release_batch(*first_gate));
+
+    const auto second_gate = (*store)->create_gated_batch("session-one", 15U);
+    ASSERT_TRUE(second_gate) << (second_gate ? "" : second_gate.error().message);
+    first.payload_json = "{\"revision\":15}";
+    first.input_fingerprint = "input-15";
+    first.requested_revision = 15U;
+    first.gate_batch_id = *second_gate;
+    const auto coalesced = (*store)->enqueue_page(std::span{&first, 1U});
+    ASSERT_TRUE(coalesced) << (coalesced ? "" : coalesced.error().message);
+    ASSERT_EQ(coalesced->size(), 1U);
+    EXPECT_TRUE(coalesced->front().coalesced);
+    EXPECT_EQ(coalesced->front().task_id, initial->front().task_id);
+
+    const auto still_gated = (*store)->claim_next("decompilation", "worker-gated", std::chrono::seconds{30});
+    ASSERT_TRUE(still_gated) << (still_gated ? "" : still_gated.error().message);
+    EXPECT_FALSE(still_gated->has_value());
+
+    ASSERT_TRUE((*store)->release_batch(*second_gate));
+    const auto released = (*store)->claim_next("decompilation", "worker-gated", std::chrono::seconds{30});
+    ASSERT_TRUE(released) << (released ? "" : released.error().message);
+    ASSERT_TRUE(released->has_value());
+    EXPECT_EQ(released->value().input_fingerprint, "input-15");
+}
+
+/// Verifies one live project's mutation gate is not released merely because a second session opened the same sidecar.
+TEST(RuntimeTaskQueue, RecoveryPreservesGatesOwnedByAnotherLiveSession) {
+    ScopedTaskQueueDirectory directory{"live-session-gate"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->register_session("session-live"));
+    ASSERT_TRUE((*store)->register_session("session-opening"));
+    const auto gate = (*store)->create_gated_batch("session-live", 12U);
+    ASSERT_TRUE(gate) << (gate ? "" : gate.error().message);
+
+    const auto while_live = (*store)->release_recovered_batches("session-opening");
+    ASSERT_TRUE(while_live) << (while_live ? "" : while_live.error().message);
+    EXPECT_EQ(*while_live, 0U);
+
+    ASSERT_TRUE((*store)->close_session("session-live"));
+    const auto after_close = (*store)->release_recovered_batches("session-opening");
+    ASSERT_TRUE(after_close) << (after_close ? "" : after_close.error().message);
+    EXPECT_EQ(*after_close, 1U);
+}
+
+/// Verifies an abandoned gated mutation survives a database reopen and is claimable only after recovery explicitly opens it.
+TEST(RuntimeTaskQueue, AbandonedGateStaysClosedAcrossSidecarReopenUntilRecovery) {
+    ScopedTaskQueueDirectory directory{"reopen-gate"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto before_restart = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(before_restart) << (before_restart ? "" : before_restart.error().message);
+    ASSERT_TRUE((*before_restart)->configure_queue("decompilation", 1U));
+    ASSERT_TRUE((*before_restart)->register_session("session-before-restart"));
+    const auto gate = (*before_restart)->create_gated_batch("session-before-restart", 21U);
+    ASSERT_TRUE(gate) << (gate ? "" : gate.error().message);
+    const task_queue::TaskRequest request{"decompilation", "decompile_function", "function-restart",
+                                          "function-restart", "{}", "input-restart", 21U, 10, *gate};
+    const auto inserted = (*before_restart)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_TRUE((*before_restart)->close_session("session-before-restart"));
+    before_restart->reset();
+
+    auto after_restart = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(after_restart) << (after_restart ? "" : after_restart.error().message);
+    const auto still_gated = (*after_restart)->claim_next("decompilation", "session-after-restart",
+                                                           std::chrono::seconds{30});
+    ASSERT_TRUE(still_gated) << (still_gated ? "" : still_gated.error().message);
+    EXPECT_FALSE(still_gated->has_value());
+
+    const auto released = (*after_restart)->release_recovered_batches("session-after-restart");
+    ASSERT_TRUE(released) << (released ? "" : released.error().message);
+    EXPECT_EQ(*released, 1U);
+    const auto claimable = (*after_restart)->claim_next("decompilation", "session-after-restart",
+                                                        std::chrono::seconds{30});
+    ASSERT_TRUE(claimable) << (claimable ? "" : claimable.error().message);
+    ASSERT_TRUE(claimable->has_value());
+    EXPECT_EQ(claimable->value().task_id, inserted->front().task_id);
+}
+
+/// Verifies pending requests coalesce to the newest desired generation while running work receives a successor row.
+TEST(RuntimeTaskQueue, CoalescesOnlyPendingWorkAndKeepsRunningSuccessors) {
+    ScopedTaskQueueDirectory directory{"pending-running"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    task_queue::TaskRequest first{"decompilation", "decompile_function", "function-B", "function-B",
+                                  R"({"functionId":"function-B","revision":4})", "input-4", 4U, 20, std::nullopt};
+    const auto queued = (*store)->enqueue_page(std::span{&first, 1U});
+    ASSERT_TRUE(queued) << (queued ? "" : queued.error().message);
+    ASSERT_EQ(queued->size(), 1U);
+
+    auto newer = first;
+    newer.payload_json = R"({"functionId":"function-B","revision":5})";
+    newer.input_fingerprint = "input-5";
+    newer.requested_revision = 5U;
+    const auto coalesced = (*store)->enqueue_page(std::span{&newer, 1U});
+    ASSERT_TRUE(coalesced) << (coalesced ? "" : coalesced.error().message);
+    ASSERT_EQ(coalesced->size(), 1U);
+    EXPECT_TRUE(coalesced->front().coalesced);
+    EXPECT_EQ(coalesced->front().task_id, queued->front().task_id);
+
+    auto stale = newer;
+    stale.payload_json = R"({"functionId":"function-B","revision":3})";
+    stale.input_fingerprint = "input-3";
+    stale.requested_revision = 3U;
+    const auto ignored_stale = (*store)->enqueue_page(std::span{&stale, 1U});
+    ASSERT_TRUE(ignored_stale) << (ignored_stale ? "" : ignored_stale.error().message);
+    ASSERT_EQ(ignored_stale->size(), 1U);
+    EXPECT_TRUE(ignored_stale->front().coalesced);
+    const auto current_pending = (*store)->list("decompilation", 0, 10U, "pending");
+    ASSERT_TRUE(current_pending) << (current_pending ? "" : current_pending.error().message);
+    ASSERT_EQ(current_pending->size(), 1U);
+    EXPECT_EQ(current_pending->front().requested_revision, 5U);
+    EXPECT_EQ(current_pending->front().input_fingerprint, "input-5");
+
+    const auto running = (*store)->claim_next("decompilation", "worker-one", std::chrono::seconds{30});
+    ASSERT_TRUE(running) << (running ? "" : running.error().message);
+    ASSERT_TRUE(running->has_value());
+    EXPECT_EQ(running->value().input_fingerprint, "input-5");
+
+    newer.input_fingerprint = "input-6";
+    newer.requested_revision = 6U;
+    newer.payload_json = R"({"functionId":"function-B","revision":6})";
+    const auto successor = (*store)->enqueue_page(std::span{&newer, 1U});
+    ASSERT_TRUE(successor) << (successor ? "" : successor.error().message);
+    ASSERT_EQ(successor->size(), 1U);
+    EXPECT_FALSE(successor->front().coalesced);
+    EXPECT_NE(successor->front().task_id, running->value().task_id);
+
+    const auto next = (*store)->claim_next("decompilation", "worker-two", std::chrono::seconds{30});
+    ASSERT_TRUE(next) << (next ? "" : next.error().message);
+    ASSERT_TRUE(next->has_value());
+    EXPECT_EQ(next->value().task_id, successor->front().task_id);
+    EXPECT_EQ(next->value().input_fingerprint, "input-6");
+}
+
+/// Verifies failed handlers remain inspectable and retry only after the configured due time is promoted.
+TEST(RuntimeTaskQueue, RetryTransitionsAreDurableAndBounded) {
+    ScopedTaskQueueDirectory directory{"retry"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("index", 1U));
+    const task_queue::TaskRequest request{"index", "index_function", "function-C", "function-C", "{}",
+                                          "input-c", 3U, 50, std::nullopt};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*store)->claim_next("index", "worker-index", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    ASSERT_TRUE((*store)->fail(claimed->value().task_id, "worker-index", "temporary storage error", true, 3U,
+                               std::chrono::hours{1}));
+    const auto counts = (*store)->counts("index");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->retry_wait, 1U);
+    EXPECT_EQ(counts->failed, 0U);
+}
+
+/// Verifies claim selection promotes due retries atomically and still chooses higher-priority work first.
+TEST(RuntimeTaskQueue, ClaimPromotesDueRetriesBeforeSelectingByPriority) {
+    ScopedTaskQueueDirectory directory{"claim-retry-promotion"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("index", 1U));
+
+    const task_queue::TaskRequest retry_request{"index", "index_function", "function-retry", "function-retry", "{}",
+                                                "input-retry", 1U, 50, std::nullopt};
+    const auto retry_enqueued = (*store)->enqueue_page(std::span{&retry_request, 1U});
+    ASSERT_TRUE(retry_enqueued) << (retry_enqueued ? "" : retry_enqueued.error().message);
+    const auto first_claim = (*store)->claim_next("index", "retry-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(first_claim) << (first_claim ? "" : first_claim.error().message);
+    ASSERT_TRUE(first_claim->has_value());
+    ASSERT_TRUE((*store)->fail(first_claim->value().task_id, "retry-worker", "transient index failure", true, 3U,
+                               std::chrono::milliseconds{0}));
+
+    const task_queue::TaskRequest priority_request{"index", "index_function", "function-priority",
+                                                   "function-priority", "{}", "input-priority", 1U, 0,
+                                                   std::nullopt};
+    const auto priority_enqueued = (*store)->enqueue_page(std::span{&priority_request, 1U});
+    ASSERT_TRUE(priority_enqueued) << (priority_enqueued ? "" : priority_enqueued.error().message);
+    const auto priority_claim = (*store)->claim_next("index", "priority-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(priority_claim) << (priority_claim ? "" : priority_claim.error().message);
+    ASSERT_TRUE(priority_claim->has_value());
+    EXPECT_EQ(priority_claim->value().task_id, priority_enqueued->front().task_id);
+
+    ASSERT_TRUE((*store)->complete(priority_claim->value().task_id, "priority-worker", "priority-artifact"));
+    const auto retry_claim = (*store)->claim_next("index", "retry-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(retry_claim) << (retry_claim ? "" : retry_claim.error().message);
+    ASSERT_TRUE(retry_claim->has_value());
+    EXPECT_EQ(retry_claim->value().task_id, retry_enqueued->front().task_id);
+    EXPECT_EQ(retry_claim->value().attempt_count, 2U);
+}
+
+/// Verifies a failed generation cannot block the lane when a newer pending successor owns the same deduplication key.
+TEST(RuntimeTaskQueue, DueRetryWithPendingSuccessorIsSupersededDuringClaimAndRecovery) {
+    ScopedTaskQueueDirectory directory{"retry-successor-collision"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("claim", 1U));
+    ASSERT_TRUE((*store)->configure_queue("recovery", 1U));
+
+    const task_queue::TaskRequest stale_claim_request{"claim", "decompile_function", "function-claim",
+                                                      "function-claim", "{}", "old-claim-input", 1U, 20,
+                                                      std::nullopt};
+    const auto stale_claim_task = (*store)->enqueue_page(std::span{&stale_claim_request, 1U});
+    ASSERT_TRUE(stale_claim_task) << (stale_claim_task ? "" : stale_claim_task.error().message);
+    const auto running_claim_task = (*store)->claim_next("claim", "claim-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(running_claim_task) << (running_claim_task ? "" : running_claim_task.error().message);
+    ASSERT_TRUE(running_claim_task->has_value());
+    const task_queue::TaskRequest claim_successor_request{"claim", "decompile_function", "function-claim",
+                                                          "function-claim", "{}", "new-claim-input", 2U, 10,
+                                                          std::nullopt};
+    const auto claim_successor = (*store)->enqueue_page(std::span{&claim_successor_request, 1U});
+    ASSERT_TRUE(claim_successor) << (claim_successor ? "" : claim_successor.error().message);
+    ASSERT_TRUE((*store)->fail(running_claim_task->value().task_id, "claim-worker", "transient failure", true,
+                               3U, std::chrono::milliseconds{0}));
+
+    const task_queue::TaskRequest stale_recovery_request{"recovery", "decompile_function", "function-recovery",
+                                                         "function-recovery", "{}", "old-recovery-input", 1U, 20,
+                                                         std::nullopt};
+    const auto stale_recovery_task = (*store)->enqueue_page(std::span{&stale_recovery_request, 1U});
+    ASSERT_TRUE(stale_recovery_task) << (stale_recovery_task ? "" : stale_recovery_task.error().message);
+    const auto running_recovery_task = (*store)->claim_next("recovery", "recovery-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(running_recovery_task) << (running_recovery_task ? "" : running_recovery_task.error().message);
+    ASSERT_TRUE(running_recovery_task->has_value());
+    const task_queue::TaskRequest recovery_successor_request{
+        "recovery", "decompile_function", "function-recovery", "function-recovery", "{}", "new-recovery-input",
+        2U, 10, std::nullopt};
+    const auto recovery_successor = (*store)->enqueue_page(std::span{&recovery_successor_request, 1U});
+    ASSERT_TRUE(recovery_successor) << (recovery_successor ? "" : recovery_successor.error().message);
+    ASSERT_TRUE((*store)->fail(running_recovery_task->value().task_id, "recovery-worker", "transient failure", true,
+                               3U, std::chrono::milliseconds{0}));
+
+    // Both claim-time promotion and startup recovery must settle collisions before the pending-only unique index fires.
+    const auto claim = (*store)->claim_next("claim", "claim-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claim) << (claim ? "" : claim.error().message);
+    ASSERT_TRUE(claim->has_value());
+    EXPECT_EQ(claim->value().task_id, claim_successor->front().task_id);
+    const auto stale_claim = (*store)->read_task(stale_claim_task->front().task_id);
+    ASSERT_TRUE(stale_claim) << (stale_claim ? "" : stale_claim.error().message);
+    EXPECT_EQ(stale_claim->status, "superseded");
+
+    const auto recovered = (*store)->promote_due_retries();
+    ASSERT_TRUE(recovered) << (recovered ? "" : recovered.error().message);
+    EXPECT_EQ(*recovered, 0U);
+    const auto stale_recovery = (*store)->read_task(stale_recovery_task->front().task_id);
+    ASSERT_TRUE(stale_recovery) << (stale_recovery ? "" : stale_recovery.error().message);
+    EXPECT_EQ(stale_recovery->status, "superseded");
+    const auto recovery_claim = (*store)->claim_next("recovery", "recovery-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(recovery_claim) << (recovery_claim ? "" : recovery_claim.error().message);
+    ASSERT_TRUE(recovery_claim->has_value());
+    EXPECT_EQ(recovery_claim->value().task_id, recovery_successor->front().task_id);
+}
+
+/// Verifies v1 sidecars migrate in place and the queue revision advances for each durable task lifecycle change.
+TEST(RuntimeTaskQueue, QueueRevisionMigratesAndTracksTaskTransitions) {
+    ScopedTaskQueueDirectory directory{"revision-migration"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto legacy_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(legacy_connection) << (legacy_connection ? "" : legacy_connection.error().message);
+    ASSERT_TRUE((*legacy_connection)->execute(
+        "CREATE TABLE runtime_schema_versions(component TEXT PRIMARY KEY, version INTEGER NOT NULL);"
+        "INSERT INTO runtime_schema_versions(component,version) VALUES('task_queue',1);"
+        "CREATE TABLE runtime_queues(queue_name TEXT PRIMARY KEY, concurrency_limit INTEGER NOT NULL, "
+        "enabled INTEGER NOT NULL);"));
+    (*legacy_connection).reset();
+
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    const auto initial = (*store)->counts("decompilation");
+    ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+    EXPECT_EQ(initial->revision, 0U);
+
+    const task_queue::TaskRequest request{"decompilation", "decompile_function", "function-revision",
+                                          "function-revision", "{}", "fingerprint-1", 9U, 10, std::nullopt};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto after_enqueue = (*store)->counts("decompilation");
+    ASSERT_TRUE(after_enqueue) << (after_enqueue ? "" : after_enqueue.error().message);
+    EXPECT_GT(after_enqueue->revision, initial->revision);
+
+    const auto running = (*store)->claim_next("decompilation", "revision-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(running) << (running ? "" : running.error().message);
+    ASSERT_TRUE(running->has_value());
+    const auto after_claim = (*store)->counts("decompilation");
+    ASSERT_TRUE(after_claim) << (after_claim ? "" : after_claim.error().message);
+    EXPECT_GT(after_claim->revision, after_enqueue->revision);
+    ASSERT_TRUE((*store)->complete(running->value().task_id, "revision-worker", "artifact:revision"));
+    const auto after_completion = (*store)->counts("decompilation");
+    ASSERT_TRUE(after_completion) << (after_completion ? "" : after_completion.error().message);
+    EXPECT_GT(after_completion->revision, after_claim->revision);
+}
+
+/// Verifies newest-first keyset pages remain stable and server-side state/function filters compose correctly.
+TEST(RuntimeTaskQueue, TaskHistoryPagesNewestFirstAndAppliesFilters) {
+    ScopedTaskQueueDirectory directory{"list-pages"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    const std::array requests{
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-A", "function-A", "{}", "a", 1U,
+                                10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-B", "function-B", "{}", "b", 1U,
+                                10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-A2", "function-A2", "{}", "a2", 1U,
+                                10, std::nullopt},
+    };
+    const auto inserted = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), requests.size());
+
+    const auto newest = (*store)->list("decompilation", 0, 2U);
+    ASSERT_TRUE(newest) << (newest ? "" : newest.error().message);
+    ASSERT_EQ(newest->size(), 2U);
+    EXPECT_EQ((*newest)[0].task_id, (*inserted)[2].task_id);
+    EXPECT_EQ((*newest)[1].task_id, (*inserted)[1].task_id);
+
+    const auto older = (*store)->list("decompilation", newest->back().task_id, 2U);
+    ASSERT_TRUE(older) << (older ? "" : older.error().message);
+    ASSERT_EQ(older->size(), 1U);
+    EXPECT_EQ(older->front().task_id, inserted->front().task_id);
+
+    const auto filtered = (*store)->list("decompilation", 0, 10U, "pending", "function-A");
+    ASSERT_TRUE(filtered) << (filtered ? "" : filtered.error().message);
+    ASSERT_EQ(filtered->size(), 2U);
+    EXPECT_EQ(filtered->front().function_identity, "function-A2");
+    EXPECT_EQ(filtered->back().function_identity, "function-A");
+}
+
+/// Verifies historical substring search stays inside SQLite, reaches rows beyond the newest page, escapes LIKE
+/// metacharacters literally, composes with existing filters, and rebuilds the index during a v2-to-v3 migration.
+TEST(RuntimeTaskQueue, TaskHistorySearchUsesTheDurableTrigramIndexAcrossTheFullBacklog) {
+    ScopedTaskQueueDirectory directory{"history-search"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    constexpr std::size_t history_size = 1'200U;
+    std::vector<task_queue::TaskRequest> requests;
+    requests.reserve(history_size);
+    for (std::size_t index = 0U; index < history_size; ++index) {
+        const auto key = index == 0U ? std::string{"function:old%history-needle"}
+                                     : "function:history:" + std::to_string(index);
+        requests.push_back(task_queue::TaskRequest{"decompilation", "decompile_function", key, key, "{}",
+                                                   "input:" + std::to_string(index), 1U, 10, std::nullopt});
+    }
+    const auto inserted = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+    ASSERT_EQ(inserted->size(), history_size);
+
+    const auto newest = (*store)->list("decompilation", 0, 100U);
+    ASSERT_TRUE(newest) << (newest ? "" : newest.error().message);
+    EXPECT_EQ(newest->size(), 100U);
+    EXPECT_TRUE(std::ranges::none_of(*newest, [](const auto& record) {
+        return record.deduplication_key == "function:old%history-needle";
+    }));
+
+    const auto historical_match = (*store)->list("decompilation", 0, 10U, "pending", std::nullopt,
+                                                  "old%history-needle");
+    ASSERT_TRUE(historical_match) << (historical_match ? "" : historical_match.error().message);
+    ASSERT_EQ(historical_match->size(), 1U);
+    EXPECT_EQ(historical_match->front().task_id, inserted->front().task_id);
+    EXPECT_EQ(historical_match->front().deduplication_key, "function:old%history-needle");
+
+    // Simulate an existing v2 sidecar missing the new index; startup must rebuild all postings before exposing v3.
+    auto migration_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(migration_connection) << (migration_connection ? "" : migration_connection.error().message);
+    ASSERT_TRUE((*migration_connection)->execute(
+        "UPDATE runtime_schema_versions SET version='2' WHERE component='task_queue';"
+        "DELETE FROM runtime_task_search_fts;"));
+    auto reopened = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto rebuilt_match = (*reopened)->list("decompilation", 0, 10U, std::nullopt, std::nullopt,
+                                                  "old%history-needle");
+    ASSERT_TRUE(rebuilt_match) << (rebuilt_match ? "" : rebuilt_match.error().message);
+    ASSERT_EQ(rebuilt_match->size(), 1U);
+    EXPECT_EQ(rebuilt_match->front().task_id, inserted->front().task_id);
+}
+
+/// Verifies two independent SQLite connections can claim and complete one backlog without duplicate cross-owner work.
+TEST(RuntimeTaskQueue, IndependentConnectionsClaimEachDurableTaskAtMostOnce) {
+    ScopedTaskQueueDirectory directory{"independent-claims"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto first = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    auto second = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_TRUE((*first)->configure_queue("decompilation", 4U));
+
+    constexpr std::size_t task_count = 64U;
+    std::vector<task_queue::TaskRequest> requests;
+    requests.reserve(task_count);
+    for (std::size_t index = 0U; index < task_count; ++index) {
+        const auto identity = "function:independent:" + std::to_string(index);
+        requests.push_back(task_queue::TaskRequest{"decompilation", "decompile_function", identity, identity,
+                                                   "{}", "input:" + std::to_string(index), 1U, 10, std::nullopt});
+    }
+    const auto enqueued = (*first)->enqueue_page(requests);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), task_count);
+
+    std::barrier start_together{3};
+    std::mutex completed_mutex;
+    std::vector<std::int64_t> completed_ids;
+    std::atomic_bool operation_failed{};
+    // Independent owners repeatedly claim and release capacity so the same queue can drain through either SQLite handle.
+    const auto claim_and_complete = [&](std::shared_ptr<task_queue::SqliteTaskQueue> store, std::string owner) {
+        start_together.arrive_and_wait();
+        for (;;) {
+            const auto claimed = store->claim_next("decompilation", owner, std::chrono::minutes{1});
+            if (!claimed) {
+                operation_failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (!claimed->has_value())
+                return;
+            {
+                std::scoped_lock lock{completed_mutex};
+                completed_ids.push_back(claimed->value().task_id);
+            }
+            if (const auto completed = store->complete(claimed->value().task_id, owner, "artifact:independent");
+                !completed) {
+                operation_failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+    std::jthread first_worker{claim_and_complete, *first, "owner:first"};
+    std::jthread second_worker{claim_and_complete, *second, "owner:second"};
+    start_together.arrive_and_wait();
+    first_worker.join();
+    second_worker.join();
+
+    EXPECT_FALSE(operation_failed.load(std::memory_order_relaxed));
+    ASSERT_EQ(completed_ids.size(), task_count);
+    std::ranges::sort(completed_ids);
+    EXPECT_EQ(std::ranges::adjacent_find(completed_ids), completed_ids.end());
+    const auto counts = (*first)->counts("decompilation");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->completed, task_count);
+    EXPECT_EQ(counts->running, 0U);
+}
+
+/// Verifies separate OS processes use the SQLite lease transaction to drain one shared queue without duplicate claims.
+/// Both children contend through fresh process-local connections and leave their claimed task IDs for the parent to
+/// compare against the complete durable backlog after the two processes exit.
+TEST(RuntimeTaskQueue, IndependentProcessesClaimEachDurableTaskAtMostOnce) {
+#ifdef _WIN32
+    ScopedTaskQueueDirectory directory{"process-claims"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 4U));
+
+    constexpr std::size_t task_count = 128U;
+    std::vector<task_queue::TaskRequest> requests;
+    requests.reserve(task_count);
+    for (std::size_t index = 0U; index < task_count; ++index) {
+        const auto identity = "function:process:" + std::to_string(index);
+        requests.push_back(task_queue::TaskRequest{"decompilation", "decompile_function", identity, identity,
+                                                   "{}", "input:" + std::to_string(index), 1U, 10, std::nullopt});
+    }
+    const auto enqueued = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), task_count);
+
+    const auto executable = current_test_executable_path();
+    ASSERT_TRUE(executable) << "Unable to resolve the runtime test executable; Win32 error=" << executable.error();
+    std::array<std::filesystem::path, 2U> manifest_paths;
+    std::array<std::filesystem::path, 2U> result_paths;
+    for (std::size_t worker = 0U; worker < manifest_paths.size(); ++worker) {
+        manifest_paths[worker] = directory.path() / ("worker-" + std::to_string(worker) + ".manifest");
+        result_paths[worker] = directory.path() / ("worker-" + std::to_string(worker) + ".claims");
+        std::ofstream manifest{manifest_paths[worker], std::ios::binary | std::ios::trunc};
+        ASSERT_TRUE(manifest.is_open()) << "Unable to create a queue worker manifest";
+        manifest << database_path.filename().string() << '\n' << result_paths[worker].filename().string() << '\n'
+                 << "process-owner:" << worker << '\n';
+        ASSERT_TRUE(manifest.good()) << "Unable to persist a queue worker manifest";
+    }
+
+    std::barrier start_together{3};
+    std::array<ChildProcessOutcome, 2U> outcomes{};
+    std::array<std::jthread, 2U> launchers;
+    for (std::size_t worker = 0U; worker < launchers.size(); ++worker) {
+        launchers[worker] = std::jthread{[&, worker] {
+            const auto arguments = std::wstring{L"--gtest_filter=RuntimeTaskQueueProcessClaim.ChildDrainsQueue "
+                                                 L"--task-queue-worker-manifest=\""} +
+                                   manifest_paths[worker].wstring() + L"\"";
+            start_together.arrive_and_wait();
+            outcomes[worker] = run_runtime_test_child(*executable, arguments, directory.path(),
+                                                       std::chrono::seconds{20});
+        }};
+    }
+    start_together.arrive_and_wait();
+    for (auto& launcher : launchers)
+        launcher.join();
+
+    std::vector<std::int64_t> claimed_ids;
+    claimed_ids.reserve(task_count);
+    for (std::size_t worker = 0U; worker < outcomes.size(); ++worker) {
+        ASSERT_TRUE(outcomes[worker].launched) << "Unable to launch queue worker process " << worker
+                                               << "; Win32 error=" << outcomes[worker].win32_error;
+        ASSERT_FALSE(outcomes[worker].timed_out) << "Queue worker process " << worker << " exceeded its time bound";
+        ASSERT_EQ(outcomes[worker].exit_code, 0U) << "Queue worker process " << worker
+                                                  << " failed; Win32 error=" << outcomes[worker].win32_error;
+        std::ifstream claims{result_paths[worker], std::ios::binary};
+        ASSERT_TRUE(claims.is_open()) << "Queue worker process did not create its claim record";
+        std::int64_t task_id{};
+        while (claims >> task_id)
+            claimed_ids.push_back(task_id);
+        ASSERT_TRUE(claims.eof()) << "Queue worker claim record contains malformed task IDs";
+    }
+    ASSERT_EQ(claimed_ids.size(), task_count);
+    std::ranges::sort(claimed_ids);
+    EXPECT_EQ(std::ranges::adjacent_find(claimed_ids), claimed_ids.end());
+    for (std::size_t index = 0U; index < enqueued->size(); ++index)
+        EXPECT_EQ(claimed_ids[index], (*enqueued)[index].task_id);
+
+    const auto counts = (*store)->counts("decompilation");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->completed, task_count);
+    EXPECT_EQ(counts->running, 0U);
+#else
+    GTEST_SKIP() << "The runtime process-claim fixture currently uses the Win32 child-process harness";
+#endif
+}
+
+#ifdef _WIN32
+/// Drains the durable decompilation lane for a parent test launched in a separate process.
+/// The manifest supplies only local filenames and a distinct owner token, so the scenario tests process-level SQLite
+/// claim atomicity without placing test-only queue data or behavior in production startup paths.
+TEST(RuntimeTaskQueueProcessClaim, ChildDrainsQueue) {
+    const auto manifest_path = task_queue_worker_manifest_from_command_line();
+    if (!manifest_path)
+        GTEST_SKIP() << "Only the process-claim parent test supplies a queue worker manifest";
+
+    std::ifstream manifest{*manifest_path, std::ios::binary};
+    ASSERT_TRUE(manifest.is_open()) << "Unable to open the queue worker manifest";
+    std::string database_name;
+    std::string output_name;
+    std::string owner;
+    ASSERT_TRUE(std::getline(manifest, database_name));
+    ASSERT_TRUE(std::getline(manifest, output_name));
+    ASSERT_TRUE(std::getline(manifest, owner));
+    ASSERT_FALSE(database_name.empty());
+    ASSERT_FALSE(output_name.empty());
+    ASSERT_FALSE(owner.empty());
+
+    const auto database_path = manifest_path->parent_path() / database_name;
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    std::ofstream claimed_file{manifest_path->parent_path() / output_name, std::ios::binary | std::ios::trunc};
+    ASSERT_TRUE(claimed_file.is_open()) << "Unable to create the queue worker claim record";
+
+    for (;;) {
+        const auto claimed = (*store)->claim_next("decompilation", owner, std::chrono::seconds{30});
+        ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+        if (!claimed->has_value()) {
+            const auto counts = (*store)->counts("decompilation");
+            ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+            if (counts->pending == 0U && counts->running == 0U)
+                break;
+            // One process can observe a full cross-process concurrency window and must retry after another lease ends.
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            continue;
+        }
+
+        claimed_file << claimed->value().task_id << '\n';
+        claimed_file.flush();
+        ASSERT_TRUE(claimed_file.good()) << "Unable to persist a claimed task identity";
+        // Keep each process's claims interleaved long enough to exercise independent SQLite connections concurrently.
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        ASSERT_TRUE((*store)->complete(claimed->value().task_id, owner, "artifact:process-claim"));
+    }
+}
+#endif
+
+/// Verifies the dispatcher claims durable work, invokes its handler without payload leakage, and records completion.
+TEST(RuntimeTaskQueueDispatcher, ExecutesClaimedHandlerAndPersistsItsResult) {
+    ScopedTaskQueueDirectory directory{"dispatcher"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    ASSERT_TRUE((*store)->register_session("session-dispatcher"));
+    const task_queue::TaskRequest request{"decompilation", "test_handler", "function-dispatch", "function-dispatch",
+                                          R"({"functionId":"function-dispatch"})", "fingerprint-1", 4U, 10,
+                                          std::nullopt};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), 1U);
+
+    std::atomic_uint32_t executions{};
+    task_queue::DurableTaskDispatcher dispatcher{
+        *store, "decompilation", "session-dispatcher", "session-dispatcher:worker",
+        [&](const task_queue::TaskRecord& record, std::stop_token) {
+            if (record.function_identity != "function-dispatch" || record.task_kind != "test_handler")
+                return recode::core::Result<task_queue::TaskHandlerResult>{std::unexpected(recode::core::Error::make(
+                    recode::core::DiagnosticCode::invalid_argument, "Dispatcher delivered the wrong durable row"))};
+            executions.fetch_add(1U, std::memory_order_relaxed);
+            return recode::core::Result<task_queue::TaskHandlerResult>{
+                task_queue::TaskHandlerResult{"artifact:function-dispatch:fingerprint-1", false}};
+        }};
+    ASSERT_TRUE(dispatcher.start());
+    dispatcher.wake();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    recode::core::Result<task_queue::QueueCounts> counts = (*store)->counts("decompilation");
+    while (counts && counts->completed == 0U && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        counts = (*store)->counts("decompilation");
+    }
+    dispatcher.stop();
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->completed, 1U);
+    EXPECT_EQ(counts->running, 0U);
+    EXPECT_EQ(executions.load(std::memory_order_relaxed), 1U);
+}
+
+/// Verifies the persisted queue concurrency limit admits multiple workers and no slot is lost to a blocked handler.
+TEST(RuntimeTaskQueueDispatcher, RunsUpToConfiguredConcurrencyAndDistributesClaimsAcrossSlots) {
+    ScopedTaskQueueDirectory directory{"dispatcher-concurrency"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+    ASSERT_TRUE((*store)->register_session("session-dispatcher-concurrency"));
+
+    const std::array requests{
+        task_queue::TaskRequest{"decompilation", "test_handler", "function-concurrent-a", "function-concurrent-a",
+                                "{}", "fingerprint-a", 1U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "test_handler", "function-concurrent-b", "function-concurrent-b",
+                                "{}", "fingerprint-b", 1U, 10, std::nullopt},
+    };
+    const auto enqueued = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), requests.size());
+
+    std::mutex handler_mutex;
+    std::condition_variable handler_changed;
+    std::size_t started_handlers{};
+    bool release_handlers{};
+    std::atomic_size_t active_handlers{};
+    std::atomic_size_t maximum_active_handlers{};
+    task_queue::DurableTaskDispatcher dispatcher{
+        *store, "decompilation", "session-dispatcher-concurrency", "session-dispatcher-concurrency:worker",
+        [&](const task_queue::TaskRecord&, std::stop_token) {
+            const auto active = active_handlers.fetch_add(1U, std::memory_order_relaxed) + 1U;
+            auto observed_maximum = maximum_active_handlers.load(std::memory_order_relaxed);
+            while (observed_maximum < active && !maximum_active_handlers.compare_exchange_weak(
+                                                     observed_maximum, active, std::memory_order_relaxed)) {}
+            {
+                std::unique_lock lock{handler_mutex};
+                ++started_handlers;
+                handler_changed.notify_all();
+                handler_changed.wait(lock, [&] { return release_handlers; });
+            }
+            active_handlers.fetch_sub(1U, std::memory_order_relaxed);
+            return recode::core::Result<task_queue::TaskHandlerResult>{
+                task_queue::TaskHandlerResult{"artifact:concurrent", false}};
+        },
+        std::chrono::milliseconds{20}};
+    ASSERT_TRUE(dispatcher.start());
+    dispatcher.wake();
+
+    bool reached_configured_parallelism{};
+    {
+        std::unique_lock lock{handler_mutex};
+        reached_configured_parallelism = handler_changed.wait_for(
+            lock, std::chrono::seconds{3}, [&] { return started_handlers == 2U; });
+        release_handlers = true;
+    }
+    handler_changed.notify_all();
+    dispatcher.stop();
+
+    const auto counts = (*store)->counts("decompilation");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_TRUE(reached_configured_parallelism);
+    EXPECT_EQ(maximum_active_handlers.load(std::memory_order_relaxed), 2U);
+    EXPECT_EQ(counts->completed, 2U);
+    EXPECT_EQ(counts->running, 0U);
+}
+
+/// Verifies a worker lane that has already settled into idle waits still claims a task inserted later.
+TEST(RuntimeTaskQueueDispatcher, WakesIdleSlotsForLaterDurableWork) {
+    ScopedTaskQueueDirectory directory{"dispatcher-late-enqueue"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 15U));
+    ASSERT_TRUE((*store)->register_session("session-dispatcher-late-enqueue"));
+
+    std::atomic_uint32_t executions{};
+    task_queue::DurableTaskDispatcher dispatcher{
+        *store, "decompilation", "session-dispatcher-late-enqueue", "session-dispatcher-late-enqueue:worker",
+        [&](const task_queue::TaskRecord&, std::stop_token) {
+            executions.fetch_add(1U, std::memory_order_relaxed);
+            return recode::core::Result<task_queue::TaskHandlerResult>{
+                task_queue::TaskHandlerResult{"artifact:late-enqueue", false}};
+        }};
+    ASSERT_TRUE(dispatcher.start());
+    // The queue starts empty, so every worker must traverse an idle claim cycle before the producer arrives.
+    std::this_thread::sleep_for(std::chrono::milliseconds{400});
+
+    const task_queue::TaskRequest request{"decompilation", "test_handler", "function-late-enqueue",
+                                          "function-late-enqueue", "{}", "fingerprint-late-enqueue", 1U, 0,
+                                          std::nullopt};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    ASSERT_EQ(enqueued->size(), 1U);
+    dispatcher.wake();
+
+    recode::core::Result<task_queue::QueueCounts> counts = (*store)->counts("decompilation");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (counts && counts->completed == 0U && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        counts = (*store)->counts("decompilation");
+    }
+    dispatcher.stop();
+
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->completed, 1U);
+    EXPECT_EQ(counts->running, 0U);
+    EXPECT_EQ(executions.load(std::memory_order_relaxed), 1U);
+}
+
+/// Verifies an urgent task is dispatched promptly ahead of a large SQLite backlog under maximum lane concurrency.
+TEST(RuntimeTaskQueueDispatcher, ClaimsPriorityWorkAheadOfLargeBacklog) {
+    ScopedTaskQueueDirectory directory{"dispatcher-priority-backlog"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 15U));
+    ASSERT_TRUE((*store)->register_session("session-dispatcher-priority-backlog"));
+
+    constexpr std::size_t backlog_size = 512U;
+    std::vector<task_queue::TaskRequest> backlog;
+    backlog.reserve(backlog_size);
+    for (std::size_t index = 0U; index < backlog_size; ++index) {
+        const auto function_identity = "function-background-" + std::to_string(index);
+        backlog.push_back(task_queue::TaskRequest{"decompilation", "test_handler", function_identity,
+                                                  function_identity, "{}", "fingerprint-background", 1U, 20,
+                                                  std::nullopt});
+    }
+    const auto queued_backlog = (*store)->enqueue_page(backlog);
+    ASSERT_TRUE(queued_backlog) << (queued_backlog ? "" : queued_backlog.error().message);
+    ASSERT_EQ(queued_backlog->size(), backlog_size);
+
+    const task_queue::TaskRequest priority_request{"decompilation", "test_handler", "function-interactive",
+                                                   "function-interactive", "{}", "fingerprint-interactive", 2U, 0,
+                                                   std::nullopt};
+    const auto queued_priority = (*store)->enqueue_page(std::span{&priority_request, 1U});
+    ASSERT_TRUE(queued_priority) << (queued_priority ? "" : queued_priority.error().message);
+
+    std::mutex handler_mutex;
+    std::condition_variable handler_changed;
+    std::size_t started_handlers{};
+    bool priority_handler_started{};
+    bool release_handlers{};
+    task_queue::DurableTaskDispatcher dispatcher{
+        *store, "decompilation", "session-dispatcher-priority-backlog", "session-dispatcher-priority-backlog:worker",
+        [&](const task_queue::TaskRecord& record, std::stop_token) {
+            {
+                std::unique_lock lock{handler_mutex};
+                ++started_handlers;
+                priority_handler_started = priority_handler_started || record.function_identity == "function-interactive";
+                handler_changed.notify_all();
+                handler_changed.wait(lock, [&] { return release_handlers; });
+            }
+            return recode::core::Result<task_queue::TaskHandlerResult>{
+                task_queue::TaskHandlerResult{"artifact:priority-backlog", false}};
+        }};
+    ASSERT_TRUE(dispatcher.start());
+    dispatcher.wake();
+
+    bool filled_lane{};
+    {
+        std::unique_lock lock{handler_mutex};
+        filled_lane = handler_changed.wait_for(lock, std::chrono::seconds{3}, [&] { return started_handlers == 15U; });
+        release_handlers = true;
+    }
+    handler_changed.notify_all();
+    dispatcher.stop();
+
+    EXPECT_TRUE(filled_lane);
+    EXPECT_TRUE(priority_handler_started);
+}
+
+/// Verifies startup recovery wakes paused workers immediately after a long-poll dispatcher is enabled.
+TEST(RuntimeTaskQueueDispatcher, EnablesPausedSlotsForDurableWorkWithoutPollingDelay) {
+    ScopedTaskQueueDirectory directory{"dispatcher-paused-enable"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 4U));
+    ASSERT_TRUE((*store)->register_session("session-dispatcher-paused-enable"));
+
+    std::atomic_uint32_t executions{};
+    task_queue::DurableTaskDispatcher dispatcher{
+        *store, "decompilation", "session-dispatcher-paused-enable", "session-dispatcher-paused-enable:worker",
+        [&](const task_queue::TaskRecord&, std::stop_token) {
+            executions.fetch_add(1U, std::memory_order_relaxed);
+            return recode::core::Result<task_queue::TaskHandlerResult>{
+                task_queue::TaskHandlerResult{"artifact:paused-enable", false}};
+        },
+        std::chrono::seconds{5}};
+    ASSERT_TRUE(dispatcher.start(true));
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+
+    const task_queue::TaskRequest request{"decompilation", "test_handler", "function-paused-enable",
+                                          "function-paused-enable", "{}", "fingerprint-paused-enable", 1U, 0,
+                                          std::nullopt};
+    const auto enqueued = (*store)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    dispatcher.wake();
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    dispatcher.enable_dispatch();
+
+    recode::core::Result<task_queue::QueueCounts> counts = (*store)->counts("decompilation");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (counts && counts->completed == 0U && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        counts = (*store)->counts("decompilation");
+    }
+    dispatcher.stop();
+
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->completed, 1U);
+    EXPECT_EQ(counts->running, 0U);
+    EXPECT_EQ(executions.load(std::memory_order_relaxed), 1U);
+}
+
+} // namespace recode::runtime::tests

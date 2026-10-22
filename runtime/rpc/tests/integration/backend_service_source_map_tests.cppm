@@ -24,11 +24,14 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.observability.telemetry;
 import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+namespace telemetry = recode::observability::telemetry;
+
 /// Verifies bookmark and breakpoint identity, updates, removal, validation, and listing settings round trips.
 TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -115,18 +118,27 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                      "generateAll must be a boolean");
 }
 
-/// Verifies background source generation, conditional source-selection ranges, manifest reuse, and generated source maps.
+/// Verifies on-demand generated source, conditional source-selection ranges, and durable source-map resolution.
 /// The type rename assertion also protects cursor resolution from a stale Listing query after a canonical edit.
 TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndTypes) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    // A durable task can preserve source while its optional inferred-prototype column is empty; metadata must recover
+    // the declaration from that stored C instead of treating the absent column as proof that no ABI exists.
+    const auto scale_function_id = function_id_at_entry("0x140001090");
+    const auto scale_refresh =
+        service().handle("source/refreshEntity", object({{"entityId", scale_function_id}}));
+    ASSERT_EQ(scale_refresh.at("entityId").string(), scale_function_id);
+    const auto scale_metadata = service().handle("function/get", object({{"functionId", scale_function_id}}));
+    EXPECT_NE(scale_metadata.at("signature").string().find("int4 scale(int4 param_1)"), std::string::npos)
+        << scale_metadata.stringify();
+
     const auto start = std::chrono::steady_clock::now();
-    const auto initial_tree = service().handle(
-        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    const auto initial_tree = service().handle("source/tree", object({}));
     const auto initial_response_time = std::chrono::steady_clock::now() - start;
     EXPECT_LT(initial_response_time, std::chrono::seconds{2})
-        << "Project-open source metadata must not wait for the native decompiler batch";
-    ASSERT_TRUE(initial_tree.at("generationPending").boolean());
-    EXPECT_EQ(initial_tree.at("generation").at("state").string(), "running");
+        << "A source inventory read must not start project-wide native decompilation";
+    EXPECT_FALSE(initial_tree.at("generationPending").boolean());
+    EXPECT_EQ(initial_tree.at("generation").at("state").string(), "idle");
     EXPECT_GT(std::ranges::count_if(initial_tree.at("files").array(),
                                     [](const auto& file) {
                                         return (file.at("kind").string() == "function-source" ||
@@ -134,15 +146,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                                                !file.at("materialized").boolean();
                                     }),
               0U);
-    const auto initial_status = service().handle("source/tree/status", object({}));
-    EXPECT_EQ(initial_status.at("state").string(), "running");
     const auto generated_functions_root = std::filesystem::path(initial_tree.at("rootPath").string()) / "functions";
     ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root))
-        << "source/tree must create recode/functions before background decompilation starts";
+        << "source/tree must create recode/functions while publishing the project source inventory";
 
-    // A user opening one listing function must receive its two files without waiting for the project-wide source pass.
-    const auto pending_function_source = std::ranges::find_if(initial_tree.at("files").array(), [](const auto& file) {
-        return file.at("kind").string() == "function-source";
+    // Materialize only the known PDB-backed function so this source-map case exercises demand work, not a project pass.
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto pending_function_source = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
     ASSERT_NE(pending_function_source, initial_tree.at("files").array().end());
     const auto selected_function_id = pending_function_source->at("entityId").string();
@@ -162,22 +173,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto concurrent_request_started = std::chrono::steady_clock::now();
     EXPECT_NO_THROW(static_cast<void>(service().handle("workspace/load", object({}))));
     EXPECT_LT(std::chrono::steady_clock::now() - concurrent_request_started, std::chrono::seconds{2})
-        << "A concurrent workspace request must not wait for background native decompilation";
+        << "A concurrent workspace request must remain independent of on-demand decompilation";
 
-    auto status = initial_status;
-    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{8};
-    while (status.at("state").string() == "running" && std::chrono::steady_clock::now() < generation_deadline) {
-        std::this_thread::sleep_for(std::chrono::seconds{1});
-        status = service().handle("source/tree/status", object({}));
-    }
-    ASSERT_EQ(status.at("state").string(), "complete") << status.stringify();
-    EXPECT_TRUE(status.at("errors").array().empty()) << status.stringify();
-
-    const auto reused_tree_started = std::chrono::steady_clock::now();
-    const auto tree = service().handle(
-        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
-    EXPECT_LT(std::chrono::steady_clock::now() - reused_tree_started, std::chrono::seconds{2})
-        << "A matching generated-source manifest must avoid repeating native decompilation";
+    const auto inventory_refresh_started = std::chrono::steady_clock::now();
+    const auto tree = service().handle("source/tree", object({}));
+    EXPECT_LT(std::chrono::steady_clock::now() - inventory_refresh_started, std::chrono::seconds{2})
+        << "A matching source inventory read must reuse persisted artifacts without a project-wide pass";
     EXPECT_FALSE(tree.at("generationPending").boolean());
     const auto& files = tree.at("files").array();
     const auto generated_sources =
@@ -188,9 +189,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_EQ(generated_sources, generated_headers);
     for (const auto& file : files)
         if (file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header") {
-            EXPECT_TRUE(file.at("materialized").boolean());
-            EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
-                << file.at("absolutePath").string();
+            if (file.at("materialized").boolean())
+                EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
+                    << file.at("absolutePath").string();
         }
     const auto type_file = std::ranges::find_if(files, [](const auto& file) {
         return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
@@ -201,6 +202,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     bool resolved_type_symbol = false;
     for (const auto& entry : type_map.at("entries").array()) {
         const auto& range = entry.at("range");
+        telemetry::SpanCaptureScope captured_type_resolution;
         const auto symbol =
             service().handle("source/resolveSymbol", object({{"documentPath", type_file->at("absolutePath")},
                                                              {"line", range.at("startLine")},
@@ -208,6 +210,12 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         if (!symbol.is_null()) {
             resolved_type_symbol = true;
             EXPECT_FALSE(symbol.at("entityId").string().empty());
+            const auto exact_file_lookup_count = std::ranges::count_if(
+                captured_type_resolution.spans(), [](const auto& span) {
+                    return span.name == "storage.sqlite_entity_query.type_file_by_path";
+                });
+            EXPECT_EQ(exact_file_lookup_count, 1U)
+                << "Type cursor resolution should resolve exactly one header through its indexed SQLite path";
             break;
         }
     }
@@ -235,11 +243,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_EQ(renamed_type_symbol.at("range").at("endCharacter").integer(),
               renamed_type_range.at("endCharacter").integer());
 
-    const auto function_id = function_id_for_export("update_entity_pointer");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
     ASSERT_NE(function_file, files.end());
+    EXPECT_TRUE(function_file->at("materialized").boolean());
     const auto function_map =
         service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
     EXPECT_FALSE(function_map.at("instructionMappings").array().empty());
@@ -275,11 +283,16 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_EQ(resolved_function.at("editTarget").string(), "prototype");
 
     const auto recursive_function_id = function_id_at_entry("0x140001150");
-    const auto recursive_file = std::ranges::find_if(files, [&](const auto& file) {
+    const auto recursive_refresh =
+        service().handle("source/refreshEntity", object({{"entityId", recursive_function_id}}));
+    EXPECT_EQ(recursive_refresh.at("entityId").string(), recursive_function_id);
+    const auto recursive_tree = service().handle("source/tree", object({}));
+    const auto& recursive_files = recursive_tree.at("files").array();
+    const auto recursive_file = std::ranges::find_if(recursive_files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" &&
                file.at("entityId").string() == recursive_function_id;
     });
-    ASSERT_NE(recursive_file, files.end());
+    ASSERT_NE(recursive_file, recursive_files.end());
     std::ifstream recursive_generated_file(recursive_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(recursive_generated_file) << recursive_file->at("absolutePath").string();
     const std::string recursive_source((std::istreambuf_iterator<char>(recursive_generated_file)),
