@@ -1788,6 +1788,32 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
         "class_recovery.pointer_width_lookup_miss_count");
     const auto pointer_width_bytes = integer_field_value(projection_span->attributes,
         "class_recovery.pointer_width_index_capacity_bytes_before_release");
+    const auto eligible_field_rows = integer_field_value(projection_span->attributes,
+        "class_recovery.eligible_field_index_row_count");
+    const auto eligible_field_candidates = integer_field_value(projection_span->attributes,
+        "class_recovery.eligible_callee_field_count");
+    const auto eligible_field_formals = integer_field_value(projection_span->attributes,
+        "class_recovery.eligible_field_index_formal_count");
+    const auto eligible_field_visits = integer_field_value(projection_span->attributes,
+        "class_recovery.eligible_field_index_visit_count");
+    const auto eligible_field_capacity = integer_field_value(projection_span->attributes,
+        "class_recovery.eligible_field_index_capacity_bytes_before_release");
+    const auto projection_binding_candidates = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_candidate_count");
+    const auto projection_binding_rows = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_row_count");
+    const auto projection_binding_formals = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_formal_count");
+    const auto projection_binding_lookups = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_lookup_count");
+    const auto projection_binding_lookup_hits = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_lookup_hit_count");
+    const auto projection_binding_lookup_misses = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_lookup_miss_count");
+    const auto projection_binding_visits = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_visit_count");
+    const auto projection_binding_capacity = integer_field_value(projection_span->attributes,
+        "class_recovery.projection_binding_index_capacity_bytes_before_release");
     ASSERT_TRUE(exact_candidates.has_value());
     ASSERT_TRUE(address_candidates.has_value());
     ASSERT_TRUE(exact_hits.has_value());
@@ -1805,6 +1831,19 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     ASSERT_TRUE(pointer_width_hits.has_value());
     ASSERT_TRUE(pointer_width_misses.has_value());
     ASSERT_TRUE(pointer_width_bytes.has_value());
+    ASSERT_TRUE(eligible_field_rows.has_value());
+    ASSERT_TRUE(eligible_field_candidates.has_value());
+    ASSERT_TRUE(eligible_field_formals.has_value());
+    ASSERT_TRUE(eligible_field_visits.has_value());
+    ASSERT_TRUE(eligible_field_capacity.has_value());
+    ASSERT_TRUE(projection_binding_candidates.has_value());
+    ASSERT_TRUE(projection_binding_rows.has_value());
+    ASSERT_TRUE(projection_binding_formals.has_value());
+    ASSERT_TRUE(projection_binding_lookups.has_value());
+    ASSERT_TRUE(projection_binding_lookup_hits.has_value());
+    ASSERT_TRUE(projection_binding_lookup_misses.has_value());
+    ASSERT_TRUE(projection_binding_visits.has_value());
+    ASSERT_TRUE(projection_binding_capacity.has_value());
     EXPECT_GT(*exact_candidates, 0);
     EXPECT_GT(*address_candidates, 0);
     EXPECT_GT(*exact_hits, 0) << "Backward receiver tracing must resolve the COPY predecessor range.";
@@ -1819,12 +1858,30 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     EXPECT_GT(*pointer_width_hits, 0) << "The call receiver must be qualified by its pointer-width evidence.";
     EXPECT_EQ(*pointer_width_lookups, *pointer_width_hits + *pointer_width_misses);
     EXPECT_GT(*pointer_width_bytes, 0);
+    EXPECT_EQ(*eligible_field_rows, *eligible_field_candidates);
+    EXPECT_GT(*eligible_field_formals, 0);
+    EXPECT_GT(*eligible_field_visits, 0);
+    EXPECT_GT(*eligible_field_capacity, 0);
+    EXPECT_GT(*projection_binding_candidates, 0);
+    EXPECT_EQ(*projection_binding_candidates, *projection_binding_rows)
+        << "Every qualifying call-binding row is retained, including any repeated route rows.";
+    EXPECT_GT(*projection_binding_formals, 0);
+    EXPECT_GT(*projection_binding_lookups, 0);
+    EXPECT_GT(*projection_binding_lookup_hits, 0);
+    EXPECT_EQ(*projection_binding_lookups,
+              *projection_binding_lookup_hits + *projection_binding_lookup_misses);
+    EXPECT_GT(*projection_binding_visits, 0);
+    EXPECT_GT(*projection_binding_capacity, 0);
     EXPECT_TRUE(has_boolean_attribute(*projection_span,
         "class_recovery.incoming_relation_order_preserved", true));
     EXPECT_TRUE(has_boolean_attribute(*projection_span,
         "class_recovery.incoming_relation_index_released", true));
     EXPECT_TRUE(has_boolean_attribute(*projection_span,
         "class_recovery.pointer_width_index_released", true));
+    EXPECT_TRUE(has_boolean_attribute(*projection_span,
+        "class_recovery.eligible_field_index_released", true));
+    EXPECT_TRUE(has_boolean_attribute(*projection_span,
+        "class_recovery.projection_binding_index_released", true));
 
     const auto index_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
@@ -1850,6 +1907,19 @@ TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjusto
     ASSERT_TRUE(logged_pointer_width_hits.has_value());
     EXPECT_EQ(*logged_pointer_width_lookups, *pointer_width_lookups);
     EXPECT_EQ(*logged_pointer_width_hits, *pointer_width_hits);
+
+    const auto formal_index_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Built and released field-projection formal range indexes";
+    });
+    ASSERT_NE(formal_index_log, logs.logs().end())
+        << "Per-formal range compaction and both release boundaries are summarized in one stage log.";
+    const auto logged_binding_lookups = integer_field_value(formal_index_log->fields, "binding_lookup_count");
+    const auto logged_binding_hits = integer_field_value(formal_index_log->fields, "binding_lookup_hits");
+    ASSERT_TRUE(logged_binding_lookups.has_value());
+    ASSERT_TRUE(logged_binding_hits.has_value());
+    EXPECT_EQ(*logged_binding_lookups, *projection_binding_lookups);
+    EXPECT_EQ(*logged_binding_hits, *projection_binding_lookup_hits);
 }
 
 /// Projects a callee field through a caller's indexed receiver without converting arithmetic into object equality.

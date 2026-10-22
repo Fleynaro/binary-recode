@@ -308,7 +308,9 @@ documentation-only oracles and are never passed to the analyzer.
   the compact incoming-relation range indexes preserve candidate order, exercise both lookup paths, report their
   temporary capacity/release, and emit matching structured-log counters. The same route exercises the formal pointer
   width index, checks its first-evidence deduplication arithmetic and successful width lookup, and verifies its release
-  telemetry and lifecycle-log parity.
+  telemetry and lifecycle-log parity. Its formal field and call-binding ranges retain their row counts and successful
+  range-query order, then prove that the seed-field range is released before receiver traversal and the binding range
+  is released after the transitive worklist.
 - [class_recovery_packed_demand_integration_tests.cppm](class_recovery_packed_demand_integration_tests.cppm)
   verifies that packed-value demand is propagated backward through width-preserving copies before Class Recovery
   selects memory reads for transparent range-flow queries. Its single eight-byte read feeds independent floating and

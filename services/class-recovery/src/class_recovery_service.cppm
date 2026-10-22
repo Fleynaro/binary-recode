@@ -13593,8 +13593,51 @@ public:
         const auto local_field_count = model->fields.size();
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
             projected_field_keys;
-        std::map<std::uint32_t, std::vector<std::uint32_t>> eligible_fields_by_formal;
-        std::map<std::uint32_t, std::vector<std::uint32_t>> projection_bindings_by_formal;
+        /// Associates one formal occurrence with an ordered field or call-binding row.
+        /// Sorting both ordinals replaces per-formal map nodes and nested vectors without dropping repeated rows.
+        struct FormalProjectionIndexRow final {
+            /// Formal value occurrence that owns or receives this projection fact.
+            std::uint32_t formal_occurrence{};
+            /// Field index or relation-table index kept in the former per-formal append order.
+            std::uint32_t item_index{};
+        };
+        std::vector<FormalProjectionIndexRow> eligible_field_rows_by_formal;
+        std::vector<FormalProjectionIndexRow> projection_binding_rows_by_formal;
+        /// Sorts formal groups first and their original dense row indexes second.
+        /// @param left First formal-to-row handle to compare.
+        /// @param right Second formal-to-row handle to compare.
+        /// @return True when left belongs earlier in the deterministic group range.
+        const auto formal_projection_row_less = [](const FormalProjectionIndexRow& left,
+                                                   const FormalProjectionIndexRow& right) {
+            return std::tie(left.formal_occurrence, left.item_index) <
+                   std::tie(right.formal_occurrence, right.item_index);
+        };
+        /// Finds one formal's half-open range in a sorted formal projection index.
+        /// @param rows Sorted rows whose primary key is the formal occurrence.
+        /// @param formal_occurrence Dense occurrence used as the group key.
+        /// @return All matching rows in their original field/relation order.
+        const auto find_formal_projection_range = [](const std::vector<FormalProjectionIndexRow>& rows,
+                                                     std::uint32_t formal_occurrence) {
+            const auto first = std::ranges::lower_bound(
+                rows, formal_occurrence, {}, &FormalProjectionIndexRow::formal_occurrence);
+            const auto last = std::ranges::upper_bound(
+                first, rows.end(), formal_occurrence, {}, &FormalProjectionIndexRow::formal_occurrence);
+            return std::pair{first, last};
+        };
+        /// Counts former ordered-map keys represented by distinct sorted formal ranges.
+        /// @param rows Sorted formal index to inspect.
+        /// @return Number of nonempty formal groups and therefore map nodes avoided.
+        const auto count_formal_projection_groups = [](const std::vector<FormalProjectionIndexRow>& rows) {
+            std::uint64_t group_count{};
+            std::optional<std::uint32_t> previous_formal;
+            for (const auto& row : rows) {
+                if (!previous_formal || *previous_formal != row.formal_occurrence) {
+                    ++group_count;
+                    previous_formal = row.formal_occurrence;
+                }
+            }
+            return group_count;
+        };
         struct FieldProjectionWorkItem final {
             /// Relation-table row that binds a caller actual to the current callee view.
             std::uint32_t binding_relation_index{};
@@ -13614,6 +13657,12 @@ public:
         bool projection_budget_exhausted{};
         std::uint64_t eligible_callee_field_count{};
         std::uint64_t eligible_guarded_callee_field_count{};
+        std::uint64_t projection_binding_index_candidate_count{};
+        std::uint64_t projection_binding_index_lookup_count{};
+        std::uint64_t projection_binding_index_lookup_hit_count{};
+        std::uint64_t projection_binding_index_lookup_miss_count{};
+        std::uint64_t eligible_field_index_visit_count{};
+        std::uint64_t projection_binding_index_visit_count{};
         std::uint64_t projected_guarded_field_count{};
         std::uint64_t projected_zero_adjustor_field_count{};
         std::uint64_t projected_transitive_field_count{};
@@ -13713,13 +13762,16 @@ public:
             const auto operation_function = model->occurrences[field.operation_occurrence].function_index;
             for (const auto root : model->object_groups[field.owner_group].root_occurrences) {
                 if (model->occurrences[root].function_index == operation_function) {
-                    eligible_fields_by_formal[root].push_back(field_index);
+                    eligible_field_rows_by_formal.push_back({root, field_index});
                     ++eligible_callee_field_count;
                     if (field.guard != "true")
                         ++eligible_guarded_callee_field_count;
                 }
             }
         }
+        std::ranges::sort(eligible_field_rows_by_formal, formal_projection_row_less);
+        const auto eligible_field_index_formal_count =
+            count_formal_projection_groups(eligible_field_rows_by_formal);
         projection_span.attribute("class_recovery.eligible_callee_field_count",
                                  static_cast<std::int64_t>(eligible_callee_field_count));
         projection_span.attribute("class_recovery.eligible_guarded_callee_field_count",
@@ -13902,8 +13954,12 @@ public:
                 ++pointer_width_lookup_miss_count;
             if (!pointer_width || binding.destination_bits->end_bit != *pointer_width)
                 continue;
-            projection_bindings_by_formal[binding.destination_occurrence].push_back(relation_index);
+            projection_binding_rows_by_formal.push_back({binding.destination_occurrence, relation_index});
+            ++projection_binding_index_candidate_count;
         }
+        std::ranges::sort(projection_binding_rows_by_formal, formal_projection_row_less);
+        const auto projection_binding_index_formal_count =
+            count_formal_projection_groups(projection_binding_rows_by_formal);
         /// Schedules a distinct field-row/call-binding pair without allowing the pending frontier to exceed policy.
         /// @param binding_index Relation-table row that may rebase one receiver view.
         /// @param source_field_index Field row currently owned by the binding's destination formal.
@@ -13930,17 +13986,43 @@ public:
             projection_worklist.push_back({binding_index, source_field_index});
             return true;
         };
-        for (const auto& [formal, fields] : eligible_fields_by_formal) {
-            const auto bindings = projection_bindings_by_formal.find(formal);
-            if (bindings == projection_bindings_by_formal.end())
+        // Formal order plus dense field/relation ordinals reproduces the former ordered-map outer loop and nested
+        // vector inner loops, which also fixes the exact worklist prefix when the configured budget is reached.
+        for (auto field_first = eligible_field_rows_by_formal.cbegin();
+             field_first != eligible_field_rows_by_formal.cend();) {
+            const auto formal = field_first->formal_occurrence;
+            const auto [field_range_first, field_range_last] =
+                find_formal_projection_range(eligible_field_rows_by_formal, formal);
+            projection_binding_index_lookup_count++;
+            const auto [binding_range_first, binding_range_last] =
+                find_formal_projection_range(projection_binding_rows_by_formal, formal);
+            if (binding_range_first == binding_range_last) {
+                // A missing binding bucket used to skip this entire eligible-field group without consuming work.
+                ++projection_binding_index_lookup_miss_count;
+                field_first = field_range_last;
                 continue;
-            for (const auto field_index : fields)
-                for (const auto binding_index : bindings->second)
-                    if (!schedule_projection(binding_index, field_index))
+            }
+            ++projection_binding_index_lookup_hit_count;
+            for (auto field_row = field_range_first; field_row != field_range_last; ++field_row) {
+                ++eligible_field_index_visit_count;
+                for (auto binding_row = binding_range_first; binding_row != binding_range_last; ++binding_row) {
+                    ++projection_binding_index_visit_count;
+                    if (!schedule_projection(binding_row->item_index, field_row->item_index))
                         break;
+                }
+                if (projection_budget_exhausted)
+                    break;
+            }
+            field_first = field_range_last;
             if (projection_budget_exhausted)
                 break;
         }
+        // Eligible field rows have no transitive consumer; free their capacity before receiver tracing grows its queue.
+        const auto eligible_field_index_capacity_bytes_before_release =
+            eligible_field_rows_by_formal.capacity() * sizeof(FormalProjectionIndexRow);
+        const auto eligible_field_index_row_count = eligible_field_rows_by_formal.size();
+        std::vector<FormalProjectionIndexRow>{}.swap(eligible_field_rows_by_formal);
+        const bool eligible_field_index_released = eligible_field_rows_by_formal.capacity() == 0U;
 
         for (std::size_t work_index = 0U; work_index < projection_worklist.size(); ++work_index) {
             if (projection_budget_exhausted)
@@ -14242,12 +14324,20 @@ public:
                 if (root >= model->occurrences.size() ||
                     model->occurrences[root].function_index != caller_function)
                     continue;
-                const auto next_bindings = projection_bindings_by_formal.find(root);
-                if (next_bindings == projection_bindings_by_formal.end())
+                ++projection_binding_index_lookup_count;
+                const auto [next_binding_first, next_binding_last] =
+                    find_formal_projection_range(projection_binding_rows_by_formal, root);
+                if (next_binding_first == next_binding_last) {
+                    // Roots with no qualifying call row remain local-only just as they did under map::find.
+                    ++projection_binding_index_lookup_miss_count;
                     continue;
-                for (const auto next_binding : next_bindings->second)
-                    if (!schedule_projection(next_binding, projected_index))
+                }
+                ++projection_binding_index_lookup_hit_count;
+                for (auto binding_row = next_binding_first; binding_row != next_binding_last; ++binding_row) {
+                    ++projection_binding_index_visit_count;
+                    if (!schedule_projection(binding_row->item_index, projected_index))
                         break;
+                }
                 if (projection_budget_exhausted)
                     break;
             }
@@ -14263,12 +14353,17 @@ public:
         const auto pointer_width_capacity_bytes_before_release =
             pointer_width_rows.capacity() * sizeof(PointerWidthEvidenceIndexRow);
         const auto pointer_width_index_row_count = pointer_width_rows.size();
+        const auto projection_binding_index_capacity_bytes_before_release =
+            projection_binding_rows_by_formal.capacity() * sizeof(FormalProjectionIndexRow);
+        const auto projection_binding_index_row_count = projection_binding_rows_by_formal.size();
         std::vector<ProjectionIncomingRelationRow>{}.swap(exact_incoming);
         std::vector<ProjectionIncomingRelationRow>{}.swap(address_incoming);
         std::vector<PointerWidthEvidenceIndexRow>{}.swap(pointer_width_rows);
+        std::vector<FormalProjectionIndexRow>{}.swap(projection_binding_rows_by_formal);
         const bool incoming_relation_indexes_released = exact_incoming.capacity() == 0U &&
                                                         address_incoming.capacity() == 0U;
         const bool pointer_width_index_released = pointer_width_rows.capacity() == 0U;
+        const bool projection_binding_index_released = projection_binding_rows_by_formal.capacity() == 0U;
         projection_span.attribute("class_recovery.incoming_relation_index_strategy",
                                   "sorted_relation_index_ranges");
         projection_span.attribute("class_recovery.exact_incoming_relation_candidate_count",
@@ -14324,6 +14419,42 @@ public:
                                   static_cast<std::int64_t>(pointer_width_capacity_bytes_before_release));
         projection_span.attribute("class_recovery.pointer_width_index_released",
                                   pointer_width_index_released);
+        projection_span.attribute("class_recovery.eligible_field_index_strategy",
+                                  "sorted_formal_field_ranges");
+        projection_span.attribute("class_recovery.eligible_field_index_row_count",
+                                  static_cast<std::int64_t>(eligible_field_index_row_count));
+        projection_span.attribute("class_recovery.eligible_field_index_formal_count",
+                                  static_cast<std::int64_t>(eligible_field_index_formal_count));
+        projection_span.attribute("class_recovery.eligible_field_index_map_nodes_avoided",
+                                  static_cast<std::int64_t>(eligible_field_index_formal_count));
+        projection_span.attribute("class_recovery.eligible_field_index_visit_count",
+                                  static_cast<std::int64_t>(eligible_field_index_visit_count));
+        projection_span.attribute("class_recovery.eligible_field_index_capacity_bytes_before_release",
+                                  static_cast<std::int64_t>(eligible_field_index_capacity_bytes_before_release));
+        projection_span.attribute("class_recovery.eligible_field_index_released",
+                                  eligible_field_index_released);
+        projection_span.attribute("class_recovery.projection_binding_index_strategy",
+                                  "sorted_formal_relation_ranges");
+        projection_span.attribute("class_recovery.projection_binding_index_candidate_count",
+                                  static_cast<std::int64_t>(projection_binding_index_candidate_count));
+        projection_span.attribute("class_recovery.projection_binding_index_row_count",
+                                  static_cast<std::int64_t>(projection_binding_index_row_count));
+        projection_span.attribute("class_recovery.projection_binding_index_formal_count",
+                                  static_cast<std::int64_t>(projection_binding_index_formal_count));
+        projection_span.attribute("class_recovery.projection_binding_index_map_nodes_avoided",
+                                  static_cast<std::int64_t>(projection_binding_index_formal_count));
+        projection_span.attribute("class_recovery.projection_binding_index_lookup_count",
+                                  static_cast<std::int64_t>(projection_binding_index_lookup_count));
+        projection_span.attribute("class_recovery.projection_binding_index_lookup_hit_count",
+                                  static_cast<std::int64_t>(projection_binding_index_lookup_hit_count));
+        projection_span.attribute("class_recovery.projection_binding_index_lookup_miss_count",
+                                  static_cast<std::int64_t>(projection_binding_index_lookup_miss_count));
+        projection_span.attribute("class_recovery.projection_binding_index_visit_count",
+                                  static_cast<std::int64_t>(projection_binding_index_visit_count));
+        projection_span.attribute("class_recovery.projection_binding_index_capacity_bytes_before_release",
+                                  static_cast<std::int64_t>(projection_binding_index_capacity_bytes_before_release));
+        projection_span.attribute("class_recovery.projection_binding_index_released",
+                                  projection_binding_index_released);
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery",
             "Built and released field-projection incoming-relation indexes",
@@ -14368,6 +14499,37 @@ public:
                 telemetry::Field{"capacity_bytes_before_release",
                                  static_cast<std::int64_t>(pointer_width_capacity_bytes_before_release)},
                 telemetry::Field{"storage_released", pointer_width_index_released}});
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery",
+            "Built and released field-projection formal range indexes",
+            std::array{
+                telemetry::Field{"eligible_field_row_count",
+                                 static_cast<std::int64_t>(eligible_field_index_row_count)},
+                telemetry::Field{"eligible_field_formal_count",
+                                 static_cast<std::int64_t>(eligible_field_index_formal_count)},
+                telemetry::Field{"eligible_field_visits",
+                                 static_cast<std::int64_t>(eligible_field_index_visit_count)},
+                telemetry::Field{"eligible_field_capacity_bytes_before_release",
+                                 static_cast<std::int64_t>(eligible_field_index_capacity_bytes_before_release)},
+                telemetry::Field{"eligible_field_storage_released", eligible_field_index_released},
+                telemetry::Field{"binding_candidate_count",
+                                 static_cast<std::int64_t>(projection_binding_index_candidate_count)},
+                telemetry::Field{"binding_row_count",
+                                 static_cast<std::int64_t>(projection_binding_index_row_count)},
+                telemetry::Field{"binding_formal_count",
+                                 static_cast<std::int64_t>(projection_binding_index_formal_count)},
+                telemetry::Field{"binding_lookup_count",
+                                 static_cast<std::int64_t>(projection_binding_index_lookup_count)},
+                telemetry::Field{"binding_lookup_hits",
+                                 static_cast<std::int64_t>(projection_binding_index_lookup_hit_count)},
+                telemetry::Field{"binding_lookup_misses",
+                                 static_cast<std::int64_t>(projection_binding_index_lookup_miss_count)},
+                telemetry::Field{"binding_row_visits",
+                                 static_cast<std::int64_t>(projection_binding_index_visit_count)},
+                telemetry::Field{"binding_capacity_bytes_before_release",
+                                 static_cast<std::int64_t>(projection_binding_index_capacity_bytes_before_release)},
+                telemetry::Field{"binding_storage_released", projection_binding_index_released},
+                telemetry::Field{"formal_order_preserved", true}});
         projection_span.attribute("class_recovery.call_binding_count",
                                  static_cast<std::int64_t>(projection_binding_count));
         projection_span.attribute("class_recovery.walk_state_count",

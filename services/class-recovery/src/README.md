@@ -65,7 +65,9 @@ semantic model.
   sorted `(destination occurrence, relation row)` ranges; the original relation ordinal keeps each incoming bucket's
   order stable, and both compact indexes are released after the last receiver walk. Formal pointer widths are indexed
   by sorted `(formal occurrence, type-evidence row)` handles; the earliest evidence ordinal remains authoritative,
-  matching the former first-inserted map value even if later widths conflict.
+  matching the former first-inserted map value even if later widths conflict. Eligible field and call-binding groups
+  also use sorted formal/item row ranges; the seed-only eligible-field index is released after initial scheduling, and
+  the call-binding index remains through transitive worklist expansion.
 - [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
   sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a

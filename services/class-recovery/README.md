@@ -57,6 +57,11 @@ The pointer-formal width directory used by the same stage is also a compact rang
 row ordinals. Sorting by formal occurrence and then evidence-table row preserves `try_emplace` first-evidence selection;
 the first row remains authoritative if conflicting widths are present. It is released with the receiver indexes after
 the final worklist item, and telemetry exposes duplicates, lookup outcomes, capacity, and avoided tree nodes.
+Eligible callee fields and qualifying call bindings are grouped by sorted `(formal occurrence, field/relation row)`
+vectors. Sorting by both keys retains ascending formal iteration and the former per-formal append order, including
+duplicate field rows; the eligible-field index is released immediately after initial worklist seeding, while binding
+ranges stay live through transitive scheduling. Stage telemetry records rows, groups, lookups, visits, capacity, and
+each index's separate last-use release boundary.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`

@@ -1246,7 +1246,7 @@ This continuation took about 10 minutes from 03:12:02 to 03:21:57 UTC. Source au
 
 The incoming relation indexes now store compact relation ordinals, preserve the former traversal order and budget consumption, and release their storage after the last receiver walk. The new exact-copy-plus-adjustment regression passes with telemetry and log parity; complete Class Recovery VERIFY and Mermaid validation pass. Checkpoint `68db5e1f` contains the validated implementation and documentation. This is one bounded temporary-index improvement only: broader P2 residency/scaling work and P10 persistence remain open, so the full PSM objective is not complete.
 
-## Continuation Addendum (2026-10-22 03:23 UTC - in progress)
+## Continuation Addendum (2026-10-22 03:23 UTC - checkpoint f885e96e)
 
 ### Task Statement
 
@@ -1259,6 +1259,7 @@ Continue the PSM P2 residency audit after checkpoint `68db5e1f`. Audit the field
 - 2026-10-22 03:26 UTC - Replaced the formal-to-width tree map with sorted `(formal occurrence, evidence row)` handles, retaining the earliest evidence ordinal for duplicate formals; extended the existing receiver test with width and release telemetry checks.
 - 2026-10-22 03:28 UTC - Focused Class Recovery VERIFY passed the exact-copy/adjustor route and Mermaid validation.
 - 2026-10-22 03:29 UTC - Complete Class Recovery VERIFY and Mermaid validation passed; `git diff --check` passed.
+- 2026-10-22 03:30 UTC - Committed the validated formal-width index as `f885e96e perf(class-recovery): compact projection pointer widths`; began auditing the per-formal eligible-field and call-binding indexes.
 
 ### Implementation Details
 
@@ -1283,4 +1284,43 @@ This continuation took about 6 minutes 17 seconds from 03:23:12 through 03:29:29
 
 ### Final Outcome
 
-The formal pointer-width map is now a compact ordinal index with unchanged first-evidence and exact-width selection, covered by a Low P-code call-receiver regression and bounded span/log telemetry. Focused and complete Class Recovery VERIFY pass with Mermaid validation. The validated change is ready for checkpoint commit before continuing the PSM residency audit. Broader P2 bounds and P10 persistence remain open; the full PSM objective is not complete.
+The formal pointer-width map is now a compact ordinal index with unchanged first-evidence and exact-width selection, covered by a Low P-code call-receiver regression and bounded span/log telemetry. Focused and complete Class Recovery VERIFY pass with Mermaid validation. Checkpoint `f885e96e` contains the validated change. Broader P2 bounds and P10 persistence remain open; the full PSM objective is not complete.
+
+## Continuation Addendum (2026-10-22 03:30 UTC - in progress)
+
+### Task Statement
+
+Continue the PSM P2 residency audit after checkpoint `f885e96e`. Audit `eligible_fields_by_formal` and `projection_bindings_by_formal` in interprocedural field projection. Replace their map-of-vectors storage only if formal iteration, per-formal item order, duplicate handling, and bounded worklist scheduling remain unchanged. Add focused telemetry and test coverage, update documentation and the PSM ledger, run focused and complete Class Recovery VERIFY, commit the result, and continue the overall PSM objective.
+
+### Execution Timeline
+
+- 2026-10-22 03:30:09 UTC - Verified `f885e96e` is the current commit with a clean worktree; began checking formal group ordering, consumers, and last-use boundaries.
+- 2026-10-22 03:31 UTC - Confirmed formal keys were traversed ascending, field rows were appended in ascending field order, and call rows in ascending relation order; the eligible-field map has no consumer after initial worklist seeding, unlike the binding map which feeds transitive expansion.
+- 2026-10-22 03:32 UTC - Implemented sorted formal/item row ranges, preserving repeated rows and retaining the binding range only through its final transitive lookup.
+- 2026-10-22 03:33 UTC - The first focused build found a const-iterator assignment error in the new eligible-field seed loop; switched the loop to `cbegin`/`cend`, matching the const range helper.
+- 2026-10-22 03:35 UTC - Focused Class Recovery VERIFY passed after rebuilding the module and test executable; the filtered GoogleTest and Mermaid validation both passed.
+- 2026-10-22 03:36 UTC - Complete Class Recovery VERIFY and Mermaid validation passed; reviewed implementation, tests, docs, ledger, and `git diff --check`.
+
+### Implementation Details
+
+Replaced the per-formal eligible-field and projection-binding maps-of-vectors with flat `(formal occurrence, item row)` arrays in [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm). Sorting formal IDs first reproduces ordered-map key iteration; sorting by the original dense field or relation row second preserves each former vector's append order. Rows are not deduplicated, leaving the existing scheduled field/binding-pair set responsible for duplicate work suppression. The eligible-field array is released immediately after initial worklist seeding, while the binding array remains through transitive expansion and is then released. Span attributes and a stage lifecycle log record rows, groups, lookup hit/miss and visit counts, capacity before release, and each lifetime boundary. The existing Low P-code COPY-plus-adjustor regression now asserts exact row/group arithmetic, successful binding-range queries, both release markers, and structured-log parity. Updated module and test inventories plus the [PSM design ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+The first focused build rejected assignment between the mutable iterator used for the outer seed scan and the const iterator returned by the range helper (MSVC C2679). The helper takes a const vector reference, so the seed scan now also begins with `cbegin()` and advances through `cend()`. This was a compile-time type mismatch in the new code; no semantic or environment issue remained, and the focused and full verification passed after the correction.
+
+### Validation
+
+- First focused build attempt failed at compile time with MSVC C2679 in `class_recovery_service.cppm` because the outer seed iterator was mutable while range results were const iterators; elapsed wrapper time was approximately 57 seconds. This failure was fixed before proceeding.
+- `git diff --check` - passed; Git emitted only expected LF-to-CRLF notices.
+- `\.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` - passed after the iterator fix. The cold incremental build rebuilt 27 Ninja tasks; CTest passed the filtered C++ test executable and Mermaid validation (20.91 seconds), total 21.23 seconds. Wrapper elapsed time was about 105 seconds because compilation and report validation exceeded the command runner's 30-second window and required three bounded continuations.
+- `\.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed the complete registered Class Recovery C++ suite (13.02 seconds) and Mermaid validation (20.60 seconds); CTest total 33.65 seconds. Ninja reported no work to build; wrapper elapsed time was about 34 seconds.
+- No full-project suite, formatter, or static-analysis command was run.
+
+### Performance and Process Reflection
+
+This continuation took about 7 minutes from 03:30:09 through 03:37:19 UTC. Ordering/lifetime investigation took roughly 1 minute; implementation, telemetry, test, documentation, and report updates took about 2 minutes; the first compile attempt consumed about 57 seconds before failing; the corrected focused build took about 105 seconds; complete incremental verification took about 34 seconds; diff review and final report updates took about 1 minute. One failed build was required to expose the iterator category mismatch; after the one-line correction, focused and complete validation each ran once. The focused wrapper rebuilt 27 Ninja tasks after the C++ module dependency scan and its output required three bounded continuations under the command runner's 30-second cap. The full incremental command required one continuation. Feature-level full verification was justified because this index feeds every interprocedural field-projection worklist; unrelated project tests and format/static-analysis tools were skipped. No dependency setup, environment failure, worktree conflict, or duplicate work occurred. A warm incremental build and an API that returns a uniform iterator type could shorten similar cycles, although the chosen const-reference range helper is desirable for safe lookup.
+
+### Final Outcome
+
+The two temporary per-formal field-projection maps are compact sorted row indexes with preserved traversal ordering, duplicate semantics, worklist prefix, and bounded lifetimes. The regression, telemetry, structured log, docs, and PSM ledger are updated; focused and complete Class Recovery VERIFY plus Mermaid validation pass. This change is ready for its checkpoint commit. Broader P2 residency and P10 persistence requirements remain open, so the full PSM objective is still in progress.
