@@ -77,8 +77,9 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` verifies copied
-  basic-block vectors are released after lifetime analysis and before memory projection, and checks the release and
-  downstream remaining-block telemetry plus the vector-capacity byte estimate.
+  branch fixture omits duplicate block predecessor/successor lists in favor of canonical `cfg_edges`, checks exact
+  omitted rows/capacity bytes, then verifies edge identities and guarded payload evidence remain intact after the
+  remaining block vectors are released before memory projection.
   `ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` uses three raw memory reads to
   check exact access and predecessor counts, nonzero released-capacity telemetry, and zero raw access rows after the
   memory-state, use-role, and abstract-memory passes have finished. The

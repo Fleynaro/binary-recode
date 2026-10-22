@@ -6170,23 +6170,68 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
         << "One function retains exactly two fixed base/count descriptors, regardless of its local node count.";
 }
 
-/// Verifies Class Recovery reclaims basic-block vectors immediately after their final lifetime-analysis use.
-/// The fixture keeps a real CFG body alive in Global DFG while the semantic build executes; telemetry must report
-/// releasing those exact blocks before memory-state projection begins, with a nonzero capacity estimate.
+/// Verifies Class Recovery omits redundant block adjacency at handoff and reclaims the remaining block projection
+/// after lifetime analysis. A guarded branch exercises both directions of canonical cfg_edges; semantic CFG identities
+/// and the guarded payload field must survive even though detached blocks carry no predecessor/successor ID lists.
 TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProjection) {
     telemetry::SpanCaptureScope spans;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
-    const auto input = arithmetic_fixture(0x80fc80U);
+    const auto input = typed_guard_field_fixture("cfg_projection_release", 0x80fc80U);
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
     ASSERT_FALSE((*graph)->blocks.empty()) << "The regression requires owned CFG block storage to reclaim.";
     const auto expected_block_count = (*graph)->blocks.size();
+    const auto expected_cfg_edge_count = (*graph)->cfg_edges.size();
+    std::uint64_t expected_predecessor_links{};
+    std::uint64_t expected_successor_links{};
+    std::uint64_t expected_adjacency_capacity_bytes{};
+    for (const auto& block : (*graph)->blocks) {
+        expected_predecessor_links += block.predecessors.size();
+        expected_successor_links += block.successors.size();
+        expected_adjacency_capacity_bytes +=
+            (block.predecessors.capacity() + block.successors.capacity()) * sizeof(GlobalDfgId);
+    }
+    ASSERT_GT(expected_predecessor_links + expected_successor_links, 0U)
+        << "The branch fixture must carry adjacency rows that can be omitted from the detached projection.";
 
     const auto model = service->build(*global_dfg, "cfg-projection-release-v1");
     ASSERT_TRUE(model) << model.error().message;
+    EXPECT_EQ((*model)->cfg_edge_identities.size(), expected_cfg_edge_count)
+        << "Canonical CFG edges retain all semantic identities when block-local adjacency copies are omitted.";
+    EXPECT_TRUE(std::ranges::any_of((*model)->fields, [](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x10 && field.guard != "true";
+    })) << "The branch-controlled payload observation must retain its nontrivial field guard.";
 
     const auto captured_spans = spans.spans();
+    const auto handoff_span = std::ranges::find(
+        captured_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff_span, captured_spans.end());
+    const auto handoff_metric = [&](std::string_view key) {
+        return std::ranges::find_if(handoff_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto omitted_predecessors = handoff_metric("class_recovery.graph_handoff.block_predecessor_links_omitted");
+    ASSERT_NE(omitted_predecessors, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&omitted_predecessors->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&omitted_predecessors->value),
+              static_cast<std::int64_t>(expected_predecessor_links));
+    const auto omitted_successors = handoff_metric("class_recovery.graph_handoff.block_successor_links_omitted");
+    ASSERT_NE(omitted_successors, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&omitted_successors->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&omitted_successors->value),
+              static_cast<std::int64_t>(expected_successor_links));
+    const auto avoided_bytes = handoff_metric("class_recovery.graph_handoff.block_adjacency_capacity_bytes_avoided");
+    ASSERT_NE(avoided_bytes, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&avoided_bytes->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&avoided_bytes->value),
+              static_cast<std::int64_t>(expected_adjacency_capacity_bytes));
+    const auto adjacency_strategy = handoff_metric("class_recovery.graph_handoff.cfg_adjacency_strategy");
+    ASSERT_NE(adjacency_strategy, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&adjacency_strategy->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&adjacency_strategy->value), "canonical_cfg_edges_only");
+
     const auto release_span = std::ranges::find(
         captured_spans, "class_recovery.release_consumed_cfg_blocks", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(release_span, captured_spans.end());
@@ -6208,7 +6253,15 @@ TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProject
     const auto* byte_count = std::get_if<std::int64_t>(&released_bytes->value);
     ASSERT_NE(byte_count, nullptr);
     EXPECT_GT(*byte_count, 0)
-        << "The release metric must account for outer block slots and nested instruction/edge memberships.";
+        << "The release metric accounts for retained block slots and their instruction/operation memberships.";
+    const auto released_edge_memberships = std::ranges::find_if(
+        release_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.cfg_block_release.edge_membership_count";
+        });
+    ASSERT_NE(released_edge_memberships, release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_edge_memberships->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&released_edge_memberships->value), 0)
+        << "Block predecessor/successor links were not copied, while canonical cfg_edges remain represented.";
 
     const auto remaining_blocks = std::ranges::find_if(memory_span->attributes, [](const telemetry::Field& field) {
         return field.key == "class_recovery.memory_state_projection.remaining_cfg_block_count";

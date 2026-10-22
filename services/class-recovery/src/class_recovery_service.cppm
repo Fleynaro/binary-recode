@@ -358,9 +358,11 @@ struct FunctionWork final {
 /// Copies the selected graph facts used by Class Recovery and omits Global DFG indexes and traversal accelerators.
 /// The returned projection is detached from the source body so a caller can release its move-only graph lease as soon
 /// as source identity and local evidence have been indexed. It is privately mutable only so large staged components,
-/// such as basic-block instruction/adjacency vectors, can be reclaimed as soon as their last analysis stage finishes.
-/// Canonical operations, values, memory facts, and required CFG facts remain available to their consuming stages;
-/// Global DFG-owned query indexes and dominance accelerators are intentionally not retained.
+/// such as basic-block instruction/operation-membership vectors, can be reclaimed as soon as their last analysis stage
+/// finishes. Block predecessor/successor membership rows are intentionally omitted because the canonical `cfg_edges`
+/// table already supplies both directions to the Class Recovery lifetime pass. Canonical operations, values, memory
+/// facts, and required CFG facts remain available to their consuming stages; Global DFG-owned query indexes and
+/// dominance accelerators are intentionally not retained.
 /// @param source Revision-pinned immutable graph body leased from Global DFG during the inventory handoff.
 /// @return Private Class Recovery projection with no ownership edge back to the Global DFG body.
 [[nodiscard]] std::shared_ptr<GlobalDfgLocalGraph> make_function_work_graph_projection(
@@ -370,7 +372,17 @@ struct FunctionWork final {
     projection->graph_version = source.graph_version;
     projection->schema_version = source.schema_version;
     projection->source_body_manifest = source.source_body_manifest;
-    projection->blocks = source.blocks;
+    // Keep block coordinates, instruction membership, operation order, and loop status. Incoming and outgoing edge-ID
+    // vectors duplicate cfg_edges, which the Class Recovery lifetime pass indexes as its canonical adjacency source.
+    projection->blocks.reserve(source.blocks.size());
+    for (const auto& source_block : source.blocks) {
+        GlobalDfgBlock block;
+        block.id = source_block.id;
+        block.instructions = source_block.instructions;
+        block.operations = source_block.operations;
+        block.is_loop_header = source_block.is_loop_header;
+        projection->blocks.push_back(std::move(block));
+    }
     projection->cfg_edges = source.cfg_edges;
     projection->operations = source.operations;
     projection->values = source.values;
@@ -7221,6 +7233,9 @@ public:
         std::uint64_t graph_handoff_value_count{};
         std::uint64_t graph_handoff_unique_storage_slot_count{};
         std::uint64_t graph_handoff_unique_storage_slot_capacity_bytes{};
+        std::uint64_t graph_handoff_block_predecessor_links_omitted{};
+        std::uint64_t graph_handoff_block_successor_links_omitted{};
+        std::uint64_t graph_handoff_block_adjacency_capacity_bytes_avoided{};
         /// Saturates aggregate handoff counters to the signed range accepted by OpenTelemetry attributes.
         /// @param count Unsigned function, operation, or value count accumulated during this staging pass.
         /// @return Exact count when representable, otherwise the largest signed 64-bit telemetry value.
@@ -7272,6 +7287,25 @@ public:
                 return std::unexpected(error);
             }
             FunctionWork item;
+            for (const auto& block : graph.blocks) {
+                // The detached CFG edges are sufficient to reconstruct these rows, so count their skipped copy cost
+                // while the revision-pinned source body still exposes the original vector capacities.
+                accumulate_handoff_count(graph_handoff_block_predecessor_links_omitted,
+                                         block.predecessors.size());
+                accumulate_handoff_count(graph_handoff_block_successor_links_omitted,
+                                         block.successors.size());
+                constexpr auto maximum_size = std::numeric_limits<std::size_t>::max();
+                const auto predecessor_bytes = block.predecessors.capacity() > maximum_size / sizeof(GlobalDfgId)
+                                                   ? maximum_size
+                                                   : block.predecessors.capacity() * sizeof(GlobalDfgId);
+                const auto successor_bytes = block.successors.capacity() > maximum_size / sizeof(GlobalDfgId)
+                                                 ? maximum_size
+                                                 : block.successors.capacity() * sizeof(GlobalDfgId);
+                accumulate_handoff_count(graph_handoff_block_adjacency_capacity_bytes_avoided,
+                                         predecessor_bytes);
+                accumulate_handoff_count(graph_handoff_block_adjacency_capacity_bytes_avoided,
+                                         successor_bytes);
+            }
             item.graph = make_function_work_graph_projection(graph);
             item.unique_storage_slots = make_unique_storage_slots(graph);
             accumulate_handoff_count(graph_handoff_unique_storage_slot_count,
@@ -7308,6 +7342,14 @@ public:
                                      bounded_handoff_count(graph_handoff_unique_storage_slot_count));
         graph_handoff_span.attribute("class_recovery.graph_handoff.unique_storage_slot_capacity_bytes",
                                      bounded_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_predecessor_links_omitted",
+                                     bounded_handoff_count(graph_handoff_block_predecessor_links_omitted));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_successor_links_omitted",
+                                     bounded_handoff_count(graph_handoff_block_successor_links_omitted));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_adjacency_capacity_bytes_avoided",
+                                     bounded_handoff_count(graph_handoff_block_adjacency_capacity_bytes_avoided));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.cfg_adjacency_strategy",
+                                     "canonical_cfg_edges_only");
         graph_handoff_span.attribute("class_recovery.graph_handoff.anchor_lookup_strategy",
                                      "sorted_function_work_binary_search");
         graph_handoff_span.result("complete");
@@ -7320,6 +7362,14 @@ public:
                                         bounded_handoff_count(graph_handoff_unique_storage_slot_count)},
                        telemetry::Field{"unique_storage_slot_capacity_bytes",
                                         bounded_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes)},
+                       telemetry::Field{"block_predecessor_links_omitted",
+                                        bounded_handoff_count(graph_handoff_block_predecessor_links_omitted)},
+                       telemetry::Field{"block_successor_links_omitted",
+                                        bounded_handoff_count(graph_handoff_block_successor_links_omitted)},
+                       telemetry::Field{"block_adjacency_capacity_bytes_avoided",
+                                        bounded_handoff_count(
+                                            graph_handoff_block_adjacency_capacity_bytes_avoided)},
+                       telemetry::Field{"cfg_adjacency_strategy", "canonical_cfg_edges_only"},
                        telemetry::Field{"anchor_lookup_strategy", "sorted_function_work_binary_search"}});
         std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
             return std::tie(left.function_anchor, left.content_id) <
