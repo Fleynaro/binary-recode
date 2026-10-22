@@ -191,6 +191,22 @@ private:
     std::uint32_t count_{};
 };
 
+/// Stores one sorted association from a Global DFG memory-access ID to its semantic field observation row.
+using FieldIndexEntry = std::pair<GlobalDfgId, std::uint32_t>;
+
+/// Finds a field observation after the per-function flat index has been sorted by canonical memory-access ID.
+/// A flat vector avoids one tree node allocation per observed field while retaining deterministic logarithmic lookup.
+/// @param entries Sorted access-ID-to-field-row associations for one function.
+/// @param access_id Global DFG memory-access ID to locate.
+/// @return Field row index when this access produced a field observation, or no value otherwise.
+[[nodiscard]] std::optional<std::uint32_t> find_field_index(
+    std::span<const FieldIndexEntry> entries, GlobalDfgId access_id) noexcept {
+    const auto found = std::ranges::lower_bound(entries, access_id, {}, &FieldIndexEntry::first);
+    if (found == entries.end() || found->first != access_id)
+        return std::nullopt;
+    return found->second;
+}
+
 /// Holds one pre-call value selected for a stack-pointer call effect without erasing resolver uncertainty.
 struct PreservedCallEffectInput final {
     /// Local SSA value that may reach the requested stack-pointer slice before the call.
@@ -221,8 +237,8 @@ struct FunctionWork final {
     DenseGlobalDfgOccurrenceIndex operation_occurrences;
     /// Per-function alpha-renaming slots used to remove relocation-dependent unique-space IDs from display guards.
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> unique_storage_slots;
-    /// Map from each function-local memory access to its corresponding field row, when recovered.
-    std::map<GlobalDfgId, std::uint32_t> field_indexes;
+    /// Sorted flat access-ID-to-field-row associations compacted after local field discovery.
+    std::vector<FieldIndexEntry> field_indexes;
     /// Pre-call candidates and their original certainty for ABI-preserved stack-pointer effects.
     std::unordered_map<GlobalDfgId, PreservedCallEffectInput> preserved_call_effect_inputs;
 };
@@ -8689,7 +8705,6 @@ public:
 
         std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> first_root_lifetime_epoch;
         std::map<std::string, std::uint32_t, std::less<>> context_ids;
-        std::map<ValueKey, std::uint32_t> field_for_memory_access;
         std::uint64_t address_adjustment_relation_count{};
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
             emitted_address_adjustments;
@@ -9476,8 +9491,7 @@ public:
                     std::move(address_terms), operation_occurrence->second, content_occurrence,
                     std::move(guard), strength, context_id, access.is_write});
                 model->object_groups[object->second].field_indexes.push_back(field_index);
-                item.field_indexes.emplace(access.id, field_index);
-                field_for_memory_access.emplace(ValueKey{item.function_index, access.id}, field_index);
+                item.field_indexes.emplace_back(access.id, field_index);
                 if (model->fields[field_index].guard.starts_with("unknown")) {
                     // Retain the concrete byte observation, but explain why no exhaustive path context can certify it.
                     model->complete = false;
@@ -9530,6 +9544,58 @@ public:
                 static_cast<void>(operation);
             }
         }
+
+        // Memory-access IDs are unique within their owning graph, and only normalized accesses produce a field row.
+        // Sort the compact append-only associations once so later packed-flow and caller-context joins can binary-search.
+        telemetry::Span field_index_span{"class_recovery.compact_field_index", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "class_recovery"};
+        std::uint64_t compact_field_index_row_count{};
+        std::uint64_t compact_field_index_capacity_bytes{};
+        std::uint64_t duplicate_field_access_id_count{};
+        for (auto& item : work) {
+            // Field rows are appended in creation order; the row-index tie break keeps the former map's first-row
+            // winner for malformed duplicate IDs without stable_sort's temporary allocation.
+            std::ranges::sort(item.field_indexes, [](const FieldIndexEntry& left, const FieldIndexEntry& right) {
+                return left.first < right.first || (left.first == right.first && left.second < right.second);
+            });
+            bool has_duplicate_access_id{};
+            for (std::size_t index = 1; index < item.field_indexes.size(); ++index) {
+                if (item.field_indexes[index - 1U].first != item.field_indexes[index].first)
+                    continue;
+                has_duplicate_access_id = true;
+                add_saturated(duplicate_field_access_id_count, 1U);
+            }
+            if (has_duplicate_access_id) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "duplicate_field_access_id", std::nullopt, std::nullopt,
+                    "One function produced multiple field rows for the same supposedly unique Global DFG memory "
+                    "access; later joins use the first canonical row only."});
+            }
+            add_saturated(compact_field_index_row_count,
+                          static_cast<std::uint64_t>(item.field_indexes.size()));
+            add_capacity_bytes(compact_field_index_capacity_bytes, item.field_indexes.capacity(),
+                               sizeof(FieldIndexEntry));
+        }
+        field_index_span.attribute("class_recovery.field_index.function_count",
+                                   bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
+        field_index_span.attribute("class_recovery.field_index.row_count",
+                                   bounded_telemetry_count(compact_field_index_row_count));
+        field_index_span.attribute("class_recovery.field_index.estimated_capacity_bytes",
+                                   bounded_telemetry_count(compact_field_index_capacity_bytes));
+        field_index_span.attribute("class_recovery.field_index.duplicate_access_id_count",
+                                   bounded_telemetry_count(duplicate_field_access_id_count));
+        field_index_span.result(duplicate_field_access_id_count == 0U ? "ok" : "duplicate_id");
+        telemetry::log_required(
+            duplicate_field_access_id_count == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
+            "class_recovery", "Compacted memory-access-to-field index",
+            std::array{telemetry::Field{"function_count",
+                                        bounded_telemetry_count(static_cast<std::uint64_t>(work.size()))},
+                       telemetry::Field{"row_count", bounded_telemetry_count(compact_field_index_row_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(compact_field_index_capacity_bytes)},
+                       telemetry::Field{"duplicate_access_id_count",
+                                        bounded_telemetry_count(duplicate_field_access_id_count)}});
 
         // Exact table-backed pointer adjustments can name a shared virtual-base address even though they do not
         // reduce to one compile-time ADD constant. Resolve group links after every observed memory root has an
@@ -9790,8 +9856,8 @@ public:
                 bool endian_mapping_frontier_added{};
                 for (const auto& transition : flow.transitions)
                     append_flow_relations(transition);
-                const auto field_index = item.field_indexes.find(access.id);
-                if (field_index != item.field_indexes.end()) {
+                const auto field_index = find_field_index(item.field_indexes, access.id);
+                if (field_index) {
                     for (const auto& projection : packed_projections) {
                         if (projection.memory_bits.end_bit > container_bits ||
                             (projection.memory_bits.begin_bit == 0U &&
@@ -9809,14 +9875,14 @@ public:
                                     graph.memory_big_endian ? "unsupported_memory_bit_projection"
                                                             : "unknown_memory_endianness",
                                     load_occurrence->second,
-                                    model->fields[field_index->second].owner_group,
+                                    model->fields[*field_index].owner_group,
                                     graph.memory_big_endian
                                         ? "The demanded packed read could not be represented by valid physical bit "
                                           "segments for its selected value range."
                                         : "The provider did not establish memory byte order, so a partial value-bit "
                                           "range cannot be assigned physical field coordinates."});
                                 ++endian_mapping_frontier_count;
-                                const auto owner_group = model->fields[field_index->second].owner_group;
+                                const auto owner_group = model->fields[*field_index].owner_group;
                                 if (owner_group < model->object_groups.size())
                                     model->object_groups[owner_group].incomplete = true;
                                 endian_mapping_frontier_added = true;
@@ -9832,7 +9898,7 @@ public:
                                 "The configured field budget omitted a composed logical LOAD bit-range observation."});
                             break;
                         }
-                        auto packed = model->fields[field_index->second];
+                        auto packed = model->fields[*field_index];
                         packed.logical_bits.reset();
                         packed.bit_mappings.clear();
                         if (bit_mappings->size() == 1U) {
@@ -9882,10 +9948,10 @@ public:
             for (const auto& access : graph.memory_accesses) {
                 if (!access.is_write || !access.content_value)
                     continue;
-                const auto store_field = item.field_indexes.find(access.id);
+                const auto store_field = find_field_index(item.field_indexes, access.id);
                 const auto payload = values.find(*access.content_value);
                 const auto store_occurrence = item.operation_occurrences.find(access.operation);
-                if (store_field == item.field_indexes.end() || payload == values.end() ||
+                if (!store_field || payload == values.end() ||
                     store_occurrence == item.operation_occurrences.end() || !payload->second->storage ||
                     payload->second->storage->size == 0U ||
                     payload->second->storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
@@ -9947,14 +10013,14 @@ public:
                                 graph.memory_big_endian ? "unsupported_memory_bit_projection"
                                                         : "unknown_memory_endianness",
                                 store_occurrence->second,
-                                model->fields[store_field->second].owner_group,
+                                model->fields[*store_field].owner_group,
                                 graph.memory_big_endian
                                     ? "The demanded packed STORE could not be represented by valid physical bit "
                                       "segments for its selected value range."
                                     : "The provider did not establish memory byte order, so a partial value-bit range "
                                       "cannot be assigned physical field coordinates."});
                             ++endian_mapping_frontier_count;
-                            const auto owner_group = model->fields[store_field->second].owner_group;
+                            const auto owner_group = model->fields[*store_field].owner_group;
                             if (owner_group < model->object_groups.size())
                                 model->object_groups[owner_group].incomplete = true;
                             endian_mapping_frontier_added = true;
@@ -9970,7 +10036,7 @@ public:
                             "The configured field budget omitted a composed logical STORE bit-range observation."});
                         break;
                     }
-                    auto packed = model->fields[store_field->second];
+                    auto packed = model->fields[*store_field];
                     packed.logical_bits.reset();
                     packed.bit_mappings.clear();
                     if (bit_mappings->size() == 1U) {
@@ -12112,8 +12178,8 @@ public:
                     });
                     if (access_function == work.end())
                         continue;
-                    const auto field = access_function->field_indexes.find(item_evidence.field_access);
-                    if (field == access_function->field_indexes.end())
+                    const auto field = find_field_index(access_function->field_indexes, item_evidence.field_access);
+                    if (!field)
                         continue;
                     const auto memory_access = std::ranges::find(access_function->graph->memory_accesses,
                                                                  item_evidence.field_access,
@@ -12154,7 +12220,7 @@ public:
                         const auto state_access = std::ranges::find(
                             discriminator_owner->graph->memory_accesses, *item_evidence.discriminator_access,
                             &GlobalDfgMemoryAccess::id);
-                        const auto field_operation_occurrence = model->fields[field->second].operation_occurrence;
+                        const auto field_operation_occurrence = model->fields[*field].operation_occurrence;
                         const auto state_store = state_access == discriminator_owner->graph->memory_accesses.end()
                             ? discriminator_owner->graph->operations.end()
                             : std::ranges::find(discriminator_owner->graph->operations, state_access->operation,
@@ -12170,7 +12236,7 @@ public:
                                 state_store->id);
                             if (written_value != discriminator_owner->value_occurrences.end() &&
                                 store_occurrence != discriminator_owner->operation_occurrences.end()) {
-                                auto& owner_group = model->object_groups[model->fields[field->second].owner_group];
+                                auto& owner_group = model->object_groups[model->fields[*field].owner_group];
                                 auto state_fact = std::ranges::find_if(
                                     model->memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
                                         return fact.owner_group == owner_group.id &&
@@ -12264,7 +12330,7 @@ public:
                             }
                         }
                     }
-                    auto& observation = model->fields[field->second];
+                    auto& observation = model->fields[*field];
                     observation.context_id = context_id;
                     observation.guard = item_evidence.guard;
                     observation.strength = SemanticEvidenceStrength::must;

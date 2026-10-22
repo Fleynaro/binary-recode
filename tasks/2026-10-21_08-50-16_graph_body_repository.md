@@ -601,3 +601,43 @@ This continuation took about seven minutes: roughly two minutes verifying final 
 ### Final Outcome
 
 Detached graph projections are released after all known consumers and before secondary model indexing; the focused regression and complete Class Recovery VERIFY pass with checked-in reports unchanged. This lowers a finalization overlap peak but does not spill or incrementally publish the model, nor does it bound retained semantic evidence/query indexes. P2/P10 and the full Program Semantic Model goal remain incomplete. This continuation is ready for a separate checkpoint commit.
+
+## Continuation Addendum (2026-10-22 00:24-00:34 UTC)
+
+### Task Statement
+
+Continue the active Program Semantic Model implementation after the prior graph-projection checkpoint. Compact the temporary per-function Global DFG memory-access-to-field-row index without changing field, packed-flow, or contextual evidence. Add telemetry and a machine-backed regression, update the service documentation and design checklist, run the focused test and the complete Class Recovery VERIFY suite, then record a checkpoint before continuing the larger goal.
+
+### Execution Timeline
+
+- 2026-10-22 00:24 UTC - Began from clean checkpoint `468b3967`; identified the per-function `std::map<GlobalDfgId, uint32_t>` as one remaining allocation-heavy join index and confirmed its companion `field_for_memory_access` map had no readers.
+- 2026-10-22 00:25-00:27 UTC - Replaced tree lookups with a sorted flat pair vector and binary-search helper; retained deterministic lowest field-row behavior for duplicate IDs, which matches prior `map::emplace` semantics.
+- 2026-10-22 00:27-00:29 UTC - Added duplicate-ID diagnostics, OTel span/log metrics, a regression against three exact-address reads, and service/test/design documentation.
+- 2026-10-22 00:29-00:34 UTC - The focused wrapper rebuilt 54 dependency targets and passed; the complete Class Recovery VERIFY suite passed; reviewed the full diff and checked whitespace.
+
+### Implementation Details
+
+`FunctionWork::field_indexes` is now a vector of `(GlobalDfgId, field_row)` pairs sorted once after base field discovery. All packed LOAD, packed STORE, and contextual discriminator consumers use the documented binary-search helper. A row-index tie break preserves the first-created field row for duplicate access IDs without requiring `stable_sort`'s temporary allocation. Duplicate IDs are still treated as an invalid/incomplete model state and emit an explicit frontier. The unused `field_for_memory_access` tree was removed.
+
+The `class_recovery.compact_field_index` span and structured log report function count, row count, vector-capacity bytes, and duplicate-row count. `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` uses three exact-address LOADs to verify that all three public field observations remain at their original physical roots and validates the compact-row capacity and duplicate telemetry. Documentation was updated in [Class Recovery README](../services/class-recovery/README.md), [Class Recovery test README](../services/class-recovery/tests/README.md), and [PSM design checklist](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+- One exploratory PowerShell command used the Unix `tail` utility and failed because that command is unavailable in this shell. It made no changes; the same inspection was rerun with `Select-Object`.
+- No code compilation, test, snapshot, or Mermaid validation failures occurred. Full VERIFY confirms that prior field evidence and checked-in report snapshots are unchanged.
+
+### Validation
+
+- `git diff --check` - passed twice during implementation and final review; Git only emitted expected LF-to-CRLF working-copy notices.
+- `rg` audit of the changed service - confirmed no remaining lookups of the old `field_indexes` map and no remaining `field_for_memory_access` use.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` - passed the filtered test executable (0.07 seconds) and Mermaid validation (20.13 seconds); total CTest time 20.44 seconds. The wrapper took approximately 5 minutes 30 seconds while recompiling 54 dependency targets.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: test executable 15.94 seconds, Mermaid validation 23.82 seconds, total CTest time 39.79 seconds; wrapper elapsed approximately 40.8 seconds. All checked-in Class Recovery snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about 10 minutes wall-clock: approximately 1 minute for source-use inspection, 1.5 minutes editing, 6 minutes waiting on the cold focused build and final VERIFY, and 1.5 minutes for documentation and final review. The focused wrapper ran once and passed; the complete Class Recovery wrapper ran once and passed. The cold focused run was expensive because the CMake wrapper regenerated module dependencies and compiled 54 targets; the second run reused that build. The single failed shell command was an under-one-second environment/tool mismatch, not a code failure. No agents, worktree conflicts, rebases, or duplicated work occurred. A smaller test target for the large module-based test executable would make future focused runs materially faster. The complete feature suite was retained as the appropriate compatibility check because this index joins every discovered field into packed-flow and contextual projections.
+
+### Final Outcome
+
+The allocation-heavy temporary field join is compacted, its three relevant consumer paths use binary search, duplicate IDs remain conservative and diagnosable, and the new regression plus complete Class Recovery VERIFY pass. This checkpoint improves only one temporary index; retained model/query-index size, immutable graph-body residency, and the remaining P2/P10 gates are still open. Commit this checkpoint and continue the active Program Semantic Model goal.

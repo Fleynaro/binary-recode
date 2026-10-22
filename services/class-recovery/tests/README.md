@@ -80,6 +80,9 @@ documentation-only oracles and are never passed to the analyzer.
   the exact source graph, verifies
   semantic scan statistics remain intact, and checks the detached work collection reaches zero before query-index
   construction.
+  `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies three exact-address
+  memory observations remain visible after the temporary per-function access-to-field join switches to a sorted flat
+  pair vector; it also checks the compact-row and duplicate-ID telemetry.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v45 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not

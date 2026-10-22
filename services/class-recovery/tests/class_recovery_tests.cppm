@@ -6299,6 +6299,66 @@ TEST(ClassRecoveryResidencyTest, DetachedGraphProjectionsAreReleasedBeforeModelI
         << "The detached FunctionWork collection must be empty before secondary model indexing begins.";
 }
 
+/// Verifies the temporary access-to-field join uses a compact sorted array without losing memory-field evidence.
+/// Three statically addressed LOADs exercise the exact lookup path used later by packed-flow and contextual joins;
+/// the telemetry assertions detect accidental reintroduction of a per-row tree or duplicate access mappings.
+TEST(ClassRecoveryResidencyTest, FieldAccessIndexUsesCompactRowsAndPreservesObservations) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(absolute_memory_alias_fixture(0x80fcb0U));
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_EQ((*graph)->memory_accesses.size(), 3U)
+        << "The fixture must create three raw memory accesses that should map to field observations.";
+
+    const auto model = service->build(*global_dfg, "compact-field-access-index-v1");
+    ASSERT_TRUE(model) << model.error().message;
+
+    // The source fixture has three independent exact-address reads; each must survive under its physical RAM root.
+    std::size_t fixture_field_count{};
+    for (const auto& field : (*model)->fields) {
+        if (field.owner_group >= (*model)->object_groups.size())
+            continue;
+        const auto& group = (*model)->object_groups[field.owner_group];
+        if (group.origin && group.origin->address && group.origin->address->space == AddressSpaceId{"ram"} &&
+            (group.origin->address->offset == 0xa100U || group.origin->address->offset == 0xa102U ||
+             group.origin->address->offset == 0xa108U))
+            ++fixture_field_count;
+    }
+    EXPECT_EQ(fixture_field_count, 3U)
+        << "Compact lookup must preserve the three machine-backed memory observations at their original offsets.";
+
+    const auto captured_spans = spans.spans();
+    const auto compact_span = std::ranges::find(
+        captured_spans, "class_recovery.compact_field_index", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(compact_span, captured_spans.end());
+    const auto metric = [&](std::string_view key) {
+        return std::ranges::find_if(compact_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto row_count_field = metric("class_recovery.field_index.row_count");
+    ASSERT_NE(row_count_field, compact_span->attributes.end());
+    const auto* row_count = std::get_if<std::int64_t>(&row_count_field->value);
+    ASSERT_NE(row_count, nullptr);
+    EXPECT_EQ(*row_count, 3)
+        << "Only the three fixture accesses should need local access-to-field join rows.";
+
+    const auto capacity_field = metric("class_recovery.field_index.estimated_capacity_bytes");
+    ASSERT_NE(capacity_field, compact_span->attributes.end());
+    const auto* capacity_bytes = std::get_if<std::int64_t>(&capacity_field->value);
+    ASSERT_NE(capacity_bytes, nullptr);
+    EXPECT_GE(*capacity_bytes, *row_count * static_cast<std::int64_t>(sizeof(std::pair<GlobalDfgId, std::uint32_t>)))
+        << "The vector-capacity estimate must at least cover every compact pair stored in the index.";
+
+    const auto duplicate_count_field = metric("class_recovery.field_index.duplicate_access_id_count");
+    ASSERT_NE(duplicate_count_field, compact_span->attributes.end());
+    const auto* duplicate_count = std::get_if<std::int64_t>(&duplicate_count_field->value);
+    ASSERT_NE(duplicate_count, nullptr);
+    EXPECT_EQ(*duplicate_count, 0)
+        << "One canonical Global DFG access must not map to multiple initial field rows.";
+}
+
 /// Verifies ABI metadata participates in durable function provenance even when the Low P-code bytes stay identical.
 /// A convention profile can change argument, return, stack, or preserved-register interpretation, so source-node
 /// references from the previous profile must not silently resolve into the replacement semantic model.

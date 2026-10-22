@@ -77,6 +77,12 @@ estimate and records zero remaining rows after release. This reclamation occurs 
 and abstract-memory passes have consumed the raw rows. Later field projections use the semantic model's durable field
 and memory-state facts instead. This staged reclamation reduces overlap but does not bound all operation/value/edge
 facts or accumulated model evidence.
+The temporary per-function join from Global DFG memory-access IDs to initial field-observation rows is stored as a
+sorted flat vector of ID/row pairs. Binary search serves packed-flow and caller-context joins without one ordered-tree
+allocation per observed field. `class_recovery.compact_field_index` records row count, vector-capacity bytes, and
+duplicate access-ID diagnostics; duplicates mark the model incomplete while retaining the lowest creation-order row,
+matching the former map insertion behavior. The flat index remains temporary build state and is released with
+`FunctionWork` after its final consumer.
 After final guard normalization, the builder also destroys the entire detached `FunctionWork` collection before
 constructing the semantic model's secondary query index. At this point durable operations, values, fields, relations,
 contexts, memory facts, and normalized guards are owned by the model. The
