@@ -10598,8 +10598,9 @@ public:
         // Every access has now materialized its lifetime/activation frontiers, and any same-address proof has copied
         // the required support occurrences into a durable relation. Address-to-group maps have also completed their
         // only role: finding an existing static/runtime object group while projecting memory accesses. The durable
-        // object-group rows and relations now own those results, so release all of these lookup directories before
-        // sorting per-function field postings and constructing later model indexes.
+        // object-group rows and relations now own those results. The first-root epoch map has likewise finished
+        // distinguishing a reused root across lifetime boundaries; its resulting frontiers are already durable.
+        // Release these lookup directories before sorting per-function field postings and constructing later indexes.
         std::optional<telemetry::Span> object_view_staging_release_span;
         object_view_staging_release_span.emplace(
             "class_recovery.release_consumed_object_view_staging",
@@ -10632,6 +10633,8 @@ public:
             static_cast<std::uint64_t>(absolute_storage_groups_by_lifetime.size());
         const auto resolved_runtime_address_group_entry_count =
             static_cast<std::uint64_t>(resolved_runtime_address_groups.size());
+        const auto first_root_lifetime_epoch_entry_count =
+            static_cast<std::uint64_t>(first_root_lifetime_epoch.size());
         add_capacity_bytes(estimated_object_view_staging_payload_bytes,
                            lifetime_history_ambiguous_operations.size(),
                            sizeof(decltype(lifetime_history_ambiguous_operations)::value_type));
@@ -10664,10 +10667,14 @@ public:
             static_cast<void>(group_id);
             add_capacity_bytes(estimated_object_view_staging_payload_bytes, std::get<2>(key).size(), sizeof(char));
         }
+        add_capacity_bytes(estimated_object_view_staging_payload_bytes,
+                           first_root_lifetime_epoch.size(),
+                           sizeof(decltype(first_root_lifetime_epoch)::value_type));
         decltype(resolved_runtime_address_supports_by_root){}.swap(resolved_runtime_address_supports_by_root);
         decltype(absolute_storage_groups_by_root){}.swap(absolute_storage_groups_by_root);
         decltype(absolute_storage_groups_by_lifetime){}.swap(absolute_storage_groups_by_lifetime);
         decltype(resolved_runtime_address_groups){}.swap(resolved_runtime_address_groups);
+        decltype(first_root_lifetime_epoch){}.swap(first_root_lifetime_epoch);
         decltype(lifetime_history_ambiguous_operations){}.swap(lifetime_history_ambiguous_operations);
         decltype(emitted_lifetime_frontiers){}.swap(emitted_lifetime_frontiers);
         decltype(emitted_ambiguous_lifetime_frontiers){}.swap(emitted_ambiguous_lifetime_frontiers);
@@ -10681,6 +10688,8 @@ public:
                       static_cast<std::uint64_t>(absolute_storage_groups_by_lifetime.size()));
         add_saturated(remaining_object_view_staging_row_count,
                       static_cast<std::uint64_t>(resolved_runtime_address_groups.size()));
+        add_saturated(remaining_object_view_staging_row_count,
+                      static_cast<std::uint64_t>(first_root_lifetime_epoch.size()));
         add_saturated(remaining_object_view_staging_row_count,
                       static_cast<std::uint64_t>(lifetime_history_ambiguous_operations.size()));
         add_saturated(remaining_object_view_staging_row_count,
@@ -10705,6 +10714,9 @@ public:
             "class_recovery.object_view_staging_release.resolved_runtime_address_group_entry_count",
             bounded_telemetry_count(resolved_runtime_address_group_entry_count));
         object_view_staging_release_span->attribute(
+            "class_recovery.object_view_staging_release.first_root_lifetime_epoch_entry_count",
+            bounded_telemetry_count(first_root_lifetime_epoch_entry_count));
+        object_view_staging_release_span->attribute(
             "class_recovery.object_view_staging_release.lifetime_history_ambiguous_operation_count",
             bounded_telemetry_count(lifetime_history_ambiguous_operation_count));
         object_view_staging_release_span->attribute(
@@ -10727,7 +10739,7 @@ public:
             "normalized_memory_access_to_object_view_projection");
         object_view_staging_release_span->attribute(
             "class_recovery.object_view_staging_release.strategy",
-            "swap_after_object_group_relation_and_frontier_materialization");
+            "swap_after_object_group_relation_epoch_and_frontier_materialization");
         object_view_staging_release_span->attribute(
             "class_recovery.object_view_staging_release.estimate_scope",
             "map_value_records_and_address_space_name_bytes_plus_nested_support_capacity_and_set_key_values_excludes_tree_nodes_allocator");
@@ -10744,6 +10756,8 @@ public:
                                         bounded_telemetry_count(absolute_storage_lifetime_entry_count)},
                        telemetry::Field{"resolved_runtime_address_group_entry_count",
                                         bounded_telemetry_count(resolved_runtime_address_group_entry_count)},
+                       telemetry::Field{"first_root_lifetime_epoch_entry_count",
+                                        bounded_telemetry_count(first_root_lifetime_epoch_entry_count)},
                        telemetry::Field{"lifetime_history_ambiguous_operation_count",
                                         bounded_telemetry_count(lifetime_history_ambiguous_operation_count)},
                        telemetry::Field{"emitted_lifetime_frontier_key_count",
@@ -10758,7 +10772,7 @@ public:
                                         bounded_telemetry_count(remaining_object_view_staging_row_count)},
                        telemetry::Field{"last_consumer",
                                         "normalized_memory_access_to_object_view_projection"},
-                       telemetry::Field{"strategy", "swap_after_object_group_relation_and_frontier_materialization"}});
+                       telemetry::Field{"strategy", "swap_after_object_group_relation_epoch_and_frontier_materialization"}});
         object_view_staging_release_span.reset();
 
         // Memory-access IDs are unique within their owning graph, and only normalized accesses produce a field row.

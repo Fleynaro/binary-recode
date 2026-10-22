@@ -681,6 +681,8 @@ documentation-only oracles and are never passed to the analyzer.
   `ReleasesAbsoluteStorageLifetimeIndexAfterProjection` uses an unknown call followed by an absolute RAM LOAD to cover
   a populated lifetime-qualified index. Both check zero released rows, structured-log parity, and retained model
   origins; the vbtable reverse-order dispatch regression covers the resolved-runtime-address directory.
+  `ClassRecoveryDispatchIntegration.JoinsLifetimeHistoryByControlFlowRatherThanAddressOrder` also exercises and
+  measures the first-root lifetime-epoch index with two accesses to one receiver around a CFG-joined unknown call.
 - [reports/README.md](reports/README.md) describes generated semantic-model report snapshots. Field tables now show
   type-use candidates for the exact logical contents occurrence after composing packed read and write ranges, while
   leaving untyped or ambiguous accesses explicit. Client hypothesis reports mark each proposal as hypothesis-strength

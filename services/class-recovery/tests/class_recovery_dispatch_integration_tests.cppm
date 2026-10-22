@@ -3900,6 +3900,12 @@ TEST(ClassRecoveryDispatchIntegration, JoinsLifetimeHistoryByControlFlowRatherTh
                   *object_view_release,
                   "class_recovery.object_view_staging_release.emitted_ambiguous_lifetime_frontier_key_count").value_or(0),
               0);
+    const auto first_root_epoch_entries = object_view_integer_attribute(
+        *object_view_release,
+        "class_recovery.object_view_staging_release.first_root_lifetime_epoch_entry_count");
+    ASSERT_TRUE(first_root_epoch_entries);
+    EXPECT_GT(*first_root_epoch_entries, 0)
+        << "Both accesses to the receiver root must use the first-epoch index to detect the changed lifetime view.";
     EXPECT_TRUE(object_view_integer_attribute(
                     *object_view_release,
                     "class_recovery.object_view_staging_release.resolved_address_support_root_count").has_value());
@@ -3920,6 +3926,23 @@ TEST(ClassRecoveryDispatchIntegration, JoinsLifetimeHistoryByControlFlowRatherTh
                           std::get<std::int64_t>(field.value) == 0;
                });
     })) << "The aggregate lifecycle log must confirm the object-view staging rows were reclaimed.";
+    const auto first_root_epoch_log = std::ranges::find_if(captured_logs, [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Released consumed object-view staging" &&
+               std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
+                   return field.key == "first_root_lifetime_epoch_entry_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) > 0;
+               });
+    });
+    ASSERT_NE(first_root_epoch_log, captured_logs.end());
+    const auto logged_first_root_epoch_entries = std::ranges::find(
+        first_root_epoch_log->fields, "first_root_lifetime_epoch_entry_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(logged_first_root_epoch_entries, first_root_epoch_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(logged_first_root_epoch_entries->value));
+    EXPECT_EQ(*first_root_epoch_entries,
+              std::get<std::int64_t>(logged_first_root_epoch_entries->value));
 }
 
 /// Verifies a lifetime-changing call in a loop converges to one explicitly incomplete abstract object view.

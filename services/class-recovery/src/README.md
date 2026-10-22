@@ -119,12 +119,13 @@ semantic model.
   buffer estimate that excludes tree-node allocator overhead and nested payloads transferred into model relations.
 - After normalized memory-access projection, the runtime-address support index, three address-to-object-group maps
   (process-wide absolute storage, lifetime-qualified absolute storage, and resolved runtime addresses), and the
-  lifetime/recursive-frontier membership sets are released before compact field-index construction. Any support
+  first-root lifetime-epoch map and lifetime/recursive-frontier membership sets are released before compact
+  field-index construction. Any support
   occurrences needed for SameObject facts have already been copied into durable relation provenance; object-group
-  origins and relations remain in the model. The lifecycle span/log report each address directory's entry count,
-  support and frontier rows, scoped map-record/address-space-name/vector/set-key payload estimates, the last consumer,
-  and zero remaining rows. Tree-node allocator overhead is excluded; ordered field postings and certainty facts remain
-  model-owned.
+  origins, lifetime-change frontiers, and relations remain in the model. The lifecycle span/log report each address
+  directory's entry count, support and frontier rows, scoped map-record/address-space-name/vector/set-key payload
+  estimates, the last consumer, and zero remaining rows. Tree-node allocator overhead is excluded; ordered field
+  postings and certainty facts remain model-owned.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

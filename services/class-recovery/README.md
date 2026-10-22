@@ -219,13 +219,14 @@ payloads transferred to the model are excluded. The constructor-phase vbtable in
 MUST `SubobjectAt(+0x40)` proof remains in the durable model across the release.
 After memory-access projection consumes address supports needed for durable relations and emits every
 activation/lifetime frontier, `class_recovery.release_consumed_object_view_staging` drops the runtime-address support
-index, static-address and lifetime-qualified address-to-object-group indexes, and uncertainty-frontier deduplication
-sets before field-index sorting. Durable object-group origins, root memberships, relation rows, and their provenance
-remain in the model. The span/log report entry counts for each released address directory, support roots and occurrences,
-ambiguity/frontier keys, recursive activation rows, an estimate of map value records, address-space name bytes, nested
-vector capacity, and set keys, plus zero remaining rows. Tree-node allocator overhead is excluded. RAM/TLS, unknown-call
-lifetime, and vbtable regressions prove each address directory had real entries and that durable object views survive
-the release; the CFG-joined lifetime-history regression separately checks its ambiguity frontier and release order.
+index, static-address and lifetime-qualified address-to-object-group indexes, the first-root lifetime-epoch directory,
+and uncertainty-frontier deduplication sets before field-index sorting. Durable object-group origins, root memberships,
+relation rows, and their provenance remain in the model. The span/log report entry counts for each released address
+directory, support roots and occurrences, ambiguity/frontier keys, recursive activation rows, an estimate of map value
+records, address-space name bytes, nested vector capacity, and set keys, plus zero remaining rows. Tree-node allocator
+overhead is excluded. RAM/TLS, unknown-call lifetime, and vbtable regressions prove each address directory had real
+entries and that durable object views survive the release; CFG-joined lifetime-history coverage also proves the
+first-root epoch directory was populated and the emitted frontier survives release.
 Local use-observation extraction resolves operation memory-access IDs through the checked dense view and joins
 ordered operation/call-boundary rows with a streaming cursor. Its stage span and aggregate build span/log report both
 avoided index row counts. The one-access zero-cache regression and two-tail-boundary role regression check exact
