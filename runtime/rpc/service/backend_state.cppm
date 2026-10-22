@@ -90,6 +90,8 @@ private:
         std::vector<core::Instruction> instructions;
         /// Canonical symbol snapshots indexed by name and address for RPC queries.
         std::vector<core::Symbol> symbols;
+        /// PE-only region catalog, bounded by the 16-bit section count plus Headers and released on project close.
+        std::vector<core::MemoryRegion> memory_regions;
         /// Projected listing rows returned for the requested range.
         std::vector<ListingRow> listing_rows;
         /// Instruction locations indexed for listing lookup.

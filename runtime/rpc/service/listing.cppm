@@ -26,6 +26,8 @@ struct ListingRpcContext final {
     const std::vector<core::Instruction>& instructions;
     /// Callback that returns symbol snapshots for the active project.
     const std::vector<core::Symbol>& symbols;
+    /// Projected PE regions that contribute one bounded header row each.
+    const std::vector<core::MemoryRegion>& memory_regions;
     /// Projected listing rows returned for the requested range.
     const std::vector<ListingRow>& listing_rows;
     /// Instruction locations indexed for listing lookup.
@@ -85,6 +87,7 @@ struct ListingRpcContext final {
     /// @param active_functions Projected functions used to build the listing response.
     /// @param active_instructions Decoded instructions used to build the listing response.
     /// @param active_symbols Projected symbols used to build the listing response.
+    /// @param active_memory_regions Projected PE regions used to build segment headers and image bounds.
     /// @param active_rows Listing rows captured for the active project revision.
     /// @param active_instruction_positions Index from instruction addresses to listing positions.
     /// @param active_instruction_index_by_address Ordered index from instruction addresses to instruction positions.
@@ -111,7 +114,8 @@ struct ListingRpcContext final {
     ListingRpcContext(
         const std::vector<core::FunctionSnapshot>& active_functions,
         const std::vector<core::Instruction>& active_instructions, const std::vector<core::Symbol>& active_symbols,
-        const std::vector<ListingRow>& active_rows, const std::vector<std::size_t>& active_instruction_positions,
+        const std::vector<core::MemoryRegion>& active_memory_regions, const std::vector<ListingRow>& active_rows,
+        const std::vector<std::size_t>& active_instruction_positions,
         const std::map<core::Address, std::size_t>& active_instruction_index_by_address,
         const std::string& active_image_id, const std::uint64_t& active_listing_version,
         JsonValue::Array& active_bookmarks, JsonValue::Array& active_breakpoints, JsonValue& active_settings,
@@ -137,6 +141,7 @@ struct ListingRpcContext final {
             source_reference_pages,
         std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> breakpoint_synchronizer)
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
+          memory_regions(active_memory_regions),
           listing_rows(active_rows), instruction_positions(active_instruction_positions),
           instruction_index_by_address(active_instruction_index_by_address), image_id(active_image_id),
           listing_version(active_listing_version), bookmarks(active_bookmarks), breakpoints(active_breakpoints),
@@ -183,7 +188,7 @@ public:
     /// @param row Database row or projected listing row to decode.
     [[nodiscard]] core::Address listing_row_address(const ListingRow& row) const {
         return recode::runtime::rpc::service::listing_row_address(row, context_.functions, context_.instructions,
-                                                                  context_.symbols);
+                                                                  context_.symbols, context_.memory_regions);
     }
 
     /// Resolves an exact row or containing instruction without scanning every listing entry.
@@ -199,6 +204,11 @@ public:
             if (listing_row_address(*row_it) != address)
                 break;
             const auto position = static_cast<std::size_t>(row_it - context_.listing_rows.begin());
+            if (row_it->memory_region_index != ListingRow::no_memory_region_index) {
+                // A section start remains navigable even if no instruction or data symbol owns that address.
+                if (!standalone_header_position.has_value()) standalone_header_position = position;
+                continue;
+            }
             if (row_it->function_header) {
                 // Keep the prior fallback for functions that have a header but no selectable instruction row.
                 if (!standalone_header_position.has_value()) standalone_header_position = position;
@@ -243,6 +253,8 @@ public:
     /// @param row Listing row whose indexes refer to the current canonical snapshots.
     /// @return Function-header, data-symbol, or instruction identity suitable for XREF navigation.
     [[nodiscard]] std::string listing_entry_id(const ListingRow& row) const {
+        if (row.memory_region_index != ListingRow::no_memory_region_index)
+            return "segment." + context_.memory_regions[row.memory_region_index].id.value();
         if (row.function_header)
             return "header." + context_.functions[row.function_index].key.entity.value();
         if (row.data_row)
@@ -374,6 +386,24 @@ public:
     [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position,
                                              const std::map<core::Address, core::ReferencePage>* prefetched =
                                                  nullptr) const {
+        if (row.memory_region_index != ListingRow::no_memory_region_index) {
+            if (row.memory_region_index >= context_.memory_regions.size())
+                throw RpcError{-32001, "Listing segment header is out of range"};
+            const auto& region = context_.memory_regions[row.memory_region_index];
+            const auto category = region.permissions.executable
+                                     ? "CODE"
+                                     : region.permissions.writable ? "DATA" : "RODATA";
+            return object({{"id", "segment." + region.id.value()},
+                           {"position", static_cast<std::int64_t>(position)},
+                           {"address", context_.address_string(region.range.start)},
+                           {"endAddress", context_.address_string(region.range.end)},
+                           {"segmentName", region.name},
+                           {"byteLength", std::int64_t{0}},
+                           {"bytes", ""},
+                           {"region", category},
+                           {"xrefs", JsonValue::Array{}},
+                           {"kind", "segment-header"}});
+        }
         if (row.function_header) {
             if (row.function_index >= context_.functions.size())
                 throw RpcError{-32001, "Listing function header is out of range"};
@@ -458,10 +488,21 @@ public:
         return JsonValue{std::move(result)};
     }
 
-    /// Returns the logical listing document backed by real instruction rows.
+    /// Returns the logical listing document over code/data rows and mapped PE segment headers.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return Image identity, row count, mapped address bounds, version, and display settings.
     [[nodiscard]] JsonValue listing_info(const JsonValue& params) const {
-        context_.validate_image(params);
+        telemetry::Span span{"rpc.listing.info", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "rpc"};
+        try {
+            context_.validate_image(params);
+        } catch (const RpcError&) {
+            span.fail("Listing metadata request used an unknown image");
+            throw;
+        }
+        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(context_.listing_rows.size()));
+        span.attribute("recode.listing.segment_count", static_cast<std::int64_t>(context_.memory_regions.size()));
+        span.result("ok");
         return object({{"imageId", context_.image_id},
                        {"entryCount", static_cast<std::int64_t>(context_.listing_rows.size())},
                        {"firstAddress", first_address()},
@@ -502,7 +543,8 @@ public:
             } else if (row.data_row && row.symbol_index < context_.symbols.size() &&
                        context_.symbols[row.symbol_index].address) {
                 unique_targets.insert(*context_.symbols[row.symbol_index].address);
-            } else if (!row.function_header && !row.data_row && row.instruction_index < context_.instructions.size()) {
+            } else if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header &&
+                       !row.data_row && row.instruction_index < context_.instructions.size()) {
                 unique_targets.insert(context_.instructions[row.instruction_index].key.address);
             }
         }
@@ -771,9 +813,10 @@ public:
         std::set<core::Address> target_addresses;
         for (std::size_t position = range_start; position < range_end; ++position) {
             const auto& row = context_.listing_rows[position];
-            if (!row.function_header)
+            if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header)
                 target_addresses.insert(listing_row_address(row));
-            if (!row.function_header && !row.data_row && row.instruction_index < context_.instructions.size())
+            if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header &&
+                !row.data_row && row.instruction_index < context_.instructions.size())
                 source_addresses.insert(context_.instructions[row.instruction_index].key.address);
         }
         // Keep only resolvable control-flow rows whose source or destination touches the requested visible window.
@@ -1202,9 +1245,14 @@ private:
 
     /// Returns the last listing row address, or zero when the listing has no entries.
     [[nodiscard]] std::string last_address() const {
-        return context_.listing_rows.empty()
-                   ? "0x0"
-                   : context_.address_string(listing_row_address(context_.listing_rows.back()));
+        // PE regions define the mapped image extent even when later rows belong to another address space.
+        if (!context_.memory_regions.empty()) {
+            const auto last_region = std::ranges::max_element(
+                context_.memory_regions, {}, [](const auto& region) { return region.range.end; });
+            return context_.address_string(last_region->range.end);
+        }
+        return context_.listing_rows.empty() ? "0x0"
+                                             : context_.address_string(listing_row_address(context_.listing_rows.back()));
     }
 
     /// Reads a required non-empty string from listing parameters.

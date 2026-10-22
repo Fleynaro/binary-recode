@@ -74,7 +74,9 @@ algorithms live in the `source/` child package.
   tree through narrow callbacks.
 - [`listing_row.cppm`](listing_row.cppm) defines the complete `ListingRow`
   value and its shared address projection over borrowed function, instruction,
-  and symbol snapshots.
+  symbol, and bounded PE memory-region snapshots. Rows keep narrow indexes, so
+  adding a small set of segment headers does not embed region strings in every
+  listing record.
 - [`source/`](source/README.md) contains stateless generated-source support;
   its type renderer depends on core descriptors and a borrowed resolver, while
   its repository owns the process-local generated artifact cache.
@@ -89,7 +91,9 @@ algorithms live in the `source/` child package.
 snapshot vectors owned by the composing `BackendService` remain unchanged; the
 existing request lock protects the row and those vectors together. Endpoint
 contexts borrow those vectors and process-local overlays only for the current
-serialized request. The function, listing, type, and search services do not own the project facade,
+serialized request. PE region headers share the same address-sorted logical
+stream as function, instruction, and data rows; TTD trace ranges are not part of
+that image-region catalog. The function, listing, type, and search services do not own the project facade,
 debugger registry, or generated-source repository. Source
 algorithms live under `source/`; the backend adapts those resources to narrow
 callbacks.

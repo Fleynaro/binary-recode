@@ -45,7 +45,8 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
     std::vector<core::Symbol> symbols;
-    std::vector<rpc_service::ListingRow> rows{{.function_header = true, .function_index = 0U}};
+    std::vector<core::MemoryRegion> memory_regions;
+    std::vector<rpc_service::ListingRow> rows{{.function_index = 0U, .function_header = true}};
     std::vector<std::size_t> instruction_positions;
     std::map<core::Address, std::size_t> instruction_index_by_address;
     const std::string image_id{"image.fixture"};
@@ -70,6 +71,7 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
         functions,
         instructions,
         symbols,
+        memory_regions,
         rows,
         instruction_positions,
         instruction_index_by_address,
@@ -115,6 +117,7 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     std::vector<core::FunctionSnapshot> functions;
     std::vector<core::Instruction> instructions{instruction};
     std::vector<core::Symbol> symbols;
+    std::vector<core::MemoryRegion> memory_regions;
     std::vector<rpc_service::ListingRow> rows{{.instruction_index = 0U}};
     std::vector<std::size_t> instruction_positions{0U};
     const std::map<core::Address, std::size_t> instruction_index_by_address{{address, 0U}};
@@ -140,6 +143,7 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
         functions,
         instructions,
         symbols,
+        memory_regions,
         rows,
         instruction_positions,
         instruction_index_by_address,

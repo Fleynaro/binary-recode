@@ -1390,6 +1390,7 @@ private:
     void refresh_model(bool preserve_source_artifacts = false) {
         query_state_.project_query.reset();
         query_state_.instructions.clear();
+        query_state_.memory_regions.clear();
         query_state_.function_index_by_entry.clear();
         query_state_.instruction_index_by_address.clear();
         query_state_.function_instruction_indices.clear();
@@ -1426,6 +1427,10 @@ private:
                     variable.name = rename->second.second;
         }
         query_state_.instructions = query->instructions();
+        query_state_.memory_regions = query->memory_regions();
+        // Only loader-owned PE image regions are section boundaries; debugger/trace ranges are a separate feature.
+        std::erase_if(query_state_.memory_regions,
+                      [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
         query_state_.symbols = query->symbols();
         // Entry ties use entity identity as a stable display choice while candidate APIs retain every function.
         std::ranges::sort(query_state_.functions, [](const auto& left, const auto& right) {
@@ -1473,9 +1478,9 @@ private:
         listing_state_.listing_version = query->current_revision().value;
     }
 
-    /// Rebuilds the stable logical Listing order from functions, canonical instructions, and standalone symbols.
+    /// Rebuilds the stable logical Listing order from PE regions, functions, canonical instructions, and symbols.
     /// Instruction snapshots can originate from the legacy project model or the chunk-backed candidate index.
-    /// @post Every row is address-sorted, with function headers preceding same-address instructions.
+    /// @post Every row is address-sorted, with segment and function headers preceding same-address entries.
     void rebuild_listing_rows() {
         query_state_.listing_rows.clear();
         std::size_t next_function{};
@@ -1483,13 +1488,17 @@ private:
             const auto& instruction = query_state_.instructions[instruction_index];
             while (next_function < query_state_.functions.size() &&
                    query_state_.functions[next_function].key.entry.offset <= instruction.key.address.offset) {
-                query_state_.listing_rows.push_back(ListingRow{true, instruction_index, next_function});
+                query_state_.listing_rows.push_back(ListingRow{.instruction_index = instruction_index,
+                                                               .function_index = next_function,
+                                                               .function_header = true});
                 ++next_function;
             }
-            query_state_.listing_rows.push_back(ListingRow{false, instruction_index, 0});
+            query_state_.listing_rows.push_back(ListingRow{.instruction_index = instruction_index});
         }
         while (next_function < query_state_.functions.size()) {
-            query_state_.listing_rows.push_back(ListingRow{true, query_state_.instructions.size(), next_function});
+            query_state_.listing_rows.push_back(ListingRow{.instruction_index = query_state_.instructions.size(),
+                                                           .function_index = next_function,
+                                                           .function_header = true});
             ++next_function;
         }
         for (std::size_t symbol_index{}; symbol_index < query_state_.symbols.size(); ++symbol_index) {
@@ -1504,17 +1513,30 @@ private:
             });
             if (!covered)
                 query_state_.listing_rows.push_back(
-                    ListingRow{false, query_state_.instructions.size(), 0, true, symbol_index});
+                    ListingRow{.instruction_index = query_state_.instructions.size(),
+                               .symbol_index = symbol_index,
+                               .data_row = true});
         }
+        if (query_state_.memory_regions.size() >= ListingRow::no_memory_region_index)
+            throw std::length_error("PE memory region count exceeds listing row index capacity");
+        for (std::size_t region_index{}; region_index < query_state_.memory_regions.size(); ++region_index)
+            query_state_.listing_rows.push_back(ListingRow{
+                .memory_region_index = static_cast<std::uint32_t>(region_index)});
         // The frontend scrolls by this logical stream, so every row must share one address order.
-        // Headers remain immediately before their entry instruction at equal addresses.
+        // Segment headers precede function headers, which remain immediately before same-address instructions.
         std::ranges::stable_sort(query_state_.listing_rows, [&](const auto& left, const auto& right) {
             const auto left_address =
-                listing_row_address(left, query_state_.functions, query_state_.instructions, query_state_.symbols);
+                listing_row_address(left, query_state_.functions, query_state_.instructions, query_state_.symbols,
+                                    query_state_.memory_regions);
             const auto right_address =
-                listing_row_address(right, query_state_.functions, query_state_.instructions, query_state_.symbols);
+                listing_row_address(right, query_state_.functions, query_state_.instructions, query_state_.symbols,
+                                    query_state_.memory_regions);
             if (left_address != right_address)
                 return left_address < right_address;
+            const auto left_segment = left.memory_region_index != ListingRow::no_memory_region_index;
+            const auto right_segment = right.memory_region_index != ListingRow::no_memory_region_index;
+            if (left_segment != right_segment)
+                return left_segment;
             if (left.function_header != right.function_header)
                 return left.function_header;
             return left.data_row < right.data_row;
@@ -1522,7 +1544,8 @@ private:
         query_state_.instruction_positions.assign(query_state_.instructions.size(), query_state_.listing_rows.size());
         for (std::size_t position{}; position < query_state_.listing_rows.size(); ++position) {
             const auto& row = query_state_.listing_rows[position];
-            if (!row.function_header && !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
+            if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header &&
+                !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
                 query_state_.instruction_positions[row.instruction_index] = position;
         }
     }
@@ -1694,6 +1717,8 @@ private:
         query_state_.instruction_pcode_cache.clear();
         query_state_.instruction_pcode_cache_order.clear();
         query_state_.symbols.clear();
+        // Drop retained section strings and vector capacity so a closed PE project does not pin its image catalog.
+        std::vector<core::MemoryRegion>{}.swap(query_state_.memory_regions);
         query_state_.listing_rows.clear();
         query_state_.instruction_positions.clear();
         listing_state_.bookmarks.clear();
@@ -2256,7 +2281,8 @@ private:
         const auto project_query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
         std::unordered_map<std::string, std::string> type_name_cache;
         return ListingRpcService{ListingRpcContext{
-            query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
+            query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.memory_regions,
+            query_state_.listing_rows,
             query_state_.instruction_positions, query_state_.instruction_index_by_address,
             query_state_.image_id, listing_state_.listing_version,
             listing_state_.bookmarks, listing_state_.breakpoints, listing_state_.settings,
@@ -3088,20 +3114,28 @@ private:
         return value;
     }
 
-    /// Returns the first projected instruction address or zero for an empty image.
+    /// Returns the first projected listing address, including the PE headers row, or zero for an empty image.
     [[nodiscard]] std::string first_address() const {
         return query_state_.listing_rows.empty()
                    ? "0x0"
                    : address_string(listing_row_address(query_state_.listing_rows.front(), query_state_.functions,
-                                                        query_state_.instructions, query_state_.symbols));
+                                                        query_state_.instructions, query_state_.symbols,
+                                                        query_state_.memory_regions));
     }
 
-    /// Returns the last projected instruction address or zero for an empty image.
+    /// Returns the last mapped PE address even when no decoded row reaches that region's final byte.
     [[nodiscard]] std::string last_address() const {
-        return query_state_.listing_rows.empty()
-                   ? "0x0"
-                   : address_string(listing_row_address(query_state_.listing_rows.back(), query_state_.functions,
-                                                        query_state_.instructions, query_state_.symbols));
+        // PE regions define the mapped image extent even when later rows belong to another address space.
+        if (!query_state_.memory_regions.empty()) {
+            const auto last_region = std::ranges::max_element(
+                query_state_.memory_regions, {}, [](const auto& region) { return region.range.end; });
+            return address_string(last_region->range.end);
+        }
+        if (query_state_.listing_rows.empty())
+            return "0x0";
+        return address_string(listing_row_address(query_state_.listing_rows.back(), query_state_.functions,
+                                                  query_state_.instructions, query_state_.symbols,
+                                                  query_state_.memory_regions));
     }
 
     /// State bundles are shared with endpoint collaborators without transferring their ownership.

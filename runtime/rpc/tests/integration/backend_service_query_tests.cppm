@@ -434,8 +434,8 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
     EXPECT_LE(large_page.at("entries").array().size(), 512U);
     bool found_incoming_xref = false;
     for (const auto& entry : large_page.at("entries").array()) {
-        // Function headers carry their XREF count inside nested function metadata; this check targets rendered rows.
-        if (entry.at("kind").string() == "function-header")
+        // Function and segment headers are metadata rows; this check targets navigable code/data destinations.
+        if (entry.at("kind").string() == "function-header" || entry.at("kind").string() == "segment-header")
             continue;
         ASSERT_TRUE(entry.at("xrefs").is_array());
         ASSERT_TRUE(entry.at("xrefCount").is_number());
@@ -492,6 +492,47 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         -32602, "does not identify");
     expect_rpc_error([&] { return service().handle("listing/edges", object({{"imageId", image}})); }, -32602,
                      "require");
+}
+
+/// Verifies the logical listing exposes every mapped PE block with its inclusive address bounds and excludes TTD memory.
+TEST_F(BackendServiceIntegrationTest, ListingIncludesPeSegmentHeadersAndImageExtent) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto image = image_id();
+    const auto info = service().handle("listing/info", object({{"imageId", image}}));
+    std::map<std::string, std::pair<std::string, std::string>> segments;
+    constexpr std::int64_t page_size{512};
+    // Keep every RPC bounded while collecting region headers that may follow the instruction-heavy text section.
+    for (std::int64_t offset{}; offset < info.at("entryCount").integer(); offset += page_size) {
+        const auto page = service().handle(
+            "listing/range", object({{"imageId", image}, {"startPosition", offset}, {"count", page_size}}));
+        for (const auto& entry : page.at("entries").array()) {
+            if (entry.at("kind").string() != "segment-header")
+                continue;
+            segments.emplace(entry.at("segmentName").string(),
+                             std::pair{entry.at("address").string(), entry.at("endAddress").string()});
+        }
+    }
+
+    const std::set<std::string> expected_names{"Headers", ".text", ".rdata", ".data", ".pdata", ".rsrc", ".reloc"};
+    std::set<std::string> actual_names;
+    for (const auto& [name, range] : segments) {
+        actual_names.insert(name);
+        EXPECT_TRUE(range.first.starts_with("0x"));
+        EXPECT_TRUE(range.second.starts_with("0x"));
+        EXPECT_GT(std::stoull(range.second.substr(2), nullptr, 16),
+                  std::stoull(range.first.substr(2), nullptr, 16));
+    }
+    EXPECT_EQ(actual_names, expected_names);
+    EXPECT_FALSE(segments.contains("tdb"));
+
+    ASSERT_TRUE(segments.contains("Headers"));
+    ASSERT_TRUE(segments.contains(".reloc"));
+    EXPECT_EQ(info.at("firstAddress").string(), segments.at("Headers").first);
+    const auto highest_segment = std::ranges::max_element(segments, {}, [](const auto& item) {
+        return std::stoull(item.second.second.substr(2), nullptr, 16);
+    });
+    ASSERT_NE(highest_segment, segments.end());
+    EXPECT_EQ(info.at("lastAddress").string(), highest_segment->second.second);
 }
 
 /// Verifies rendering one bounded Listing page reuses its pinned SQLite query for function data-type names.
