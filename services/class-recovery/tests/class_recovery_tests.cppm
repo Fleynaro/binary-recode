@@ -6226,6 +6226,77 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
         << "One function retains exactly two fixed base/count descriptors, regardless of its local node count.";
 }
 
+/// Verifies build-only identity strings move into their durable function manifests instead of being copied while
+/// FunctionWork still retains the same payload. The output values and span/log counts prove identity evidence survives
+/// the ownership transfer, the reported strategy is an actual move, and an unmapped fixture does not report a module
+/// string.
+TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(arithmetic_fixture(0x80fd20U));
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto model = service->build(*global_dfg, "identity-string-transfer-v1");
+    ASSERT_TRUE(model) << model.error().message;
+    ASSERT_EQ((*model)->functions.size(), 1U);
+
+    const auto& function = (*model)->functions.front();
+    ASSERT_FALSE(function.function_anchor_material.empty());
+    ASSERT_FALSE(function.function_content_id.empty());
+    ASSERT_FALSE(function.module_identity)
+        << "The fixture has no module manifest, so only the canonical anchor and content digest move.";
+    const auto expected_string_count = 2U;
+    const auto expected_payload_bytes = function.function_anchor_material.size() +
+                                        function.function_content_id.size();
+
+    const auto captured_spans = spans.spans();
+    const auto identity_span = std::ranges::find(
+        captured_spans, "class_recovery.build_durable_identity_index", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(identity_span, captured_spans.end());
+    const auto moved_string_count = std::ranges::find_if(identity_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.identity_manifest_string_count_moved";
+    });
+    ASSERT_NE(moved_string_count, identity_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&moved_string_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&moved_string_count->value),
+              static_cast<std::int64_t>(expected_string_count));
+    const auto moved_payload_bytes = std::ranges::find_if(
+        identity_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.identity_manifest_string_payload_bytes_moved";
+        });
+    ASSERT_NE(moved_payload_bytes, identity_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&moved_payload_bytes->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&moved_payload_bytes->value),
+              static_cast<std::int64_t>(expected_payload_bytes));
+    const auto transfer_strategy = std::ranges::find_if(
+        identity_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.identity_manifest_string_transfer_strategy";
+        });
+    ASSERT_NE(transfer_strategy, identity_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&transfer_strategy->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&transfer_strategy->value),
+              "move_function_work_payload_into_manifest");
+
+    const auto transfer_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Transferred identity strings into function manifests";
+    });
+    ASSERT_NE(transfer_log, logs.logs().end());
+    const auto logged_payload_bytes = std::ranges::find(
+        transfer_log->fields, "payload_bytes_moved", &telemetry::Field::key);
+    ASSERT_NE(logged_payload_bytes, transfer_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_payload_bytes->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_payload_bytes->value),
+              static_cast<std::int64_t>(expected_payload_bytes));
+    const auto logged_string_count = std::ranges::find(
+        transfer_log->fields, "string_count_moved", &telemetry::Field::key);
+    ASSERT_NE(logged_string_count, transfer_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_string_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_string_count->value),
+              static_cast<std::int64_t>(expected_string_count));
+}
+
 /// Verifies Class Recovery compacts detached CFG adjacency, instruction coordinates, and operation membership before
 /// reclaiming the remaining block projection after lifetime analysis. A guarded branch exercises both directions of
 /// canonical cfg_edges, while an opaque call separates two reads of the same aliased receiver into distinct lifetime

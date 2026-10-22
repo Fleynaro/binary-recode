@@ -179,7 +179,10 @@ operation resolve its stable anchor and stability directly through the occurrenc
 per-function node count and excludes model-owned identity strings. No per-node occurrence slots, duplicate
 anchor/stability tables, or unused value-anchor strings are retained in `FunctionWork`. Value grouping also walks
 these dense descriptors directly; it does not build a second ordered `(function index, value ID)` occurrence map that
-has no consumers.
+has no consumers. After deterministic function ordering, the anchor preimage, function-content digest, and optional
+module identity are moved from `FunctionWork` into the output manifest instead of being copied while both owners remain
+live. The identity span and lifecycle log report the moved string count and exact character payload bytes; the stable
+function anchor itself remains staged because later build passes use it for provenance and call-context keys.
 Guard normalization indexes the sorted `FunctionWork` collection by its already-frozen positional function index,
 avoiding a second whole-program vector of `FunctionWork*` rows. The guard-normalization span and build completion
 telemetry report the exact pointer-directory entries avoided and the checked positional lookup strategy.

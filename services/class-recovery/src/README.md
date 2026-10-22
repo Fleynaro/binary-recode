@@ -180,6 +180,11 @@ semantic model.
   the `class_recovery.compact_graph_handoff` span reports aggregate function/operation/value counts. This removes PSM's
   ownership of full Global DFG bodies, but the projection still retains core per-function records, and Global DFG's
   compatibility input catalog and handles remain outside the service body-cache budget.
+- Once `FunctionWork` is deterministically sorted, the function-anchor preimage, content digest, and optional module
+  identity have no build-only consumer after manifest creation. They are moved into the durable function manifest so
+  one build no longer holds copied string payloads in both the staging row and output row; the identity span and
+  lifecycle log report moved string count and character bytes. The function anchor remains staged for downstream
+  provenance and call-context construction.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

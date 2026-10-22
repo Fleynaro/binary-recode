@@ -7771,12 +7771,21 @@ public:
         // must not turn the coarse whole-function checkpoint into an unbounded cancellation delay.
         constexpr std::uint64_t identity_scan_cancellation_interval = 256U;
         std::uint64_t identity_scan_work_items{};
+        std::uint64_t identity_manifest_string_count_moved{};
+        std::uint64_t identity_manifest_string_payload_bytes_moved{};
         std::map<std::string, std::string, std::less<>> canonical_identity_by_node_anchor;
         telemetry::Span identity_span{"class_recovery.build_durable_identity_index",
                                       telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                       "class_recovery"};
         identity_span.attribute("class_recovery.identity_function_count",
                                 static_cast<std::int64_t>(work.size()));
+        /// Records the durable manifest string payload that will move out of FunctionWork instead of being copied.
+        /// @param value Identity string whose characters become owned by the output function manifest.
+        /// @sideeffects Saturatingly increments the aggregate move count and payload-byte telemetry.
+        const auto record_manifest_string_move = [&](const std::string& value) {
+            accumulate_handoff_count(identity_manifest_string_count_moved, 1U);
+            accumulate_handoff_count(identity_manifest_string_payload_bytes_moved, value.size());
+        };
         /// Converts a caller cancellation request into the typed failure shared by this scan and its parent build.
         /// @return Cancellation diagnostic when requested; otherwise no value.
         /// @sideeffects Marks both active spans failed and emits one bounded cancellation log when requested.
@@ -7813,9 +7822,13 @@ public:
             SemanticFunctionManifest function_manifest;
             function_manifest.function = graph.function;
             function_manifest.function_anchor = item.function_anchor;
-            function_manifest.function_anchor_material = item.function_anchor_material;
-            function_manifest.function_content_id = item.content_id;
-            function_manifest.module_identity = item.module_identity;
+            record_manifest_string_move(item.function_anchor_material);
+            function_manifest.function_anchor_material = std::move(item.function_anchor_material);
+            record_manifest_string_move(item.content_id);
+            function_manifest.function_content_id = std::move(item.content_id);
+            if (item.module_identity)
+                record_manifest_string_move(*item.module_identity);
+            function_manifest.module_identity = std::move(item.module_identity);
             function_manifest.module_relative_entry = item.module_relative_entry;
             populate_source_body_manifest(function_manifest, graph.source_body_manifest,
                                           canonical_source_manifest);
@@ -8106,6 +8119,12 @@ public:
                                 static_cast<std::int64_t>(model->cfg_edge_identities.size()));
         identity_span.attribute("class_recovery.identity_global_storage_count",
                                 static_cast<std::int64_t>(model->global_storage_identities.size()));
+        identity_span.attribute("class_recovery.identity_manifest_string_count_moved",
+                                bounded_handoff_count(identity_manifest_string_count_moved));
+        identity_span.attribute("class_recovery.identity_manifest_string_payload_bytes_moved",
+                                bounded_handoff_count(identity_manifest_string_payload_bytes_moved));
+        identity_span.attribute("class_recovery.identity_manifest_string_transfer_strategy",
+                                "move_function_work_payload_into_manifest");
         std::uint64_t occurrence_index_descriptor_bytes{};
         for (const auto& item : work) {
             for (const auto bytes : {item.value_occurrences.estimated_descriptor_bytes(),
@@ -8124,6 +8143,13 @@ public:
                 occurrence_index_descriptor_bytes,
                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         identity_span.result("ok");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Transferred identity strings into function manifests",
+            std::array{telemetry::Field{"string_count_moved",
+                                        bounded_handoff_count(identity_manifest_string_count_moved)},
+                       telemetry::Field{"payload_bytes_moved",
+                                        bounded_handoff_count(identity_manifest_string_payload_bytes_moved)},
+                       telemetry::Field{"strategy", "move_function_work_payload_into_manifest"}});
 
         // Local graph uncertainty is a model frontier even when every observed LOAD/STORE can be normalized.
         // Keeping it beside the source branch makes later field/type projections unable to mistake an incomplete
