@@ -1608,6 +1608,75 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecu
                std::holds_alternative<std::int64_t>(recursive_functions->value) &&
                std::get<std::int64_t>(recursive_functions->value) == 3;
     })) << "Aggregate telemetry must expose the maximum transitive depth and the recursive routes cut for safety.";
+    const auto call_scc_release_span = std::ranges::find(
+        spans.spans(), "class_recovery.release_consumed_field_projection_call_scc_scratch",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(call_scc_release_span, spans.spans().end());
+    /// Reads one integer call-SCC scratch metric and rejects absent or mistyped lifecycle telemetry.
+    /// @param key Exact release attribute used to verify graph and traversal staging.
+    /// @return The captured signed count, or no value when telemetry omitted or mistyped the attribute.
+    const auto call_scc_release_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find_if(call_scc_release_span->attributes,
+            [&](const telemetry::Field& candidate) { return candidate.key == key; });
+        if (attribute == call_scc_release_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto call_scc_edges = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.edge_count");
+    const auto call_scc_visited = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.visited_function_count");
+    const auto call_scc_finish_order = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.finish_order_row_count");
+    const auto call_scc_capacity = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.estimated_capacity_bytes");
+    const auto call_scc_remaining_slots = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.remaining_slot_count");
+    const auto call_scc_remaining_edges = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.remaining_edge_count");
+    const auto retained_scc_functions = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.retained_component_function_count");
+    const auto retained_scc_count = call_scc_release_count(
+        "class_recovery.field_projection_call_scc_scratch_release.retained_component_count");
+    ASSERT_TRUE(call_scc_edges);
+    ASSERT_TRUE(call_scc_visited);
+    ASSERT_TRUE(call_scc_finish_order);
+    ASSERT_TRUE(call_scc_capacity);
+    ASSERT_TRUE(call_scc_remaining_slots);
+    ASSERT_TRUE(call_scc_remaining_edges);
+    ASSERT_TRUE(retained_scc_functions);
+    ASSERT_TRUE(retained_scc_count);
+    EXPECT_EQ(*call_scc_edges, 3);
+    EXPECT_EQ(*call_scc_visited, 3);
+    EXPECT_EQ(*call_scc_finish_order, 3);
+    EXPECT_GT(*call_scc_capacity, 0);
+    EXPECT_EQ(*call_scc_remaining_slots, 0);
+    EXPECT_EQ(*call_scc_remaining_edges, 0);
+    EXPECT_EQ(*retained_scc_functions, 3)
+        << "The call-to-component labels remain available for cycle-bounded field propagation.";
+    EXPECT_EQ(*retained_scc_count, 1);
+    const auto call_scc_release_strategy = std::ranges::find(
+        call_scc_release_span->attributes, "class_recovery.field_projection_call_scc_scratch_release.strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(call_scc_release_strategy, call_scc_release_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(call_scc_release_strategy->value));
+    EXPECT_EQ(std::get<std::string>(call_scc_release_strategy->value),
+              "swap_after_component_membership_and_recursion_flags_materialize");
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released field-projection call-SCC traversal scratch")
+            return false;
+        const auto edges = std::ranges::find(log.fields, "edge_count", &telemetry::Field::key);
+        const auto remaining = std::ranges::find(log.fields, "remaining_slot_count", &telemetry::Field::key);
+        const auto components = std::ranges::find(log.fields, "retained_component_count", &telemetry::Field::key);
+        return edges != log.fields.end() && std::get_if<std::int64_t>(&edges->value) != nullptr &&
+               *std::get_if<std::int64_t>(&edges->value) == *call_scc_edges &&
+               remaining != log.fields.end() && std::get_if<std::int64_t>(&remaining->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining->value) == *call_scc_remaining_slots &&
+               components != log.fields.end() && std::get_if<std::int64_t>(&components->value) != nullptr &&
+               *std::get_if<std::int64_t>(&components->value) == *retained_scc_count;
+    })) << "The release log must preserve the populated recursive SCC and zeroed traversal scratch counts.";
 
     std::vector<SemanticReportFunction> report_functions{
         {function_a, (*cycle_graphs)[0], "void projection_cycle_A(Node *p) { read p->marker; projection_cycle_B(p); }"},

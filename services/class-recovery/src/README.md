@@ -57,7 +57,11 @@ semantic model.
   views across multiple call boundaries while every row retains its immediate parent, callsite, actual argument,
   invocation context, and weakest certainty; following the provenance chain reaches the original machine access and
   its function-local guard. Iterative call-graph SCC analysis allows local evidence to cross one recursive-component
-  edge and prevents projected rows from circulating within that component. Complete normalized affine-indexed
+  edge and prevents projected rows from circulating within that component. After component membership and recursive
+  flags are durable, the field-projection SCC stage releases its forward/reverse adjacency, DFS visitation/order, and
+  self-edge scratch before scheduling field views. The component labels and sizes remain live for cycle-hop bounds;
+  `class_recovery.release_consumed_field_projection_call_scc_scratch` reports populated edges, retained component
+  rows, the last consumer, a scoped vector/bit estimate, and zero remaining traversal scratch. Complete normalized affine-indexed
   receivers can additionally project field coordinates while preserving their index occurrence and stride; such
   coordinates never imply value or object identity. Opaque, cyclic-address, and ambiguous receiver routes remain
   unprojected and visible as local evidence. Projection work and row counts are bounded and reported through aggregate

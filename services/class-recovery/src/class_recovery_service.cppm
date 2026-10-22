@@ -15862,6 +15862,131 @@ public:
         projection_span.attribute("class_recovery.recursive_call_component_function_count",
                                   static_cast<std::int64_t>(recursive_call_component_count));
 
+        // SCC membership now carries the cycle boundary needed by field projection. The original graph directions,
+        // DFS marks/order, and self-edge detector have no later readers, so release that duplicate traversal state.
+        std::optional<telemetry::Span> call_scc_scratch_release_span;
+        call_scc_scratch_release_span.emplace("class_recovery.release_consumed_field_projection_call_scc_scratch",
+                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                              "class_recovery");
+        std::uint64_t field_projection_call_edge_count{};
+        std::uint64_t estimated_call_scc_scratch_capacity_bytes{};
+        add_capacity_bytes(estimated_call_scc_scratch_capacity_bytes, call_adjacency.capacity(),
+                           sizeof(std::vector<std::uint32_t>));
+        add_capacity_bytes(estimated_call_scc_scratch_capacity_bytes, reverse_call_adjacency.capacity(),
+                           sizeof(std::vector<std::uint32_t>));
+        for (const auto& callees : call_adjacency) {
+            add_saturated(field_projection_call_edge_count, static_cast<std::uint64_t>(callees.size()));
+            add_capacity_bytes(estimated_call_scc_scratch_capacity_bytes, callees.capacity(),
+                               sizeof(std::uint32_t));
+        }
+        for (const auto& callers : reverse_call_adjacency)
+            add_capacity_bytes(estimated_call_scc_scratch_capacity_bytes, callers.capacity(),
+                               sizeof(std::uint32_t));
+        std::uint64_t recursive_self_edge_count{};
+        for (const auto is_recursive_self_edge : recursive_self_edge)
+            if (is_recursive_self_edge)
+                add_saturated(recursive_self_edge_count, 1U);
+        std::uint64_t visited_call_function_count{};
+        for (const auto was_visited : visited_call_functions)
+            if (was_visited)
+                add_saturated(visited_call_function_count, 1U);
+        const auto recursive_self_edge_capacity_bytes = recursive_self_edge.capacity() / 8U +
+                                                        (recursive_self_edge.capacity() % 8U != 0U ? 1U : 0U);
+        const auto visited_call_function_capacity_bytes = visited_call_functions.capacity() / 8U +
+                                                          (visited_call_functions.capacity() % 8U != 0U ? 1U : 0U);
+        add_capacity_bytes(estimated_call_scc_scratch_capacity_bytes, recursive_self_edge_capacity_bytes,
+                           sizeof(char));
+        add_capacity_bytes(estimated_call_scc_scratch_capacity_bytes, visited_call_function_capacity_bytes,
+                           sizeof(char));
+        add_capacity_bytes(estimated_call_scc_scratch_capacity_bytes, call_finish_order.capacity(),
+                           sizeof(std::uint32_t));
+        const auto call_finish_order_row_count = static_cast<std::uint64_t>(call_finish_order.size());
+        const auto retained_call_component_function_count =
+            static_cast<std::uint64_t>(call_component_by_function.size());
+        const auto retained_call_component_count = static_cast<std::uint64_t>(call_component_sizes.size());
+        std::vector<std::vector<std::uint32_t>>{}.swap(call_adjacency);
+        std::vector<std::vector<std::uint32_t>>{}.swap(reverse_call_adjacency);
+        std::vector<bool>{}.swap(recursive_self_edge);
+        std::vector<bool>{}.swap(visited_call_functions);
+        std::vector<std::uint32_t>{}.swap(call_finish_order);
+        std::uint64_t remaining_call_scc_scratch_slot_count{};
+        add_saturated(remaining_call_scc_scratch_slot_count,
+                      static_cast<std::uint64_t>(call_adjacency.size()));
+        add_saturated(remaining_call_scc_scratch_slot_count,
+                      static_cast<std::uint64_t>(reverse_call_adjacency.size()));
+        add_saturated(remaining_call_scc_scratch_slot_count,
+                      static_cast<std::uint64_t>(recursive_self_edge.size()));
+        add_saturated(remaining_call_scc_scratch_slot_count,
+                      static_cast<std::uint64_t>(visited_call_functions.size()));
+        add_saturated(remaining_call_scc_scratch_slot_count, static_cast<std::uint64_t>(call_finish_order.size()));
+        std::uint64_t remaining_call_scc_edge_count{};
+        for (const auto& callees : call_adjacency)
+            add_saturated(remaining_call_scc_edge_count, static_cast<std::uint64_t>(callees.size()));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.function_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(function_count)));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.edge_count",
+            bounded_telemetry_count(field_projection_call_edge_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.recursive_self_edge_count",
+            bounded_telemetry_count(recursive_self_edge_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.visited_function_count",
+            bounded_telemetry_count(visited_call_function_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.finish_order_row_count",
+            bounded_telemetry_count(call_finish_order_row_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_call_scc_scratch_capacity_bytes));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.remaining_slot_count",
+            bounded_telemetry_count(remaining_call_scc_scratch_slot_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.remaining_edge_count",
+            bounded_telemetry_count(remaining_call_scc_edge_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.retained_component_function_count",
+            bounded_telemetry_count(retained_call_component_function_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.retained_component_count",
+            bounded_telemetry_count(retained_call_component_count));
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.last_consumer",
+            "recursive_call_component_classification");
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.strategy",
+            "swap_after_component_membership_and_recursion_flags_materialize");
+        call_scc_scratch_release_span->attribute(
+            "class_recovery.field_projection_call_scc_scratch_release.estimate_scope",
+            "outer_and_inner_vector_capacity_and_boolean_bits_excludes_allocator_overhead");
+        call_scc_scratch_release_span->result("released");
+        projection_span.attribute("class_recovery.call_scc_scratch_release.remaining_slot_count",
+                                  bounded_telemetry_count(remaining_call_scc_scratch_slot_count));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released field-projection call-SCC traversal scratch",
+            std::array{telemetry::Field{"function_count", bounded_telemetry_count(static_cast<std::uint64_t>(function_count))},
+                       telemetry::Field{"edge_count", bounded_telemetry_count(field_projection_call_edge_count)},
+                       telemetry::Field{"recursive_self_edge_count", bounded_telemetry_count(recursive_self_edge_count)},
+                       telemetry::Field{"visited_function_count", bounded_telemetry_count(visited_call_function_count)},
+                       telemetry::Field{"finish_order_row_count", bounded_telemetry_count(call_finish_order_row_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_call_scc_scratch_capacity_bytes)},
+                       telemetry::Field{"remaining_slot_count",
+                                        bounded_telemetry_count(remaining_call_scc_scratch_slot_count)},
+                       telemetry::Field{"remaining_edge_count",
+                                        bounded_telemetry_count(remaining_call_scc_edge_count)},
+                       telemetry::Field{"retained_component_function_count",
+                                        bounded_telemetry_count(retained_call_component_function_count)},
+                       telemetry::Field{"retained_component_count",
+                                        bounded_telemetry_count(retained_call_component_count)},
+                       telemetry::Field{"last_consumer", "recursive_call_component_classification"},
+                       telemetry::Field{"strategy", "swap_after_component_membership_and_recursion_flags_materialize"},
+                       telemetry::Field{"estimate_scope",
+                                        "outer_and_inner_vector_capacity_and_boolean_bits_excludes_allocator_overhead"}});
+        call_scc_scratch_release_span.reset();
+
         for (std::uint32_t field_index = 0U; field_index < local_field_count; ++field_index) {
             const auto& field = model->fields[field_index];
             if (field.owner_group >= model->object_groups.size())

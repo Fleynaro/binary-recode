@@ -89,6 +89,11 @@ guard context. Contextual caller comparisons therefore refine only their caller-
 reach one shared callee under different tag guards retain separate alternatives, while the callee's local field row
 keeps its own CFG guard. Regular type-graph queries attach guarded type-use facts only to a matching helper-local
 route.
+Field-projection SCC classification now releases its temporary forward/reverse call adjacency, DFS visitation/order,
+and self-edge detector as soon as the component labels and recursion counts are materialized. The component membership
+and component-size arrays remain available to cap projected routes inside recursive components. The
+`class_recovery.release_consumed_field_projection_call_scc_scratch` span and lifecycle log report edge/function rows,
+the retained SCC summary dimensions, a scoped capacity estimate, and zero remaining traversal scratch.
 The call-binding map that carries normalized affine receiver roots and index terms is released immediately after the
 transitive field-projection worklist finishes its last lookup. Projected field rows already own the durable caller
 coordinates and provenance. The release span and log report receiver rows, nested address-term counts, a scoped map
