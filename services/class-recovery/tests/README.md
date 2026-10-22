@@ -75,7 +75,11 @@ documentation-only oracles and are never passed to the analyzer.
   downstream remaining-block telemetry plus the vector-capacity byte estimate.
   `ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` uses three raw memory reads to
   check exact access and predecessor counts, nonzero released-capacity telemetry, and zero raw access rows after the
-  memory-state, use-role, and abstract-memory passes have finished.
+  memory-state, use-role, and abstract-memory passes have finished. The
+  `ClassRecoveryResidencyTest.DetachedGraphProjectionsAreReleasedBeforeModelIndexing` regression compares counts to
+  the exact source graph, verifies
+  semantic scan statistics remain intact, and checks the detached work collection reaches zero before query-index
+  construction.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v45 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not

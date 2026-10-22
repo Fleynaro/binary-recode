@@ -6241,6 +6241,64 @@ TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldPro
         << "All raw access rows must be gone after memory-state, use-role, and points-to consumers finish.";
 }
 
+/// Verifies all detached graph projections are released after guard normalization but before final query indexing.
+/// The model statistics must retain the exact machine scan counts even though the temporary operation/value graph
+/// vectors are gone before the build returns.
+TEST(ClassRecoveryResidencyTest, DetachedGraphProjectionsAreReleasedBeforeModelIndexing) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto input = absolute_memory_alias_fixture(0x80fca0U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto expected_operations = (*graph)->operations.size();
+    const auto expected_values = (*graph)->values.size();
+    ASSERT_GT(expected_operations, 0U);
+    ASSERT_GT(expected_values, 0U);
+
+    const auto model = service->build(*global_dfg, "detached-projection-release-v1");
+    ASSERT_TRUE(model) << model.error().message;
+    EXPECT_EQ((*model)->statistics.operations_scanned, expected_operations);
+    EXPECT_EQ((*model)->statistics.values_scanned, expected_values);
+
+    const auto captured_spans = spans.spans();
+    const auto release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_detached_projections",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(release_span, captured_spans.end());
+    // Keyed lookup avoids coupling the lifecycle regression to attribute registration order.
+    const auto metric = [&](std::string_view key) {
+        return std::ranges::find_if(release_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto operation_count_field = metric("class_recovery.projection_release.operation_count");
+    ASSERT_NE(operation_count_field, release_span->attributes.end());
+    const auto* operation_count = std::get_if<std::int64_t>(&operation_count_field->value);
+    ASSERT_NE(operation_count, nullptr);
+    EXPECT_EQ(*operation_count, static_cast<std::int64_t>(expected_operations));
+
+    const auto value_count_field = metric("class_recovery.projection_release.value_count");
+    ASSERT_NE(value_count_field, release_span->attributes.end());
+    const auto* value_count = std::get_if<std::int64_t>(&value_count_field->value);
+    ASSERT_NE(value_count, nullptr);
+    EXPECT_EQ(*value_count, static_cast<std::int64_t>(expected_values));
+
+    const auto estimated_bytes_field = metric("class_recovery.projection_release.estimated_vector_bytes");
+    ASSERT_NE(estimated_bytes_field, release_span->attributes.end());
+    const auto* estimated_bytes = std::get_if<std::int64_t>(&estimated_bytes_field->value);
+    ASSERT_NE(estimated_bytes, nullptr);
+    EXPECT_GT(*estimated_bytes, 0)
+        << "The release metric must account for the nonempty operation/value vector buffers.";
+
+    const auto remaining_count_field = metric("class_recovery.projection_release.remaining_function_count");
+    ASSERT_NE(remaining_count_field, release_span->attributes.end());
+    const auto* remaining_count = std::get_if<std::int64_t>(&remaining_count_field->value);
+    ASSERT_NE(remaining_count, nullptr);
+    EXPECT_EQ(*remaining_count, 0)
+        << "The detached FunctionWork collection must be empty before secondary model indexing begins.";
+}
+
 /// Verifies ABI metadata participates in durable function provenance even when the Low P-code bytes stay identical.
 /// A convention profile can change argument, return, stack, or preserved-register interpretation, so source-node
 /// references from the previous profile must not silently resolve into the replacement semantic model.

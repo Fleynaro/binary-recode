@@ -77,6 +77,14 @@ estimate and records zero remaining rows after release. This reclamation occurs 
 and abstract-memory passes have consumed the raw rows. Later field projections use the semantic model's durable field
 and memory-state facts instead. This staged reclamation reduces overlap but does not bound all operation/value/edge
 facts or accumulated model evidence.
+After final guard normalization, the builder also destroys the entire detached `FunctionWork` collection before
+constructing the semantic model's secondary query index. At this point durable operations, values, fields, relations,
+contexts, memory facts, and normalized guards are owned by the model. The
+`class_recovery.release_consumed_detached_projections` span records row/input counts and an estimate of selected
+vector capacities, then reports zero remaining function work. The estimate excludes map nodes, allocator metadata,
+and dynamically allocated strings or other indirect payloads. Releasing this temporary graph representation before
+query-index construction avoids keeping both full representations live at once; it is not an on-disk spill format and
+does not bound the final semantic model itself.
 FunctionWork's operation/value occurrence indexes are fixed base/count descriptors over the model's append-order
 occurrence rows. The builder emits one-based operation and value IDs in vector order, so each dense local namespace
 maps arithmetically into its own contiguous occurrence range. Class Recovery validates every ID against that order

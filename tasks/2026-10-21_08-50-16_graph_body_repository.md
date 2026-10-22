@@ -564,3 +564,40 @@ This continuation took about 16.5 minutes. Approximately 4 minutes went to traci
 ### Final Outcome
 
 Memory-access projection reclamation is now positioned after all known raw-row consumers and passes the focused regression plus the full Class Recovery VERIFY suite. The change is not yet committed; it will be saved as a separate checkpoint before the next PSM milestone. CFG-edge, operation, value, context, proof, and accumulated model evidence still scale with the analyzed corpus; the broader P2/P10 gates and complete Program Semantic Model goal remain open.
+## Continuation Addendum (2026-10-22 00:17-00:24 UTC)
+
+### Task Statement
+
+Continue the active PSM residency work by freeing Class Recovery's complete detached `FunctionWork` graph projection after the final guard-normalization consumer and before allocating the secondary semantic-model query index. Preserve all canonical semantic rows and public behavior, add lifecycle telemetry and a regression for the release boundary, update documentation, and run the focused and complete Class Recovery VERIFY checks.
+
+### Execution Timeline
+
+- 2026-10-22 00:17 UTC - Continued from checkpoint `30dbda19`; the full VERIFY for memory-access release passed and the worktree was clean.
+- 2026-10-22 00:17-00:19 UTC - Audited references after final guard normalization and confirmed later finalization uses model-owned facts only.
+- 2026-10-22 00:19-00:22 UTC - Added aggregate projection-release telemetry, destruction of temporary pointer directories and `FunctionWork`, a machine-backed regression, and documentation.
+- 2026-10-22 00:22-00:24 UTC - Focused residency VERIFY and complete Class Recovery VERIFY passed; `git diff --check` passed.
+
+### Implementation Details
+
+Immediately after every field, memory-state alternative, relation, and context guard has been normalized through its function's unique-storage map, the service measures and destroys `work_by_anchor`, `function_work_by_index`, and the `FunctionWork` vector. This releases graph operation/value/CFG/call/access rows, per-function lookup maps, and the detached graph objects before `rebuild_semantic_query_index` allocates its secondary indexes. The published `ProgramSemanticModel` owns the durable occurrence, relation, field, memory, context, and type-evidence rows needed by later APIs.
+
+The `class_recovery.release_consumed_detached_projections` span reports function/operation/value/input/PHI/CFG/call/local-read/guard counts, selected tracked vector capacities, and zero remaining functions; the aggregate build span also reports the residual work count. The byte estimate explicitly excludes non-vector map nodes, allocator metadata, and dynamically allocated strings/indirect payloads. `ClassRecoveryResidencyTest.DetachedGraphProjectionsAreReleasedBeforeModelIndexing` compares exact source graph counts with release metrics, verifies model operation/value scan statistics, and checks positive estimated storage plus an empty work collection. Documentation is updated in [Class Recovery README](../services/class-recovery/README.md), [Class Recovery test README](../services/class-recovery/tests/README.md), and [PSM design checklist](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+No code, test, or snapshot failures occurred in this continuation. The CMake wrapper reconfigured and rebuilt 54 dependent targets for the focused filter, which accounted for most elapsed time. The complete VERIFY run then reused the build without recompilation.
+
+### Validation
+
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryResidencyTest.DetachedGraphProjectionsAreReleasedBeforeModelIndexing` - passed both CTest entries: filtered Class Recovery test executable 2.14 seconds, Mermaid validation 37.30 seconds, total CTest 40.06 seconds, wrapper approximately three minutes including CMake reconfiguration and 54 dependent targets.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: Class Recovery test executable 18.77 seconds, Mermaid validation 22.03 seconds, total CTest 40.83 seconds, wrapper approximately 42 seconds. All checked-in report snapshots matched and Mermaid validation passed.
+- `git diff --check` - passed after source, tests, documentation, and plan updates.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about seven minutes: roughly two minutes verifying final `FunctionWork` consumers, two minutes implementing and documenting the release/test, and about three minutes waiting for the focused rebuild plus full VERIFY. The focused wrapper ran once and passed; complete Class Recovery VERIFY ran once and passed. The focused build's 54-target rebuild was expensive relative to the code change, but the full feature suite was appropriate because graph projections are destroyed before final identity and query-index construction. No failed commands, agent/worktree conflicts, rebases, or duplicated edits occurred. A smaller test target or reduced module dependency fan-out would improve iteration time. No full-project suite, formatter, or static analysis was run.
+
+### Final Outcome
+
+Detached graph projections are released after all known consumers and before secondary model indexing; the focused regression and complete Class Recovery VERIFY pass with checked-in reports unchanged. This lowers a finalization overlap peak but does not spill or incrementally publish the model, nor does it bound retained semantic evidence/query indexes. P2/P10 and the full Program Semantic Model goal remain incomplete. This continuation is ready for a separate checkpoint commit.
