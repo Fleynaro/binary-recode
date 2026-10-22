@@ -420,6 +420,106 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     ASSERT_TRUE(logged_remaining_vector_bytes);
     EXPECT_EQ(*logged_remaining_vector_rows, 0);
     EXPECT_EQ(*logged_remaining_vector_bytes, 0);
+    // Cursor uniqueness is needed only while checking the persisted queue and should be gone before delta work starts.
+    const auto cursor_set_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.release_validated_dependency_resume_cursor_set" &&
+                   integer_attribute(span.attributes,
+                                     "class_recovery.dependency_resume_cursor_set_release.membership_count")
+                       .value_or(0) > 0;
+        });
+    ASSERT_NE(cursor_set_span, spans.spans().end());
+    const auto cursor_memberships = integer_attribute(
+        cursor_set_span->attributes, "class_recovery.dependency_resume_cursor_set_release.membership_count");
+    const auto cursor_payload_bytes = integer_attribute(
+        cursor_set_span->attributes, "class_recovery.dependency_resume_cursor_set_release.estimated_payload_bytes");
+    const auto remaining_cursor_memberships = integer_attribute(
+        cursor_set_span->attributes,
+        "class_recovery.dependency_resume_cursor_set_release.remaining_membership_count");
+    const auto remaining_cursor_payload_bytes = integer_attribute(
+        cursor_set_span->attributes,
+        "class_recovery.dependency_resume_cursor_set_release.remaining_payload_bytes");
+    ASSERT_TRUE(cursor_memberships);
+    ASSERT_TRUE(cursor_payload_bytes);
+    ASSERT_TRUE(remaining_cursor_memberships);
+    ASSERT_TRUE(remaining_cursor_payload_bytes);
+    EXPECT_GT(*cursor_memberships, 0);
+    EXPECT_GT(*cursor_payload_bytes, 0);
+    EXPECT_EQ(*remaining_cursor_memberships, 0);
+    EXPECT_EQ(*remaining_cursor_payload_bytes, 0);
+    const auto cursor_set_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released validated dependency-resume cursor set";
+        });
+    ASSERT_NE(cursor_set_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(cursor_set_log->fields, "membership_count"), cursor_memberships);
+    EXPECT_EQ(integer_attribute(cursor_set_log->fields, "estimated_payload_bytes"), cursor_payload_bytes);
+    EXPECT_EQ(integer_attribute(cursor_set_log->fields, "remaining_membership_count"),
+              remaining_cursor_memberships);
+    EXPECT_EQ(integer_attribute(cursor_set_log->fields, "remaining_payload_bytes"), remaining_cursor_payload_bytes);
+    // The cursor loop's derived indexes must be populated for this chain, then disappear before model finalization.
+    const auto propagation_indexes_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.release_consumed_dependency_resume_indexes";
+        });
+    ASSERT_NE(propagation_indexes_span, spans.spans().end());
+    const auto transfer_sources = integer_attribute(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.transfer_source_count");
+    const auto transfer_edges = integer_attribute(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.transfer_edge_count");
+    const auto pointer_indexes = integer_attribute(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.points_to_index_count");
+    const auto visited_pointer_states = integer_attribute(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.visited_pointer_state_count");
+    const auto index_payload_bytes = integer_attribute(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.estimated_payload_bytes");
+    const auto released_index_rows = integer_attribute(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.container_row_count");
+    const auto remaining_index_rows = integer_attribute(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.remaining_container_row_count");
+    ASSERT_TRUE(transfer_sources);
+    ASSERT_TRUE(transfer_edges);
+    ASSERT_TRUE(pointer_indexes);
+    ASSERT_TRUE(visited_pointer_states);
+    ASSERT_TRUE(index_payload_bytes);
+    ASSERT_TRUE(released_index_rows);
+    ASSERT_TRUE(remaining_index_rows);
+    EXPECT_GT(*transfer_sources, 0);
+    EXPECT_GT(*transfer_edges, 0);
+    EXPECT_GT(*pointer_indexes, 0);
+    EXPECT_GT(*visited_pointer_states, 0);
+    EXPECT_GT(*index_payload_bytes, 0);
+    EXPECT_GT(*released_index_rows, 0);
+    EXPECT_EQ(*remaining_index_rows, 0);
+    const auto last_index_consumer = std::ranges::find(
+        propagation_indexes_span->attributes,
+        "class_recovery.dependency_resume_indexes_release.last_consumer", &telemetry::Field::key);
+    ASSERT_NE(last_index_consumer, propagation_indexes_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(last_index_consumer->value));
+    EXPECT_EQ(std::get<std::string>(last_index_consumer->value), "pointer_delta_worklist_loop");
+    const auto propagation_indexes_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed dependency-resume indexes";
+        });
+    ASSERT_NE(propagation_indexes_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "container_row_count"), released_index_rows);
+    EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "transfer_source_count"), transfer_sources);
+    EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "transfer_edge_count"), transfer_edges);
+    EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "points_to_index_count"), pointer_indexes);
+    EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "visited_pointer_state_count"),
+              visited_pointer_states);
+    EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "estimated_payload_bytes"), index_payload_bytes);
+    EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "remaining_container_row_count"),
+              remaining_index_rows);
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.resume_pending_dependencies" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {

@@ -17791,7 +17791,7 @@ public:
                 dependency.source_strength, dependency.source_target_set_open,
                 dependency.source_byte_displacement)).second;
         };
-        if (std::ranges::any_of(resumed->pending_dependencies,
+        if (std::ranges::any_of(pending,
                                 [&](const SemanticPendingDependency& dependency) {
                                     return !pending_cursor_is_valid(dependency);
                                 })) {
@@ -17802,6 +17802,52 @@ public:
                                       "validate_pending_cursor", error);
             return std::unexpected(error);
         }
+        // This uniqueness set protects only snapshot cursor validation; the deque is the durable queue afterwards.
+        std::optional<telemetry::Span> cursor_validation_set_release_span;
+        cursor_validation_set_release_span.emplace(
+            "class_recovery.release_validated_dependency_resume_cursor_set",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto validated_cursor_membership_count = static_cast<std::uint64_t>(cursor_memberships.size());
+        const auto estimated_cursor_membership_payload_bytes =
+            cursor_memberships.size() * sizeof(PointsToKey);
+        std::set<PointsToKey>{}.swap(cursor_memberships);
+        const auto remaining_cursor_membership_count = static_cast<std::uint64_t>(cursor_memberships.size());
+        const auto remaining_cursor_membership_payload_bytes =
+            cursor_memberships.size() * sizeof(PointsToKey);
+        cursor_validation_set_release_span->attribute(
+            "class_recovery.dependency_resume_cursor_set_release.membership_count",
+            telemetry_count(validated_cursor_membership_count));
+        cursor_validation_set_release_span->attribute(
+            "class_recovery.dependency_resume_cursor_set_release.estimated_payload_bytes",
+            telemetry_count(static_cast<std::uint64_t>(estimated_cursor_membership_payload_bytes)));
+        cursor_validation_set_release_span->attribute(
+            "class_recovery.dependency_resume_cursor_set_release.remaining_membership_count",
+            telemetry_count(remaining_cursor_membership_count));
+        cursor_validation_set_release_span->attribute(
+            "class_recovery.dependency_resume_cursor_set_release.remaining_payload_bytes",
+            telemetry_count(static_cast<std::uint64_t>(remaining_cursor_membership_payload_bytes)));
+        cursor_validation_set_release_span->attribute(
+            "class_recovery.dependency_resume_cursor_set_release.last_consumer",
+            "pending_cursor_validation");
+        cursor_validation_set_release_span->attribute(
+            "class_recovery.dependency_resume_cursor_set_release.estimate_scope",
+            "set_key_payload_only_excludes_tree_nodes_and_allocator_overhead");
+        cursor_validation_set_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released validated dependency-resume cursor set",
+            std::array{telemetry::Field{"membership_count", telemetry_count(validated_cursor_membership_count)},
+                       telemetry::Field{"estimated_payload_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            estimated_cursor_membership_payload_bytes))},
+                       telemetry::Field{"remaining_membership_count",
+                                        telemetry_count(remaining_cursor_membership_count)},
+                       telemetry::Field{"remaining_payload_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            remaining_cursor_membership_payload_bytes))},
+                       telemetry::Field{"last_consumer", "pending_cursor_validation"},
+                       telemetry::Field{"estimate_scope",
+                                        "set_key_payload_only_excludes_tree_nodes_and_allocator_overhead"}});
+        cursor_validation_set_release_span.reset();
 
         /// Selects the most specific machine role represented by one relation category.
         /// @param relation Directed relation that will be placed on the worklist.
@@ -17903,8 +17949,10 @@ public:
             }
         };
 
-        std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
-                            SemanticEvidenceStrength, std::optional<std::int64_t>, bool>> visited_states;
+        using VisitedPointerState =
+            std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
+                       SemanticEvidenceStrength, std::optional<std::int64_t>, bool>;
+        std::set<VisitedPointerState> visited_states;
         std::uint64_t processed_count{};
         std::set<std::uint32_t> displacement_overflow_relations;
         while (!pending.empty() && processed_count < additional_work_items) {
@@ -17975,6 +18023,116 @@ public:
                 context, strength, target_set_open, displacement));
             schedule_next_source_transfer(destination_index, 0U);
         }
+
+        // These indexes and cycle guards only serve the bounded propagation loop. Remaining work is already
+        // represented by value-owned cursor rows in `pending`, so discard staging before escape widening, canonical
+        // sorting, and query-index rebuilding increase the new generation's live footprint.
+        std::optional<telemetry::Span> propagation_indexes_release_span;
+        propagation_indexes_release_span.emplace(
+            "class_recovery.release_consumed_dependency_resume_indexes",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_transfer_edge_count{};
+        std::uint64_t estimated_index_payload_bytes{};
+        const auto add_saturated_index_count = [](std::uint64_t& total, std::uint64_t amount) {
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            total = amount > maximum - total ? maximum : total + amount;
+        };
+        const auto add_index_payload = [&](std::size_t count, std::size_t element_size) {
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            if (element_size != 0U && count > maximum / element_size) {
+                estimated_index_payload_bytes = maximum;
+                return;
+            }
+            add_saturated_index_count(estimated_index_payload_bytes,
+                                      static_cast<std::uint64_t>(count) *
+                                          static_cast<std::uint64_t>(element_size));
+        };
+        for (const auto& [source, transfers] : transfers_by_source) {
+            static_cast<void>(source);
+            add_saturated_index_count(released_transfer_edge_count,
+                                      static_cast<std::uint64_t>(transfers.size()));
+            add_index_payload(transfers.capacity(), sizeof(PointerTransfer));
+        }
+        const auto transfer_source_count = static_cast<std::uint64_t>(transfers_by_source.size());
+        const auto points_to_index_count = static_cast<std::uint64_t>(points_to_indexes.size());
+        const auto memory_role_index_count = static_cast<std::uint64_t>(memory_roles_by_provenance.size());
+        const auto visited_pointer_state_count = static_cast<std::uint64_t>(visited_states.size());
+        const auto overflow_relation_count = static_cast<std::uint64_t>(displacement_overflow_relations.size());
+        add_index_payload(points_to_indexes.size(), sizeof(PointsToKey) + sizeof(std::size_t));
+        add_index_payload(memory_roles_by_provenance.size(),
+                          sizeof(std::uint32_t) + sizeof(SemanticUseRole));
+        add_index_payload(transfers_by_source.size(),
+                          sizeof(std::uint32_t) + sizeof(std::vector<PointerTransfer>));
+        add_index_payload(visited_states.size(), sizeof(VisitedPointerState));
+        add_index_payload(displacement_overflow_relations.size(), sizeof(std::uint32_t));
+        std::uint64_t released_index_container_row_count{};
+        for (const auto count : {points_to_index_count, memory_role_index_count, transfer_source_count,
+                                 visited_pointer_state_count, overflow_relation_count})
+            add_saturated_index_count(released_index_container_row_count, count);
+
+        // The cursor deque itself remains live because a budget stop serializes its unprocessed suffix below.
+        std::map<PointsToKey, std::size_t>{}.swap(points_to_indexes);
+        std::map<std::uint32_t, SemanticUseRole>{}.swap(memory_roles_by_provenance);
+        std::map<std::uint32_t, std::vector<PointerTransfer>>{}.swap(transfers_by_source);
+        std::set<VisitedPointerState>{}.swap(visited_states);
+        std::set<std::uint32_t>{}.swap(displacement_overflow_relations);
+        const auto remaining_index_container_row_count =
+            static_cast<std::uint64_t>(points_to_indexes.size()) +
+            static_cast<std::uint64_t>(memory_roles_by_provenance.size()) +
+            static_cast<std::uint64_t>(transfers_by_source.size()) +
+            static_cast<std::uint64_t>(visited_states.size()) +
+            static_cast<std::uint64_t>(displacement_overflow_relations.size());
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.container_row_count",
+            telemetry_count(released_index_container_row_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.transfer_source_count",
+            telemetry_count(transfer_source_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.transfer_edge_count",
+            telemetry_count(released_transfer_edge_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.points_to_index_count",
+            telemetry_count(points_to_index_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.memory_role_index_count",
+            telemetry_count(memory_role_index_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.visited_pointer_state_count",
+            telemetry_count(visited_pointer_state_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.overflow_relation_count",
+            telemetry_count(overflow_relation_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.estimated_payload_bytes",
+            telemetry_count(estimated_index_payload_bytes));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.remaining_container_row_count",
+            telemetry_count(remaining_index_container_row_count));
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.last_consumer",
+            "pointer_delta_worklist_loop");
+        propagation_indexes_release_span->attribute(
+            "class_recovery.dependency_resume_indexes_release.estimate_scope",
+            "map_set_inline_payload_and_adjacency_vector_capacity_excludes_tree_nodes_and_allocator_overhead");
+        propagation_indexes_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed dependency-resume indexes",
+            std::array{telemetry::Field{"container_row_count", telemetry_count(released_index_container_row_count)},
+                       telemetry::Field{"transfer_source_count", telemetry_count(transfer_source_count)},
+                       telemetry::Field{"transfer_edge_count", telemetry_count(released_transfer_edge_count)},
+                       telemetry::Field{"points_to_index_count", telemetry_count(points_to_index_count)},
+                       telemetry::Field{"memory_role_index_count", telemetry_count(memory_role_index_count)},
+                       telemetry::Field{"visited_pointer_state_count",
+                                        telemetry_count(visited_pointer_state_count)},
+                       telemetry::Field{"overflow_relation_count", telemetry_count(overflow_relation_count)},
+                       telemetry::Field{"estimated_payload_bytes", telemetry_count(estimated_index_payload_bytes)},
+                       telemetry::Field{"remaining_container_row_count",
+                                        telemetry_count(remaining_index_container_row_count)},
+                       telemetry::Field{"last_consumer", "pointer_delta_worklist_loop"},
+                       telemetry::Field{"estimate_scope",
+                                        "map_set_inline_payload_and_adjacency_vector_capacity_excludes_tree_nodes_and_allocator_overhead"}});
+        propagation_indexes_release_span.reset();
 
         // New memberships may widen an existing escape sink, but never remove its earlier conservative alternative.
         const auto existing_escapes = resumed->escape_facts;

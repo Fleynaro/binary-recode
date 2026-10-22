@@ -454,7 +454,11 @@ provenance, exact bit ranges, context, and evidence strength, while graph-only w
 During resume, the copied pending-cursor vector is released immediately after its rows move into the private deque; if
 the delta budget leaves a frontier, only the unprocessed deque rows are materialized back into the new immutable model.
 The caller's source snapshot remains unchanged, and a bounded lifecycle span/log reports row parity and the released
-vector-capacity payload estimate.
+vector-capacity payload estimate. The cursor-validation deduplication set is released immediately after validation.
+After the cursor loop, its points-to index, transfer adjacency, role lookup, visited-state, and overflow-deduplication
+directories are released before escape widening and snapshot query-index rebuilding. The remaining deque suffix is
+kept for durable resume, while release spans/logs report each staging structure's row count, transfer-edge totals,
+scoped inline-payload estimate, and zero residual rows.
 Schema v40 persists multiple source STORE fragments per current-memory
 alternative; schema v39 persists caller guard-field bindings. Schema v38 persists recursive stack-frame activation ambiguity so
 static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional
