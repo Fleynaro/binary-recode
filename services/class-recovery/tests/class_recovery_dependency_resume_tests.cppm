@@ -65,15 +65,17 @@ namespace telemetry = recode::runtime::telemetry;
 /// @param adjustment_count Number of exact pointer adjustments; must exceed a small work budget.
 /// @param fanout_copy_count Number of parallel pointer copies and dereferences that stress retained adjacency state.
 /// @param seed_memory True to store a known field value before dereferences, creating real current-memory facts.
+/// @param publish_root_pointer True to store the pointer in a process-global slot and create durable escape facts.
 /// @return Machine-only Low P-code function with no source-level type metadata.
 /// @invariants Each zero-displacement adjustment preserves the same address, and parallel copies share one source.
 [[nodiscard]] GlobalDfgFunctionInput pointer_adjustment_chain_fixture(std::uint64_t entry,
                                                                        std::size_t adjustment_count,
                                                                        std::size_t fanout_copy_count = 0U,
-                                                                       bool seed_memory = false) {
+                                                                       bool seed_memory = false,
+                                                                       bool publish_root_pointer = false) {
     const std::string name{"resumable_pointer_adjustment_chain"};
     std::vector<recode::core::PcodeOp> operations;
-    operations.reserve(adjustment_count + fanout_copy_count * 3U + 4U);
+    operations.reserve(adjustment_count + fanout_copy_count * 3U + 5U);
     auto source = storage("register", 0x08U, 8U);
     const auto root_pointer = source;
     std::optional<StorageLocation> accumulated_value;
@@ -82,6 +84,12 @@ namespace telemetry = recode::runtime::telemetry;
         operations.push_back(operation(PcodeOpcode::store, std::nullopt,
                                        {storage("const", 1U, 8U), root_pointer,
                                         storage("const", 0x2aU, 4U)}, memory_space("ram")));
+    }
+    if (publish_root_pointer) {
+        // Publishing the input pointer in a static slot creates an escape snapshot while the adjustment chain queues.
+        operations.push_back(operation(PcodeOpcode::store, std::nullopt,
+                                       {storage("const", 1U, 8U), storage("const", entry + 0xf000U, 8U),
+                                        root_pointer}, memory_space("ram")));
     }
     for (std::size_t index = 0U; index < fanout_copy_count; ++index) {
         const auto branch = storage("unique", entry + 0x1000U + index * 0x10U, 8U);
@@ -589,6 +597,104 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
 /// Verifies that relation-backed call and return roles resume from a snapshot after local observations use the budget.
 /// @invariants The continuation uses only canonical relation rows and never asks Global DFG to reacquire graph bodies.
+/// Verifies that a nonempty escape-fact snapshot is released after widening without dropping durable alternatives.
+/// The fixture publishes its input pointer globally while a pointer-adjustment chain remains resumable.
+TEST(ProgramSemanticModelDependencyResume, EscapeSnapshotIsReleasedAfterWidening) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t entry = 0x91C000U;
+    constexpr std::size_t adjustment_count = 24U;
+    auto input = pointer_adjustment_chain_fixture(entry, adjustment_count, 0U, true, true);
+    const auto profile = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile) << profile.error().message;
+    ASSERT_TRUE(profile->has_value());
+    input.calling_convention_profile = **profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ClassRecoveryBuildPolicy policy;
+    policy.maximum_work_items = 60U;
+    policy.allow_partial_results = true;
+    const auto partial_result = semantic_service->build(*global_dfg, "escape-snapshot-resume-v1", policy);
+    ASSERT_TRUE(partial_result) << partial_result.error().message;
+    const auto& partial = **partial_result;
+    ASSERT_FALSE(partial.pending_dependencies.empty());
+    ASSERT_FALSE(partial.escape_facts.empty())
+        << "A global pointer STORE must create escape facts while pointer propagation still has a resumable suffix.";
+    const auto encoded = semantic_service->encode_snapshot(partial);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto original_escape_facts = (*decoded)->escape_facts;
+
+    auto current = *decoded;
+    std::size_t resume_passes{};
+    while (!current->pending_dependencies.empty() && resume_passes < 64U) {
+        const auto resumed = semantic_service->resume_pending_dependencies(*current, 8U);
+        ASSERT_TRUE(resumed) << resumed.error().message;
+        current = *resumed;
+        ++resume_passes;
+    }
+    ASSERT_LT(resume_passes, 64U);
+    EXPECT_TRUE(current->pending_dependencies.empty());
+    EXPECT_TRUE(std::ranges::all_of(original_escape_facts, [&](const SemanticEscapeFact& original) {
+        return std::ranges::find(current->escape_facts, original) != current->escape_facts.end();
+    })) << "Escape widening may append contextual alternatives, but every preexisting escape fact must remain durable.";
+
+    /// Reads an integer attribute from a captured telemetry record while rejecting missing or mistyped fields.
+    /// @param fields Span attributes or structured log fields captured during the resume sequence.
+    /// @param key Exact lifecycle field name required by the assertions below.
+    /// @return The integer value when the field exists and uses the telemetry integer representation.
+    const auto integer_attribute = [](const auto& fields, std::string_view key)
+        -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(fields, key, &telemetry::Field::key);
+        if (field == fields.end() || !std::holds_alternative<std::int64_t>(field->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(field->value);
+    };
+    const auto escape_release_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.release_escape_widening_snapshot" &&
+                   integer_attribute(span.attributes,
+                                     "class_recovery.escape_widening_snapshot_release.row_count")
+                       .value_or(0) > 0;
+        });
+    ASSERT_NE(escape_release_span, spans.spans().end());
+    const auto snapshot_row_count = integer_attribute(
+        escape_release_span->attributes, "class_recovery.escape_widening_snapshot_release.row_count");
+    const auto snapshot_capacity_bytes = integer_attribute(
+        escape_release_span->attributes,
+        "class_recovery.escape_widening_snapshot_release.estimated_capacity_bytes");
+    const auto remaining_snapshot_rows = integer_attribute(
+        escape_release_span->attributes,
+        "class_recovery.escape_widening_snapshot_release.remaining_row_count");
+    const auto remaining_snapshot_bytes = integer_attribute(
+        escape_release_span->attributes,
+        "class_recovery.escape_widening_snapshot_release.remaining_capacity_bytes");
+    ASSERT_TRUE(snapshot_row_count);
+    ASSERT_TRUE(snapshot_capacity_bytes);
+    ASSERT_TRUE(remaining_snapshot_rows);
+    ASSERT_TRUE(remaining_snapshot_bytes);
+    EXPECT_GT(*snapshot_row_count, 0);
+    EXPECT_GT(*snapshot_capacity_bytes, 0);
+    EXPECT_EQ(*remaining_snapshot_rows, 0);
+    EXPECT_EQ(*remaining_snapshot_bytes, 0);
+    const auto escape_release_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released escape-widening snapshot";
+        });
+    ASSERT_NE(escape_release_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(escape_release_log->fields, "row_count"), snapshot_row_count);
+    EXPECT_EQ(integer_attribute(escape_release_log->fields, "estimated_capacity_bytes"), snapshot_capacity_bytes);
+    EXPECT_EQ(integer_attribute(escape_release_log->fields, "remaining_row_count"), remaining_snapshot_rows);
+    EXPECT_EQ(integer_attribute(escape_release_log->fields, "remaining_capacity_bytes"), remaining_snapshot_bytes);
+}
+
+/// Verifies that a deferred relation-use cursor advances by canonical relation row and drains after snapshot reload.
+/// @test One-row resume budgets must preserve the cursor and eventually recreate every eligible use observation.
 TEST(ProgramSemanticModelDependencyResume, RelationUseCursorSurvivesSnapshotAndDrainsBoundedRows) {
     telemetry::SpanCaptureScope spans;
     constexpr std::uint64_t caller_entry = 0x91A800U;

@@ -18135,7 +18135,7 @@ public:
         propagation_indexes_release_span.reset();
 
         // New memberships may widen an existing escape sink, but never remove its earlier conservative alternative.
-        const auto existing_escapes = resumed->escape_facts;
+        auto existing_escapes = resumed->escape_facts;
         for (const auto& escape : existing_escapes)
             for (const auto& points_to : resumed->points_to_facts) {
                 if (points_to.pointer_occurrence != escape.pointer_occurrence ||
@@ -18154,6 +18154,52 @@ public:
                 additional.byte_displacement = points_to.byte_displacement;
                 resumed->escape_facts.push_back(std::move(additional));
             }
+        // The copied rows protect iteration from vector growth only; all widened alternatives are durable on the model.
+        std::optional<telemetry::Span> escape_snapshot_release_span;
+        escape_snapshot_release_span.emplace(
+            "class_recovery.release_escape_widening_snapshot",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_escape_snapshot_row_count = static_cast<std::uint64_t>(existing_escapes.size());
+        const auto released_escape_snapshot_capacity_bytes =
+            existing_escapes.capacity() * sizeof(SemanticEscapeFact);
+        std::vector<SemanticEscapeFact>{}.swap(existing_escapes);
+        const auto remaining_escape_snapshot_row_count = static_cast<std::uint64_t>(existing_escapes.size());
+        const auto remaining_escape_snapshot_capacity_bytes =
+            existing_escapes.capacity() * sizeof(SemanticEscapeFact);
+        escape_snapshot_release_span->attribute(
+            "class_recovery.escape_widening_snapshot_release.row_count",
+            telemetry_count(released_escape_snapshot_row_count));
+        escape_snapshot_release_span->attribute(
+            "class_recovery.escape_widening_snapshot_release.estimated_capacity_bytes",
+            telemetry_count(static_cast<std::uint64_t>(released_escape_snapshot_capacity_bytes)));
+        escape_snapshot_release_span->attribute(
+            "class_recovery.escape_widening_snapshot_release.remaining_row_count",
+            telemetry_count(remaining_escape_snapshot_row_count));
+        escape_snapshot_release_span->attribute(
+            "class_recovery.escape_widening_snapshot_release.remaining_capacity_bytes",
+            telemetry_count(static_cast<std::uint64_t>(remaining_escape_snapshot_capacity_bytes)));
+        escape_snapshot_release_span->attribute(
+            "class_recovery.escape_widening_snapshot_release.last_consumer",
+            "escape_widening_loop");
+        escape_snapshot_release_span->attribute(
+            "class_recovery.escape_widening_snapshot_release.estimate_scope",
+            "std_vector_capacity_payload_only_excludes_allocator_overhead");
+        escape_snapshot_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released escape-widening snapshot",
+            std::array{telemetry::Field{"row_count", telemetry_count(released_escape_snapshot_row_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            released_escape_snapshot_capacity_bytes))},
+                       telemetry::Field{"remaining_row_count",
+                                        telemetry_count(remaining_escape_snapshot_row_count)},
+                       telemetry::Field{"remaining_capacity_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            remaining_escape_snapshot_capacity_bytes))},
+                       telemetry::Field{"last_consumer", "escape_widening_loop"},
+                       telemetry::Field{"estimate_scope",
+                                        "std_vector_capacity_payload_only_excludes_allocator_overhead"}});
+        escape_snapshot_release_span.reset();
 
         const bool has_unprocessed_pointer_work = !pending.empty();
         if (has_unprocessed_pointer_work) {

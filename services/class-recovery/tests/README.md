@@ -38,6 +38,9 @@ documentation-only oracles and are never passed to the analyzer.
   cursor-validation membership release before propagation, populated propagation indexes, and lifecycle telemetry for
   transfer edges, point indexes, visited states, estimated inline payload, and zero residual staging rows. It also
   verifies a nonempty budget remainder is fully published before the private resume deque is released.
+  `EscapeSnapshotIsReleasedAfterWidening` publishes a pointer into global storage while pointer work remains queued,
+  then confirms the existing escape facts survive all resume passes and the copied escape snapshot is released after
+  its last consumer.
 - [class_recovery_memory_state_route_tests.cppm](class_recovery_memory_state_route_tests.cppm) keeps the shared-writer
   route regression out of the main test module. Two mutually exclusive callsites reach one static STORE through a
   relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct

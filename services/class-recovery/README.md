@@ -461,6 +461,8 @@ kept for durable resume, while release spans/logs report each staging structure'
 scoped inline-payload estimate, and zero residual rows. Once that suffix is copied into the next model generation, the
 private deque is released before sorting and index reconstruction; its span/log compare deque rows with the published
 frontier and report live-row payload only because standard deque block/map capacity is not directly observable.
+The escape-widening pass also releases its copied preexisting escape rows immediately after its mutation-safe iteration;
+the model already owns the original and any newly widened facts before sorting begins.
 Schema v40 persists multiple source STORE fragments per current-memory
 alternative; schema v39 persists caller guard-field bindings. Schema v38 persists recursive stack-frame activation ambiguity so
 static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional
