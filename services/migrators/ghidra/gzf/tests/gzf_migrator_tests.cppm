@@ -203,7 +203,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsAndValidatesNativeBufferFile) {
     }));
 }
 
-/// Verifies native ProgramDB extraction emits named functions and manager records without requiring a Ghidra install.
+/// Verifies native ProgramDB extraction emits its complete common type catalog, saved function parameters, direct
+/// control-flow targets, named functions, and manager records without requiring a Ghidra install.
 TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const TemporaryFile output{temporary_path("-entities.gbf")};
     const auto unpacked = gzf::GzfPackedItemReader::extract_database_file(GZF_TEST_FIXTURE_PATH, output.path());
@@ -237,10 +238,19 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
 
     std::map<std::string, std::size_t> counts;
     std::set<std::string> function_names;
+    std::set<std::string> data_type_kinds;
+    std::set<std::string> data_type_ids;
+    std::map<std::string, nlohmann::json> data_type_models_by_id;
+    std::size_t pointer_type_count{};
     bool named_global_symbol_found{};
     std::string named_global_payload;
     bool normalized_void_type_found{};
     bool function_signature_link_found{};
+    bool imported_type_file_found{};
+    std::size_t imported_type_file_members{};
+    bool update_entity_pointer_parameters_found{};
+    bool qsort_parameters_found{};
+    bool direct_tail_target_found{};
     bool incoming_reference_to_engine_state_found{};
     std::set<std::string> engine_state_reference_sources;
     std::size_t named_function_count{};
@@ -251,6 +261,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool image_header_bytes_found{};
     bool source_file_header_bytes_found{};
     std::string program_payload;
+    nlohmann::json update_entity_pointer_model;
+    nlohmann::json qsort_model;
     for (const auto& entity : entities) {
         ++counts[entity.kind];
         if (entity.kind == "function") {
@@ -268,6 +280,32 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             function_names.insert(name);
             if (name == "filler_engine_a")
                 function_signature_link_found = payload.value("return_type_id", std::string{}) == "type.void";
+            if (name == "update_entity_pointer") {
+                update_entity_pointer_model = payload;
+                ASSERT_TRUE(payload.contains("parameters")) << payload.dump();
+                const auto& parameters = payload.at("parameters");
+                ASSERT_TRUE(parameters.is_array()) << payload.dump();
+                ASSERT_EQ(parameters.size(), 2U) << payload.dump();
+                EXPECT_EQ(parameters[0].value("name", std::string{}), "param_1") << payload.dump();
+                EXPECT_EQ(parameters[1].value("name", std::string{}), "param_2") << payload.dump();
+                EXPECT_TRUE(parameters[0].contains("type_id")) << payload.dump();
+                EXPECT_TRUE(parameters[1].contains("type_id")) << payload.dump();
+                update_entity_pointer_parameters_found = true;
+            }
+            if (name == "qsort") {
+                qsort_model = payload;
+                ASSERT_TRUE(payload.contains("parameters")) << payload.dump();
+                const auto& parameters = payload.at("parameters");
+                ASSERT_TRUE(parameters.is_array()) << payload.dump();
+                ASSERT_EQ(parameters.size(), 4U) << payload.dump();
+                for (std::size_t index{}; index < parameters.size(); ++index) {
+                    EXPECT_EQ(parameters[index].value("name", std::string{}), "param_" + std::to_string(index + 1U))
+                        << payload.dump();
+                    EXPECT_FALSE(parameters[index].value("type_id", std::string{}).empty()) << payload.dump();
+                    EXPECT_EQ(parameters[index].value("ordinal", 0U), index) << payload.dump();
+                }
+                qsort_parameters_found = true;
+            }
         } else if (entity.kind == "symbol") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             ASSERT_TRUE(payload.at("name").is_string()) << entity.source_id;
@@ -289,8 +327,27 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             ASSERT_TRUE(model.at("id").is_string()) << entity.source_id;
             ASSERT_TRUE(model.at("name").is_string()) << entity.source_id;
             ASSERT_TRUE(model.at("kind").is_string()) << entity.source_id;
+            data_type_kinds.emplace(model.at("kind").get<std::string>());
+            data_type_ids.emplace(model.at("id").get<std::string>());
+            data_type_models_by_id.emplace(model.at("id").get<std::string>(), model);
+            ASSERT_EQ(model.value("file_id", std::string{}), "type-file.ghidra") << entity.source_id;
             normalized_void_type_found |= model.at("id") == "type.void" && model.at("name") == "void_t" &&
                                           model.at("kind") == "void";
+            if (model.at("kind") == "pointer") {
+                // Ghidra's negative default pointer width is metadata, not a byte count; the target architecture
+                // must choose the native pointer size when the normalized descriptor keeps this value at zero.
+                ++pointer_type_count;
+                EXPECT_LE(model.value("size", 0U), 16U) << entity.source_id << ": " << model.dump();
+                EXPECT_LE(model.value("alignment", 0U), 16U) << entity.source_id << ": " << model.dump();
+            }
+        } else if (entity.kind == "data_type_file") {
+            const auto payload = nlohmann::json::parse(entity.payload_json);
+            const auto& model = payload.at("model");
+            ASSERT_EQ(model.at("id"), "type-file.ghidra");
+            ASSERT_EQ(model.at("relative_path"), "types/ghidra.h");
+            ASSERT_TRUE(model.at("type_ids").is_array());
+            imported_type_file_members = model.at("type_ids").size();
+            imported_type_file_found = true;
         } else if (entity.kind == "reference") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             ASSERT_TRUE(payload.at("source_address").is_string()) << entity.source_id;
@@ -315,6 +372,11 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
             EXPECT_FALSE(payload.at("mnemonic").get<std::string>().empty()) << entity.source_id;
             ASSERT_TRUE(payload.at("operands").is_array()) << entity.source_id;
             ASSERT_TRUE(payload.at("flow_type").is_string()) << entity.source_id;
+            if (payload.at("address") == "0x14000130b" && payload.at("flow_type") == "UNCONDITIONAL_JUMP") {
+                ASSERT_TRUE(payload.contains("flow_target")) << payload.dump();
+                EXPECT_EQ(payload.at("flow_target"), "0x1400012b0") << payload.dump();
+                direct_tail_target_found = true;
+            }
             if (payload.at("decode_status") == "decoded")
                 ++decoded_instruction_count;
         } else if (entity.kind == "string") {
@@ -355,6 +417,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_EQ(counts["function"], 408U);
     EXPECT_EQ(counts["symbol"], 4'828U);
     EXPECT_EQ(counts["data_type"], 4'837U);
+    EXPECT_EQ(counts["data_type_file"], 1U);
     EXPECT_EQ(counts["defined_data"], 3'179U);
     EXPECT_EQ(counts["string"], 800U);
     EXPECT_GT(decoded_string_count, 0U);
@@ -370,7 +433,86 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_GT(counts["reference"], 0U);
     EXPECT_TRUE(named_global_symbol_found) << named_global_payload;
     EXPECT_TRUE(normalized_void_type_found);
+    EXPECT_GT(pointer_type_count, 0U);
     EXPECT_TRUE(function_signature_link_found);
+    EXPECT_TRUE(imported_type_file_found);
+    EXPECT_EQ(imported_type_file_members, data_type_ids.size());
+    EXPECT_EQ(data_type_ids.size(), counts["data_type"]);
+    // Built-in DB rows omit widths that Ghidra resolves through Program DataOrganization; these concrete assertions
+    // protect the fields used by Entity layout and the scalar types referenced by imported function signatures.
+    ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.115"));
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.115").at("name"), "int");
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.115").at("kind"), "signed_integer");
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.115").at("size"), 4U);
+    ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.120"));
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.120").at("name"), "longlong");
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.120").at("kind"), "signed_integer");
+    EXPECT_EQ(data_type_models_by_id.at("ghidra.type.120").at("size"), 8U);
+    ASSERT_TRUE(data_type_models_by_id.contains("ghidra.type.72057594037927958"));
+    const auto& entity_type = data_type_models_by_id.at("ghidra.type.72057594037927958");
+    EXPECT_EQ(entity_type.at("name"), "Entity");
+    EXPECT_EQ(entity_type.at("namespace_name"), "engine");
+    EXPECT_EQ(entity_type.at("size"), 24U);
+    ASSERT_EQ(entity_type.at("fields").size(), 3U);
+    EXPECT_EQ(entity_type.at("fields")[0].at("offset"), 0U);
+    EXPECT_EQ(entity_type.at("fields")[0].at("type_id"), "ghidra.type.120");
+    EXPECT_EQ(entity_type.at("fields")[1].at("offset"), 8U);
+    EXPECT_EQ(entity_type.at("fields")[1].at("type_id"), "ghidra.type.115");
+    EXPECT_EQ(entity_type.at("fields")[2].at("offset"), 16U);
+    const auto entity_name_type_id = entity_type.at("fields")[2].at("type_id").get<std::string>();
+    ASSERT_TRUE(data_type_models_by_id.contains(entity_name_type_id));
+    EXPECT_EQ(data_type_models_by_id.at(entity_name_type_id).at("kind"), "pointer");
+    EXPECT_EQ(data_type_models_by_id.at(entity_name_type_id).at("size"), 0U);
+    ASSERT_TRUE(update_entity_pointer_model.is_object());
+    EXPECT_EQ(update_entity_pointer_model.value("return_type_id", std::string{}), "ghidra.type.115");
+    EXPECT_EQ(update_entity_pointer_model.value("calling_convention", std::string{}), "__cdecl");
+    const auto& update_parameters = update_entity_pointer_model.at("parameters");
+    ASSERT_EQ(update_parameters.size(), 2U);
+    const auto update_entity_pointer_type_id = update_parameters[0].at("type_id").get<std::string>();
+    ASSERT_TRUE(data_type_models_by_id.contains(update_entity_pointer_type_id));
+    const auto& update_entity_pointer_type = data_type_models_by_id.at(update_entity_pointer_type_id);
+    EXPECT_EQ(update_entity_pointer_type.at("kind"), "pointer");
+    EXPECT_EQ(update_entity_pointer_type.at("element_type"), entity_type.at("id"));
+    EXPECT_EQ(update_parameters[1].at("type_id"), "ghidra.type.115");
+
+    ASSERT_TRUE(qsort_model.is_object());
+    const auto& qsort_parameters = qsort_model.at("parameters");
+    ASSERT_EQ(qsort_parameters.size(), 4U);
+    EXPECT_EQ(qsort_model.value("return_type_id", std::string{}), "type.void");
+    EXPECT_EQ(qsort_model.value("calling_convention", std::string{}), "__cdecl");
+    const auto qsort_size_type_id = qsort_parameters[1].at("type_id").get<std::string>();
+    ASSERT_TRUE(data_type_models_by_id.contains(qsort_size_type_id));
+    const auto& qsort_size_alias = data_type_models_by_id.at(qsort_size_type_id);
+    EXPECT_EQ(qsort_size_alias.at("kind"), "typedef");
+    EXPECT_EQ(qsort_size_alias.at("name"), "ulong64");
+    ASSERT_TRUE(data_type_models_by_id.contains(qsort_size_alias.at("element_type").get<std::string>()));
+    const auto& qsort_size_base =
+        data_type_models_by_id.at(qsort_size_alias.at("element_type").get<std::string>());
+    EXPECT_EQ(qsort_size_base.at("kind"), "unsigned_integer");
+    EXPECT_EQ(qsort_size_base.at("size"), 8U);
+    const auto callback_pointer_id = qsort_parameters[3].at("type_id").get<std::string>();
+    ASSERT_TRUE(data_type_models_by_id.contains(callback_pointer_id));
+    const auto& callback_pointer = data_type_models_by_id.at(callback_pointer_id);
+    EXPECT_EQ(callback_pointer.at("kind"), "pointer");
+    ASSERT_TRUE(data_type_models_by_id.contains(callback_pointer.at("element_type").get<std::string>()));
+    const auto& callback_signature =
+        data_type_models_by_id.at(callback_pointer.at("element_type").get<std::string>());
+    EXPECT_EQ(callback_signature.at("kind"), "function_definition");
+    EXPECT_EQ(callback_signature.at("namespace_name"), "");
+    ASSERT_TRUE(callback_signature.at("function_signature").is_object());
+    EXPECT_EQ(callback_signature.at("function_signature").at("return_type"), "ghidra.type.115");
+    EXPECT_EQ(callback_signature.at("function_signature").at("calling_convention"), "__cdecl");
+    ASSERT_EQ(callback_signature.at("function_signature").at("parameters").size(), 2U);
+    EXPECT_EQ(callback_signature.at("source_archive"), "ghidra.gzf");
+    EXPECT_TRUE(data_type_kinds.contains("structure"));
+    EXPECT_TRUE(data_type_kinds.contains("enumeration"));
+    EXPECT_TRUE(data_type_kinds.contains("function_definition"));
+    EXPECT_TRUE(data_type_kinds.contains("typedef"));
+    EXPECT_TRUE(data_type_kinds.contains("pointer"));
+    EXPECT_TRUE(data_type_kinds.contains("array"));
+    EXPECT_TRUE(update_entity_pointer_parameters_found);
+    EXPECT_TRUE(qsort_parameters_found);
+    EXPECT_TRUE(direct_tail_target_found);
     EXPECT_TRUE(incoming_reference_to_engine_state_found);
     EXPECT_TRUE(engine_state_reference_sources.contains("0x140001000"));
     EXPECT_TRUE(engine_state_reference_sources.contains("0x140001009"));

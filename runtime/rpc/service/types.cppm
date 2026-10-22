@@ -68,12 +68,50 @@ public:
 
     /// Builds the JSON value that represents a generated data-type file.
     /// @param file Generated data-type file binding to create, update, or remove.
+    /// @return File identity, path, revision, and its renderable top-level type members.
+    /// @throws RpcError if bounded datatype paging fails while resolving a large generated header.
     [[nodiscard]] JsonValue type_file_value(const core::DataTypeFileBinding& file) const {
         JsonValue::Array ids;
-        for (const auto& id : file.type_ids) {
-            const auto type = context_.facade ? context_.facade->query()->data_type(id) : std::nullopt;
-            if (type && type->kind != core::DataTypeKind::pointer && type->kind != core::DataTypeKind::array)
-                ids.emplace_back(id);
+        std::unordered_set<std::string> renderable_types;
+        if (context_.facade && !file.type_ids.empty()) {
+            const auto query = context_.facade->query();
+            if (file.type_ids.size() <= core::contracts::maximum_project_model_enumeration_page_size) {
+                // Small user-authored files are cheaper to resolve by ID than to scan the project's full type catalog.
+                for (const auto& id : file.type_ids) {
+                    const auto type = query->data_type(id);
+                    if (type && type->kind != core::DataTypeKind::pointer && type->kind != core::DataTypeKind::array)
+                        renderable_types.emplace(id);
+                }
+            } else {
+                // Imported headers can own thousands of descriptors; bounded pages avoid one SQLite identity lookup
+                // per member while keeping the materialized datatype working set capped at one 64-row page.
+                using Kind = core::contracts::ProjectModelEnumerationKind;
+                const std::unordered_set<std::string> requested_types(file.type_ids.begin(), file.type_ids.end());
+                std::optional<std::size_t> total_count;
+                std::size_t offset{};
+                while (!total_count || offset < *total_count) {
+                    const auto page = query->project_model_enumeration_page({Kind::data_types}, offset,
+                                                                            core::contracts::maximum_project_model_enumeration_page_size);
+                    if (!page)
+                        throw RpcError{-32001, page.error().message};
+                    if (page->kind != Kind::data_types || page->offset != offset ||
+                        (total_count && page->total_count != *total_count))
+                        throw RpcError{-32001, "The generated type header encountered an inconsistent type page."};
+                    total_count = page->total_count;
+                    const auto* types = std::get_if<std::vector<core::DataTypeDescriptor>>(&page->rows);
+                    if (types == nullptr || (types->empty() && offset != *total_count))
+                        throw RpcError{-32001, "The generated type header encountered an incomplete type page."};
+                    for (const auto& type : *types) {
+                        if (requested_types.contains(type.id) && type.kind != core::DataTypeKind::pointer &&
+                            type.kind != core::DataTypeKind::array)
+                            renderable_types.emplace(type.id);
+                    }
+                    offset += types->size();
+                }
+            }
+            for (const auto& id : file.type_ids)
+                if (renderable_types.contains(id))
+                    ids.emplace_back(id);
         }
         const auto path = std::filesystem::path(file.relative_path);
         return object(

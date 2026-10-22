@@ -1815,6 +1815,46 @@ private:
                     if (const auto* no_return = payload.find("no_return");
                         no_return != nullptr && no_return->is_boolean())
                         signature.no_return = no_return->boolean();
+                    if (const auto* variadic = payload.find("variadic");
+                        variadic != nullptr && variadic->is_boolean())
+                        signature.variadic = variadic->boolean();
+                    if (const auto* inline_hint = payload.find("inline_hint");
+                        inline_hint != nullptr && inline_hint->is_boolean())
+                        signature.inline_hint = inline_hint->boolean();
+                    if (const auto* this_call = payload.find("this_call");
+                        this_call != nullptr && this_call->is_boolean())
+                        signature.this_call = this_call->boolean();
+                    // Rebuild the ordered common signature here because the workspace model, decompiler, and source
+                    // renderer all consume FunctionParameter objects rather than the lossless JSON payload.
+                    if (const auto* parameters = payload.find("parameters"); parameters != nullptr) {
+                        if (!parameters->is_array())
+                            throw RpcError{-32001, "An imported function signature has malformed parameters."};
+                        for (const auto& value : parameters->array()) {
+                            const auto* parameter_name = value.find("name");
+                            const auto* parameter_type = value.find("type_id");
+                            const auto* ordinal = value.find("ordinal");
+                            if (!value.is_object() || parameter_name == nullptr || !parameter_name->is_string() ||
+                                parameter_type == nullptr || !parameter_type->is_string() ||
+                                parameter_type->string().empty() || ordinal == nullptr || !ordinal->is_integer() ||
+                                ordinal->integer() < 0 ||
+                                static_cast<std::uint64_t>(ordinal->integer()) >
+                                    std::numeric_limits<std::uint32_t>::max())
+                                throw RpcError{-32001, "An imported function parameter is missing its name, type, or ordinal."};
+
+                            core::FunctionParameter parameter;
+                            parameter.name = parameter_name->string();
+                            parameter.type = core::DataTypeId{parameter_type->string()};
+                            parameter.ordinal = static_cast<std::uint32_t>(ordinal->integer());
+                            if (const auto* id = value.find("id"); id != nullptr && id->is_string())
+                                parameter.id = id->string();
+                            if (const auto* comment = value.find("comment"); comment != nullptr && comment->is_string())
+                                parameter.comment = comment->string();
+                            if (const auto* indirect = value.find("indirect"); indirect != nullptr && indirect->is_boolean())
+                                parameter.indirect = indirect->boolean();
+                            signature.parameters.push_back(std::move(parameter));
+                        }
+                        std::ranges::sort(signature.parameters, {}, &core::FunctionParameter::ordinal);
+                    }
                     function.signature = std::move(signature);
                     function.signature_state = core::FactState::present;
                 }
@@ -1928,6 +1968,13 @@ private:
                 instruction.flow.has_fallthrough = flow.find("JUMP") == std::string::npos &&
                                                    flow.find("RETURN") == std::string::npos;
                 instruction.flow.terminal = !instruction.flow.has_fallthrough;
+                if (const auto* flow_target = payload.find("flow_target"); flow_target != nullptr) {
+                    // Direct RAM targets let function lookup resolve calls and tail jumps; indirect varnodes are
+                    // deliberately omitted by extraction and never become fabricated addresses here.
+                    if (!flow_target->is_string())
+                        throw RpcError{-32001, "An imported instruction has a malformed direct flow target."};
+                    instruction.flow.target = parse_address(flow_target->string());
+                }
                 result.push_back(std::move(instruction));
             }
             if (page->entities.empty()) {

@@ -68,6 +68,115 @@ TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
     EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
 }
 
+/// Verifies a migrated GZF callback retains its real function type, scalar ABI widths, and valid generated aliases.
+TEST(RuntimeRpcTypeRendering, RendersGzfCallbackPointersAndWidthExplicitAbiTypes) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor int4;
+    int4.id = "ghidra.type.int";
+    int4.name = "int";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.source_archive = "ghidra.gzf";
+    types.emplace(int4.id, int4);
+
+    core::DataTypeDescriptor uint8;
+    uint8.id = "ghidra.type.ulonglong";
+    uint8.name = "ulonglong";
+    uint8.kind = core::DataTypeKind::unsigned_integer;
+    uint8.size = 8U;
+    uint8.source_archive = "ghidra.gzf";
+    types.emplace(uint8.id, uint8);
+
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    void_type.source_archive = "ghidra.gzf";
+    types.emplace(void_type.id, void_type);
+
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "ghidra.type.void-pointer";
+    void_pointer.name = "void_pointer";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.element_type = void_type.id;
+    void_pointer.source_archive = "ghidra.gzf";
+    types.emplace(void_pointer.id, void_pointer);
+
+    core::DataTypeDescriptor ulong64;
+    ulong64.id = "ghidra.type.ulong64";
+    ulong64.name = "ulong64";
+    ulong64.kind = core::DataTypeKind::typedef_type;
+    ulong64.element_type = uint8.id;
+    ulong64.source_archive = "ghidra.gzf";
+    types.emplace(ulong64.id, ulong64);
+
+    core::DataTypeDescriptor callback;
+    callback.id = "ghidra.type.callback";
+    callback.name = "_func___cdecl_int_void_ptr_void_ptr";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        int4.id,
+        {{"left", "left", void_pointer.id, 0U, {}, {}}, {"right", "right", void_pointer.id, 1U, {}, {}}},
+        "__cdecl", false, false, false, false, {}};
+    types.emplace(callback.id, callback);
+
+    core::DataTypeDescriptor callback_pointer;
+    callback_pointer.id = "ghidra.type.callback-pointer";
+    callback_pointer.name = "callback_pointer";
+    callback_pointer.kind = core::DataTypeKind::pointer;
+    callback_pointer.element_type = callback.id;
+    callback_pointer.source_archive = "ghidra.gzf";
+    types.emplace(callback_pointer.id, callback_pointer);
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const auto spelling = [&resolve](std::string_view id) {
+        return source::TypeRendering::source_spelling(id, resolve);
+    };
+    const auto declaration = [&resolve](std::string_view id, std::string name) {
+        return source::TypeRendering::source_declaration(id, std::move(name), resolve);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = spelling,
+        .source_type_declaration = declaration,
+    };
+
+    EXPECT_EQ(spelling(int4.id), "int4");
+    EXPECT_EQ(spelling(ulong64.id), "uint8");
+    EXPECT_EQ(declaration(callback_pointer.id, "param_4"),
+              "int4 (__cdecl *param_4)(void_t *left, void_t *right)");
+
+    core::FunctionSnapshot qsort;
+    qsort.name = "qsort";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{void_type.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters = {
+        {"param_1", core::DataTypeId{void_pointer.id}, {}, 0U, false},
+        {"param_2", core::DataTypeId{ulong64.id}, {}, 1U, false},
+        {"param_3", core::DataTypeId{ulong64.id}, {}, 2U, false},
+        {"param_4", core::DataTypeId{callback_pointer.id}, {}, 3U, false},
+    };
+    qsort.signature = signature;
+    const auto qsort_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        qsort, "void_t __cdecl qsort(void) { }", qsort.signature, context);
+    EXPECT_EQ(qsort_declaration,
+              "void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
+              "int4 (__cdecl *param_4)(void_t *left, void_t *right))");
+
+    const std::array type_rows{int4, uint8, void_type, callback};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(type_rows, "types/ghidra.h", context);
+    EXPECT_NE(header.find("using int4 = std::int32_t;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using uint8 = std::uint64_t;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using _func___cdecl_int_void_ptr_void_ptr = int4 (__cdecl)("), std::string::npos)
+        << header;
+    EXPECT_EQ(header.find("namespace !_anon_funcs_"), std::string::npos) << header;
+}
+
 /// Verifies PDB namespaces render as valid C++ scopes and the generated function header includes the owning type file.
 TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;

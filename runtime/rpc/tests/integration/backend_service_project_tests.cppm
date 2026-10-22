@@ -89,8 +89,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
 }
 
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
-/// Exact counts guard against dropping named functions or secondary program managers; search assertions also verify
-/// that the compact migration projection feeds the ordinary function search experience.
+/// Exact counts and native type-file queries guard type visibility; source assertions compare saved parameter names and
+/// direct tail-call behavior with the native-function reports after the compact snapshot is projected.
 TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive) {
     const auto project_root =
         std::filesystem::temp_directory_path() /
@@ -304,6 +304,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto imported_void = migration_service.handle("type/get", object({{"typeId", "type.void"}}));
     EXPECT_EQ(imported_void.at("name").string(), "void_t");
     EXPECT_EQ(imported_void.at("kind").string(), "primitive");
+    const auto imported_type_files = migration_service.handle("type/file/list", object({}));
+    const auto imported_ghidra_header = std::ranges::find_if(
+        imported_type_files.array(), [](const auto& file) {
+            return file.at("relativePath").string() == "types/ghidra.h";
+        });
+    ASSERT_NE(imported_ghidra_header, imported_type_files.array().end()) << imported_type_files.stringify();
+    EXPECT_TRUE(imported_ghidra_header->at("readonly").boolean());
+    EXPECT_GT(imported_ghidra_header->at("typeIds").array().size(), 1'000U);
+    EXPECT_TRUE(std::ranges::any_of(imported_ghidra_header->at("typeIds").array(), [](const auto& type_id) {
+        return type_id.string() == "type.void";
+    })) << imported_ghidra_header->stringify();
 
     // Ghidra's FROM REFS records are expected to be queryable as native incoming references, with the original
     // instruction sources and normalized target address intact after the compact snapshot has been projected.
@@ -342,6 +353,18 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                result.at("navigation").at("address").string() == "0x140017AB4";
     })) << searched_global.stringify();
 
+    // Compact GZF imports retain type descriptors under migration_entities, so this assertion proves Global Search
+    // can find a named imported type even though no per-type TypeStateChanged event populated the native FTS index.
+    const auto searched_type = checked_migration_rpc(
+        "named imported type search", "search/global",
+        object({{"query", "Entity"}, {"filter", "types"}, {"categoryFilter", "all"},
+                {"limit", std::int64_t{5}}, {"requestId", "migration-entity-type-search"}}));
+    EXPECT_GT(searched_type.at("totalCount").integer(), 0) << searched_type.stringify();
+    EXPECT_TRUE(std::ranges::any_of(searched_type.at("results").array(), [](const auto& result) {
+        return result.at("name").string() == "Entity" && result.at("category").string() == "struct" &&
+               result.at("navigation").at("typeFileRelativePath").string() == "types/ghidra.h";
+    })) << searched_type.stringify();
+
     // Compact imports have no one-event-per-function index rows, so the standard empty and ID queries must use their
     // already-materialized snapshot records while preserving the same paging and entity-name response contract.
     const auto searchable_functions = checked_migration_rpc("empty function search",
@@ -361,6 +384,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                result.at("name").string() == first_function_result.at("name").string();
     }));
     // The imported function must enter the native decompiler with its migration snapshot and restored PE memory.
+    // A focused nested capture avoids the archive and type-catalog queries exhausting the telemetry test buffer.
+    telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = checked_migration_rpc("initial function decompilation",
         "decompiler/get", object({{"functionId", first_function_result.at("id").string()}}));
     ASSERT_TRUE(decompiled_function.at("source").is_string()) << decompiled_function.stringify();
@@ -384,6 +409,127 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_NE(target_source.find("engine_state = engine_state + 0x11"), std::string::npos) << target_source;
     EXPECT_EQ(target_source.find("type.void"), std::string::npos) << target_source;
     EXPECT_EQ(target_source.find("DAT_140017ab4"), std::string::npos) << target_source;
+
+    // The native report records update_entity_pointer's external JMP as a tail call to update_entity; the imported
+    // direct target must let the decompiler model that continuation instead of synthesizing an out-of-bounds halt.
+    // Resolves a stable imported function ID through the same literal search path used by Global Search.
+    const auto find_migrated_function = [&](std::string_view name, std::string_view request_id) {
+        const auto page = checked_migration_rpc(
+            "named migration function search", "search/global",
+            object({{"query", std::string{name}}, {"filter", "functions"}, {"categoryFilter", "all"},
+                    {"limit", std::int64_t{5}}, {"requestId", std::string{request_id}}}));
+        const auto found = std::ranges::find_if(page.at("results").array(), [&](const auto& item) {
+            return item.at("name").string() == name;
+        });
+        if (found == page.at("results").array().end())
+            throw std::runtime_error("Named migrated function was not found: " + std::string{name} + " " +
+                                     page.stringify());
+        return found->at("id").string();
+    };
+    const auto update_entity_pointer_id = find_migrated_function(
+        "update_entity_pointer", "migration-update-entity-pointer-search");
+    const auto update_entity_pointer_source = checked_migration_rpc(
+        "tail-call function decompilation", "decompiler/get", object({{"functionId", update_entity_pointer_id}}));
+    const auto& update_entity_pointer_text = update_entity_pointer_source.at("source").string();
+    const auto update_signature_position = update_entity_pointer_text.find("update_entity_pointer(");
+    const auto update_signature_start = update_signature_position == std::string::npos
+                                            ? std::string::npos
+                                            : update_entity_pointer_text.rfind('\n', update_signature_position);
+    const auto update_signature_end = update_signature_position == std::string::npos
+                                          ? std::string::npos
+                                          : update_entity_pointer_text.find('\n', update_signature_position);
+    const auto update_signature = update_signature_position == std::string::npos
+                                      ? std::string{}
+                                      : update_entity_pointer_text.substr(
+                                            update_signature_start == std::string::npos ? 0U : update_signature_start + 1U,
+                                            (update_signature_end == std::string::npos ? update_entity_pointer_text.size()
+                                                                                        : update_signature_end) -
+                                                (update_signature_start == std::string::npos
+                                                     ? 0U
+                                                     : update_signature_start + 1U));
+    // Preserve the bounded provider-stage evidence in assertion output so an empty body can be traced to the
+    // instruction, flow, prototype, or native-decompiler boundary without rerunning the archive extractor.
+    std::string decompiler_span_summary;
+    for (const auto& span : function_decompilation_spans.spans()) {
+        if (span.name != "decompiler.native" && span.name != "decompiler.request" &&
+            span.name != "decompiler.prototype.install" && span.name != "decompiler.artifact.get")
+            continue;
+        decompiler_span_summary += span.name + " [" + span.outcome + "]";
+        for (const auto& attribute : span.attributes) {
+            const bool diagnostic_attribute = attribute.key.find("recode.error.") == 0U ||
+                                              attribute.key.ends_with("failure_stage") ||
+                                              attribute.key.ends_with("exception_stage") ||
+                                              attribute.key.ends_with("prototype.parameter_count") ||
+                                              attribute.key.ends_with("imported_tail_candidate_jump_count") ||
+                                              attribute.key.ends_with("accepted_callreturn_override_count") ||
+                                              attribute.key.ends_with("direct_jump_candidate_count") ||
+                                              attribute.key.ends_with("direct_jump_override_count") ||
+                                              attribute.key.ends_with("body.name") ||
+                                              attribute.key.ends_with("decoded_instruction_count") ||
+                                              attribute.key.ends_with("source_artifact.cache_outcome");
+            if (!diagnostic_attribute)
+                continue;
+            decompiler_span_summary += "\n  " + attribute.key + "=" + std::visit([](const auto& value) {
+                using Value = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<Value, std::string>)
+                    return value;
+                else if constexpr (std::is_same_v<Value, bool>)
+                    return std::string{value ? "true" : "false"};
+                else
+                    return std::to_string(value);
+            }, attribute.value);
+        }
+        decompiler_span_summary += "\n";
+    }
+    EXPECT_NE(update_entity_pointer_text.find("update_entity_pointer("), std::string::npos)
+        << update_entity_pointer_text;
+    EXPECT_NE(update_entity_pointer_text.find("param_1"), std::string::npos) << update_entity_pointer_text;
+    EXPECT_NE(update_entity_pointer_text.find("param_2"), std::string::npos) << update_entity_pointer_text;
+    EXPECT_NE(update_signature.find("int4 __cdecl update_entity_pointer("), std::string::npos) << update_signature;
+    EXPECT_NE(update_signature.find("engine::Entity* param_1"), std::string::npos) << update_signature;
+    EXPECT_NE(update_signature.find("int4 param_2"), std::string::npos) << update_signature;
+    EXPECT_NE(update_entity_pointer_text.find("update_entity("), std::string::npos)
+        << update_entity_pointer_text << "\nDecompiler spans:\n" << decompiler_span_summary;
+    EXPECT_EQ(update_entity_pointer_text.find("halt_missing"), std::string::npos) << update_entity_pointer_text;
+    EXPECT_EQ(update_entity_pointer_text.find("Function flows out of bounds"), std::string::npos)
+        << update_entity_pointer_text;
+
+    // qsort is the richer report reference: its saved signature must retain the four typed, named arguments.
+    const auto qsort_id = find_migrated_function("qsort", "migration-qsort-search");
+    const auto qsort_source = checked_migration_rpc(
+        "qsort report comparison", "decompiler/get", object({{"functionId", qsort_id}}));
+    const auto& qsort_text = qsort_source.at("source").string();
+    const auto qsort_signature_position = qsort_text.find("qsort(");
+    const auto qsort_signature_start = qsort_signature_position == std::string::npos
+                                          ? std::string::npos
+                                          : qsort_text.rfind('\n', qsort_signature_position);
+    const auto qsort_signature_end = qsort_signature_position == std::string::npos
+                                        ? std::string::npos
+                                        : qsort_text.find('\n', qsort_signature_position);
+    const auto qsort_signature = qsort_signature_position == std::string::npos
+                                     ? std::string{}
+                                     : qsort_text.substr(
+                                           qsort_signature_start == std::string::npos ? 0U : qsort_signature_start + 1U,
+                                           (qsort_signature_end == std::string::npos ? qsort_text.size()
+                                                                                     : qsort_signature_end) -
+                                               (qsort_signature_start == std::string::npos
+                                                    ? 0U
+                                                    : qsort_signature_start + 1U));
+    EXPECT_NE(qsort_text.find("qsort("), std::string::npos) << qsort_text;
+    EXPECT_NE(qsort_text.find("param_1"), std::string::npos) << qsort_text;
+    EXPECT_NE(qsort_text.find("param_2"), std::string::npos) << qsort_text;
+    EXPECT_NE(qsort_text.find("param_3"), std::string::npos) << qsort_text;
+    EXPECT_NE(qsort_text.find("param_4"), std::string::npos) << qsort_text;
+    EXPECT_EQ(qsort_text.find("qsort(void)"), std::string::npos) << qsort_text;
+    // Match qsort's four typed parameters from FUN_140002200.md. GZF stores the callback as an anonymous
+    // FunctionDefinition rather than the PDB-only PdbFunctionType_4219 alias emitted by the native report path.
+    EXPECT_NE(qsort_signature.find("void_t __cdecl qsort("), std::string::npos) << qsort_signature;
+    EXPECT_NE(qsort_signature.find("void_t* param_1"), std::string::npos) << qsort_signature;
+    EXPECT_NE(qsort_signature.find("uint8 param_2"), std::string::npos) << qsort_signature;
+    EXPECT_NE(qsort_signature.find("uint8 param_3"), std::string::npos) << qsort_signature;
+    EXPECT_NE(qsort_signature.find("int4 (__cdecl *param_4)(void_t *param_0, void_t *param_1)"), std::string::npos)
+        << qsort_signature;
+
     const auto committed_imports =
         (*database)->scalar_u64("SELECT COUNT(*) FROM migration_imports WHERE project_id = ?", project_id);
     ASSERT_TRUE(committed_imports.has_value()) << (committed_imports ? "" : committed_imports.error().message);
