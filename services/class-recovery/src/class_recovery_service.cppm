@@ -12643,7 +12643,13 @@ public:
         // every field; an open or unavailable target remains a possible memory writer.
         std::vector<std::vector<std::uint32_t>> callers_by_callee(work.size());
         std::vector<bool> function_has_open_call_effect(work.size());
-        std::vector<std::set<std::uint32_t>> function_callees(work.size());
+        // A dense stamp suppresses repeated callsite candidates without retaining a tree node for every unique edge.
+        // The reverse adjacency is the only persistent representation of the resolved function-level call graph.
+        const auto no_caller_stamp = std::numeric_limits<std::size_t>::max();
+        std::vector<std::size_t> last_caller_by_callee(work.size(), no_caller_stamp);
+        std::uint64_t function_callee_candidate_row_count{};
+        std::uint64_t function_callee_edge_row_count{};
+        std::uint64_t function_callee_duplicate_candidate_row_count{};
         using FunctionEntryKey = std::pair<std::string, std::uint64_t>;
         std::map<FunctionEntryKey, std::uint32_t> function_by_entry;
         for (std::size_t function_index = 0U; function_index < work.size(); ++function_index) {
@@ -12652,8 +12658,33 @@ public:
                 FunctionEntryKey{function.entry.space.name(), function.entry.offset},
                 static_cast<std::uint32_t>(function_index));
         }
+        /// Adds a valid call-target candidate once to the reverse may-write adjacency.
+        /// @param caller_index Dense staged-function index of the caller currently being scanned.
+        /// @param callee_index Dense staged-function index resolved from a target or entry fact.
+        /// @param caller_has_resolved_callee Tracks the old forward-set nonempty condition used by direct fallback.
+        /// @sideeffects Updates bounded edge counters, marks unresolved invalid indexes open, and appends each unique
+        /// caller/callee pair to the reverse adjacency in caller-index order.
+        const auto append_callee_candidate = [&](std::size_t caller_index, std::uint32_t callee_index,
+                                                 bool& caller_has_resolved_callee) {
+            if (callee_index >= last_caller_by_callee.size()) {
+                function_has_open_call_effect[caller_index] = true;
+                ++memory_call_target_query_failure_count;
+                return;
+            }
+            caller_has_resolved_callee = true;
+            add_saturated(function_callee_candidate_row_count, 1U);
+            auto& last_caller = last_caller_by_callee[callee_index];
+            if (last_caller == caller_index) {
+                add_saturated(function_callee_duplicate_candidate_row_count, 1U);
+                return;
+            }
+            last_caller = caller_index;
+            callers_by_callee[callee_index].push_back(static_cast<std::uint32_t>(caller_index));
+            add_saturated(function_callee_edge_row_count, 1U);
+        };
         for (std::size_t caller_index = 0U; caller_index < work.size(); ++caller_index) {
             const auto& caller = work[caller_index];
+            bool caller_has_resolved_callee{};
             for (const auto& call : caller.graph->call_boundaries) {
                 if (memory_call_target_query_count >= policy.maximum_work_items) {
                     function_has_open_call_effect[caller_index] = true;
@@ -12678,7 +12709,8 @@ public:
                         function_has_open_call_effect[caller_index] = true;
                         continue;
                     }
-                    function_callees[caller_index].insert(target_work->function_index);
+                    append_callee_candidate(caller_index, target_work->function_index,
+                                            caller_has_resolved_callee);
                 }
                 for (const auto& target_entry : target_snapshot->entries) {
                     const auto target = function_by_entry.find(
@@ -12686,9 +12718,10 @@ public:
                     if (target == function_by_entry.end())
                         function_has_open_call_effect[caller_index] = true;
                     else
-                        function_callees[caller_index].insert(target->second);
+                        append_callee_candidate(caller_index, target->second,
+                                                caller_has_resolved_callee);
                 }
-                if (function_callees[caller_index].empty() &&
+                if (!caller_has_resolved_callee &&
                     target_snapshot->functions.empty() && target_snapshot->entries.empty() &&
                     call.direct_target) {
                     const auto& address_space = caller.graph->function.entry.space.name();
@@ -12697,16 +12730,28 @@ public:
                     if (target == function_by_entry.end())
                         function_has_open_call_effect[caller_index] = true;
                     else
-                        function_callees[caller_index].insert(target->second);
+                        append_callee_candidate(caller_index, target->second,
+                                                caller_has_resolved_callee);
                 }
             }
-            for (const auto callee_index : function_callees[caller_index])
-                callers_by_callee[callee_index].push_back(static_cast<std::uint32_t>(caller_index));
         }
-        for (auto& callers : callers_by_callee) {
-            std::ranges::sort(callers);
-            callers.erase(std::unique(callers.begin(), callers.end()), callers.end());
-        }
+        // Caller indexes increase monotonically and the dense stamp emits at most one row per caller/callee pair, so
+        // every reverse adjacency is already sorted and unique without a second sort or deduplication pass.
+        std::uint64_t callee_membership_marker_capacity_bytes{};
+        add_capacity_bytes(callee_membership_marker_capacity_bytes, last_caller_by_callee.capacity(),
+                           sizeof(std::size_t));
+        memory_state_span.attribute("class_recovery.memory_state.callee_candidate_row_count",
+                                    bounded_telemetry_count(function_callee_candidate_row_count));
+        memory_state_span.attribute("class_recovery.memory_state.callee_edge_count",
+                                    bounded_telemetry_count(function_callee_edge_row_count));
+        memory_state_span.attribute(
+            "class_recovery.memory_state.callee_candidate_duplicate_row_count",
+            bounded_telemetry_count(function_callee_duplicate_candidate_row_count));
+        memory_state_span.attribute("class_recovery.memory_state.callee_membership_rows_avoided",
+                                    bounded_telemetry_count(function_callee_edge_row_count));
+        memory_state_span.attribute("class_recovery.memory_state.callee_membership_marker_capacity_bytes",
+                                    bounded_telemetry_count(callee_membership_marker_capacity_bytes));
+        std::vector<std::size_t>{}.swap(last_caller_by_callee);
         std::vector<bool> function_may_write_memory = function_has_store;
         std::vector<bool> function_has_interprocedural_write(work.size());
         std::deque<std::uint32_t> pending_memory_writers;
@@ -13324,7 +13369,18 @@ public:
                        telemetry::Field{"call_target_query_count",
                                         static_cast<std::int64_t>(memory_call_target_query_count)},
                        telemetry::Field{"call_target_query_failure_count",
-                                        static_cast<std::int64_t>(memory_call_target_query_failure_count)}});
+                                        static_cast<std::int64_t>(memory_call_target_query_failure_count)},
+                       telemetry::Field{"callee_candidate_row_count",
+                                        bounded_telemetry_count(function_callee_candidate_row_count)},
+                       telemetry::Field{"callee_edge_count",
+                                        bounded_telemetry_count(function_callee_edge_row_count)},
+                       telemetry::Field{"callee_candidate_duplicate_row_count",
+                                        bounded_telemetry_count(
+                                            function_callee_duplicate_candidate_row_count)},
+                       telemetry::Field{"callee_membership_rows_avoided",
+                                        bounded_telemetry_count(function_callee_edge_row_count)},
+                       telemetry::Field{"callee_membership_marker_capacity_bytes",
+                                        bounded_telemetry_count(callee_membership_marker_capacity_bytes)}});
 
         for (std::size_t group_index = 0; group_index < model->object_groups.size(); ++group_index) {
             auto& group = model->object_groups[group_index];

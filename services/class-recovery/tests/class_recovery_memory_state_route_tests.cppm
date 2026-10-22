@@ -935,6 +935,52 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                           std::get<std::int64_t>(field.value) == 2;
                });
     })) << "Structured build logs expose the bounded count of exact guard-field-to-object links.";
+
+    const auto memory_state_span = std::ranges::find(
+        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    // The caller has two callsites to the same relay; the dense stamp must suppress the duplicate edge immediately.
+    const auto read_memory_state_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find_if(memory_state_span->attributes,
+            [&](const telemetry::Field& attribute) { return attribute.key == key; });
+        if (field == memory_state_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto candidate_rows = read_memory_state_count(
+        "class_recovery.memory_state.callee_candidate_row_count");
+    const auto unique_edges = read_memory_state_count("class_recovery.memory_state.callee_edge_count");
+    const auto duplicate_rows = read_memory_state_count(
+        "class_recovery.memory_state.callee_candidate_duplicate_row_count");
+    const auto avoided_forward_rows = read_memory_state_count(
+        "class_recovery.memory_state.callee_membership_rows_avoided");
+    const auto marker_bytes = read_memory_state_count(
+        "class_recovery.memory_state.callee_membership_marker_capacity_bytes");
+    ASSERT_TRUE(candidate_rows);
+    ASSERT_TRUE(unique_edges);
+    ASSERT_TRUE(duplicate_rows);
+    ASSERT_TRUE(avoided_forward_rows);
+    ASSERT_TRUE(marker_bytes);
+    EXPECT_GE(*candidate_rows, 3)
+        << "Both caller callsites and the relay-to-writer call must resolve a target candidate.";
+    EXPECT_GT(*duplicate_rows, 0)
+        << "The two caller callsites resolve to the same relay, which must appear once in reverse adjacency.";
+    EXPECT_EQ(*unique_edges, 2)
+        << "The three staged functions have exactly the caller-to-relay and relay-to-writer edges.";
+    EXPECT_EQ(*duplicate_rows, *candidate_rows - *unique_edges);
+    EXPECT_EQ(*avoided_forward_rows, *unique_edges);
+    EXPECT_GE(*marker_bytes,
+              static_cast<std::int64_t>(model.functions.size() * sizeof(std::size_t)));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Projected local and interprocedural field memory sources")
+            return false;
+        const auto field = std::ranges::find(
+            log.fields, "callee_candidate_duplicate_row_count", &telemetry::Field::key);
+        return field != log.fields.end() && std::get_if<std::int64_t>(&field->value) != nullptr &&
+               *std::get_if<std::int64_t>(&field->value) == *duplicate_rows;
+    })) << "The stage log must expose the duplicate count observed by the bounded stamp table.";
 }
 
 /// Verifies STOREs in an intermediate callee and its leaf compose into one complete nested-call memory path.

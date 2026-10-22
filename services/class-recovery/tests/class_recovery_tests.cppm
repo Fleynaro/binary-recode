@@ -7523,6 +7523,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
 /// tag value comes from the callee's STORE while the historical branch guard remains attached to the call hop.
 TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRoute) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
@@ -7703,6 +7704,52 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
         return field.key == "class_recovery.incomplete_memory_state_invocation_route_count" &&
                std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) == 0;
     }));
+
+    const auto memory_state_span = std::ranges::find(
+        spans.spans(), "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_state_span, spans.spans().end());
+    // Read the bounded graph-construction counters by name so this assertion is stable under attribute ordering.
+    const auto read_memory_state_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find_if(memory_state_span->attributes,
+            [&](const telemetry::Field& attribute) { return attribute.key == key; });
+        if (field == memory_state_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto candidate_rows = read_memory_state_count(
+        "class_recovery.memory_state.callee_candidate_row_count");
+    const auto unique_edges = read_memory_state_count("class_recovery.memory_state.callee_edge_count");
+    const auto duplicate_candidate_rows = read_memory_state_count(
+        "class_recovery.memory_state.callee_candidate_duplicate_row_count");
+    const auto avoided_membership_rows = read_memory_state_count(
+        "class_recovery.memory_state.callee_membership_rows_avoided");
+    const auto marker_capacity_bytes = read_memory_state_count(
+        "class_recovery.memory_state.callee_membership_marker_capacity_bytes");
+    ASSERT_TRUE(candidate_rows);
+    ASSERT_TRUE(unique_edges);
+    ASSERT_TRUE(duplicate_candidate_rows);
+    ASSERT_TRUE(avoided_membership_rows);
+    ASSERT_TRUE(marker_capacity_bytes);
+    EXPECT_GE(*candidate_rows, 2);
+    EXPECT_EQ(*unique_edges, 2)
+        << "The staged caller, relay, and leaf form two unique function-level call edges.";
+    EXPECT_EQ(*duplicate_candidate_rows, *candidate_rows - *unique_edges)
+        << "Target facts from multiple call-boundary sources must deduplicate before reverse adjacency is stored.";
+    EXPECT_EQ(*avoided_membership_rows, *unique_edges)
+        << "One per-function forward set row is avoided for every unique edge represented by reverse adjacency.";
+    EXPECT_GE(*marker_capacity_bytes,
+              static_cast<std::int64_t>(model.functions.size() * sizeof(std::size_t)))
+        << "Duplicate suppression uses one dense caller stamp per staged callee.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Projected local and interprocedural field memory sources")
+            return false;
+        const auto field = std::ranges::find(
+            log.fields, "callee_membership_rows_avoided", &telemetry::Field::key);
+        return field != log.fields.end() && std::get_if<std::int64_t>(&field->value) != nullptr &&
+               *std::get_if<std::int64_t>(&field->value) == *unique_edges;
+    })) << "The stage log must report the same number of redundant forward membership rows removed.";
 
     verify_semantic_reports(
         *global_dfg, "GuardedCalleeStoreCurrentMemoryRoute",

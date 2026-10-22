@@ -1018,7 +1018,7 @@ This continuation took about 13 minutes 11 seconds from 01:59:53 through final r
 
 The use-observation pass now avoids both the temporary memory-access ID directory and the sparse call-boundary operation map. The latter is matched through an ordered streaming join proven by Global DFG construction; two external tail targets retain both call and branch roles in the regression. Focused and full Class Recovery VERIFY pass on the final code, including Mermaid validation and semantic snapshots. This checkpoint removes the currently identified pointer-valued lookup maps from the Class Recovery service source, but retained semantic indexes/facts, bounded whole-build P2 residency, P10 persistence/spill, and much of the PSM feature matrix remain open.
 
-## Continuation Addendum (2026-10-22 02:13 UTC - in progress)
+## Continuation Addendum (2026-10-22 02:13 UTC - complete)
 
 ### Task Statement
 
@@ -1053,4 +1053,47 @@ This continuation took about 6 minutes from 02:13:48 to 02:19:50 UTC. Source inv
 
 ### Final Outcome
 
-The guard-normalization function-pointer directory is removed, and normalized facts are covered by the existing residency regression with exact telemetry assertions. Focused and complete Class Recovery VERIFY pass. This saves one pointer row per published function and does not close P2: retained semantic facts/indexes, broader whole-build bounds, cancellation/lock-path work, and P10 persistence/spill remain open. Continue with another measured P2/P10 gate after committing this bounded checkpoint.
+The guard-normalization function-pointer directory is removed, and normalized facts are covered by the existing residency regression with exact telemetry assertions. Focused and complete Class Recovery VERIFY pass. This saves one pointer row per published function and does not close P2: retained semantic facts/indexes, broader whole-build bounds, cancellation/lock-path work, and P10 persistence/spill remain open. Checkpoint `6bc8aabb` records this bounded improvement.
+
+## Continuation Addendum (2026-10-22 02:20 UTC - complete)
+
+### Task Statement
+
+Continue the Program Semantic Model implementation after checkpoint `6bc8aabb`. Audit the remaining P2 whole-build residency and stage-lifetime acceptance gates, choose the next bounded change based on the current code rather than speculation, and implement it only when its correctness/lifetime invariants are clear. Add focused regression and observable counters where appropriate, synchronize service/test documentation and the PSM ledger, and run focused plus complete Class Recovery VERIFY before creating another checkpoint.
+
+### Execution Timeline
+
+- 2026-10-22 02:20:21 UTC - Verified checkpoint `6bc8aabb`; began the next P2 residency audit.
+- 2026-10-22 02:21 UTC - Located a duplicated whole-corpus call-effect adjacency: the memory-state stage retains a per-function `set` of callees and separately builds the reverse `callers_by_callee` lists, although only the reverse lists feed the writer fixed point.
+- 2026-10-22 02:22-02:32 UTC - Replaced the forward sets with reverse adjacency construction. An initial per-caller candidate vector passed focused and full VERIFY, but review found that repeated callsites could make it larger than the old deduplicated set. Replaced it before checkpointing with dense last-caller stamps that suppress duplicates immediately.
+- 2026-10-22 02:33-02:38 UTC - The stamp-table version passed focused and complete VERIFY. A coverage audit found the caller/relay/leaf fixture did not force repeated candidates, so added duplicate-suppression assertions to the existing sibling-callsite fixture.
+- 2026-10-22 02:39-02:41 UTC - The sibling-callsite regression and final complete Class Recovery VERIFY passed with repeated-target assertions; snapshots and Mermaid reports matched.
+- 2026-10-22 02:42 UTC - Created and finalized the checkpoint after final diff review.
+
+### Implementation Details
+
+The may-write fixed-point stage now retains only `callers_by_callee`. A temporary dense `last_caller_by_callee` stamp table suppresses duplicate targets as each call-boundary result is visited, eliminating both a `std::set` object per function and one tree node per unique caller/callee edge. Since callers are scanned in ascending function-index order and the stamp emits a pair once, reverse adjacency rows are already sorted and unique, so the old post-build sort/dedup pass is also removed. The stage span and aggregate completion log report raw valid candidates, unique edges, duplicate candidates suppressed, eliminated forward membership rows, and the marker-table capacity before it is released. `RetainsGuardedCalleeStoreInvocationRoute` asserts exactly two caller/relay/leaf edges and marker telemetry. `KeepsSiblingCallRoutesToSharedStoreDistinct` requires a positive duplicate-candidate count from its repeated caller-to-relay callsites, exact unique-edge count, and matching stage-log telemetry while retaining the full memory-route and snapshot assertions. Updated the [service README](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and [PSM ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+The first implementation used a caller-local vector of all target candidates before sorting/deduplication. Its focused test and full suite passed, but a residency review found a pathological case: many callsites to one callee could make the temporary candidate vector larger than the former set. That version was discarded before checkpointing. The final implementation uses a dense last-caller stamp table, which bounds duplicate suppression to one marker per staged function and adds each reverse edge once. A final fixture audit also added a repeated-callsite assertion so the regression requires an actual positive duplicate count.
+
+### Validation
+
+- Preliminary superseded implementation: `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryMemoryStateIntegration.RetainsGuardedCalleeStoreInvocationRoute` - passed the C++ test in 0.08 seconds; Mermaid validation took 208.45 seconds and CTest 209.46 seconds total. This run preceded the last-caller-stamp refinement and is not final-code evidence.
+- Preliminary superseded implementation: `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both registered tests; Class Recovery took 20.07 seconds, Mermaid validation 34.44 seconds, and CTest 54.59 seconds total. Snapshots matched. This run preceded the final last-caller-stamp refinement.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryMemoryStateIntegration.RetainsGuardedCalleeStoreInvocationRoute` - passed on the stamp-table implementation: C++ test 0.15 seconds, Mermaid validation 34.17 seconds, CTest 34.36 seconds total.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed on the stamp-table implementation before the second fixture's stronger duplicate assertion: Class Recovery 20.11 seconds, Mermaid validation 31.26 seconds, CTest 51.41 seconds total; snapshots matched.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryMemoryStateIntegration.KeepsSiblingCallRoutesToSharedStoreDistinct` - passed after repeated-callsite assertions were added: C++ test 0.13 seconds, Mermaid validation 30.34 seconds, CTest 30.51 seconds total.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - final-code run after all changes passed both checks: Class Recovery 20.25 seconds, Mermaid validation 28.90 seconds, CTest 49.19 seconds total; snapshots matched.
+- `git diff --check` - passed; only expected LF-to-CRLF working-copy notices appeared.
+- An `rg` audit found no remaining `function_callees` set or buffered `resolved_callee_candidates` in the implementation.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about 21 minutes 20 seconds from 02:20:21 through 02:41:42 UTC. P2 audit and adjacency/lifetime reasoning took roughly 4 minutes; code, test, documentation, and report edits took about 3 minutes; CMake/Ninja rebuilds and validation waits used the remaining time. Six focused/full wrapper invocations ran across the initial discarded vector implementation and final stamped implementation. The first cold focused run rebuilt 54 Ninja tasks and its Mermaid check unusually took 208.45 seconds; the final incremental focused build rebuilt five tasks and CTest took 30.51 seconds. Additional stamped implementation checks took 34.36 seconds for focused VERIFY and 51.41 seconds for complete VERIFY; after explicit duplicate-target coverage, focused and complete checks took 30.51 and 49.19 seconds. All final C++ tests and Mermaid validations passed. The single slow Mermaid run remained active and eventually completed; subsequent runs returned to 28.90-34.17 seconds. No failed commands, environment/dependency problems, or worktree conflicts occurred. Focused checks were paired with complete service VERIFY because reverse writer adjacency is whole-program semantic state. Full-project checks and formatter/static-analysis tools were intentionally skipped.
+
+### Final Outcome
+
+The may-write pass now stores only the reverse caller graph and uses a bounded dense stamp table for duplicate suppression. Focused and full final VERIFY pass, including explicit duplicate-target coverage on sibling callsites and Mermaid validation. This removes duplicate forward edge sets and per-edge set nodes while retaining the same sorted reverse adjacency. The checkpoint commit records this change. It is a bounded P2 residency improvement, not completion: model-owned facts, other stage accumulators, broader whole-build budgets, reload/lock paths, and P10 spill/persistence remain open.

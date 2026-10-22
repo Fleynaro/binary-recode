@@ -36,7 +36,9 @@ documentation-only oracles and are never passed to the analyzer.
 - [class_recovery_memory_state_route_tests.cppm](class_recovery_memory_state_route_tests.cppm) keeps the shared-writer
   route regression out of the main test module. Two mutually exclusive callsites reach one static STORE through a
   relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct
-  durable invocation routes survive model construction and snapshot round-trip. Direct-call cases also check ordinary
+  durable invocation routes survive model construction and snapshot round-trip. It also proves the may-write reverse
+  adjacency stores the caller-to-relay edge only once despite two callsite candidates, and checks dense-marker memory
+  plus span/log counters. Direct-call cases also check ordinary
   full-width field reads: a known callee STORE becomes a byte-mapped source with a typed call route, and a residual
   target weakens that known source while preserving an explicit frontier. Their paired semantic and raw-DFG reports are
   [OrdinaryFieldStoreAcrossDirectCall](reports/semantic_model/OrdinaryFieldStoreAcrossDirectCall.md) and
@@ -112,7 +114,9 @@ documentation-only oracles and are never passed to the analyzer.
   inject the guard into the callee's local context. A separate no-write-call case proves that a known direct leaf with no
   memory writes preserves caller memory without inventing a pointer substitution and retains each guarded callsite's
   typed caller context, while an unresolved indirect target remains partial. Current schema-v45 round-trip preserves
-  the route and its scoped guard-field proof. Its semantic report adds a focused
+  the route and its scoped guard-field proof. The memory-state span/log checks also assert that two unique caller-to-
+  callee edges survive while the redundant per-function forward membership rows are removed by dense last-caller
+  stamps. Its semantic report adds a focused
   interprocedural current-memory route table beside the ordinary field/CFG and raw Global DFG reports.
   `ClassRecoveryMemoryStateIntegration.ExternalMemoryNoWriteContractPreservesAndExportsCurrentState` compares the
   uncontracted open query with a PSM-owned exact direct-target no-write contract. It verifies the resulting complete

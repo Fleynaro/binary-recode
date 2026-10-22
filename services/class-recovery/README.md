@@ -30,6 +30,11 @@ queried LOAD, and a constant is reconstructed only when every mapped source frag
 cover the complete query. Rule set v28 adds this multi-source projection while retaining the earlier byte-slice,
 endianness, and packed-field behavior. General alias-driven strong/weak updates, activation-qualified stack memory,
 and complete byte/bit epoch modeling remain open.
+The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
+duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
+alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting
+reverse rows deterministic and already unique. The memory-state span and log report raw resolved target candidates,
+unique edges, duplicate candidates, removed forward membership rows, and the temporary marker table's capacity.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`
