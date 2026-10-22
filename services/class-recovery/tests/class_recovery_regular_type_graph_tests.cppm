@@ -275,6 +275,37 @@ using recode::services::global_dfg::tests::storage;
     });
 }
 
+/// Builds a caller whose receiver takes one constant address step, then reaches the ABI register through an exact COPY.
+/// @param entry Function entry address used for operation and unique-space identities.
+/// @param callee_entry Direct target address of the fixed-offset field reader.
+/// @return Low-P-code caller with a local field anchor and an adjusted receiver passed in RCX.
+/// @invariants The COPY preserves pointer bits; the preceding addition changes coordinates without proving identity.
+[[nodiscard]] GlobalDfgFunctionInput exact_copy_adjustor_caller_fixture(
+    std::uint64_t entry, std::uint64_t callee_entry) {
+    const std::string name{"exact_copy_adjustor_projection_caller"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto marker_address = storage("unique", entry + 0x100U, 8U);
+    const auto marker_value = storage("unique", entry + 0x108U, 4U);
+    const auto adjusted_receiver = storage("unique", entry + 0x110U, 8U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, marker_address,
+                      {receiver, storage("const", 0x04U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, marker_value,
+                      {storage("const", 1U, 8U), marker_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_add, adjusted_receiver,
+                      {receiver, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::copy, receiver, {adjusted_receiver})),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
 /// Resolves an occurrence handle to its local node kind and ID for visual provenance labels.
 /// @param model Semantic generation owning the occurrence and function manifest.
 /// @param occurrence_index Dense occurrence index, expected to belong to this model generation.
@@ -1597,6 +1628,176 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecu
         {"Projected field rows are contextual views; they do not fabricate additional machine LOAD operations."},
         {"Do not conjoin independent function-local guard predicates or circulate contextual rows around a call SCC."},
         {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
+/// Projects a field through an exact COPY followed by a constant receiver adjustment and checks both range indexes.
+/// The route must compose the COPY's identity-preserving bit transfer with address arithmetic while keeping the
+/// adjusted pointer distinct from the original object root; telemetry proves both incoming indexes were queried.
+TEST(ClassRecoveryRegularTypeGraph, CompactIncomingIndexesPreserveCopyAndAdjustorTraversal) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t caller_entry = 0x9d8000U;
+    constexpr std::uint64_t callee_entry = 0x9d9000U;
+    auto caller = exact_copy_adjustor_caller_fixture(caller_entry, callee_entry);
+    auto callee = affine_receiver_callee_fixture(callee_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    caller.calling_convention_profile = **profile_result;
+    callee.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, callee};
+    const auto graph_result = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    ASSERT_EQ(graph_result->size(), 2U);
+    const auto model_result = semantic_service->build(*global_dfg, "compact-projection-incoming-index-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Resolves a function key to the dense function row used by semantic occurrences.
+    /// @param key Stable function identity published by the semantic model.
+    /// @return Dense function index, or UINT32_MAX when the fixture was not admitted.
+    const auto function_index_for = [&](const auto& key) {
+        const auto found = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        return found == model.functions.end()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(found - model.functions.begin());
+    };
+    const auto caller_function_index = function_index_for(caller.function.key);
+    const auto callee_function_index = function_index_for(callee.function.key);
+    ASSERT_NE(caller_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(callee_function_index, std::numeric_limits<std::uint32_t>::max());
+
+    const auto callee_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x08 &&
+               field.access_width_bytes == 4U && field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+    });
+    ASSERT_NE(callee_field, model.fields.end()) << "The callee LOAD remains the root field observation.";
+    const auto callee_field_index = static_cast<std::uint32_t>(callee_field - model.fields.begin());
+    const auto projected_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{callee_field_index} &&
+               field.operation_occurrence == callee_field->operation_occurrence &&
+               field.owner_group < model.object_groups.size() && field.byte_offset == 0x10 &&
+               model.occurrences[field.operation_occurrence].function_index == callee_function_index;
+    });
+    ASSERT_NE(projected_field, model.fields.end())
+        << "The caller's +0x08 receiver adjustment composes with the callee's +0x08 field offset.";
+    ASSERT_TRUE(projected_field->projection_byte_displacement.has_value());
+    EXPECT_EQ(*projected_field->projection_byte_displacement, 0x08);
+    EXPECT_TRUE(projected_field->address_terms.empty());
+
+    const auto receiver_binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.boundary_occurrence == projected_field->projection_call_occurrence &&
+               relation.source_occurrence == projected_field->projection_actual_occurrence &&
+               relation.context_id == projected_field->context_id;
+    });
+    ASSERT_NE(receiver_binding, model.relations.end());
+    const auto exact_copy = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits && relation.destination_occurrence ==
+                   receiver_binding->source_occurrence && relation.source_bits && relation.destination_bits &&
+               relation.source_bits->begin_bit == relation.destination_bits->begin_bit &&
+               relation.source_bits->end_bit == relation.destination_bits->end_bit &&
+               model.occurrences[relation.source_occurrence].function_index == caller_function_index;
+    });
+    ASSERT_NE(exact_copy, model.relations.end())
+        << "The call receiver's RCX definition must expose an exact COPY predecessor.";
+    const auto address_step = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::address_expression && relation.boundary_occurrence ==
+                   receiver_binding->boundary_occurrence && relation.context_id == receiver_binding->context_id &&
+               relation.destination_occurrence == exact_copy->source_occurrence &&
+               relation.byte_displacement == std::optional<std::int64_t>{0x08};
+    });
+    ASSERT_NE(address_step, model.relations.end())
+        << "The adjusted pointer remains a contextual address step, not an exact object alias.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        const bool joins_original_root_and_adjusted_receiver =
+            (relation.source_occurrence == address_step->source_occurrence &&
+             relation.destination_occurrence == receiver_binding->source_occurrence) ||
+            (relation.destination_occurrence == address_step->source_occurrence &&
+             relation.source_occurrence == receiver_binding->source_occurrence);
+        return joins_original_root_and_adjusted_receiver &&
+               (relation.kind == SemanticRelationKind::exact_bits ||
+                relation.kind == SemanticRelationKind::same_object);
+    })) << "Composing an exact COPY must not turn the preceding addition into object identity.";
+
+    /// Reads one integer value from a structured telemetry field range without accepting a type mismatch.
+    /// @param fields Span attributes or diagnostic fields whose structured values are inspected.
+    /// @param key Exact telemetry attribute name expected by the assertion.
+    /// @return Integer value when the field exists and has the expected numeric type.
+    const auto integer_field_value = [](const auto& fields, std::string_view key)
+        -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(fields, key, &telemetry::Field::key);
+        if (found == fields.end() || !std::holds_alternative<std::int64_t>(found->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(found->value);
+    };
+    /// Checks whether a captured span contains one Boolean residency/order contract with its expected value.
+    /// @param record Captured span whose attributes are inspected.
+    /// @param key Exact attribute key emitted by the field-projection stage.
+    /// @param expected Boolean value required by the test contract.
+    /// @return True when the key exists as a Boolean and equals expected.
+    const auto has_boolean_attribute = [](const auto& record, std::string_view key, bool expected) {
+        const auto found = std::ranges::find(record.attributes, key, &telemetry::Field::key);
+        return found != record.attributes.end() && std::holds_alternative<bool>(found->value) &&
+               std::get<bool>(found->value) == expected;
+    };
+    const auto projection_span = std::ranges::find(spans.spans(), "class_recovery.field_projection",
+                                                    &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(projection_span, spans.spans().end());
+    const auto exact_candidates = integer_field_value(projection_span->attributes,
+        "class_recovery.exact_incoming_relation_candidate_count");
+    const auto address_candidates = integer_field_value(projection_span->attributes,
+        "class_recovery.address_incoming_relation_candidate_count");
+    const auto exact_hits = integer_field_value(projection_span->attributes,
+        "class_recovery.exact_incoming_lookup_hit_count");
+    const auto address_hits = integer_field_value(projection_span->attributes,
+        "class_recovery.address_incoming_lookup_hit_count");
+    const auto exact_lookups = integer_field_value(projection_span->attributes,
+        "class_recovery.exact_incoming_lookup_count");
+    const auto exact_misses = integer_field_value(projection_span->attributes,
+        "class_recovery.exact_incoming_lookup_miss_count");
+    const auto address_lookups = integer_field_value(projection_span->attributes,
+        "class_recovery.address_incoming_lookup_count");
+    const auto address_misses = integer_field_value(projection_span->attributes,
+        "class_recovery.address_incoming_lookup_miss_count");
+    const auto temporary_bytes = integer_field_value(projection_span->attributes,
+        "class_recovery.incoming_relation_index_capacity_bytes_before_release");
+    ASSERT_TRUE(exact_candidates.has_value());
+    ASSERT_TRUE(address_candidates.has_value());
+    ASSERT_TRUE(exact_hits.has_value());
+    ASSERT_TRUE(address_hits.has_value());
+    ASSERT_TRUE(exact_lookups.has_value());
+    ASSERT_TRUE(exact_misses.has_value());
+    ASSERT_TRUE(address_lookups.has_value());
+    ASSERT_TRUE(address_misses.has_value());
+    ASSERT_TRUE(temporary_bytes.has_value());
+    EXPECT_GT(*exact_candidates, 0);
+    EXPECT_GT(*address_candidates, 0);
+    EXPECT_GT(*exact_hits, 0) << "Backward receiver tracing must resolve the COPY predecessor range.";
+    EXPECT_GT(*address_hits, 0) << "Backward receiver tracing must resolve the constant-adjustment range.";
+    EXPECT_EQ(*exact_lookups, *exact_hits + *exact_misses);
+    EXPECT_EQ(*address_lookups, *address_hits + *address_misses);
+    EXPECT_GT(*temporary_bytes, 0);
+    EXPECT_TRUE(has_boolean_attribute(*projection_span,
+        "class_recovery.incoming_relation_order_preserved", true));
+    EXPECT_TRUE(has_boolean_attribute(*projection_span,
+        "class_recovery.incoming_relation_index_released", true));
+
+    const auto index_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Built and released field-projection incoming-relation indexes";
+    });
+    ASSERT_NE(index_log, logs.logs().end()) << "Index residency must be visible as one bounded lifecycle event.";
+    const auto logged_exact_hits = integer_field_value(index_log->fields, "exact_lookup_hits");
+    const auto logged_address_hits = integer_field_value(index_log->fields, "address_lookup_hits");
+    ASSERT_TRUE(logged_exact_hits.has_value());
+    ASSERT_TRUE(logged_address_hits.has_value());
+    EXPECT_EQ(*logged_exact_hits, *exact_hits);
+    EXPECT_EQ(*logged_address_hits, *address_hits);
 }
 
 /// Projects a callee field through a caller's indexed receiver without converting arithmetic into object equality.

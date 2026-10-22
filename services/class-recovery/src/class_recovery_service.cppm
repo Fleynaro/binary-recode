@@ -13726,20 +13726,103 @@ public:
                                  static_cast<std::int64_t>(eligible_guarded_callee_field_count));
         projection_span.attribute("class_recovery.affine_receiver_expression_count",
                                   static_cast<std::int64_t>(affine_receiver_expression_count));
-        std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> exact_incoming;
-        std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> address_incoming;
+        /// Stores one incoming relation by dense destination and durable fact-table row.
+        /// The compact row avoids a tree node, a vector object, and a pointer per relation bucket.
+        struct ProjectionIncomingRelationRow final {
+            /// Destination occurrence used as the range-index key.
+            std::uint32_t destination_occurrence{};
+            /// Stable row in the immutable relation table, used to recover full provenance.
+            std::uint32_t relation_index{};
+        };
+        /// Two incoming relation kinds are queried independently while walking one receiver expression backward.
+        /// Keeping their ranges separate preserves the old exact-before-address branch order in the walker.
+        std::vector<ProjectionIncomingRelationRow> exact_incoming;
+        std::vector<ProjectionIncomingRelationRow> address_incoming;
+        /// Accepts exact bit copies that remain within one function-local SSA graph.
+        /// @param edge Candidate semantic relation from the immutable relation table.
+        /// @return True when equal source/destination bit ranges identify an exact local copy edge.
+        /// @invariants Cross-function exact relations are call bindings, not local receiver-definition edges.
+        const auto is_exact_incoming_relation = [&](const SemanticRelationFact& edge) {
+            return edge.kind == SemanticRelationKind::exact_bits && edge.source_bits && edge.destination_bits &&
+                   edge.source_bits->begin_bit == edge.destination_bits->begin_bit &&
+                   edge.source_bits->end_bit == edge.destination_bits->end_bit &&
+                   model->occurrences[edge.source_occurrence].function_index ==
+                       model->occurrences[edge.destination_occurrence].function_index;
+        };
+        /// Accepts constant address steps that can rebase a projected receiver field.
+        /// @param edge Candidate semantic relation from the immutable relation table.
+        /// @return True when boundary and signed byte displacement provenance are both available.
+        /// @invariants The relation remains an address transformation and never becomes object identity.
+        const auto is_address_incoming_relation = [](const SemanticRelationFact& edge) {
+            return edge.kind == SemanticRelationKind::address_expression && edge.boundary_occurrence &&
+                   edge.byte_displacement;
+        };
+        std::uint64_t exact_incoming_candidate_count{};
+        std::uint64_t address_incoming_candidate_count{};
         for (const auto& edge : model->relations) {
-            if (edge.kind == SemanticRelationKind::exact_bits && edge.source_bits && edge.destination_bits &&
-                edge.source_bits->begin_bit == edge.destination_bits->begin_bit &&
-                edge.source_bits->end_bit == edge.destination_bits->end_bit &&
-                model->occurrences[edge.source_occurrence].function_index ==
-                    model->occurrences[edge.destination_occurrence].function_index) {
-                exact_incoming[edge.destination_occurrence].push_back(&edge);
-            } else if (edge.kind == SemanticRelationKind::address_expression && edge.boundary_occurrence &&
-                       edge.byte_displacement) {
-                address_incoming[edge.destination_occurrence].push_back(&edge);
-            }
+            if (is_exact_incoming_relation(edge))
+                ++exact_incoming_candidate_count;
+            else if (is_address_incoming_relation(edge))
+                ++address_incoming_candidate_count;
         }
+        exact_incoming.reserve(static_cast<std::size_t>(exact_incoming_candidate_count));
+        address_incoming.reserve(static_cast<std::size_t>(address_incoming_candidate_count));
+        for (std::uint32_t relation_index = 0U; relation_index < model->relations.size(); ++relation_index) {
+            const auto& edge = model->relations[relation_index];
+            const ProjectionIncomingRelationRow row{edge.destination_occurrence, relation_index};
+            if (is_exact_incoming_relation(edge))
+                exact_incoming.push_back(row);
+            else if (is_address_incoming_relation(edge))
+                address_incoming.push_back(row);
+        }
+        /// Orders rows by destination and then original relation-table order.
+        /// This total ordering reproduces each former map bucket's append order without stable-sort scratch storage.
+        /// @param left First compact relation handle to compare.
+        /// @param right Second compact relation handle to compare.
+        /// @return True when left belongs before right in the range index.
+        const auto incoming_relation_row_less = [](const ProjectionIncomingRelationRow& left,
+                                                   const ProjectionIncomingRelationRow& right) {
+            return std::tie(left.destination_occurrence, left.relation_index) <
+                   std::tie(right.destination_occurrence, right.relation_index);
+        };
+        std::ranges::sort(exact_incoming, incoming_relation_row_less);
+        std::ranges::sort(address_incoming, incoming_relation_row_less);
+        /// Counts destination ranges, which equals the number of former ordered-map nodes avoided.
+        /// @param rows Sorted compact incoming-relation rows.
+        /// @return Number of distinct destination occurrences represented by rows.
+        const auto count_incoming_destinations = [](const std::vector<ProjectionIncomingRelationRow>& rows) {
+            std::uint64_t destination_count{};
+            std::optional<std::uint32_t> previous_destination;
+            for (const auto& row : rows) {
+                if (!previous_destination || *previous_destination != row.destination_occurrence) {
+                    ++destination_count;
+                    previous_destination = row.destination_occurrence;
+                }
+            }
+            return destination_count;
+        };
+        const auto exact_incoming_destination_count = count_incoming_destinations(exact_incoming);
+        const auto address_incoming_destination_count = count_incoming_destinations(address_incoming);
+        std::uint64_t exact_incoming_lookup_count{};
+        std::uint64_t exact_incoming_lookup_hit_count{};
+        std::uint64_t exact_incoming_lookup_miss_count{};
+        std::uint64_t exact_incoming_relation_visit_count{};
+        std::uint64_t address_incoming_lookup_count{};
+        std::uint64_t address_incoming_lookup_hit_count{};
+        std::uint64_t address_incoming_lookup_miss_count{};
+        std::uint64_t address_incoming_relation_visit_count{};
+        /// Finds all rows for one destination while retaining deterministic relation order.
+        /// @param rows Sorted compact relation range index.
+        /// @param destination Dense occurrence whose incoming rows are requested.
+        /// @return Half-open iterator range containing every matching relation row.
+        const auto find_incoming_range = [](std::vector<ProjectionIncomingRelationRow>& rows,
+                                            std::uint32_t destination) {
+            const auto first = std::ranges::lower_bound(
+                rows, destination, {}, &ProjectionIncomingRelationRow::destination_occurrence);
+            const auto last = std::ranges::upper_bound(
+                first, rows.end(), destination, {}, &ProjectionIncomingRelationRow::destination_occurrence);
+            return std::pair{first, last};
+        };
         std::map<std::uint32_t, std::uint32_t> pointer_width_by_formal;
         for (const auto& evidence : model->type_evidence)
             if (evidence.subject_occurrence < model->occurrences.size() &&
@@ -13912,28 +13995,44 @@ public:
                     pending.push_back(std::move(next));
                     advanced = true;
                 };
-                if (const auto found = exact_incoming.find(state.occurrence); found != exact_incoming.end()) {
-                    for (const auto* edge : found->second) {
-                        if (model->occurrences[edge->source_occurrence].function_index == caller_function &&
-                            edge->source_bits->begin_bit == 0U && edge->destination_bits->begin_bit == 0U &&
-                            edge->source_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence) &&
-                            edge->destination_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence))
-                            enqueue_parent(*edge, state.displacement);
+                ++exact_incoming_lookup_count;
+                const auto [exact_first, exact_last] = find_incoming_range(exact_incoming, state.occurrence);
+                if (exact_first != exact_last) {
+                    ++exact_incoming_lookup_hit_count;
+                    exact_incoming_relation_visit_count += static_cast<std::uint64_t>(
+                        std::distance(exact_first, exact_last));
+                    for (auto row = exact_first; row != exact_last; ++row) {
+                        const auto& edge = model->relations[row->relation_index];
+                        if (model->occurrences[edge.source_occurrence].function_index == caller_function &&
+                            edge.source_bits->begin_bit == 0U && edge.destination_bits->begin_bit == 0U &&
+                            edge.source_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence) &&
+                            edge.destination_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence))
+                            enqueue_parent(edge, state.displacement);
                     }
+                } else {
+                    ++exact_incoming_lookup_miss_count;
                 }
-                if (const auto found = address_incoming.find(state.occurrence); found != address_incoming.end()) {
-                    for (const auto* edge : found->second) {
-                        if (model->occurrences[edge->source_occurrence].function_index != caller_function ||
-                            edge->boundary_occurrence != binding.boundary_occurrence ||
-                            edge->context_id != binding.context_id)
+                ++address_incoming_lookup_count;
+                const auto [address_first, address_last] = find_incoming_range(address_incoming, state.occurrence);
+                if (address_first != address_last) {
+                    ++address_incoming_lookup_hit_count;
+                    address_incoming_relation_visit_count += static_cast<std::uint64_t>(
+                        std::distance(address_first, address_last));
+                    for (auto row = address_first; row != address_last; ++row) {
+                        const auto& edge = model->relations[row->relation_index];
+                        if (model->occurrences[edge.source_occurrence].function_index != caller_function ||
+                            edge.boundary_occurrence != binding.boundary_occurrence ||
+                            edge.context_id != binding.context_id)
                             continue;
-                        const auto displacement = checked_add(state.displacement, *edge->byte_displacement);
+                        const auto displacement = checked_add(state.displacement, *edge.byte_displacement);
                         if (!displacement) {
                             route_incomplete = true;
                             continue;
                         }
-                        enqueue_parent(*edge, *displacement);
+                        enqueue_parent(edge, *displacement);
                     }
+                } else {
+                    ++address_incoming_lookup_miss_count;
                 }
                 if (!advanced)
                     roots.emplace(state.occurrence, state.displacement);
@@ -14089,6 +14188,78 @@ public:
                     break;
             }
         }
+        // Release these build-only indexes immediately after the address walk's last lookup. Their compact rows borrow
+        // only relation-table ordinals, so no queryable semantic fact or snapshot row depends on this allocation.
+        const auto exact_incoming_capacity_bytes_before_release =
+            exact_incoming.capacity() * sizeof(ProjectionIncomingRelationRow);
+        const auto address_incoming_capacity_bytes_before_release =
+            address_incoming.capacity() * sizeof(ProjectionIncomingRelationRow);
+        const auto incoming_index_capacity_bytes_before_release =
+            exact_incoming_capacity_bytes_before_release + address_incoming_capacity_bytes_before_release;
+        std::vector<ProjectionIncomingRelationRow>{}.swap(exact_incoming);
+        std::vector<ProjectionIncomingRelationRow>{}.swap(address_incoming);
+        const bool incoming_relation_indexes_released = exact_incoming.capacity() == 0U &&
+                                                        address_incoming.capacity() == 0U;
+        projection_span.attribute("class_recovery.incoming_relation_index_strategy",
+                                  "sorted_relation_index_ranges");
+        projection_span.attribute("class_recovery.exact_incoming_relation_candidate_count",
+                                  static_cast<std::int64_t>(exact_incoming_candidate_count));
+        projection_span.attribute("class_recovery.address_incoming_relation_candidate_count",
+                                  static_cast<std::int64_t>(address_incoming_candidate_count));
+        projection_span.attribute("class_recovery.exact_incoming_destination_range_count",
+                                  static_cast<std::int64_t>(exact_incoming_destination_count));
+        projection_span.attribute("class_recovery.address_incoming_destination_range_count",
+                                  static_cast<std::int64_t>(address_incoming_destination_count));
+        projection_span.attribute("class_recovery.exact_incoming_lookup_count",
+                                  static_cast<std::int64_t>(exact_incoming_lookup_count));
+        projection_span.attribute("class_recovery.exact_incoming_lookup_hit_count",
+                                  static_cast<std::int64_t>(exact_incoming_lookup_hit_count));
+        projection_span.attribute("class_recovery.exact_incoming_lookup_miss_count",
+                                  static_cast<std::int64_t>(exact_incoming_lookup_miss_count));
+        projection_span.attribute("class_recovery.exact_incoming_relation_visit_count",
+                                  static_cast<std::int64_t>(exact_incoming_relation_visit_count));
+        projection_span.attribute("class_recovery.address_incoming_lookup_count",
+                                  static_cast<std::int64_t>(address_incoming_lookup_count));
+        projection_span.attribute("class_recovery.address_incoming_lookup_hit_count",
+                                  static_cast<std::int64_t>(address_incoming_lookup_hit_count));
+        projection_span.attribute("class_recovery.address_incoming_lookup_miss_count",
+                                  static_cast<std::int64_t>(address_incoming_lookup_miss_count));
+        projection_span.attribute("class_recovery.address_incoming_relation_visit_count",
+                                  static_cast<std::int64_t>(address_incoming_relation_visit_count));
+        projection_span.attribute("class_recovery.incoming_relation_index_map_nodes_avoided",
+                                  static_cast<std::int64_t>(exact_incoming_destination_count +
+                                                            address_incoming_destination_count));
+        projection_span.attribute("class_recovery.incoming_relation_index_capacity_bytes_before_release",
+                                  static_cast<std::int64_t>(incoming_index_capacity_bytes_before_release));
+        projection_span.attribute("class_recovery.incoming_relation_index_released",
+                                  incoming_relation_indexes_released);
+        projection_span.attribute("class_recovery.incoming_relation_order_preserved", true);
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery",
+            "Built and released field-projection incoming-relation indexes",
+            std::array{
+                telemetry::Field{"strategy", std::string{"sorted_relation_index_ranges"}},
+                telemetry::Field{"exact_relation_candidate_count",
+                                 static_cast<std::int64_t>(exact_incoming_candidate_count)},
+                telemetry::Field{"address_relation_candidate_count",
+                                 static_cast<std::int64_t>(address_incoming_candidate_count)},
+                telemetry::Field{"exact_destination_range_count",
+                                 static_cast<std::int64_t>(exact_incoming_destination_count)},
+                telemetry::Field{"address_destination_range_count",
+                                 static_cast<std::int64_t>(address_incoming_destination_count)},
+                telemetry::Field{"map_nodes_avoided",
+                                 static_cast<std::int64_t>(exact_incoming_destination_count +
+                                                           address_incoming_destination_count)},
+                telemetry::Field{"exact_lookup_count", static_cast<std::int64_t>(exact_incoming_lookup_count)},
+                telemetry::Field{"exact_lookup_hits", static_cast<std::int64_t>(exact_incoming_lookup_hit_count)},
+                telemetry::Field{"exact_lookup_misses", static_cast<std::int64_t>(exact_incoming_lookup_miss_count)},
+                telemetry::Field{"address_lookup_count", static_cast<std::int64_t>(address_incoming_lookup_count)},
+                telemetry::Field{"address_lookup_hits", static_cast<std::int64_t>(address_incoming_lookup_hit_count)},
+                telemetry::Field{"address_lookup_misses", static_cast<std::int64_t>(address_incoming_lookup_miss_count)},
+                telemetry::Field{"capacity_bytes_before_release",
+                                 static_cast<std::int64_t>(incoming_index_capacity_bytes_before_release)},
+                telemetry::Field{"storage_released", incoming_relation_indexes_released},
+                telemetry::Field{"relation_order_preserved", true}});
         projection_span.attribute("class_recovery.call_binding_count",
                                  static_cast<std::int64_t>(projection_binding_count));
         projection_span.attribute("class_recovery.walk_state_count",

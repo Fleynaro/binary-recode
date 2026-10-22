@@ -1205,3 +1205,42 @@ This continuation took about 6 minutes 35 seconds from 03:04:36 through 03:11:11
 ### Final Outcome
 
 The STORE-context tree map and its per-operation vector buffers are replaced by one flat range index with exact context-order and fallback coverage. Focused and complete Class Recovery VERIFY both pass with snapshots and Mermaid reports unchanged. A checkpoint commit will be created before continuing the wider PSM residency audit; P2 and P10 remain open.
+
+## Continuation Addendum (2026-10-22 03:12 UTC - in progress)
+
+### Task Statement
+
+Continue the PSM P2 residency audit after the STORE-context-index checkpoint. Inspect the interprocedural receiver-projection incoming-relation indexes for safe flattening. Preserve relation traversal order and budget behavior exactly, add focused test/telemetry coverage for exact-copy and address-expression routes, update documentation and the PSM ledger, run focused and full Class Recovery VERIFY, checkpoint the result, and continue the overall PSM goal.
+
+### Execution Timeline
+
+- 2026-10-22 03:12:02 UTC - Verified the STORE-context-index checkpoint is committed and the worktree is clean; began auditing incoming relation indexes used by interprocedural field projection.
+- 2026-10-22 03:13 UTC - Confirmed the old map buckets append relations in canonical fact-table order, exact predecessors are always walked before address predecessors, and `model->relations` remains immutable through the worklist's last use.
+- 2026-10-22 03:16 UTC - Replaced the map-of-vectors with two compact sorted ordinal indexes and added a Low P-code receiver route that must hit both indexes.
+- 2026-10-22 03:19 UTC - Focused VERIFY passed, including the exact COPY route, signed +0x08 address step, +0x10 projected field coordinate, span counters, release marker, and lifecycle log.
+- 2026-10-22 03:21 UTC - Complete Class Recovery VERIFY and Mermaid report validation passed; reviewed the final diff and checked whitespace.
+
+### Implementation Details
+
+Replaced `map<destination occurrence, vector<relation pointer>>` for exact-bit and address-expression predecessors with two flat `(destination occurrence, relation-table row)` indexes in [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm). Counting candidates before allocation lets each vector reserve its exact row count. Sorting by `(destination occurrence, original relation index)` reproduces each former per-destination bucket's relation order without stable-sort scratch allocation; separate vectors preserve the exact-before-address walker order, and no candidate relation is dropped. Binary lower/upper bounds retrieve the complete destination range. Both tables are swapped empty after the final receiver walk, before the remaining projection-stage telemetry is emitted.
+
+The projection span and one structured lifecycle log now report candidate/destination range counts, exact/address lookup hits and misses, visited candidate rows, avoided map nodes, combined pre-release vector capacity, release status, and the ordering guarantee. `ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` builds two functions from Low P-code: the caller adds `+0x08`, copies the result into RCX, then calls a callee that reads at `+0x08`. Assertions require the projected caller field at `+0x10`, verify the backward route has both an exact COPY predecessor and the contextual address step, reject fabricated same-object identity, and compare span/log counters. Updated the service README, source-module README, test inventory, and [PSM design ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+The affine-index integration fixture could not validate these indexes because a complete affine receiver is handled by a separate normalized formula and intentionally bypasses the predecessor walk. I added a constant-adjustor fixture instead: address expressions without symbolic index terms use the exact/address predecessor walk, and placing an exact COPY after the adjustment forces the route through both range indexes. A first documentation patch used a stale context line and was reapplied against the current paragraph; it made no file changes. Two exploratory `rg` invocations also failed due PowerShell quoting/regex syntax and were replaced with simpler targeted reads. No product-code or validation failures occurred.
+
+### Validation
+
+- `git diff --check` - passed; Git printed only the repository's expected LF-to-CRLF notices.
+- `\.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` - passed. The wrapper reconfigured CMake and rebuilt 54 Ninja tasks; elapsed command time was about 195 seconds. CTest passed the filtered C++ executable (0.07 seconds) and Mermaid validation (26.62 seconds), total 26.93 seconds.
+- `\.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed the complete registered Class Recovery C++ suite (17.43 seconds) and Mermaid validation (26.42 seconds); CTest total 43.88 seconds. Incremental Ninja reported no work to build.
+- No full-project suite, formatter, or static-analysis command was run.
+
+### Performance and Process Reflection
+
+This continuation took about 10 minutes from 03:12:02 to 03:21:57 UTC. Source auditing and order/lifetime analysis used roughly 2 minutes; implementation, test, documentation, and report edits used roughly 3 minutes; focused build/test took about 3 minutes 15 seconds and the full incremental test/validation command about 45 seconds; diff review and report completion used about 1 minute. The focused wrapper rebuilt 54 tasks because CMake reconfigured the C++ module dependency graph; its Windows command session returned after the 30-second tool limit and required six bounded continuation waits. The full incremental verification required one continuation wait. The focused regression was followed by the service-wide VERIFY because these indexes serve all interprocedural field projections. The initial compile and both verification runs succeeded; the only retries were two harmless command quoting/context mistakes noted above. No dependency setup, environment failure, worktree conflict, agent duplication, or unrelated test run occurred. A more targeted module compilation target would shorten future cold validation, but the documented service wrapper is the supported path.
+
+### Final Outcome
+
+The incoming relation indexes now store compact relation ordinals, preserve the former traversal order and budget consumption, and release their storage after the last receiver walk. The new exact-copy-plus-adjustment regression passes with telemetry and log parity; complete Class Recovery VERIFY and Mermaid validation pass. This is one bounded temporary-index improvement only: broader P2 residency/scaling work and P10 persistence remain open, so the full PSM objective is not complete.

@@ -61,7 +61,9 @@ semantic model.
   receivers can additionally project field coordinates while preserving their index occurrence and stride; such
   coordinates never imply value or object identity. Opaque, cyclic-address, and ambiguous receiver routes remain
   unprojected and visible as local evidence. Projection work and row counts are bounded and reported through aggregate
-  span attributes and explicit frontiers.
+  span attributes and explicit frontiers. The temporary exact-copy and address-expression predecessor indexes use
+  sorted `(destination occurrence, relation row)` ranges; the original relation ordinal keeps each incoming bucket's
+  order stable, and both compact indexes are released after the last receiver walk.
 - [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
   sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a

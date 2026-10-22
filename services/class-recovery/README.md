@@ -47,6 +47,12 @@ instead of a tree node plus a separately allocated context vector for every STOR
 ascending unique context lists; two binary range lookups retain those contexts for discriminator and current-memory
 sources, after which the pair index is released. Telemetry records original field rows, unique pairs, eliminated map
 nodes, lookup outcomes, and the vector's pre-release capacity.
+Interprocedural receiver tracing indexes exact-copy and contextual address-expression predecessors as sorted flat
+`(destination occurrence, relation-row index)` ranges. The relation ordinal is the tie-break, preserving the original
+per-destination relation order and therefore the bounded walk's worklist/budget behavior. The 32-bit row handles avoid
+per-destination tree nodes and nested pointer vectors; both temporary indexes are released immediately after the final
+receiver walk. Projection spans and one lifecycle log report candidate rows, destination ranges, lookup outcomes,
+relation visits, avoided map nodes, pre-release capacity, and the ordering/release contract.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`
