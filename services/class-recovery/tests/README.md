@@ -73,6 +73,9 @@ documentation-only oracles and are never passed to the analyzer.
   identity strings. `ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` verifies copied
   basic-block vectors are released after lifetime analysis and before memory projection, and checks the release and
   downstream remaining-block telemetry plus the vector-capacity byte estimate.
+  `ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` uses three raw memory reads to
+  check exact access and predecessor counts, nonzero released-capacity telemetry, and zero raw access rows after the
+  memory-state, use-role, and abstract-memory passes have finished.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v45 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not

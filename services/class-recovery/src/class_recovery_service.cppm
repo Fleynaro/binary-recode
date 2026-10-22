@@ -8624,23 +8624,24 @@ public:
         std::uint64_t released_cfg_operation_membership_count{};
         std::uint64_t released_cfg_edge_membership_count{};
         std::uint64_t estimated_released_cfg_block_bytes{};
+        // Diagnostic totals must remain representable even when a malformed graph advertises enormous capacities.
         const auto add_saturated = [](std::uint64_t& total, std::uint64_t amount) {
             const auto maximum = std::numeric_limits<std::uint64_t>::max();
             total = amount > maximum - total ? maximum : total + amount;
         };
-        const auto add_capacity_bytes = [&](std::size_t count, std::size_t element_size) {
+        // Estimate only the vector-owned element buffers; allocator metadata and nested indirect payloads are excluded.
+        const auto add_capacity_bytes = [&](std::uint64_t& total, std::size_t count, std::size_t element_size) {
             const auto maximum = std::numeric_limits<std::uint64_t>::max();
             if (count > maximum / element_size) {
-                estimated_released_cfg_block_bytes = maximum;
+                total = maximum;
                 return;
             }
-            add_saturated(estimated_released_cfg_block_bytes,
-                          static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(element_size));
+            add_saturated(total, static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(element_size));
         };
         for (auto& item : work) {
             auto& blocks = item.graph->blocks;
             add_saturated(released_cfg_block_count, static_cast<std::uint64_t>(blocks.size()));
-            add_capacity_bytes(blocks.capacity(), sizeof(GlobalDfgBlock));
+            add_capacity_bytes(estimated_released_cfg_block_bytes, blocks.capacity(), sizeof(GlobalDfgBlock));
             for (const auto& block : blocks) {
                 add_saturated(released_cfg_instruction_count,
                               static_cast<std::uint64_t>(block.instructions.size()));
@@ -8650,41 +8651,41 @@ public:
                               static_cast<std::uint64_t>(block.predecessors.size()));
                 add_saturated(released_cfg_edge_membership_count,
                               static_cast<std::uint64_t>(block.successors.size()));
-                add_capacity_bytes(block.instructions.capacity(), sizeof(Address));
-                add_capacity_bytes(block.operations.capacity(), sizeof(GlobalDfgId));
-                add_capacity_bytes(block.predecessors.capacity(), sizeof(GlobalDfgId));
-                add_capacity_bytes(block.successors.capacity(), sizeof(GlobalDfgId));
+                add_capacity_bytes(estimated_released_cfg_block_bytes, block.instructions.capacity(), sizeof(Address));
+                add_capacity_bytes(estimated_released_cfg_block_bytes, block.operations.capacity(), sizeof(GlobalDfgId));
+                add_capacity_bytes(estimated_released_cfg_block_bytes, block.predecessors.capacity(), sizeof(GlobalDfgId));
+                add_capacity_bytes(estimated_released_cfg_block_bytes, block.successors.capacity(), sizeof(GlobalDfgId));
             }
             std::vector<GlobalDfgBlock>{}.swap(blocks);
         }
-        const auto bounded_cfg_release_count = [](std::uint64_t count) {
+        const auto bounded_telemetry_count = [](std::uint64_t count) {
             return static_cast<std::int64_t>(std::min(
                 count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
         };
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.block_count",
-                                         bounded_cfg_release_count(released_cfg_block_count));
+                                         bounded_telemetry_count(released_cfg_block_count));
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.instruction_count",
-                                         bounded_cfg_release_count(released_cfg_instruction_count));
+                                         bounded_telemetry_count(released_cfg_instruction_count));
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.operation_membership_count",
-                                         bounded_cfg_release_count(released_cfg_operation_membership_count));
+                                         bounded_telemetry_count(released_cfg_operation_membership_count));
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.edge_membership_count",
-                                         bounded_cfg_release_count(released_cfg_edge_membership_count));
+                                         bounded_telemetry_count(released_cfg_edge_membership_count));
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.estimated_bytes",
-                                         bounded_cfg_release_count(estimated_released_cfg_block_bytes));
+                                         bounded_telemetry_count(estimated_released_cfg_block_bytes));
         cfg_block_release_span.attribute("class_recovery.cfg_block_release.estimate_scope",
                                          "vector_capacity_only");
         cfg_block_release_span.result("released");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Released consumed CFG block projection storage",
-            std::array{telemetry::Field{"block_count", bounded_cfg_release_count(released_cfg_block_count)},
+            std::array{telemetry::Field{"block_count", bounded_telemetry_count(released_cfg_block_count)},
                        telemetry::Field{"instruction_count",
-                                        bounded_cfg_release_count(released_cfg_instruction_count)},
+                                        bounded_telemetry_count(released_cfg_instruction_count)},
                        telemetry::Field{"operation_membership_count",
-                                        bounded_cfg_release_count(released_cfg_operation_membership_count)},
+                                        bounded_telemetry_count(released_cfg_operation_membership_count)},
                        telemetry::Field{"edge_membership_count",
-                                        bounded_cfg_release_count(released_cfg_edge_membership_count)},
+                                        bounded_telemetry_count(released_cfg_edge_membership_count)},
                        telemetry::Field{"estimated_bytes",
-                                        bounded_cfg_release_count(estimated_released_cfg_block_bytes)}});
+                                        bounded_telemetry_count(estimated_released_cfg_block_bytes)}});
 
         std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> first_root_lifetime_epoch;
         std::map<std::string, std::uint32_t, std::less<>> context_ids;
@@ -12283,7 +12284,7 @@ public:
                           static_cast<std::uint64_t>(item.graph->blocks.size()));
         memory_state_span.attribute(
             "class_recovery.memory_state_projection.remaining_cfg_block_count",
-            bounded_cfg_release_count(cfg_block_count_at_memory_state_start));
+            bounded_telemetry_count(cfg_block_count_at_memory_state_start));
         std::uint64_t memory_state_candidate_count{};
         std::uint64_t memory_state_query_count{};
         std::uint64_t memory_state_fact_count{};
@@ -13748,6 +13749,49 @@ public:
         // preserves the difference between a published pointer value and the global/TLS slot that stores it.
         const auto points_to_budget_exhausted = derive_abstract_memory_facts(
             *model, work, policy.maximum_work_items, query_environment->session_identity);
+        // Use-observation and abstract-memory derivation both inspect raw accesses, so reclaim them only after both
+        // stages finish. Their durable role, points-to, and memory-state products now own the facts later projections use.
+        telemetry::Span memory_access_release_span{"class_recovery.release_consumed_memory_accesses",
+                                                   telemetry::current_operation_id(),
+                                                   telemetry::SpanKind::internal, "class_recovery"};
+        std::uint64_t released_memory_access_count{};
+        std::uint64_t released_memory_predecessor_count{};
+        std::uint64_t estimated_released_memory_access_bytes{};
+        for (auto& item : work) {
+            auto& accesses = item.graph->memory_accesses;
+            add_saturated(released_memory_access_count, static_cast<std::uint64_t>(accesses.size()));
+            add_capacity_bytes(estimated_released_memory_access_bytes, accesses.capacity(),
+                               sizeof(GlobalDfgMemoryAccess));
+            for (const auto& access : accesses) {
+                add_saturated(released_memory_predecessor_count,
+                              static_cast<std::uint64_t>(access.may_reach_accesses.size()));
+                add_capacity_bytes(estimated_released_memory_access_bytes,
+                                   access.may_reach_accesses.capacity(), sizeof(GlobalDfgId));
+            }
+            std::vector<GlobalDfgMemoryAccess>{}.swap(accesses);
+        }
+        memory_access_release_span.attribute(
+            "class_recovery.memory_access_release.access_count",
+            bounded_telemetry_count(released_memory_access_count));
+        memory_access_release_span.attribute(
+            "class_recovery.memory_access_release.predecessor_count",
+            bounded_telemetry_count(released_memory_predecessor_count));
+        memory_access_release_span.attribute(
+            "class_recovery.memory_access_release.estimated_bytes",
+            bounded_telemetry_count(estimated_released_memory_access_bytes));
+        memory_access_release_span.attribute(
+            "class_recovery.memory_access_release.remaining_access_count", std::int64_t{0});
+        memory_access_release_span.attribute(
+            "class_recovery.memory_access_release.estimate_scope", "vector_capacity_only");
+        memory_access_release_span.result("released");
+        span.attribute("class_recovery.memory_access_release.remaining_access_count", std::int64_t{0});
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed memory-access projection storage",
+            std::array{telemetry::Field{"access_count", bounded_telemetry_count(released_memory_access_count)},
+                       telemetry::Field{"predecessor_count",
+                                        bounded_telemetry_count(released_memory_predecessor_count)},
+                       telemetry::Field{"estimated_bytes",
+                                        bounded_telemetry_count(estimated_released_memory_access_bytes)}});
         derive_observed_layout_shapes(*model);
         // Global DFG's human-readable guard expressions name unique-space allocations directly. Replacing those
         // values with per-function alpha slots keeps both reports and the semantic fingerprint stable under ASLR.

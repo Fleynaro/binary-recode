@@ -513,8 +513,8 @@ The first focused test compared the iterators of the release and memory-stage re
 
 ### Validation
 
-- ` .\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` - first attempt rebuilt the service and 54 dependent targets, then failed only on the span-order assertion; elapsed wrapper time was approximately four minutes. The corrected run rebuilt 27 dependent targets and passed both CTest entries: GoogleTest 0.08 seconds, Mermaid validation 27.04 seconds, total CTest 27.16 seconds, wrapper approximately 146 seconds.
-- ` .\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: GoogleTest 12.82 seconds, Mermaid validation 16.99 seconds, total CTest 29.84 seconds, wrapper 30.9 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` - first attempt rebuilt the service and 54 dependent targets, then failed only on the span-order assertion; elapsed wrapper time was approximately four minutes. The corrected run rebuilt 27 dependent targets and passed both CTest entries: GoogleTest 0.08 seconds, Mermaid validation 27.04 seconds, total CTest 27.16 seconds, wrapper approximately 146 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: GoogleTest 12.82 seconds, Mermaid validation 16.99 seconds, total CTest 29.84 seconds, wrapper 30.9 seconds.
 - `git diff --check` - passed after source, test, documentation, plan, and report edits. Git emitted expected LF-to-CRLF working-copy notices.
 - No full-project suite, formatter, or static-analysis tool was run.
 
@@ -525,3 +525,42 @@ This continuation took approximately 11 minutes: around 3 minutes tracing the la
 ### Final Outcome
 
 The staged CFG storage release and regression are implemented and verified. A checkpoint commit is being recorded before work continues. This is a bounded reduction in one known Class Recovery staging overlap; it does not bound retained operation/value/memory/edge projections, accumulated contexts/proofs, all Global DFG query paths, no-store source-input ownership, or immutable body-record lifetime. The Program Semantic Model goal remains active and incomplete.
+
+## Continuation Addendum (2026-10-22 00:00-00:17 UTC)
+
+### Task Statement
+
+Continue the active Program Semantic Model implementation by reclaiming the detached per-function `GlobalDfgMemoryAccess` projection once its last consumer has finished. Preserve all current memory-state, use-role, and abstract-memory evidence, add lifecycle telemetry and a machine-backed regression, update documentation, and validate both the focused case and the complete Class Recovery VERIFY suite.
+
+### Execution Timeline
+
+- 2026-10-22 00:00 UTC - Saved checkpoint `db2e4fd2` for CFG block-projection reclamation; continued the same P2/P10 residency objective.
+- 2026-10-22 00:01-00:05 UTC - Audited remaining `memory_accesses` readers and selected the release point after semantic use-role and abstract-memory derivation, which consume the source rows after the memory-state pass.
+- 2026-10-22 00:05-00:10 UTC - Implemented access/predecessor count and capacity telemetry, row reclamation, and a three-LOAD fixture regression. The first placement was before late consumers and was shown incorrect by full VERIFY.
+- 2026-10-22 00:10-00:17 UTC - Moved release after all raw-access consumers, corrected telemetry integer types, and reran the focused test and complete Class Recovery VERIFY successfully.
+
+### Implementation Details
+
+After `derive_semantic_use_observations` and `derive_abstract_memory_facts` finish, Class Recovery now releases each detached graph's `memory_accesses` vector. Destroying each row also releases its `may_reach_accesses` predecessor vector. The `class_recovery.release_consumed_memory_accesses` span reports row count, predecessor count, a vector-capacity-only byte estimate, and zero remaining rows; the build span carries the same residual count. The estimate excludes allocator metadata and other dynamically allocated fields contained by access rows.
+
+`ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` uses a machine-backed three-LOAD fixture, verifies exact access/predecessor counts and nonzero estimated storage, and asserts a zero residual. The release boundary and metric limitations are described in [Class Recovery README](../services/class-recovery/README.md), [Class Recovery test README](../services/class-recovery/tests/README.md), and [PSM design checklist](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+The first implementation placed reclamation after memory-state projection but before `derive_semantic_use_observations` and `derive_abstract_memory_facts`. Those later consumers still use raw memory-access rows, so the complete VERIFY suite reported 119 failed tests and report model identities changed. Source audit located both consumers; moving reclamation after both restored the original semantic model results. A subsequent focused compile rejected literal `0` as ambiguous among telemetry attribute overloads; both values now use `std::int64_t{0}`.
+
+### Validation
+
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` - first placement passed the focused test and Mermaid validation (about 297 seconds wrapper, with a 48.21-second Mermaid run), but was superseded after complete VERIFY identified its premature release boundary.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - the premature-boundary run failed CTest's Class Recovery test executable after 16.35 seconds; 119 tests failed due to changed model identities/expected reports. Mermaid validation still passed in 21.55 seconds; wrapper elapsed about 36.6 seconds.
+- Focused VERIFY after moving the release initially failed to compile in 13.4 seconds because integer literal zero ambiguously matched the telemetry attribute overload. After typing both values, the focused command passed both CTest entries: test executable 0.08 seconds, Mermaid validation 22.07 seconds, total CTest 22.20 seconds, wrapper about 116 seconds including dependent module compilation.
+- Final ` .\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` passed both entries: Class Recovery test executable 14.78 seconds, Mermaid validation 21.01 seconds, total CTest 35.81 seconds, wrapper about 36.6 seconds. Existing report snapshots passed without regeneration.
+- `git diff --check` passed after the implementation and docs changes. No formatter, static-analysis tool, or full-project suite was run.
+
+### Performance and Process Reflection
+
+This continuation took about 16.5 minutes. Approximately 4 minutes went to tracing raw-access consumers and correcting the release boundary, 2 minutes to code/test/documentation changes, and 10 minutes to three focused wrappers, two full VERIFY attempts, and build waits. The focused wrapper ran three times: the first implementation passed locally but was invalidated by the full suite; the second reached compilation and failed on a telemetry overload; the corrected third passed. Complete Class Recovery VERIFY ran twice: one failed with 119 tests after the early release, and the final run passed. No agent, worktree conflict, rebase, or duplicated work occurred. The full feature suite was necessary to detect later-stage consumers and ensure all checked-in reports remained exact. No full-project suite, formatting, or static analysis was run.
+
+### Final Outcome
+
+Memory-access projection reclamation is now positioned after all known raw-row consumers and passes the focused regression plus the full Class Recovery VERIFY suite. The change is not yet committed; it will be saved as a separate checkpoint before the next PSM milestone. CFG-edge, operation, value, context, proof, and accumulated model evidence still scale with the analyzed corpus; the broader P2/P10 gates and complete Program Semantic Model goal remain open.

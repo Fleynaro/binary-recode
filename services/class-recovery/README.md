@@ -70,6 +70,13 @@ operation-membership, predecessor, and successor vectors before memory-state and
 estimate; the following `class_recovery.memory_state_projection` span records the remaining block count and reports
 zero when release completed. The byte estimate excludes allocator bookkeeping and dynamic data owned indirectly by
 address-space values.
+After memory-state alternatives and STORE provenance have been materialized, the build also releases the detached
+`GlobalDfgMemoryAccess` rows and their may-reach predecessor vectors. The
+`class_recovery.release_consumed_memory_accesses` span reports access/predecessor counts and a vector-capacity-only
+estimate and records zero remaining rows after release. This reclamation occurs only after memory-state, use-role,
+and abstract-memory passes have consumed the raw rows. Later field projections use the semantic model's durable field
+and memory-state facts instead. This staged reclamation reduces overlap but does not bound all operation/value/edge
+facts or accumulated model evidence.
 FunctionWork's operation/value occurrence indexes are fixed base/count descriptors over the model's append-order
 occurrence rows. The builder emits one-based operation and value IDs in vector order, so each dense local namespace
 maps arithmetically into its own contiguous occurrence range. Class Recovery validates every ID against that order

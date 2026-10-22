@@ -6183,6 +6183,64 @@ TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProject
         << "The downstream memory phase must begin after the copied CFG block vectors were reclaimed.";
 }
 
+/// Verifies detached memory-access rows are reclaimed only after every raw-access consumer has completed.
+/// Three explicit Low P-code LOADs keep the projection nonempty, and the release span reports its exact input count,
+/// predecessor count, and empty post-release state independently of span-record collection order.
+TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldProjection) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto input = absolute_memory_alias_fixture(0x80fc90U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_EQ((*graph)->memory_accesses.size(), 3U)
+        << "The fixture's three static LOADs must exercise nonempty detached memory-access storage.";
+    const auto expected_access_count = (*graph)->memory_accesses.size();
+    std::uint64_t expected_predecessor_count{};
+    for (const auto& access : (*graph)->memory_accesses)
+        expected_predecessor_count += access.may_reach_accesses.size();
+
+    const auto model = service->build(*global_dfg, "memory-access-release-v1");
+    ASSERT_TRUE(model) << model.error().message;
+
+    const auto captured_spans = spans.spans();
+    const auto release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_memory_accesses", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(release_span, captured_spans.end());
+
+    // Keep metric lookup local to the release span so the test does not assume captured-span ordering.
+    const auto read_count = [&](std::string_view key) {
+        return std::ranges::find_if(release_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto released_accesses = read_count("class_recovery.memory_access_release.access_count");
+    ASSERT_NE(released_accesses, release_span->attributes.end());
+    const auto* access_count = std::get_if<std::int64_t>(&released_accesses->value);
+    ASSERT_NE(access_count, nullptr);
+    EXPECT_EQ(*access_count, static_cast<std::int64_t>(expected_access_count));
+
+    const auto released_predecessors = read_count("class_recovery.memory_access_release.predecessor_count");
+    ASSERT_NE(released_predecessors, release_span->attributes.end());
+    const auto* predecessor_count = std::get_if<std::int64_t>(&released_predecessors->value);
+    ASSERT_NE(predecessor_count, nullptr);
+    EXPECT_EQ(*predecessor_count, static_cast<std::int64_t>(expected_predecessor_count));
+
+    const auto released_bytes = read_count("class_recovery.memory_access_release.estimated_bytes");
+    ASSERT_NE(released_bytes, release_span->attributes.end());
+    const auto* byte_count = std::get_if<std::int64_t>(&released_bytes->value);
+    ASSERT_NE(byte_count, nullptr);
+    EXPECT_GT(*byte_count, 0)
+        << "The capacity estimate must include the nonempty memory-access row allocation.";
+
+    const auto remaining_accesses = read_count("class_recovery.memory_access_release.remaining_access_count");
+    ASSERT_NE(remaining_accesses, release_span->attributes.end());
+    const auto* remaining_count = std::get_if<std::int64_t>(&remaining_accesses->value);
+    ASSERT_NE(remaining_count, nullptr);
+    EXPECT_EQ(*remaining_count, 0)
+        << "All raw access rows must be gone after memory-state, use-role, and points-to consumers finish.";
+}
+
 /// Verifies ABI metadata participates in durable function provenance even when the Low P-code bytes stay identical.
 /// A convention profile can change argument, return, stack, or preserved-register interpretation, so source-node
 /// references from the previous profile must not silently resolve into the replacement semantic model.
