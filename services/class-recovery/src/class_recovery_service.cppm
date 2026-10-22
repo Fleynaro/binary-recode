@@ -12650,14 +12650,9 @@ public:
         std::uint64_t function_callee_candidate_row_count{};
         std::uint64_t function_callee_edge_row_count{};
         std::uint64_t function_callee_duplicate_candidate_row_count{};
-        using FunctionEntryKey = std::pair<std::string, std::uint64_t>;
-        std::map<FunctionEntryKey, std::uint32_t> function_by_entry;
-        for (std::size_t function_index = 0U; function_index < work.size(); ++function_index) {
-            const auto& function = work[function_index].graph->function;
-            function_by_entry.try_emplace(
-                FunctionEntryKey{function.entry.space.name(), function.entry.offset},
-                static_cast<std::uint32_t>(function_index));
-        }
+        std::uint64_t function_entry_duplicate_directory_entries_avoided{};
+        // The lifetime pass already built this address index with every colliding work row. Its vectors preserve
+        // ascending function indexes, so `front()` matches the first-owner behavior of the former try_emplace map.
         /// Adds a valid call-target candidate once to the reverse may-write adjacency.
         /// @param caller_index Dense staged-function index of the caller currently being scanned.
         /// @param callee_index Dense staged-function index resolved from a target or entry fact.
@@ -12713,28 +12708,32 @@ public:
                                             caller_has_resolved_callee);
                 }
                 for (const auto& target_entry : target_snapshot->entries) {
-                    const auto target = function_by_entry.find(
+                    const auto target = function_indexes_by_entry.find(
                         FunctionEntryKey{target_entry.space.name(), target_entry.offset});
-                    if (target == function_by_entry.end())
+                    // An absent address or an empty collision bucket cannot certify an installed local writer.
+                    if (target == function_indexes_by_entry.end() || target->second.empty())
                         function_has_open_call_effect[caller_index] = true;
                     else
-                        append_callee_candidate(caller_index, target->second,
+                        append_callee_candidate(caller_index, target->second.front(),
                                                 caller_has_resolved_callee);
                 }
                 if (!caller_has_resolved_callee &&
                     target_snapshot->functions.empty() && target_snapshot->entries.empty() &&
                     call.direct_target) {
                     const auto& address_space = caller.graph->function.entry.space.name();
-                    const auto target = function_by_entry.find(
+                    const auto target = function_indexes_by_entry.find(
                         FunctionEntryKey{address_space, *call.direct_target});
-                    if (target == function_by_entry.end())
+                    // Preserve the former open-effect fallback when the staged inventory has no usable entry row.
+                    if (target == function_indexes_by_entry.end() || target->second.empty())
                         function_has_open_call_effect[caller_index] = true;
                     else
-                        append_callee_candidate(caller_index, target->second,
+                        append_callee_candidate(caller_index, target->second.front(),
                                                 caller_has_resolved_callee);
                 }
             }
         }
+        function_entry_duplicate_directory_entries_avoided =
+            static_cast<std::uint64_t>(function_indexes_by_entry.size());
         // Caller indexes increase monotonically and the dense stamp emits at most one row per caller/callee pair, so
         // every reverse adjacency is already sorted and unique without a second sort or deduplication pass.
         std::uint64_t callee_membership_marker_capacity_bytes{};
@@ -12752,6 +12751,15 @@ public:
         memory_state_span.attribute("class_recovery.memory_state.callee_membership_marker_capacity_bytes",
                                     bounded_telemetry_count(callee_membership_marker_capacity_bytes));
         std::vector<std::size_t>{}.swap(last_caller_by_callee);
+        memory_state_span.attribute(
+            "class_recovery.memory_state.function_entry_lookup.duplicate_directory_entries_avoided",
+            bounded_telemetry_count(function_entry_duplicate_directory_entries_avoided));
+        memory_state_span.attribute("class_recovery.memory_state.function_entry_lookup.strategy",
+                                    "reused_lifetime_address_index");
+        // No later memory-state consumer needs the lifetime-stage address directory; release its tree nodes and
+        // per-address index vectors before the field-query loop grows route and source-fragment facts.
+        std::map<FunctionEntryKey, std::vector<std::uint32_t>>{}.swap(function_indexes_by_entry);
+        memory_state_span.attribute("class_recovery.memory_state.function_entry_lookup.released_after_use", true);
         std::vector<bool> function_may_write_memory = function_has_store;
         std::vector<bool> function_has_interprocedural_write(work.size());
         std::deque<std::uint32_t> pending_memory_writers;
@@ -13380,7 +13388,12 @@ public:
                        telemetry::Field{"callee_membership_rows_avoided",
                                         bounded_telemetry_count(function_callee_edge_row_count)},
                        telemetry::Field{"callee_membership_marker_capacity_bytes",
-                                        bounded_telemetry_count(callee_membership_marker_capacity_bytes)}});
+                                        bounded_telemetry_count(callee_membership_marker_capacity_bytes)},
+                       telemetry::Field{"function_entry_lookup_duplicate_directory_entries_avoided",
+                                        bounded_telemetry_count(
+                                            function_entry_duplicate_directory_entries_avoided)},
+                       telemetry::Field{"function_entry_lookup_strategy",
+                                        "reused_lifetime_address_index"}});
 
         for (std::size_t group_index = 0; group_index < model->object_groups.size(); ++group_index) {
             auto& group = model->object_groups[group_index];

@@ -1097,3 +1097,37 @@ This continuation took about 21 minutes 20 seconds from 02:20:21 through 02:41:4
 ### Final Outcome
 
 The may-write pass now stores only the reverse caller graph and uses a bounded dense stamp table for duplicate suppression. Focused and full final VERIFY pass, including explicit duplicate-target coverage on sibling callsites and Mermaid validation. This removes duplicate forward edge sets and per-edge set nodes while retaining the same sorted reverse adjacency. The checkpoint commit records this change. It is a bounded P2 residency improvement, not completion: model-owned facts, other stage accumulators, broader whole-build budgets, reload/lock paths, and P10 spill/persistence remain open.
+
+## Continuation Addendum (2026-10-22 02:43 UTC - in progress)
+
+### Task Statement
+
+Continue the PSM P2 residency work after the reverse-adjacency checkpoint. Audit the next whole-corpus staging index for a safe compact representation, prove the relevant identity and ordering contract, and replace one node-heavy directory only if exact lookup and duplicate-selection behavior can be retained. Add focused telemetry/regression coverage, update documentation and the PSM ledger, and run focused plus complete Class Recovery VERIFY before committing.
+
+### Execution Timeline
+
+- 2026-10-22 02:43:40 UTC - Verified clean checkpoint `0209e08a`; began auditing per-function lookup directories still built by the memory-state stage.
+- 2026-10-22 02:44 UTC - Found that memory-state call-effect construction rebuilds a `map<(space, entry), function index>` even though the earlier lifetime analysis already owns a map with the same keys and ordered function-index vectors. The earlier vector's first element matches the old `try_emplace` winner; both directory node sets need not coexist.
+
+### Implementation Details
+
+The memory-state may-write stage now uses the per-entry function directory already built by lifetime analysis. The shared directory stores every colliding work row in ascending dense function-index order. Choosing `front()` preserves the former memory-stage map's first-insertion `try_emplace` choice, while lifetime analysis retains its stricter unique-entry rule. The directory is released immediately after its final call-effect lookup and before the memory field-query loop grows route and source-fragment facts. A bounded stage-span and completion-log pair reports the selected lookup strategy, avoided duplicate directory rows, and release point. `KeepsSiblingCallRoutesToSharedStoreDistinct` checks the exact three unique entry rows, strategy, release marker, and matching structured-log values while preserving its call-route, writer-adjacency, and snapshot assertions. Updated the [Class Recovery README](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and [PSM ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+The previous memory-stage lookup selected the first function index for an address, whereas the reusable lifetime directory intentionally retains all colliding rows. The work inventory is sorted by durable function anchor and each row receives its dense `function_index` after sorting; the directory is populated by that ordered vector. Its first row therefore exactly matches the former first-inserted lookup even for duplicate entries. Missing addresses and defensive empty buckets remain open memory effects. A repository search confirmed the shared directory has no further consumers after this memory stage; another same-named address map is block-local to static dispatch and is not affected by releasing the lifetime directory.
+
+### Validation
+
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryMemoryStateIntegration.KeepsSiblingCallRoutesToSharedStoreDistinct` - passed the focused Class Recovery test and Mermaid validation (CTest 22.10 seconds). The changed service module and test module compiled successfully. The wrapper took about 171 seconds because the changed module graph caused CMake reconfiguration and a cold rebuild of 54 Ninja tasks; the required vcpkg check completed without installing packages.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed the complete registered Class Recovery suite and Mermaid validation (CTest 35.79 seconds; C++ suite 13.47 seconds, Mermaid check 22.29 seconds). The incremental build reported no work to do; snapshots matched.
+- `git diff --check` - passed; Git only reported expected LF-to-CRLF working-copy notices.
+- No full-project suite, formatter, or static-analysis command was run.
+
+### Performance and Process Reflection
+
+This continuation took about 8 minutes from 02:43:40 through 02:51:33 UTC. Inventory/scope review and equivalence reasoning used roughly 2 minutes; implementation, test, documentation, and report edits used roughly 2 minutes; validation commands and build waits used about 3 minutes 30 seconds; final diff review used under 30 seconds. The focused wrapper ran once and spent about 171 seconds on reconfiguration/cold compilation and tests. The complete wrapper ran once and took about 36 seconds. Although the focused CTest itself was short, Ninja rebuilt the changed service and the test module's dependencies; it was still a bounded feature-mode check. No failed commands, dependency changes, retries, worktree conflicts, or duplicated work occurred. No unrelated full-project checks or formatting tools were run.
+
+### Final Outcome
+
+The memory-stage duplicate address directory is removed, and the sibling-call integration test verifies telemetry, release ordering, and route behavior. Focused and complete Class Recovery VERIFY both pass. This closes one bounded P2 lookup-directory improvement only; the overall PSM objective and P2/P10 acceptance gates remain open. A checkpoint commit is being created before continuing the residency audit.

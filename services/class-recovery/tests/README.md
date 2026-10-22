@@ -116,7 +116,8 @@ documentation-only oracles and are never passed to the analyzer.
   typed caller context, while an unresolved indirect target remains partial. Current schema-v45 round-trip preserves
   the route and its scoped guard-field proof. The memory-state span/log checks also assert that two unique caller-to-
   callee edges survive while the redundant per-function forward membership rows are removed by dense last-caller
-  stamps. Its semantic report adds a focused
+  stamps. It also checks that the call-effect stage reuses and then releases the lifetime pass's exact function-entry
+  directory, with matching span and structured-log telemetry. Its semantic report adds a focused
   interprocedural current-memory route table beside the ordinary field/CFG and raw Global DFG reports.
   `ClassRecoveryMemoryStateIntegration.ExternalMemoryNoWriteContractPreservesAndExportsCurrentState` compares the
   uncontracted open query with a PSM-owned exact direct-target no-write contract. It verifies the resulting complete

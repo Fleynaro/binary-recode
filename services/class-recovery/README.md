@@ -35,6 +35,10 @@ duplicate targets as they are discovered, rather than retaining a corpus-sized f
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting
 reverse rows deterministic and already unique. The memory-state span and log report raw resolved target candidates,
 unique edges, duplicate candidates, removed forward membership rows, and the temporary marker table's capacity.
+The call-effect stage reuses the exact entry-address directory already built for lifetime analysis; its first ordered
+function index preserves the former first-match lookup for duplicate entries. The shared directory is released after
+its last memory-state lookup, before per-field source facts accumulate, and telemetry reports the avoided duplicate
+directory rows and release strategy.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`

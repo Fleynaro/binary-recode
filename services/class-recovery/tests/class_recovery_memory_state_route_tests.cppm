@@ -957,11 +957,14 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         "class_recovery.memory_state.callee_membership_rows_avoided");
     const auto marker_bytes = read_memory_state_count(
         "class_recovery.memory_state.callee_membership_marker_capacity_bytes");
+    const auto avoided_entry_directory_rows = read_memory_state_count(
+        "class_recovery.memory_state.function_entry_lookup.duplicate_directory_entries_avoided");
     ASSERT_TRUE(candidate_rows);
     ASSERT_TRUE(unique_edges);
     ASSERT_TRUE(duplicate_rows);
     ASSERT_TRUE(avoided_forward_rows);
     ASSERT_TRUE(marker_bytes);
+    ASSERT_TRUE(avoided_entry_directory_rows);
     EXPECT_GE(*candidate_rows, 3)
         << "Both caller callsites and the relay-to-writer call must resolve a target candidate.";
     EXPECT_GT(*duplicate_rows, 0)
@@ -972,15 +975,40 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     EXPECT_EQ(*avoided_forward_rows, *unique_edges);
     EXPECT_GE(*marker_bytes,
               static_cast<std::int64_t>(model.functions.size() * sizeof(std::size_t)));
+    EXPECT_EQ(*avoided_entry_directory_rows, static_cast<std::int64_t>(model.functions.size()))
+        << "The three unique function entries reuse the lifetime index instead of building a second directory.";
+    const auto entry_lookup_strategy = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.function_entry_lookup.strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(entry_lookup_strategy, memory_state_span->attributes.end());
+    const auto* entry_lookup_strategy_value = std::get_if<std::string>(&entry_lookup_strategy->value);
+    ASSERT_NE(entry_lookup_strategy_value, nullptr);
+    EXPECT_EQ(*entry_lookup_strategy_value, "reused_lifetime_address_index");
+    const auto entry_lookup_released = std::ranges::find(
+        memory_state_span->attributes, "class_recovery.memory_state.function_entry_lookup.released_after_use",
+        &telemetry::Field::key);
+    ASSERT_NE(entry_lookup_released, memory_state_span->attributes.end());
+    const auto* entry_lookup_released_value = std::get_if<bool>(&entry_lookup_released->value);
+    ASSERT_NE(entry_lookup_released_value, nullptr);
+    EXPECT_TRUE(*entry_lookup_released_value)
+        << "The shared address directory is released before memory field-query facts accumulate.";
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
             log.message != "Projected local and interprocedural field memory sources")
             return false;
         const auto field = std::ranges::find(
             log.fields, "callee_candidate_duplicate_row_count", &telemetry::Field::key);
+        const auto avoided_entries = std::ranges::find(
+            log.fields, "function_entry_lookup_duplicate_directory_entries_avoided", &telemetry::Field::key);
+        const auto strategy = std::ranges::find(
+            log.fields, "function_entry_lookup_strategy", &telemetry::Field::key);
         return field != log.fields.end() && std::get_if<std::int64_t>(&field->value) != nullptr &&
-               *std::get_if<std::int64_t>(&field->value) == *duplicate_rows;
-    })) << "The stage log must expose the duplicate count observed by the bounded stamp table.";
+               *std::get_if<std::int64_t>(&field->value) == *duplicate_rows &&
+               avoided_entries != log.fields.end() && std::get_if<std::int64_t>(&avoided_entries->value) != nullptr &&
+               *std::get_if<std::int64_t>(&avoided_entries->value) == *avoided_entry_directory_rows &&
+               strategy != log.fields.end() && std::get_if<std::string>(&strategy->value) != nullptr &&
+               *std::get_if<std::string>(&strategy->value) == "reused_lifetime_address_index";
+    })) << "The stage log must expose duplicate suppression and the reused address-index strategy.";
 }
 
 /// Verifies STOREs in an intermediate callee and its leaf compose into one complete nested-call memory path.
