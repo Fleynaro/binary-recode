@@ -12,6 +12,7 @@ Continue the PSM P2 detached-projection residency audit after checkpoint `3a8250
 - 2026-10-22 03:50 UTC - The first focused run showed the reused branch fixture had exactly one instruction address per block, so the new omission precondition was not exercised. Replaced it with a dedicated Low P-code fixture whose guarded payload block has three sequential instruction addresses.
 - 2026-10-22 03:52 UTC - Corrected focused VERIFY passed; the targeted test and Mermaid validation passed.
 - 2026-10-22 03:53 UTC - Complete Class Recovery VERIFY passed (all C++ cases and Mermaid validation); final diff and whitespace checks passed.
+- 2026-10-22 03:54 UTC - Committed the compact detached CFG coordinate projection as `369c4ee8 perf(class-recovery): compact detached CFG coordinates`; the worktree was clean.
 
 ## Implementation Details
 
@@ -35,4 +36,4 @@ This continuation took about 7 minutes 37 seconds from 03:46:21 through 03:53:58
 
 ## Final Outcome
 
-The detached CFG projection now stores only block-head and distinct function-entry addresses, preserving all Class Recovery consumers while dropping unused per-block instruction-address rows. Span/log telemetry, a multi-instruction guarded branch regression, documentation, and the PSM ledger are updated. Focused and complete Class Recovery VERIFY plus Mermaid validation pass. The change is ready for a checkpoint commit; full graph projections, model-owned facts, broader P2 bounds, and P10 persistence remain unfinished.
+The detached CFG projection now stores only block-head and distinct function-entry addresses, preserving all Class Recovery consumers while dropping unused per-block instruction-address rows. Span/log telemetry, a multi-instruction guarded branch regression, documentation, and the PSM ledger are updated. Focused and complete Class Recovery VERIFY plus Mermaid validation pass. Checkpoint `369c4ee8` contains the change. Full graph projections, model-owned facts, broader P2 bounds, and P10 persistence remain unfinished; the larger PSM objective continues.
