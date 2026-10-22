@@ -270,8 +270,11 @@ semantic model.
   one build no longer holds copied string payloads in both the staging row and output row; the identity span and
   lifecycle log report moved string count and character bytes. The stable anchor stays in staging only until all local
   operation/value and CFG-edge identities have been materialized, then moves into the durable manifest row; later
-  provenance and context keys read that row by the frozen function index. Unmanifested work rows in occurrence-budget
-  cutoff cases retain their staged anchor for conservative downstream handling.
+  provenance and context keys read that row by the frozen function index. The canonical source manifest similarly
+  moves into the output model after the graph-anchor prepass; a retargeted lookup view lets the already-created work
+  resolver continue using the durable manifest without keeping a second module vector and module-string payload alive.
+  Its handoff span/log report row parity, vector capacity, and zero staging modules. Unmanifested work rows in
+  occurrence-budget cutoff cases retain their staged anchor for conservative downstream handling.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

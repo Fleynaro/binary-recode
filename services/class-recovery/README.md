@@ -303,6 +303,11 @@ module identity are moved from `FunctionWork` into the output manifest instead o
 live. The stable function anchor is likewise retained only through operation/value and CFG-edge identity construction,
 then moved to its durable function row; later provenance and context keys read that row by the frozen function index.
 The identity span and lifecycle log report the moved string count and exact character payload bytes.
+The validated, address-sorted source manifest follows the same ownership rule: it is copied once from provider input for
+canonicalization, then moved into the model after graph identities are precomputed. A retargeted lookup directory lets
+the existing function-work resolver use that durable copy for later interprocedural anchors. The handoff span/log report
+module-row parity, source vector capacity, and zero remaining staging modules rather than retaining a duplicate manifest
+through the whole-program passes.
 After graph-backed stages finish, only the sorted unique-space alpha maps remain needed from `FunctionWork`. Those
 per-function vectors are moved into a compact index-preserving directory, and the larger `FunctionWork` backing array
 is released before guard normalization. Its lifecycle span/log reports function-order parity, moved slot counts,

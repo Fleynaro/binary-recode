@@ -81,7 +81,8 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation` also audits the compact unique-
   storage slot count/capacity against actual Low P-code ranges while proving operation, value, PHI, and CFG-edge
   identities remain stable across two image bases; it also asserts that function-owner lookups use binary search over
-  the sorted staged-function vector.
+  the sorted staged-function vector. Its telemetry assertions verify that the canonical two-module manifest is moved
+  into the durable model with its sorted order intact and no module rows left in build staging.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryIdentityTest.MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage`

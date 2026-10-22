@@ -6932,12 +6932,12 @@ public:
                                       "validate_initial_target_overlay", error);
             return std::unexpected(error);
         }
-        auto canonical_source_manifest = source_manifest;
-        std::ranges::sort(canonical_source_manifest.modules, [](const auto& left, const auto& right) {
+        auto canonical_source_manifest_staging = source_manifest;
+        std::ranges::sort(canonical_source_manifest_staging.modules, [](const auto& left, const auto& right) {
             return std::tuple{left.load_base.space.name(), left.load_base.offset, left.module_identity} <
                    std::tuple{right.load_base.space.name(), right.load_base.offset, right.module_identity};
         });
-        if (!semantic_program_source_manifest_is_valid(canonical_source_manifest)) {
+        if (!semantic_program_source_manifest_is_valid(canonical_source_manifest_staging)) {
             const auto error = Error::make(
                 DiagnosticCode::invalid_argument,
                 "Program source manifest contains an invalid identity, range, overlap, or duplicate module");
@@ -7257,7 +7257,7 @@ public:
             return std::unexpected(error);
         }
         auto data_manifest = make_semantic_program_data_manifest(*global_data_manifest_result,
-                                                                 canonical_source_manifest);
+                                                                 canonical_source_manifest_staging);
         data_manifest_span.attribute("class_recovery.data_region_count",
                                      static_cast<std::int64_t>(data_manifest.regions.size()));
         data_manifest_span.attribute("class_recovery.data_relocation_count",
@@ -7276,7 +7276,7 @@ public:
         data_manifest_span.attribute("class_recovery.data_all_modules_fully_covered",
                                      data_manifest.all_modules_fully_covered);
         data_manifest_span.attribute("class_recovery.data_module_mapping_is_complete",
-                                     canonical_source_manifest.module_mapping_is_complete);
+                                     canonical_source_manifest_staging.module_mapping_is_complete);
         data_manifest_span.attribute("class_recovery.derived_image_set_identity_available",
                                      data_manifest.derived_image_set_content_id.has_value());
         data_manifest_span.result(data_manifest.derived_image_set_content_id ? "complete_image_set_identity"
@@ -7294,7 +7294,7 @@ public:
                        telemetry::Field{"module_count", static_cast<std::int64_t>(data_manifest.modules.size())},
                        telemetry::Field{"all_modules_fully_covered", data_manifest.all_modules_fully_covered},
                        telemetry::Field{"module_mapping_is_complete",
-                                         canonical_source_manifest.module_mapping_is_complete},
+                                          canonical_source_manifest_staging.module_mapping_is_complete},
                        telemetry::Field{"derived_image_set_identity_available",
                                          data_manifest.derived_image_set_content_id.has_value()}});
 
@@ -7440,14 +7440,15 @@ public:
                     : unique_slot_capacity * sizeof(UniqueStorageSlot);
             accumulate_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes,
                                      unique_slot_capacity_bytes);
-            item.function_anchor_material = make_function_anchor_material(graph.function, canonical_source_manifest);
-            item.function_anchor = make_function_anchor(graph.function, canonical_source_manifest);
-            if (const auto* module = semantic_module_for_address(canonical_source_manifest,
+            item.function_anchor_material = make_function_anchor_material(
+                graph.function, canonical_source_manifest_staging);
+            item.function_anchor = make_function_anchor(graph.function, canonical_source_manifest_staging);
+            if (const auto* module = semantic_module_for_address(canonical_source_manifest_staging,
                                                                  graph.function.entry)) {
                 item.module_identity = module->module_identity;
                 item.module_relative_entry = graph.function.entry.offset - module->load_base.offset;
             }
-            item.content_id = make_function_content_id(graph, canonical_source_manifest);
+            item.content_id = make_function_content_id(graph, canonical_source_manifest_staging);
             accumulate_handoff_count(graph_handoff_count, 1U);
             accumulate_handoff_count(graph_handoff_operation_count, graph.operations.size());
             accumulate_handoff_count(graph_handoff_value_count, graph.values.size());
@@ -7637,8 +7638,11 @@ public:
                 return std::unexpected(error);
             }
         }
+        // Call lookup is captured before model publication and outlives this transfer, so retarget its source-map view
+        // explicitly once the canonical manifest changes owner.
+        const SemanticProgramSourceManifest* active_source_manifest = &canonical_source_manifest_staging;
         const auto find_work = [&](const FunctionKey& function, std::uint64_t graph_version) -> FunctionWork* {
-            auto* found = find_work_by_anchor(make_function_anchor(function, canonical_source_manifest));
+            auto* found = find_work_by_anchor(make_function_anchor(function, *active_source_manifest));
             if (!found || !found->graph || found->graph->graph_version != graph_version)
                 return nullptr;
             return found;
@@ -7710,7 +7714,7 @@ public:
             auto* dispatch_owner = find_work(contract->dispatch_call.function,
                                              contract->dispatch_call.graph_version);
             const auto* callback = find_work_by_anchor(
-                make_function_anchor(contract->callback_function, canonical_source_manifest));
+                make_function_anchor(contract->callback_function, canonical_source_manifest_staging));
             if (!registration_owner || !dispatch_owner || !callback || !callback->graph ||
                 callback->graph->function != contract->callback_function) {
                 const auto error = Error::make(
@@ -7757,8 +7761,89 @@ public:
                 callback_context_entry->id, callback_event_entry->id});
         }
 
+        // The canonical module list is required during graph identity construction, then becomes the durable model
+        // manifest. Moving at this handoff avoids keeping a second module-row/string allocation alive through all
+        // subsequent whole-program analysis stages.
+        std::optional<telemetry::Span> source_manifest_handoff_span;
+        source_manifest_handoff_span.emplace("class_recovery.transfer_source_manifest_to_model",
+                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                              "class_recovery");
+        /// Clamps manifest lifecycle metrics to the signed integer range accepted by OpenTelemetry attributes.
+        /// @param count Nonnegative manifest count or byte estimate collected during the ownership handoff.
+        /// @return The count clamped to the largest signed integer accepted by telemetry attributes.
+        const auto manifest_handoff_telemetry_count = [](std::uint64_t count) {
+            return static_cast<std::int64_t>(std::min(
+                count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        };
+        const auto transferred_source_module_count =
+            static_cast<std::uint64_t>(canonical_source_manifest_staging.modules.size());
+        const auto source_manifest_staging_module_capacity =
+            static_cast<std::uint64_t>(canonical_source_manifest_staging.modules.capacity());
+        constexpr auto maximum_capacity_bytes = std::numeric_limits<std::uint64_t>::max();
+        constexpr auto module_mapping_size = static_cast<std::uint64_t>(sizeof(SemanticModuleImageMapping));
+        // Saturating this diagnostic-only estimate avoids wraparound for an unusually large vector capacity.
+        const auto source_manifest_staging_capacity_bytes =
+            source_manifest_staging_module_capacity > maximum_capacity_bytes / module_mapping_size
+                ? maximum_capacity_bytes
+                : source_manifest_staging_module_capacity * module_mapping_size;
         model->program_identity = std::string{program_identity};
-        model->source_manifest = canonical_source_manifest;
+        model->source_manifest = std::move(canonical_source_manifest_staging);
+        canonical_source_manifest_staging.target_architecture_identity.reset();
+        canonical_source_manifest_staging.image_set_content_id.reset();
+        canonical_source_manifest_staging.module_mapping_is_complete = false;
+        std::vector<SemanticModuleImageMapping>{}.swap(canonical_source_manifest_staging.modules);
+        const auto remaining_source_module_count =
+            static_cast<std::uint64_t>(canonical_source_manifest_staging.modules.size());
+        const auto durable_source_module_count = static_cast<std::uint64_t>(model->source_manifest.modules.size());
+        const bool source_module_rows_transferred = durable_source_module_count == transferred_source_module_count;
+        active_source_manifest = &model->source_manifest;
+        const auto& canonical_source_manifest = model->source_manifest;
+        source_manifest_handoff_span->attribute(
+            "class_recovery.source_manifest_handoff.module_count",
+            manifest_handoff_telemetry_count(transferred_source_module_count));
+        source_manifest_handoff_span->attribute(
+            "class_recovery.source_manifest_handoff.staging_capacity_bytes",
+            manifest_handoff_telemetry_count(source_manifest_staging_capacity_bytes));
+        source_manifest_handoff_span->attribute(
+            "class_recovery.source_manifest_handoff.durable_module_count",
+            manifest_handoff_telemetry_count(durable_source_module_count));
+        source_manifest_handoff_span->attribute(
+            "class_recovery.source_manifest_handoff.remaining_staging_module_count",
+            manifest_handoff_telemetry_count(remaining_source_module_count));
+        source_manifest_handoff_span->attribute(
+            "class_recovery.source_manifest_handoff.rows_transferred",
+            source_module_rows_transferred);
+        source_manifest_handoff_span->attribute(
+            "class_recovery.source_manifest_handoff.strategy", "move_canonical_manifest_after_identity_prepass");
+        source_manifest_handoff_span->attribute(
+            "class_recovery.source_manifest_handoff.estimate_scope", "module_vector_capacity_only");
+        if (source_module_rows_transferred) {
+            source_manifest_handoff_span->result("transferred");
+        } else {
+            const auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                           "Canonical source manifest transfer did not preserve its module rows");
+            source_manifest_handoff_span->fail(error, "module_row_count_mismatch");
+            span.fail(error, "source_manifest_handoff");
+            telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                      "transfer_source_manifest_to_model", error);
+        }
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Transferred canonical source manifest into model",
+            std::array{telemetry::Field{"module_count",
+                                        manifest_handoff_telemetry_count(transferred_source_module_count)},
+                       telemetry::Field{"staging_capacity_bytes",
+                                        manifest_handoff_telemetry_count(source_manifest_staging_capacity_bytes)},
+                       telemetry::Field{"durable_module_count",
+                                        manifest_handoff_telemetry_count(durable_source_module_count)},
+                       telemetry::Field{"remaining_staging_module_count",
+                                        manifest_handoff_telemetry_count(remaining_source_module_count)},
+                       telemetry::Field{"rows_transferred", source_module_rows_transferred},
+                       telemetry::Field{"strategy", "move_canonical_manifest_after_identity_prepass"}});
+        source_manifest_handoff_span.reset();
+        if (!source_module_rows_transferred)
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable,
+                "Canonical source manifest transfer did not preserve its module rows"));
         model->data_manifest = std::move(data_manifest);
         model->build_policy_manifest = make_build_policy_manifest(policy);
         model->external_lifetime_effect_contracts = policy.external_lifetime_effect_contracts;

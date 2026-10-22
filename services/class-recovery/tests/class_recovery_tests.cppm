@@ -5013,6 +5013,7 @@ TEST(ClassRecoveryIdentityTest, EquivalentModelsIgnoreUnrelatedMachineDataRevisi
 /// body rejection so no graph-local allocation detail can leak into a relocated semantic identity.
 TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto second_global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
@@ -5120,8 +5121,56 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
         << "A stable node anchor must resolve into the relocated graph generation.";
     EXPECT_EQ(first_function.module_identity, std::optional<std::string>{"main-image-instance"});
     EXPECT_EQ(first_function.module_relative_entry, std::optional<std::uint64_t>{relative_entry});
+    ASSERT_EQ((*first_model)->source_manifest.modules.size(), 2U);
+    EXPECT_EQ((*first_model)->source_manifest.modules.front().module_identity, "main-image-instance")
+        << "The output model keeps the canonical module order after ownership transfers from build staging.";
+    EXPECT_EQ((*first_model)->source_manifest.target_architecture_identity,
+              first_source.target_architecture_identity);
+    EXPECT_EQ((*first_model)->source_manifest.image_set_content_id, first_source.image_set_content_id);
+    EXPECT_EQ((*first_model)->source_manifest.module_mapping_is_complete,
+              first_source.module_mapping_is_complete);
     EXPECT_EQ((*first_model)->source_manifest.modules.front().load_base.offset, first_base);
     EXPECT_EQ((*second_model)->source_manifest.modules.front().load_base.offset, second_base);
+    const auto manifest_handoff_span = std::ranges::find(
+        spans.spans(), "class_recovery.transfer_source_manifest_to_model", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(manifest_handoff_span, spans.spans().end());
+    /// Finds a named metric on the manifest ownership-transfer span without relying on attribute insertion order.
+    /// @param key Exact lifecycle attribute identifying one transfer count or parity result.
+    /// @return Iterator to the captured attribute, or the span's end iterator when it is absent.
+    const auto handoff_metric = [&](std::string_view key) {
+        return std::ranges::find(manifest_handoff_span->attributes, key, &telemetry::Field::key);
+    };
+    const auto transferred_module_count =
+        handoff_metric("class_recovery.source_manifest_handoff.module_count");
+    const auto durable_module_count =
+        handoff_metric("class_recovery.source_manifest_handoff.durable_module_count");
+    const auto remaining_staging_module_count =
+        handoff_metric("class_recovery.source_manifest_handoff.remaining_staging_module_count");
+    const auto module_rows_transferred = handoff_metric("class_recovery.source_manifest_handoff.rows_transferred");
+    ASSERT_NE(transferred_module_count, manifest_handoff_span->attributes.end());
+    ASSERT_NE(durable_module_count, manifest_handoff_span->attributes.end());
+    ASSERT_NE(remaining_staging_module_count, manifest_handoff_span->attributes.end());
+    ASSERT_NE(module_rows_transferred, manifest_handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&transferred_module_count->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&durable_module_count->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_staging_module_count->value), nullptr);
+    ASSERT_NE(std::get_if<bool>(&module_rows_transferred->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&transferred_module_count->value), 2);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&durable_module_count->value), 2);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_staging_module_count->value), 0);
+    EXPECT_TRUE(*std::get_if<bool>(&module_rows_transferred->value));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Transferred canonical source manifest into model")
+            return false;
+        const auto durable_count = std::ranges::find(log.fields, "durable_module_count", &telemetry::Field::key);
+        const auto staging_count = std::ranges::find(
+            log.fields, "remaining_staging_module_count", &telemetry::Field::key);
+        return durable_count != log.fields.end() && std::get_if<std::int64_t>(&durable_count->value) != nullptr &&
+               *std::get_if<std::int64_t>(&durable_count->value) == 2 && staging_count != log.fields.end() &&
+               std::get_if<std::int64_t>(&staging_count->value) != nullptr &&
+               *std::get_if<std::int64_t>(&staging_count->value) == 0;
+    })) << "Structured lifecycle telemetry must agree that module rows live only in the durable model.";
     const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
                                               &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(build_span, spans.spans().end());
