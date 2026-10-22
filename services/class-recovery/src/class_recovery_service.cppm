@@ -16072,6 +16072,47 @@ public:
         }
         const auto incomplete_memory_state_invocation_route_count =
             bind_memory_state_invocation_routes(*model, work, callsite_contexts);
+        // The binder has copied each selected context ID into its durable invocation route; the interned contexts
+        // themselves live in model->contexts. This callsite directory has no consumer after route binding, so end its
+        // lifetime before deriving use roles and other whole-model indexes.
+        std::optional<telemetry::Span> invocation_context_release_span;
+        invocation_context_release_span.emplace(
+            "class_recovery.release_memory_route_callsite_contexts", telemetry::current_operation_id(),
+            telemetry::SpanKind::internal, "class_recovery");
+        const auto invocation_context_entry_count = static_cast<std::uint64_t>(callsite_contexts.size());
+        std::uint64_t estimated_invocation_context_directory_bytes{};
+        add_capacity_bytes(estimated_invocation_context_directory_bytes, callsite_contexts.size(),
+                           sizeof(decltype(callsite_contexts)::value_type));
+        decltype(callsite_contexts){}.swap(callsite_contexts);
+        const auto remaining_invocation_context_entry_count =
+            static_cast<std::uint64_t>(callsite_contexts.size());
+        invocation_context_release_span->attribute(
+            "class_recovery.memory_route_context_release.entry_count",
+            bounded_telemetry_count(invocation_context_entry_count));
+        invocation_context_release_span->attribute(
+            "class_recovery.memory_route_context_release.estimated_payload_bytes",
+            bounded_telemetry_count(estimated_invocation_context_directory_bytes));
+        invocation_context_release_span->attribute(
+            "class_recovery.memory_route_context_release.remaining_entry_count",
+            bounded_telemetry_count(remaining_invocation_context_entry_count));
+        invocation_context_release_span->attribute(
+            "class_recovery.memory_route_context_release.last_consumer", "bind_memory_state_invocation_routes");
+        invocation_context_release_span->attribute(
+            "class_recovery.memory_route_context_release.strategy", "swap_after_route_context_binding");
+        invocation_context_release_span->attribute(
+            "class_recovery.memory_route_context_release.estimate_scope",
+            "map_value_record_bytes_excludes_tree_nodes_allocator");
+        invocation_context_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released memory-route callsite contexts",
+            std::array{telemetry::Field{"entry_count", bounded_telemetry_count(invocation_context_entry_count)},
+                       telemetry::Field{"estimated_payload_bytes",
+                                        bounded_telemetry_count(estimated_invocation_context_directory_bytes)},
+                       telemetry::Field{"remaining_entry_count",
+                                        bounded_telemetry_count(remaining_invocation_context_entry_count)},
+                       telemetry::Field{"last_consumer", "bind_memory_state_invocation_routes"},
+                       telemetry::Field{"strategy", "swap_after_route_context_binding"}});
+        invocation_context_release_span.reset();
         // Role rows are derived after relation canonicalization because call, return, PHI, and callback roles retain
         // relation-table indexes that must remain stable in snapshots and offline client queries.
         telemetry::Span use_observation_span{"class_recovery.derive_use_observations",

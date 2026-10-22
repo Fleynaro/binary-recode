@@ -126,6 +126,10 @@ semantic model.
   directory's entry count, support and frontier rows, scoped map-record/address-space-name/vector/set-key payload
   estimates, the last consumer, and zero remaining rows. Tree-node allocator overhead is excluded; ordered field
   postings and certainty facts remain model-owned.
+- After memory invocation-route binding, the callsite-to-context lookup map is released before use-observation
+  indexing. Typed contexts stay in the model, and bound route rows retain their context IDs. The release span/log
+  report the map's entry count, scoped map-value-record estimate, and zero remaining entries; the tree-node allocator
+  overhead is excluded.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

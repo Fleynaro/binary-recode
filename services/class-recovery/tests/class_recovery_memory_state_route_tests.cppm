@@ -1382,6 +1382,52 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
                context_release != log.fields.end() && std::get_if<bool>(&context_release->value) != nullptr &&
                *std::get_if<bool>(&context_release->value);
     })) << "The completion log must match both memory-route and STORE-context index results.";
+
+    // Each route hop already owns its typed context ID, so the temporary callsite-to-context map should be empty
+    // before later whole-model role indexes are built.
+    const auto captured_release_spans = spans.spans();
+    const auto invocation_context_release = std::ranges::find(
+        captured_release_spans, "class_recovery.release_memory_route_callsite_contexts",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(invocation_context_release, captured_release_spans.end());
+    const auto context_directory_entries = std::ranges::find(
+        invocation_context_release->attributes, "class_recovery.memory_route_context_release.entry_count",
+        &telemetry::Field::key);
+    ASSERT_NE(context_directory_entries, invocation_context_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(context_directory_entries->value));
+    EXPECT_EQ(std::get<std::int64_t>(context_directory_entries->value), 2)
+        << "The two-hop memory route contributes one unique callsite-context entry per hop.";
+    const auto context_directory_bytes = std::ranges::find(
+        invocation_context_release->attributes,
+        "class_recovery.memory_route_context_release.estimated_payload_bytes", &telemetry::Field::key);
+    ASSERT_NE(context_directory_bytes, invocation_context_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(context_directory_bytes->value));
+    EXPECT_GT(std::get<std::int64_t>(context_directory_bytes->value), 0);
+    const auto context_directory_remainder = std::ranges::find(
+        invocation_context_release->attributes,
+        "class_recovery.memory_route_context_release.remaining_entry_count", &telemetry::Field::key);
+    ASSERT_NE(context_directory_remainder, invocation_context_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(context_directory_remainder->value));
+    EXPECT_EQ(std::get<std::int64_t>(context_directory_remainder->value), 0);
+    const auto use_observation_span = std::ranges::find(
+        captured_release_spans, "class_recovery.derive_use_observations",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(use_observation_span, captured_release_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_release_spans.begin(), invocation_context_release),
+              std::ranges::distance(captured_release_spans.begin(), use_observation_span));
+    const auto captured_release_logs = logs.logs();
+    const auto invocation_context_log = std::ranges::find_if(
+        captured_release_logs, [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released memory-route callsite contexts";
+        });
+    ASSERT_NE(invocation_context_log, captured_release_logs.end());
+    const auto logged_context_entry_count = std::ranges::find(
+        invocation_context_log->fields, "entry_count", &telemetry::Field::key);
+    ASSERT_NE(logged_context_entry_count, invocation_context_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(logged_context_entry_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(context_directory_entries->value),
+              std::get<std::int64_t>(logged_context_entry_count->value));
 }
 
 /// Verifies a sparse local relay write composes with both caller-entry and nested leaf bytes.

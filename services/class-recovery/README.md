@@ -42,6 +42,9 @@ directory rows and release strategy. Memory invocation routes use a stable sorte
 instead of a second tree map with copied string keys. Duplicate IDs retain the former first-call occurrence, lookups
 remain logarithmic, and the flat directory is released as soon as every resolved route has been translated to durable
 operation-occurrence indexes; the span and completion log report hit/miss counts and its temporary capacity.
+Once each memory invocation route has also received its typed caller-context ID, the builder releases the temporary
+callsite-to-context map before use-observation indexing. The lifecycle span/log report its populated entry count, a
+map-value payload estimate, and zero remaining entries; the context rows and route references remain model-owned.
 Original STORE context lookup likewise uses a sorted flat sequence of `(operation occurrence, context ID)` pairs
 instead of a tree node plus a separately allocated context vector for every STORE. Pair ordering preserves the old
 ascending unique context lists; two binary range lookups retain those contexts for discriminator and current-memory

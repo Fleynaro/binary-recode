@@ -155,7 +155,9 @@ documentation-only oracles and are never passed to the analyzer.
   two bytes. It asserts the raw byte components, exact source-to-memory bit maps, reconstructed constant, two-hop call
   route, and verifies each source fragment retains exactly the sorted original STORE contexts. The same fixture
   checks flat-index row/dedup counts, map-node avoidance, lookup hit/miss telemetry, and release timing through the
-  memory-state span and structured log. It also checks schema-v45 round-trip, composed-alternative telemetry, and paired reports at
+  memory-state span and structured log. It now also proves the two-entry callsite-to-context staging map is released
+  after both route hops retain their context IDs, with matching span/log counts and release-before-role-index order.
+  It also checks schema-v45 round-trip, composed-alternative telemetry, and paired reports at
   [the semantic model report](reports/semantic_model/InterproceduralMemoryFragmentsComposeOneRead.md) and
   [the raw Global DFG report](reports/global_dfg/memory/InterproceduralMemoryFragmentsComposeOneRead.md).
   `ClassRecoveryMemoryStateIntegration.ComposesCallerRelayAndLeafFragmentsAcrossNestedRoute` extends this chain with
