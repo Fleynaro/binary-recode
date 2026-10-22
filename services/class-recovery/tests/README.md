@@ -544,7 +544,9 @@ documentation-only oracles and are never passed to the analyzer.
   verifies that the remaining field observation survives alongside the newly added range. M14 also changes a real
   two-function ABI adjustor from -0x10 to -0x18, checking callsite-scoped receiver arithmetic, separate related pointer
   views, the callee's +0x20 field row, materialized caller-owned +0x10/+0x08 rows, snapshot provenance, and retraction
-  after body replacement. The M13 recursive-support
+  after body replacement. The fixture also checks that pointer-formal call-input cache hits preserve those relations
+  while cache rows are released before memory-state projection, with span and structured-log lifecycle metrics. The
+  M13 recursive-support
   replay removes the sole external caller from an A-to-B-to-C-to-A component and checks that its call-input fact is
   retracted while direct SCC transfers remain only as possible flow; cycle closure cannot promote same-object identity
   to must evidence. The mutation also checks the earlier immutable model still owns its original seed fact, and compares

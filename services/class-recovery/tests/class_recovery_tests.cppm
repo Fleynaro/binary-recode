@@ -8584,6 +8584,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 /// +0x10 for delta -0x10 and +0x08 after changing the thunk to -0x18.
 TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallAndRebuildsFieldRoute) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
@@ -8759,6 +8760,54 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
     EXPECT_TRUE(std::ranges::any_of(caller_group_view->fields.rows, [&](const auto& field) {
         return field.projection_source_field == before_field_index && field.byte_offset == 0x10;
     })) << "The public group index exposes the rebased field with its callsite provenance.";
+
+    // This fixture has a real pointer-formal prepass hit; verify its cached result is borrowed during binding and
+    // destroyed before the later whole-program memory state is expanded.
+    const auto captured_before_spans = spans.spans();
+    const auto call_input_cache_release = std::ranges::find(
+        captured_before_spans, "class_recovery.release_consumed_pointer_call_input_cache",
+        &telemetry::CapturedSpanRecord::name);
+    const auto memory_state_projection = std::ranges::find(
+        captured_before_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(call_input_cache_release, captured_before_spans.end());
+    ASSERT_NE(memory_state_projection, captured_before_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), call_input_cache_release),
+              std::ranges::distance(captured_before_spans.begin(), memory_state_projection))
+        << "Call-input alternatives must be reclaimed after ABI binding and before memory-state projection.";
+    // Keyed metric lookup keeps the assertions stable if the cache-release span gains additional attributes.
+    const auto release_metric = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(call_input_cache_release->attributes, key, &telemetry::Field::key);
+        if (field == call_input_cache_release->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.entry_count"));
+    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.entry_count"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.alternative_count"));
+    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.alternative_count"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.cache_hit_count"));
+    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.cache_hit_count"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.estimated_capacity_bytes"));
+    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.estimated_capacity_bytes"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.remaining_entry_count"));
+    EXPECT_EQ(*release_metric("class_recovery.pointer_call_input_cache_release.remaining_entry_count"), 0);
+    const auto last_consumer = std::ranges::find(
+        call_input_cache_release->attributes, "class_recovery.pointer_call_input_cache_release.last_consumer",
+        &telemetry::Field::key);
+    ASSERT_NE(last_consumer, call_input_cache_release->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&last_consumer->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&last_consumer->value), "call_argument_binding_scan");
+    const auto cache_release_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Released consumed pointer call-input cache";
+    });
+    ASSERT_NE(cache_release_log, logs.logs().end());
+    const auto logged_remaining_entries = std::ranges::find(
+        cache_release_log->fields, "remaining_entry_count", &telemetry::Field::key);
+    ASSERT_NE(logged_remaining_entries, cache_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_remaining_entries->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_remaining_entries->value), 0);
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;

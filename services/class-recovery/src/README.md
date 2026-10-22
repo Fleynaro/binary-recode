@@ -86,6 +86,12 @@ semantic model.
   lookup, `class_recovery.release_consumed_preserved_call_effect_inputs` swaps out the map and reports row counts,
   a bounded bucket-plus-value-payload estimate, the last-consumer boundary, and zero remaining rows. The copied exact
   bit relations and their original MUST/MAY certainty are model facts and remain available to all later stages.
+- The pointer-formal prepass caches full Global DFG call-input resolutions only until the later ABI argument scan.
+  That scan borrows cached alternatives to avoid copying provenance, then
+  `class_recovery.release_consumed_pointer_call_input_cache` swaps the map out before callback binding and
+  memory-state projection. Span/log telemetry reports entry, alternative, and hit counts, an explicitly scoped
+  capacity estimate, and the zero-entry remainder; nested alternative payloads and allocator/node overhead are
+  excluded.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

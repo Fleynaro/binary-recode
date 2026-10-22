@@ -8287,6 +8287,7 @@ public:
         std::vector<std::set<GlobalDfgId>> address_values_by_function(work.size());
         using CallInputCacheKey = std::tuple<std::string, std::string, std::uint64_t, std::uint32_t>;
         std::map<CallInputCacheKey, GlobalDfgResolutionResult> pointer_call_input_cache;
+        std::uint64_t pointer_call_input_cache_hit_count{};
         std::map<std::uint32_t, std::vector<GlobalDfgId>> interprocedural_address_roots;
         std::uint64_t pointer_call_input_query_count{};
         std::uint64_t pointer_call_address_root_count{};
@@ -11859,12 +11860,16 @@ public:
                             }
                         }
                         std::optional<GlobalDfgResolutionResult> resolved_storage;
+                        const GlobalDfgResolutionResult* resolved{};
                         const CallInputCacheKey cache_key{function_anchor_for_work(caller) + ":" + call.id,
                                                           formal_storage.space.name(), formal_storage.offset,
                                                           formal_storage.size};
                         if (const auto cached = pointer_call_input_cache.find(cache_key);
                             cached != pointer_call_input_cache.end()) {
-                            resolved_storage = cached->second;
+                            // The prepass result remains owned by the cache throughout this binding scan. Borrow it
+                            // directly to avoid duplicating every guarded alternative and provenance route.
+                            resolved = &cached->second;
+                            ++pointer_call_input_cache_hit_count;
                         } else {
                             const auto resolution = global_dfg.resolve_call_input(
                                 call.id, GlobalDfgLocation{formal_storage, false, {}}, query_policy);
@@ -11878,8 +11883,8 @@ public:
                                 continue;
                             }
                             resolved_storage = *resolution;
+                            resolved = &*resolved_storage;
                         }
-                        const auto* resolved = &*resolved_storage;
                         if (resolved->has_unresolved_remainder) {
                             model->complete = false;
                             model->frontiers.push_back(SemanticFrontier{
@@ -12124,6 +12129,76 @@ public:
                 }
             }
         }
+
+        // The prepass cache exists only to reuse expensive call-input resolution while matching ABI arguments.
+        // Once that scan ends, all alternatives have been copied into durable semantic relations or frontiers;
+        // callback binding and memory projection must not retain this resolver-owned payload.
+        std::optional<telemetry::Span> pointer_call_input_cache_release_span;
+        pointer_call_input_cache_release_span.emplace(
+            "class_recovery.release_consumed_pointer_call_input_cache",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_pointer_call_input_cache_entry_count{};
+        std::uint64_t released_pointer_call_input_cache_alternative_count{};
+        std::uint64_t estimated_pointer_call_input_cache_capacity_bytes{};
+        for (const auto& [key, resolution] : pointer_call_input_cache) {
+            add_saturated(released_pointer_call_input_cache_entry_count, 1U);
+            add_saturated(released_pointer_call_input_cache_alternative_count,
+                          static_cast<std::uint64_t>(resolution.alternatives.size()));
+            // Include map value objects and owned string/vector capacities; map links, allocator metadata, and
+            // nested alternative strings/provenance/context vectors are intentionally outside this estimate.
+            add_capacity_bytes(estimated_pointer_call_input_cache_capacity_bytes, 1U,
+                               sizeof(std::pair<const CallInputCacheKey, GlobalDfgResolutionResult>));
+            add_capacity_bytes(estimated_pointer_call_input_cache_capacity_bytes,
+                               std::get<0>(key).capacity(), sizeof(char));
+            add_capacity_bytes(estimated_pointer_call_input_cache_capacity_bytes,
+                               std::get<1>(key).capacity(), sizeof(char));
+            add_capacity_bytes(estimated_pointer_call_input_cache_capacity_bytes,
+                               resolution.alternatives.capacity(), sizeof(GlobalDfgResolutionAlternative));
+            add_capacity_bytes(estimated_pointer_call_input_cache_capacity_bytes,
+                               resolution.incomplete_reason.capacity(), sizeof(char));
+        }
+        std::map<CallInputCacheKey, GlobalDfgResolutionResult>{}.swap(pointer_call_input_cache);
+        const auto remaining_pointer_call_input_cache_entry_count =
+            static_cast<std::uint64_t>(pointer_call_input_cache.size());
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.entry_count",
+            bounded_telemetry_count(released_pointer_call_input_cache_entry_count));
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.alternative_count",
+            bounded_telemetry_count(released_pointer_call_input_cache_alternative_count));
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.cache_hit_count",
+            bounded_telemetry_count(pointer_call_input_cache_hit_count));
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_pointer_call_input_cache_capacity_bytes));
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.remaining_entry_count",
+            bounded_telemetry_count(remaining_pointer_call_input_cache_entry_count));
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.last_consumer",
+            "call_argument_binding_scan");
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.strategy",
+            "swap_after_call_argument_binding_scan");
+        pointer_call_input_cache_release_span->attribute(
+            "class_recovery.pointer_call_input_cache_release.estimate_scope",
+            "map_value_key_strings_and_alternative_vector_excludes_nested_payloads");
+        pointer_call_input_cache_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed pointer call-input cache",
+            std::array{telemetry::Field{"entry_count",
+                                        bounded_telemetry_count(released_pointer_call_input_cache_entry_count)},
+                       telemetry::Field{"alternative_count",
+                                        bounded_telemetry_count(released_pointer_call_input_cache_alternative_count)},
+                       telemetry::Field{"cache_hit_count", bounded_telemetry_count(pointer_call_input_cache_hit_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_pointer_call_input_cache_capacity_bytes)},
+                       telemetry::Field{"remaining_entry_count",
+                                        bounded_telemetry_count(remaining_pointer_call_input_cache_entry_count)},
+                       telemetry::Field{"last_consumer", "call_argument_binding_scan"},
+                       telemetry::Field{"strategy", "swap_after_call_argument_binding_scan"}});
+        pointer_call_input_cache_release_span.reset();
 
         std::uint64_t external_callback_context_binding_count{};
         std::uint64_t external_callback_event_binding_count{};

@@ -123,6 +123,12 @@ lookup, before later pointer-relation and memory-state projections. The release 
 function count, exact row count, zero remaining rows, last-consumer stage, and an explicitly scoped estimate of bucket
 pointers plus key/value payload (excluding implementation-specific hash-node and allocator overhead). The exact-bit
 semantic relation, boundary, and resolver certainty are already materialized before release.
+The pointer-formal prepass also caches resolver results for the later ABI call-argument scan. That scan borrows cached
+alternatives instead of copying their provenance payload; immediately after its final lookup, the cache is swapped out
+before callback and memory-state projection. The
+`class_recovery.release_consumed_pointer_call_input_cache` span and lifecycle log report entry/alternative/cache-hit
+counts, zero remaining entries, and an estimate for map value objects plus owned key strings and alternative-vector
+capacity. Nested alternative payloads and allocator/node overhead are excluded from the estimate.
 Address-expression membership now uses a dense vector indexed by the frozen function position rather than a tree map.
 Discovery fills each set in place, eliminating the copied set and map node per function; both membership consumers
 retain the old out-of-range/missing behavior through an explicit bounds check. The vector of address-value sets is
