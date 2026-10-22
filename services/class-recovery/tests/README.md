@@ -93,6 +93,9 @@ documentation-only oracles and are never passed to the analyzer.
   graph also checks exact value/operation row totals for all converted dense-ID passes instead of materializing
   per-value/per-operation pointer hash tables. Its use-observation span, aggregate build span, and completion log also
   agree that its single LOAD's memory-access row was handled without a temporary ID-to-pointer map.
+  `ClassRecoveryUseObservationIntegration.StreamsMultipleOrderedTailCallBoundaries` validates the Global DFG ordering
+  invariant used by the no-allocation call-boundary join and checks that two external BRANCH targets retain both
+  `call_target` and `branch_target` observations, with exact stream-join counters on the span and build log.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v45 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not

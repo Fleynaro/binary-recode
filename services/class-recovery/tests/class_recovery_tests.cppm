@@ -6967,6 +6967,101 @@ TEST(ClassRecoveryUseObservationIntegration, IndexesMemoryAndControlRolesWithPro
     EXPECT_GT(*std::get_if<std::int64_t>(&use_count->value), 0);
 }
 
+/// Verifies sparse tail-call boundaries join ordered operation rows without losing either call or branch semantics.
+/// Two external transfers sit behind a conditional split so the scan must advance across ordinary operations and
+/// then match both boundary rows at their exact operation IDs.
+TEST(ClassRecoveryUseObservationIntegration, StreamsMultipleOrderedTailCallBoundaries) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    using recode::services::global_dfg::tests::branch_flow;
+    using recode::services::global_dfg::tests::conditional_flow;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::storage;
+
+    constexpr std::uint64_t entry = 0x811100U;
+    const std::string name{"ordered_tail_role_join"};
+    const auto first_target = entry + 0x1000U;
+    const auto second_target = entry + 0x2000U;
+    const auto input = function_input(name, "ram", entry, {
+        instruction(name, recode::core::Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), storage("const", 1U, 1U)}),
+        }, conditional_flow("ram", entry + 2U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+                                  operation(PcodeOpcode::branch, std::nullopt,
+                                            {storage("const", first_target, 8U)}),
+                                  branch_flow("ram", first_target)),
+        one_operation_instruction(name, "ram", entry + 2U,
+                                  operation(PcodeOpcode::branch, std::nullopt,
+                                            {storage("const", second_target, 8U)}),
+                                  branch_flow("ram", second_target)),
+    });
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_EQ(graph->call_boundaries.size(), 2U);
+    ASSERT_TRUE(std::ranges::all_of(graph->call_boundaries, [](const GlobalDfgCallBoundary& boundary) {
+        return boundary.kind == GlobalDfgCallKind::tail && boundary.target_value.has_value();
+    }));
+    ASSERT_TRUE(std::ranges::is_sorted(graph->call_boundaries, {}, &GlobalDfgCallBoundary::operation));
+
+    const auto model_result = service->build(*global_dfg, "ordered-tail-role-join-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    for (const auto& boundary : graph->call_boundaries) {
+        const auto operation_occurrence = find_model_occurrence(
+            model, input.function.key, SemanticNodeKind::operation, boundary.operation);
+        const auto target_occurrence = find_model_occurrence(
+            model, input.function.key, SemanticNodeKind::value, *boundary.target_value);
+        ASSERT_TRUE(operation_occurrence);
+        ASSERT_TRUE(target_occurrence);
+        const auto uses = service->query_use_observations(model, *target_occurrence);
+        ASSERT_TRUE(uses) << uses.error().message;
+        EXPECT_TRUE(std::ranges::any_of(uses->rows, [&](const SemanticUseObservation& use) {
+            return use.role == SemanticUseRole::call_target &&
+                   use.provenance_occurrence == *operation_occurrence && use.operation_input_ordinal == 0U;
+        })) << "A boundary-matched external tail target must remain visible as a call target.";
+        EXPECT_TRUE(std::ranges::any_of(uses->rows, [&](const SemanticUseObservation& use) {
+            return use.role == SemanticUseRole::branch_target &&
+                   use.provenance_occurrence == *operation_occurrence && use.operation_input_ordinal == 0U;
+        })) << "The same Low P-code operand must retain its independent control-flow role.";
+    }
+
+    const auto captured = spans.spans();
+    const auto use_span = std::ranges::find(captured, "class_recovery.derive_use_observations",
+                                            &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(use_span, captured.end());
+    const auto joined_rows = std::ranges::find(
+        use_span->attributes, "class_recovery.use_observation.call_boundary_pointer_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(joined_rows, use_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&joined_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&joined_rows->value), 2);
+    const auto build_span = std::ranges::find(captured, "class_recovery.build",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, captured.end());
+    const auto build_joined_rows = std::ranges::find(
+        build_span->attributes, "class_recovery.graph_lookup.call_boundary_pointer_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(build_joined_rows, build_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&build_joined_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&build_joined_rows->value), 2);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            !log.message.starts_with("Program Semantic Model build"))
+            return false;
+        const auto field = std::ranges::find(
+            log.fields, "graph_lookup_call_boundary_pointer_rows_avoided", &telemetry::Field::key);
+        return field != log.fields.end() && std::get_if<std::int64_t>(&field->value) != nullptr &&
+               *std::get_if<std::int64_t>(&field->value) == 2;
+    })) << "The build completion record must report the same exact number of joined boundary rows.";
+}
+
 /// Verifies a width-preserving CAST remains an exact bit relation after COPY, while arithmetic remains computed.
 /// The fixture deliberately gives the analysis no source types or nominated root; its only exactness proof is the
 /// Low P-code transfer semantics, which is the P3 boundary between a value copy and computed influence.

@@ -1040,6 +1040,8 @@ struct SemanticUseObservationBuildResult final {
     std::uint64_t relations_scanned{};
     /// Number of memory-access rows whose temporary ID-to-pointer directory was avoided.
     std::uint64_t dense_memory_access_lookup_rows_avoided{};
+    /// Number of call-boundary pointer-directory rows avoided by the ordered vector join.
+    std::uint64_t call_boundary_pointer_rows_avoided{};
 };
 
 /// Collects explicit value-use roles after relation canonicalization so every derived row can retain a compact link.
@@ -1114,16 +1116,14 @@ struct SemanticUseObservationBuildResult final {
         return occurrence < value_width_by_occurrence.size() ? value_width_by_occurrence[occurrence] : 0U;
     };
 
-    /// Counts rows covered by a borrowed dense index without overflowing the telemetry-compatible signed range.
-    /// @param rows Number of per-function memory-access records whose temporary pointer-map entries are avoided.
-    /// @sideeffects Saturating-adds the row count to this scan result.
-    const auto count_avoided_memory_access_rows = [&](std::size_t rows) {
+    /// Counts temporary lookup rows avoided without overflowing the telemetry-compatible signed range.
+    /// @param total Aggregate row counter owned by this bounded scan result.
+    /// @param rows Number of rows handled by a borrowed view or streaming join instead of a pointer map.
+    /// @sideeffects Saturating-adds rows to total.
+    const auto count_avoided_lookup_rows = [](std::uint64_t& total, std::size_t rows) {
         const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         const auto increment = std::min(static_cast<std::uint64_t>(rows), maximum);
-        result.dense_memory_access_lookup_rows_avoided =
-            result.dense_memory_access_lookup_rows_avoided > maximum - increment
-                ? maximum
-                : result.dense_memory_access_lookup_rows_avoided + increment;
+        total = total > maximum - increment ? maximum : total + increment;
     };
 
     /// Resolves a callee entry to one logical ABI argument only when its exact register slice is unique.
@@ -1180,10 +1180,11 @@ struct SemanticUseObservationBuildResult final {
             break;
         const auto& graph = *item.graph;
         const DenseGraphRecordPointerIndex<GlobalDfgMemoryAccess> memory_accesses{graph.memory_accesses};
-        count_avoided_memory_access_rows(graph.memory_accesses.size());
-        std::unordered_map<GlobalDfgId, const GlobalDfgCallBoundary*> call_boundary_by_operation;
-        for (const auto& boundary : graph.call_boundaries)
-            call_boundary_by_operation.emplace(boundary.operation, &boundary);
+        count_avoided_lookup_rows(result.dense_memory_access_lookup_rows_avoided, graph.memory_accesses.size());
+        count_avoided_lookup_rows(result.call_boundary_pointer_rows_avoided, graph.call_boundaries.size());
+        // Operations have append-ordered IDs, and Global DFG builds boundary rows by filtering that same sequence.
+        // Advancing one cursor therefore joins every sparse boundary in O(operations + boundaries) without a map.
+        std::size_t call_boundary_cursor{};
 
         for (const auto& operation : graph.operations) {
             if (observation_budget_exhausted)
@@ -1202,9 +1203,12 @@ struct SemanticUseObservationBuildResult final {
                     access = found->second;
             }
             const GlobalDfgCallBoundary* call_boundary{};
-            if (const auto found = call_boundary_by_operation.find(operation.id);
-                found != call_boundary_by_operation.end())
-                call_boundary = found->second;
+            while (call_boundary_cursor < graph.call_boundaries.size() &&
+                   graph.call_boundaries[call_boundary_cursor].operation < operation.id)
+                ++call_boundary_cursor;
+            if (call_boundary_cursor < graph.call_boundaries.size() &&
+                graph.call_boundaries[call_boundary_cursor].operation == operation.id)
+                call_boundary = &graph.call_boundaries[call_boundary_cursor];
 
             for (std::uint32_t ordinal = 0; ordinal < operation.inputs.size(); ++ordinal) {
                 const auto subject = item.value_occurrences.find(operation.inputs[ordinal]);
@@ -13999,6 +14003,9 @@ public:
         use_observation_span.attribute(
             "class_recovery.use_observation.dense_memory_access_lookup_rows_avoided",
             static_cast<std::int64_t>(use_observation_result.dense_memory_access_lookup_rows_avoided));
+        use_observation_span.attribute(
+            "class_recovery.use_observation.call_boundary_pointer_rows_avoided",
+            static_cast<std::int64_t>(use_observation_result.call_boundary_pointer_rows_avoided));
         use_observation_span.attribute("class_recovery.use_observation.rows_added",
                                        static_cast<std::int64_t>(std::min<std::size_t>(
                                            model->use_observations.size() - use_observation_count_before,
@@ -14373,6 +14380,8 @@ public:
                        bounded_handoff_count(dense_operation_lookup_rows_avoided));
         span.attribute("class_recovery.dense_graph_lookup.memory_access_pointer_rows_avoided",
                        bounded_handoff_count(use_observation_result.dense_memory_access_lookup_rows_avoided));
+        span.attribute("class_recovery.graph_lookup.call_boundary_pointer_rows_avoided",
+                       bounded_handoff_count(use_observation_result.call_boundary_pointer_rows_avoided));
         span.attribute("class_recovery.machine_data_snapshot_version",
                        static_cast<std::int64_t>(model->machine_data_snapshot_version));
         span.attribute("class_recovery.field_count", static_cast<std::int64_t>(model->fields.size()));
@@ -14513,7 +14522,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 69>{
+            std::array<telemetry::Field, 70>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -14542,6 +14551,8 @@ public:
                                  bounded_handoff_count(dense_operation_lookup_rows_avoided)},
                 telemetry::Field{"dense_graph_lookup_memory_access_pointer_rows_avoided",
                                  bounded_handoff_count(use_observation_result.dense_memory_access_lookup_rows_avoided)},
+                telemetry::Field{"graph_lookup_call_boundary_pointer_rows_avoided",
+                                 bounded_handoff_count(use_observation_result.call_boundary_pointer_rows_avoided)},
                 telemetry::Field{"use_observation_count",
                                  static_cast<std::int64_t>(model->use_observations.size())},
                 telemetry::Field{"use_observation_budget_exhausted", use_observation_budget_exhausted},

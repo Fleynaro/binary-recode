@@ -980,3 +980,40 @@ This continuation took about 7 minutes 20 seconds from 01:50:41 through final re
 ### Final Outcome
 
 The temporary memory-access ID-to-pointer directory in use-observation extraction is removed, checked dense lookup and exact avoided-row telemetry are covered by the zero-cache regression, and both focused and complete Class Recovery VERIFY pass. This is a bounded P2 memory improvement. The sparse call-boundary join, retained model facts and graph projections, whole-build P2/P10 gates, and much of the PSM design matrix remain open, so this continuation does not complete the Program Semantic Model objective.
+
+## Continuation Addendum (2026-10-22 01:59 UTC - complete)
+
+### Task Statement
+
+Continue P2 memory reduction after checkpoint `41e693cd`. Audit whether operation rows and call-boundary rows have a stable common order that permits use-observation extraction to join them in one streaming pass. If the ordering contract is guaranteed, remove the temporary `call_boundary_by_operation` hash map and preserve exact call-target role attribution with a monotonic cursor. Add focused coverage exercising multiple call boundaries, update comments/docs/ledger, and run focused plus complete Class Recovery VERIFY. If ordering is not guaranteed, retain the map rather than introducing a correctness risk.
+
+### Execution Timeline
+
+- 2026-10-22 01:59:53 UTC - Verified checkpoint `41e693cd`; began tracing operation and call-boundary ordering through graph construction and the existing use-role integration fixtures.
+- 2026-10-22 02:03 UTC (approx.) - Confirmed operations receive ascending append-order IDs and call boundaries are appended by filtering that same vector. Replaced the per-function call-boundary map with a monotonic streaming join and added a two-external-tail regression that requires both call-target and branch-target observations.
+- 2026-10-22 02:08 UTC - Initial focused and complete Class Recovery VERIFY both passed. Review then clarified that telemetry counts rows whose temporary pointer directory was avoided, not necessarily boundaries visited before a budget stop; the stage counter was renamed to state that exact meaning.
+- 2026-10-22 02:13 UTC - Re-ran focused and complete VERIFY on the final telemetry names; both passed. Final diff and no-map audit are complete.
+
+### Implementation Details
+
+Use-observation collection no longer constructs `call_boundary_by_operation`. The builder assigns each operation ID as append-order `operations.size() + 1`; `build_call_boundaries()` walks that same operation vector and appends only call/tail rows, so the boundary vector is an ordered sparse subsequence. The use-role scan advances one boundary cursor alongside its operation loop, preserving exact boundary-to-operation matching in O(operations + call boundaries) time with no relation map. Its stage span, build span, and completion log report the exact pointer-directory rows avoided for memory-access records and call boundaries. `ClassRecoveryUseObservationIntegration.StreamsMultipleOrderedTailCallBoundaries` creates two external tail branches after a conditional split and checks each target retains both `call_target` and `branch_target` roles, plus matching telemetry counts. Updated [service documentation](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and the [PSM design ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+An exploratory search attempted to read `core/contracts/flow.cppm`, which is not the repository's flow-module path; the missing-path command had no side effects, and the fixture helper source provided the needed `conditional_flow` contract. An initial broad `rg` check returned code 1 because it found no pointer-valued hash maps; that was the expected result of the audit, not a code failure. During review, the first telemetry spelling suggested every boundary was visited even when an observation budget could stop the scan. The counter was renamed to `call_boundary_pointer_rows_avoided`, and its focused assertion and full suite were rerun on the final code. No compiler, semantic test, snapshot, or Mermaid failure occurred. The build wrapper repeatedly reconfigured CMake; Git emitted only expected line-ending notices.
+
+### Validation
+
+- `git diff --check` - passed; expected LF-to-CRLF working-copy notices only.
+- A pointer-map scan over `services/class-recovery/src/class_recovery_service.cppm` returned no `unordered_map<..., pointer>` entries after these changes (the ripgrep no-match exit code 1 was expected).
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryUseObservationIntegration.StreamsMultipleOrderedTailCallBoundaries` - run twice; both passed. Before the telemetry-label clarification, the selected test took 0.09 seconds and Mermaid validation 28.11 seconds (28.73 seconds CTest total). On the final code, the selected test took 0.09 seconds and Mermaid validation 26.89 seconds (27.02 seconds CTest total). The first wrapper rebuilt 54 dependent targets in approximately 4 minutes 13 seconds; the final label-only focused rebuild executed 27 affected Ninja tasks in approximately 2 minutes 57 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - run twice; both passed. The first run took 19.47 seconds for Class Recovery tests and 28.84 seconds for Mermaid validation (48.35 seconds total CTest time). Final run took 16.96 seconds and 24.36 seconds respectively (41.36 seconds total). Checked-in snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about 13 minutes 11 seconds from 01:59:53 through final review at 02:13:04 UTC. Source-order audit, fixture design, implementation, documentation, and final review used about 4.5 minutes; the first focused cold wrapper took about 4 minutes 13 seconds, its complete VERIFY about 48 seconds, the final focused rebuild about 2 minutes 57 seconds, and final VERIFY about 41 seconds. Focused and complete wrapper commands each ran twice because telemetry wording was corrected after the first successful verification; all four executions passed. The cold CMake configure/rebuild and final test-module recompilation dominated validation time. The failed-path read and expected no-match search cost only a few seconds; the telemetry clarification cost one necessary incremental rebuild. There were no worktree, agent, compiler, or dependency conflicts. Focused plus complete service validation was appropriate for changing operation-to-boundary attribution and telemetry; full-project validation and formatter/static-analysis tools were intentionally skipped.
+
+### Final Outcome
+
+The use-observation pass now avoids both the temporary memory-access ID directory and the sparse call-boundary operation map. The latter is matched through an ordered streaming join proven by Global DFG construction; two external tail targets retain both call and branch roles in the regression. Focused and full Class Recovery VERIFY pass on the final code, including Mermaid validation and semantic snapshots. This checkpoint removes the currently identified pointer-valued lookup maps from the Class Recovery service source, but retained semantic indexes/facts, bounded whole-build P2 residency, P10 persistence/spill, and much of the PSM feature matrix remain open.
