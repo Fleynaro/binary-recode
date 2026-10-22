@@ -68,12 +68,15 @@ semantic model.
   matching the former first-inserted map value even if later widths conflict. Eligible field and call-binding groups
   also use sorted formal/item row ranges; the seed-only eligible-field index is released after initial scheduling, and
   the call-binding index remains through transitive worklist expansion.
-- The build handoff keeps each CFG block's first instruction address, function-entry membership when distinct, ordered
-  operation membership, and loop-header flag. Other instruction addresses are not used by Class Recovery after handoff.
-  Per-block predecessor/successor edge-ID vectors are not cloned: canonical `cfg_edges` already contains those facts and
-  is the source used to rebuild lifetime-pass adjacency. Handoff telemetry reports exact omitted address/link rows and
-  estimated address-payload bytes avoided; the remaining compact block projection is released after the final lifetime
-  consumer.
+- The build handoff keeps each CFG block's first instruction address, function-entry membership when distinct, and
+  loop-header flag. It verifies canonical operation IDs, parent-block ownership, per-block order, and call-boundary
+  coordinates before reducing each nonempty block's operation list to its final operation, which is needed to explain
+  CFG frontiers. Lifetime transfer then reads the canonical operation vector and compact call-boundary bits; graphs
+  that fail verification keep their complete block-operation membership as a compatibility fallback. Other
+  instruction addresses are not used after handoff. Per-block predecessor/successor edge-ID vectors are also omitted:
+  canonical `cfg_edges` rebuilds both lifetime-pass adjacency directions. Handoff span/log telemetry reports the exact
+  omitted address, operation, and adjacency rows and their row-payload estimates; the remaining block projection is
+  released after the final lifetime consumer.
 - [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
   sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a

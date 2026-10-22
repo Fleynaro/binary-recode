@@ -78,9 +78,11 @@ documentation-only oracles and are never passed to the analyzer.
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` verifies copied
   branch fixture omits duplicate block predecessor/successor lists in favor of canonical `cfg_edges`, retains only the
-  block head and function-entry membership from instruction addresses, checks exact omitted rows/payload bytes and
-  structured-log parity, then verifies edge identities and guarded payload evidence remain intact after the compact
-  block vectors are released before memory projection.
+  block head and function-entry membership from instruction addresses, and verifies canonical operation order before
+  retaining only the final per-block operation needed for frontier explanations. An opaque call between repeated
+  reads checks that call-delimited lifetime epochs and guarded field observations survive the canonical operation
+  scan. Exact omitted rows/payload bytes and structured-log parity are checked before the compact block vectors are
+  released ahead of memory projection.
   `ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` uses three raw memory reads to
   check exact access and predecessor counts, nonzero released-capacity telemetry, and zero raw access rows after the
   memory-state, use-role, and abstract-memory passes have finished. The

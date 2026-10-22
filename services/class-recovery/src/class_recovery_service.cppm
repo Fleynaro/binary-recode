@@ -331,6 +331,8 @@ struct PreservedCallEffectInput final {
 struct FunctionWork final {
     /// Detached private projection; its consumed CFG block vectors are released after lifetime epochs are built.
     std::shared_ptr<GlobalDfgLocalGraph> graph;
+    /// True when canonical operation order exactly matches every source block membership list.
+    bool block_operation_membership_compacted{};
     /// Dense position assigned after deterministic function ordering.
     std::uint32_t function_index{};
     /// Content-independent function key digest.
@@ -355,19 +357,76 @@ struct FunctionWork final {
     std::unordered_map<GlobalDfgId, PreservedCallEffectInput> preserved_call_effect_inputs;
 };
 
+/// Verifies that canonical operation order can replace copied per-block operation memberships.
+/// The builder assigns dense operation IDs in graph order and appends those IDs to exactly one matching parent block;
+/// Class Recovery checks this invariant before it scans the canonical operation vector instead of retaining every
+/// repeated block-local ID. Malformed or legacy graphs take the full-membership fallback.
+/// @param source Revision-pinned immutable graph body leased from Global DFG during inventory handoff.
+/// @return True only when operation IDs, block ownership, and every per-block ordered membership agree exactly.
+/// @sideeffects None; the source graph remains unchanged.
+[[nodiscard]] bool has_canonical_block_operation_membership(const GlobalDfgLocalGraph& source) {
+    const auto maximum_id = static_cast<std::size_t>(std::numeric_limits<GlobalDfgId>::max());
+    if (source.operations.size() > maximum_id || source.blocks.size() > maximum_id)
+        return false;
+
+    // Builder block IDs are also dense, allowing the validation cursor to stay proportional to block count without
+    // allocating a second hash directory while the source graph lease is still pinned.
+    for (std::size_t block_index = 0U; block_index < source.blocks.size(); ++block_index) {
+        if (source.blocks[block_index].id != static_cast<GlobalDfgId>(block_index + 1U))
+            return false;
+    }
+
+    // The per-block vectors are builder-created subsequences of this canonical append order. Comparing each row in
+    // place detects missing, duplicated, reordered, or cross-block operation memberships without copying another set.
+    std::vector<std::size_t> next_membership_by_block(source.blocks.size(), 0U);
+    for (std::size_t operation_index = 0U; operation_index < source.operations.size(); ++operation_index) {
+        const auto& operation = source.operations[operation_index];
+        if (operation.id != static_cast<GlobalDfgId>(operation_index + 1U))
+            return false;
+        if (operation.parent_block == 0U || operation.parent_block > source.blocks.size())
+            return false;
+        const auto block_index = static_cast<std::size_t>(operation.parent_block - 1U);
+        const auto& block_operations = source.blocks[block_index].operations;
+        auto& next_membership = next_membership_by_block[block_index];
+        if (next_membership >= block_operations.size() || block_operations[next_membership] != operation.id)
+            return false;
+        ++next_membership;
+    }
+    for (std::size_t block_index = 0U; block_index < source.blocks.size(); ++block_index) {
+        if (next_membership_by_block[block_index] != source.blocks[block_index].operations.size())
+            return false;
+    }
+
+    // Lifetime transfer indexes call boundaries by operation ID; reject compaction if any source boundary cannot be
+    // rebound to the same canonical operation and parent block.
+    for (const auto& boundary : source.call_boundaries) {
+        if (boundary.operation == 0U || boundary.operation > source.operations.size())
+            return false;
+        const auto& operation = source.operations[static_cast<std::size_t>(boundary.operation - 1U)];
+        if (operation.id != boundary.operation || operation.parent_block != boundary.block)
+            return false;
+    }
+    return true;
+}
+
 /// Copies the selected graph facts used by Class Recovery and omits Global DFG indexes and traversal accelerators.
 /// The returned projection is detached from the source body so a caller can release its move-only graph lease as soon
 /// as source identity and local evidence have been indexed. It is privately mutable only so large staged components,
-/// such as basic-block entry/operation-membership vectors, can be reclaimed as soon as their last analysis stage
-/// finishes. Each block retains its first instruction address for stable block identity and, when distinct, the
-/// function-entry address for reachability/lifetime membership. Block predecessor/successor membership rows are
+/// such as basic-block entry and fallback operation-membership vectors, can be reclaimed as soon as their last
+/// analysis stage finishes. Each block retains its first instruction address for stable block identity and, when
+/// distinct, the function-entry address for reachability/lifetime membership. Block predecessor/successor rows are
 /// intentionally omitted because the canonical `cfg_edges` table already supplies both directions to the Class
-/// Recovery lifetime pass. Canonical operations, values, memory facts, and required CFG facts remain available to their
-/// consuming stages; Global DFG-owned query indexes and dominance accelerators are intentionally not retained.
+/// Recovery lifetime pass. When canonical operation order was verified, each block retains only its final operation
+/// for CFG-frontier explanation; lifetime analysis derives per-block call-boundary transfer rows and per-operation
+/// epochs from the canonical operation vector. An unverified graph keeps its complete ordered block membership as a
+/// conservative compatibility fallback. Canonical operations, values, memory facts, and required CFG facts remain
+/// available to their consuming stages; Global DFG-owned query indexes and dominance accelerators are not retained.
 /// @param source Revision-pinned immutable graph body leased from Global DFG during the inventory handoff.
+/// @param compact_block_operations Whether exact canonical block membership was verified before the copy.
 /// @return Private Class Recovery projection with no ownership edge back to the Global DFG body.
+/// @sideeffects Allocates a detached projection and leaves the leased source body unchanged.
 [[nodiscard]] std::shared_ptr<GlobalDfgLocalGraph> make_function_work_graph_projection(
-    const GlobalDfgLocalGraph& source) {
+    const GlobalDfgLocalGraph& source, bool compact_block_operations) {
     auto projection = std::make_shared<GlobalDfgLocalGraph>();
     projection->function = source.function;
     projection->graph_version = source.graph_version;
@@ -388,7 +447,12 @@ struct FunctionWork final {
             if (entry_is_distinct)
                 block.instructions.push_back(*entry_instruction);
         }
-        block.operations = source_block.operations;
+        if (compact_block_operations) {
+            if (!source_block.operations.empty())
+                block.operations.push_back(source_block.operations.back());
+        } else {
+            block.operations = source_block.operations;
+        }
         block.is_loop_header = source_block.is_loop_header;
         projection->blocks.push_back(std::move(block));
     }
@@ -7249,6 +7313,12 @@ public:
         std::uint64_t graph_handoff_block_instruction_rows_retained{};
         std::uint64_t graph_handoff_block_instruction_rows_omitted{};
         std::uint64_t graph_handoff_block_instruction_payload_bytes_avoided{};
+        std::uint64_t graph_handoff_block_operation_membership_rows_source{};
+        std::uint64_t graph_handoff_block_operation_membership_rows_retained{};
+        std::uint64_t graph_handoff_block_operation_membership_rows_omitted{};
+        std::uint64_t graph_handoff_block_operation_membership_payload_bytes_avoided{};
+        std::uint64_t graph_handoff_compacted_operation_membership_function_count{};
+        std::uint64_t graph_handoff_fallback_operation_membership_function_count{};
         /// Saturates aggregate handoff counters to the signed range accepted by OpenTelemetry attributes.
         /// @param count Unsigned function, operation, or value count accumulated during this staging pass.
         /// @return Exact count when representable, otherwise the largest signed 64-bit telemetry value.
@@ -7300,6 +7370,12 @@ public:
                 return std::unexpected(error);
             }
             FunctionWork item;
+            item.block_operation_membership_compacted = has_canonical_block_operation_membership(graph);
+            if (item.block_operation_membership_compacted) {
+                accumulate_handoff_count(graph_handoff_compacted_operation_membership_function_count, 1U);
+            } else {
+                accumulate_handoff_count(graph_handoff_fallback_operation_membership_function_count, 1U);
+            }
             for (const auto& block : graph.blocks) {
                 // The detached CFG edges are sufficient to reconstruct these rows, so count their skipped copy cost
                 // while the revision-pinned source body still exposes the original vector capacities.
@@ -7320,6 +7396,21 @@ public:
                                          successor_bytes);
                 accumulate_handoff_count(graph_handoff_block_instruction_rows_source,
                                          block.instructions.size());
+                accumulate_handoff_count(graph_handoff_block_operation_membership_rows_source,
+                                         block.operations.size());
+                const auto retained_operation_rows = item.block_operation_membership_compacted
+                    ? static_cast<std::size_t>(!block.operations.empty())
+                    : block.operations.size();
+                accumulate_handoff_count(graph_handoff_block_operation_membership_rows_retained,
+                                         retained_operation_rows);
+                const auto omitted_operation_rows = block.operations.size() - retained_operation_rows;
+                accumulate_handoff_count(graph_handoff_block_operation_membership_rows_omitted,
+                                         omitted_operation_rows);
+                const auto omitted_operation_bytes = omitted_operation_rows > maximum_size / sizeof(GlobalDfgId)
+                    ? maximum_size
+                    : omitted_operation_rows * sizeof(GlobalDfgId);
+                accumulate_handoff_count(graph_handoff_block_operation_membership_payload_bytes_avoided,
+                                         omitted_operation_bytes);
                 if (!block.instructions.empty()) {
                     const auto entry_instruction = std::ranges::find(block.instructions, graph.function.entry);
                     const bool entry_is_distinct = entry_instruction != block.instructions.end() &&
@@ -7336,7 +7427,7 @@ public:
                                              omitted_bytes);
                 }
             }
-            item.graph = make_function_work_graph_projection(graph);
+            item.graph = make_function_work_graph_projection(graph, item.block_operation_membership_compacted);
             item.unique_storage_slots = make_unique_storage_slots(graph);
             accumulate_handoff_count(graph_handoff_unique_storage_slot_count,
                                      item.unique_storage_slots.size());
@@ -7391,6 +7482,26 @@ public:
                                          graph_handoff_block_instruction_payload_bytes_avoided));
         graph_handoff_span.attribute("class_recovery.graph_handoff.block_instruction_strategy",
                                      "block_head_plus_function_entry_membership");
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.block_operation_membership_rows_source",
+            bounded_handoff_count(graph_handoff_block_operation_membership_rows_source));
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.block_operation_membership_rows_retained",
+            bounded_handoff_count(graph_handoff_block_operation_membership_rows_retained));
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.block_operation_membership_rows_omitted",
+            bounded_handoff_count(graph_handoff_block_operation_membership_rows_omitted));
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.block_operation_membership_payload_bytes_avoided",
+            bounded_handoff_count(graph_handoff_block_operation_membership_payload_bytes_avoided));
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.compacted_operation_membership_function_count",
+            bounded_handoff_count(graph_handoff_compacted_operation_membership_function_count));
+        graph_handoff_span.attribute(
+            "class_recovery.graph_handoff.fallback_operation_membership_function_count",
+            bounded_handoff_count(graph_handoff_fallback_operation_membership_function_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_operation_membership_strategy",
+                                     "canonical_operation_scan_with_last_operation_for_frontiers");
         graph_handoff_span.attribute("class_recovery.graph_handoff.anchor_lookup_strategy",
                                      "sorted_function_work_binary_search");
         graph_handoff_span.result("complete");
@@ -7422,6 +7533,26 @@ public:
                                             graph_handoff_block_instruction_payload_bytes_avoided)},
                        telemetry::Field{"block_instruction_strategy",
                                         "block_head_plus_function_entry_membership"},
+                       telemetry::Field{"block_operation_membership_rows_source",
+                                        bounded_handoff_count(
+                                            graph_handoff_block_operation_membership_rows_source)},
+                       telemetry::Field{"block_operation_membership_rows_retained",
+                                        bounded_handoff_count(
+                                            graph_handoff_block_operation_membership_rows_retained)},
+                       telemetry::Field{"block_operation_membership_rows_omitted",
+                                        bounded_handoff_count(
+                                            graph_handoff_block_operation_membership_rows_omitted)},
+                       telemetry::Field{"block_operation_membership_payload_bytes_avoided",
+                                        bounded_handoff_count(
+                                            graph_handoff_block_operation_membership_payload_bytes_avoided)},
+                       telemetry::Field{"compacted_operation_membership_function_count",
+                                        bounded_handoff_count(
+                                            graph_handoff_compacted_operation_membership_function_count)},
+                       telemetry::Field{"fallback_operation_membership_function_count",
+                                        bounded_handoff_count(
+                                            graph_handoff_fallback_operation_membership_function_count)},
+                       telemetry::Field{"block_operation_membership_strategy",
+                                        "canonical_operation_scan_with_last_operation_for_frontiers"},
                        telemetry::Field{"anchor_lookup_strategy", "sorted_function_work_binary_search"}});
         std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
             return std::tie(left.function_anchor, left.content_id) <
@@ -8776,6 +8907,22 @@ public:
             std::map<GlobalDfgId, std::size_t> block_indexes;
             for (std::size_t block_index = 0U; block_index < block_count; ++block_index)
                 block_indexes.emplace(graph.blocks[block_index].id, block_index);
+            std::vector<std::vector<std::uint32_t>> block_lifetime_boundary_bits;
+            if (item.block_operation_membership_compacted) {
+                block_lifetime_boundary_bits.resize(block_count);
+                // The detached blocks no longer own every operation ID. Rebuild the much smaller per-block transfer
+                // lists from call-boundary bits and the verified canonical operation-to-block coordinates.
+                for (const auto& [operation_id, boundary_bit] : boundary_bits_by_operation) {
+                    // The handoff verifier checks this ID range before permitting compact block storage.
+                    if (operation_id == 0U || operation_id > graph.operations.size())
+                        continue;
+                    const auto& operation = graph.operations[static_cast<std::size_t>(operation_id - 1U)];
+                    const auto block = block_indexes.find(operation.parent_block);
+                    // Keep a defensive guard even though the immutable verified projection guarantees this lookup.
+                    if (block != block_indexes.end())
+                        block_lifetime_boundary_bits[block->second].push_back(boundary_bit);
+                }
+            }
             std::vector<std::vector<std::size_t>> predecessor_indexes(block_count);
             std::vector<std::vector<std::size_t>> successor_indexes(block_count);
             for (const auto& edge : graph.cfg_edges) {
@@ -8858,11 +9005,17 @@ public:
                         union_lifetime_boundary_sets, input_set, block_output_sets[predecessor], lifetime_set_depth);
                 }
                 auto output_set = input_set;
-                for (const auto operation_id : graph.blocks[block_index].operations) {
-                    const auto boundary_bit = boundary_bits_by_operation.find(operation_id);
-                    if (boundary_bit != boundary_bits_by_operation.end())
+                if (item.block_operation_membership_compacted) {
+                    for (const auto boundary_bit : block_lifetime_boundary_bits[block_index])
                         output_set = add_lifetime_boundary_bit(
-                            add_lifetime_boundary_bit, output_set, boundary_bit->second, lifetime_set_depth);
+                            add_lifetime_boundary_bit, output_set, boundary_bit, lifetime_set_depth);
+                } else {
+                    for (const auto operation_id : graph.blocks[block_index].operations) {
+                        const auto boundary_bit = boundary_bits_by_operation.find(operation_id);
+                        if (boundary_bit != boundary_bits_by_operation.end())
+                            output_set = add_lifetime_boundary_bit(
+                                add_lifetime_boundary_bit, output_set, boundary_bit->second, lifetime_set_depth);
+                    }
                 }
                 if (input_set == block_input_sets[block_index] && output_set == block_output_sets[block_index])
                     continue;
@@ -8927,18 +9080,42 @@ public:
                 }
             }
 
-            for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
-                auto operation_set = block_input_sets[block_index];
-                for (const auto operation_id : graph.blocks[block_index].operations) {
+            if (item.block_operation_membership_compacted) {
+                auto operation_sets_by_block = block_input_sets;
+                // Canonical operation order contains each exact block subsequence, so one scan reproduces the old
+                // within-block epoch transitions without retaining a duplicate list of every operation ID.
+                for (const auto& operation : graph.operations) {
+                    const auto block = block_indexes.find(operation.parent_block);
+                    // An unmatched owner cannot occur on this validated compact path; avoid indexing if invariants
+                    // regress.
+                    if (block == block_indexes.end())
+                        continue;
+                    auto& operation_set = operation_sets_by_block[block->second];
                     // Zero is the implicit empty state, so only non-empty boundary sets need durable per-op entries.
                     if (operation_set != 0U)
-                        lifetime_epoch_by_operation.emplace(std::pair{item.function_index, operation_id}, operation_set);
-                    if (block_lifetime_history_ambiguous[block_index])
-                        lifetime_history_ambiguous_operations.emplace(item.function_index, operation_id);
-                    if (const auto boundary_bit = boundary_bits_by_operation.find(operation_id);
+                        lifetime_epoch_by_operation.emplace(std::pair{item.function_index, operation.id},
+                                                            operation_set);
+                    if (block_lifetime_history_ambiguous[block->second])
+                        lifetime_history_ambiguous_operations.emplace(item.function_index, operation.id);
+                    if (const auto boundary_bit = boundary_bits_by_operation.find(operation.id);
                         boundary_bit != boundary_bits_by_operation.end())
                         operation_set = add_lifetime_boundary_bit(
                             add_lifetime_boundary_bit, operation_set, boundary_bit->second, lifetime_set_depth);
+                }
+            } else {
+                for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
+                    auto operation_set = block_input_sets[block_index];
+                    for (const auto operation_id : graph.blocks[block_index].operations) {
+                        // Zero is the implicit empty state, so only non-empty boundary sets need durable per-op entries.
+                        if (operation_set != 0U)
+                            lifetime_epoch_by_operation.emplace(std::pair{item.function_index, operation_id}, operation_set);
+                        if (block_lifetime_history_ambiguous[block_index])
+                            lifetime_history_ambiguous_operations.emplace(item.function_index, operation_id);
+                        if (const auto boundary_bit = boundary_bits_by_operation.find(operation_id);
+                            boundary_bit != boundary_bits_by_operation.end())
+                            operation_set = add_lifetime_boundary_bit(
+                                add_lifetime_boundary_bit, operation_set, boundary_bit->second, lifetime_set_depth);
+                    }
                 }
             }
             // Operations absent from block membership keep the implicit empty epoch and remain queryable.
