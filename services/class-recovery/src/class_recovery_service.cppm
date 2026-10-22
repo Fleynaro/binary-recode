@@ -7561,11 +7561,35 @@ public:
         // Freeze dense positions before cross-stage callback descriptors refer to owners by index.
         for (std::size_t index = 0U; index < work.size(); ++index)
             work[index].function_index = static_cast<std::uint32_t>(index);
-        /// Resolves a durable function anchor directly in the immutable sorted work vector.
-        /// The `(anchor, content)` ordering makes the first equal anchor match the same row the former map kept.
+        auto model = std::make_shared<ProgramSemanticModel>();
+        /// Resolves an anchor to its staged graph owner before or after anchor-string ownership moves to manifests.
+        /// The `(anchor, content)` ordering preserves the former first-match behavior; after transfer, durable manifest
+        /// rows provide the indexed prefix and the untouched work suffix preserves partial-budget fallback lookup.
         /// @param anchor Content-independent function identity already normalized for this build's image manifest.
-        /// @return First staged owner with that anchor, or null when the function is outside the pinned inventory.
+        /// @return First staged owner with that anchor, or null when no indexed or unmanifested owner matches.
+        /// @sideeffects None; only reads the sorted durable/staging owner indexes.
+        bool function_anchor_ownership_transferred{};
         const auto find_work_by_anchor = [&](const std::string& anchor) -> FunctionWork* {
+            if (function_anchor_ownership_transferred) {
+                // The manifest rows preserve sorted work order, so later identity lookups can binary-search their
+                // canonical anchor owner and then recover the parallel staging row by checked position.
+                const auto found = std::ranges::lower_bound(
+                    model->functions, anchor, {}, &SemanticFunctionManifest::function_anchor);
+                if (found != model->functions.end() && found->function_anchor == anchor) {
+                    const auto function_index = static_cast<std::size_t>(found - model->functions.begin());
+                    if (function_index >= work.size() || work[function_index].function_index != function_index)
+                        return nullptr;
+                    return &work[function_index];
+                }
+                // Occurrence-budget cutoffs leave a sorted, unmanifested work suffix whose anchors still have owners.
+                // Search only that untouched suffix so the common missing-anchor path remains logarithmic.
+                const auto first_unmanifested_index = std::min(model->functions.size(), work.size());
+                const auto first_unmanifested = work.begin() +
+                    static_cast<std::ptrdiff_t>(first_unmanifested_index);
+                const auto staged = std::ranges::lower_bound(
+                    first_unmanifested, work.end(), anchor, {}, &FunctionWork::function_anchor);
+                return staged == work.end() || staged->function_anchor != anchor ? nullptr : &*staged;
+            }
             const auto found = std::ranges::lower_bound(work, anchor, {}, &FunctionWork::function_anchor);
             return found == work.end() || found->function_anchor != anchor ? nullptr : &*found;
         };
@@ -7733,7 +7757,6 @@ public:
                 callback_context_entry->id, callback_event_entry->id});
         }
 
-        auto model = std::make_shared<ProgramSemanticModel>();
         model->program_identity = std::string{program_identity};
         model->source_manifest = canonical_source_manifest;
         model->data_manifest = std::move(data_manifest);
@@ -7821,7 +7844,6 @@ public:
             }
             SemanticFunctionManifest function_manifest;
             function_manifest.function = graph.function;
-            function_manifest.function_anchor = item.function_anchor;
             record_manifest_string_move(item.function_anchor_material);
             function_manifest.function_anchor_material = std::move(item.function_anchor_material);
             record_manifest_string_move(item.content_id);
@@ -8101,6 +8123,25 @@ public:
                 std::unique(storage.access_operation_occurrences.begin(), storage.access_operation_occurrences.end()),
                 storage.access_operation_occurrences.end());
         }
+        for (std::size_t function_index = 0; function_index < model->functions.size(); ++function_index) {
+            // Node and CFG-edge identities still need the staged anchor; after this point the durable manifest is
+            // the canonical owner used by later context/provenance construction.
+            auto& item = work[function_index];
+            record_manifest_string_move(item.function_anchor);
+            model->functions[function_index].function_anchor = std::move(item.function_anchor);
+        }
+        function_anchor_ownership_transferred = true;
+        /// Resolves a sorted staging row's anchor from its durable manifest after ownership has moved.
+        /// @param item FunctionWork row being processed from the stable, sorted work vector.
+        /// @return Published function anchor when this row has a manifest, otherwise its still-staged anchor.
+        /// @pre The reference points into the unchanged `work` vector; manifest rows are an append-order prefix.
+        /// @sideeffects None.
+        const auto function_anchor_for_work = [&work, &model](const FunctionWork& item) -> const std::string& {
+            const auto function_index = static_cast<std::size_t>(&item - work.data());
+            if (function_index < model->functions.size() && item.function_index == function_index)
+                return model->functions[function_index].function_anchor;
+            return item.function_anchor;
+        };
         const auto local_fallback_identity_count = std::ranges::count_if(
             model->node_index, [](const SemanticNodeIndexEntry& entry) {
                 return entry.stability == SemanticIdentityStability::local_fallback;
@@ -8323,7 +8364,7 @@ public:
                 auto query_policy = policy.query;
                 bind_query_environment(query_policy, caller.graph->graph_version, query_environment);
                 for (const auto& formal_storage : formals->second) {
-                    const CallInputCacheKey key{caller.function_anchor + ":" + call.id,
+                    const CallInputCacheKey key{function_anchor_for_work(caller) + ":" + call.id,
                                                 formal_storage.space.name(), formal_storage.offset,
                                                 formal_storage.size};
                     auto resolved = global_dfg.resolve_call_input(
@@ -9948,7 +9989,7 @@ public:
                     ? std::pair{std::vector<SemanticGuardPredicate>{},
                                 std::vector<SemanticGuardAlternative>{}}
                     : operation_guard_facts(item, access_operation->first);
-                std::string context_key = "local:" + item.function_anchor + ":" + guard;
+                std::string context_key = "local:" + function_anchor_for_work(item) + ":" + guard;
                 for (const auto& predicate : guard_predicates)
                     context_key += ":edge=" + std::to_string(predicate.alternative_group) + "/" +
                                    std::to_string(predicate.controlling_edge);
@@ -10947,7 +10988,7 @@ public:
                         phi_route.complete = false;
                     guard_alternatives.push_back(std::move(phi_route));
                     const auto context = intern_context(
-                        "phi:" + item.function_anchor + ":" + std::to_string(value.id) + ":" +
+                        "phi:" + function_anchor_for_work(item) + ":" + std::to_string(value.id) + ":" +
                             std::to_string(ordinal),
                         guard, destination->second,
                         guard.starts_with("unknown") || guard == "unreachable"
@@ -11603,12 +11644,12 @@ public:
                             : operation_guard_facts(caller, call_operation_record->id);
                     // Caller path conditions are typed SSA facts. Keep those atoms beside the invocation binding
                     // so shared callee observations can be projected into each distinct caller context.
-                    std::string key = "call:" + caller.function_anchor + ":" + call.id + ":" +
+                    std::string key = "call:" + function_anchor_for_work(caller) + ":" + call.id + ":" +
                                       std::string{guard};
                     for (const auto& predicate_fact : caller_predicates)
                         key += ":edge=" + std::to_string(predicate_fact.alternative_group) + "/" +
                                std::to_string(predicate_fact.controlling_edge);
-                    const std::string predicate = "callsite(" + caller.function_anchor + ",op=" +
+                    const std::string predicate = "callsite(" + function_anchor_for_work(caller) + ",op=" +
                                                   std::to_string(call.operation) + ") && (" +
                                                   std::string{guard} + ")";
                     if (!caller_predicates.empty())
@@ -11740,7 +11781,7 @@ public:
                             }
                         }
                         std::optional<GlobalDfgResolutionResult> resolved_storage;
-                        const CallInputCacheKey cache_key{caller.function_anchor + ":" + call.id,
+                        const CallInputCacheKey cache_key{function_anchor_for_work(caller) + ":" + call.id,
                                                           formal_storage.space.name(), formal_storage.offset,
                                                           formal_storage.size};
                         if (const auto cached = pointer_call_input_cache.find(cache_key);
@@ -12413,7 +12454,7 @@ public:
                     (found->second.typed_alternatives_complete && found->second.typed_route_coverage_complete &&
                      std::ranges::all_of(alternatives, &SemanticGuardAlternative::complete));
             }
-            std::string key = "pointer_adjustment_local:" + owner.function_anchor + ":" +
+            std::string key = "pointer_adjustment_local:" + function_anchor_for_work(owner) + ":" +
                               std::to_string(operation_id) + ":" + guard;
             for (const auto& predicate : predicates)
                 key += ":edge=" + std::to_string(predicate.alternative_group) + "/" +
@@ -12751,7 +12792,8 @@ public:
                             std::tie(typed_predicates, guard_alternatives) =
                                 operation_guard_facts(*access_function, operation->id);
                     }
-                    std::string context_key = "discriminator:" + access_function->function_anchor + ":owner=" +
+                    std::string context_key = "discriminator:" + function_anchor_for_work(*access_function) +
+                                              ":owner=" +
                                               std::to_string(root_occurrence) + ":" + item_evidence.guard;
                     for (const auto& predicate : typed_predicates)
                         context_key += ":edge=" + std::to_string(predicate.alternative_group) + "/" +
@@ -14994,9 +15036,9 @@ public:
                     const auto subject = predicates.empty()
                         ? std::optional<std::uint32_t>{}
                         : std::optional<std::uint32_t>{predicates.front().left_occurrence};
-                    const std::string context_key = "memory-route-callsite:" + caller->function_anchor + ":" +
+                    const std::string context_key = "memory-route-callsite:" + function_anchor_for_work(*caller) + ":" +
                                                     std::to_string(call_occurrence.local_id);
-                    const std::string context_predicate = "callsite(" + caller->function_anchor + ",op=" +
+                    const std::string context_predicate = "callsite(" + function_anchor_for_work(*caller) + ",op=" +
                         std::to_string(call_occurrence.local_id) + ") && (true)";
                     // Create CFG contexts only for call hops present in retained memory facts. This avoids adding
                     // unused context rows to every call in large binaries while preserving exact scope identities.

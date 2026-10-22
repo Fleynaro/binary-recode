@@ -183,8 +183,9 @@ anchor/stability tables, or unused value-anchor strings are retained in `Functio
 these dense descriptors directly; it does not build a second ordered `(function index, value ID)` occurrence map that
 has no consumers. After deterministic function ordering, the anchor preimage, function-content digest, and optional
 module identity are moved from `FunctionWork` into the output manifest instead of being copied while both owners remain
-live. The identity span and lifecycle log report the moved string count and exact character payload bytes; the stable
-function anchor itself remains staged because later build passes use it for provenance and call-context keys.
+live. The stable function anchor is likewise retained only through operation/value and CFG-edge identity construction,
+then moved to its durable function row; later provenance and context keys read that row by the frozen function index.
+The identity span and lifecycle log report the moved string count and exact character payload bytes.
 Guard normalization indexes the sorted `FunctionWork` collection by its already-frozen positional function index,
 avoiding a second whole-program vector of `FunctionWork*` rows. The guard-normalization span and build completion
 telemetry report the exact pointer-directory entries avoided and the checked positional lookup strategy.

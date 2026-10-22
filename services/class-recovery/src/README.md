@@ -187,8 +187,10 @@ semantic model.
 - Once `FunctionWork` is deterministically sorted, the function-anchor preimage, content digest, and optional module
   identity have no build-only consumer after manifest creation. They are moved into the durable function manifest so
   one build no longer holds copied string payloads in both the staging row and output row; the identity span and
-  lifecycle log report moved string count and character bytes. The function anchor remains staged for downstream
-  provenance and call-context construction.
+  lifecycle log report moved string count and character bytes. The stable anchor stays in staging only until all local
+  operation/value and CFG-edge identities have been materialized, then moves into the durable manifest row; later
+  provenance and context keys read that row by the frozen function index. Unmanifested work rows in occurrence-budget
+  cutoff cases retain their staged anchor for conservative downstream handling.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

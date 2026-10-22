@@ -6226,10 +6226,9 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
         << "One function retains exactly two fixed base/count descriptors, regardless of its local node count.";
 }
 
-/// Verifies build-only identity strings move into their durable function manifests instead of being copied while
-/// FunctionWork still retains the same payload. The output values and span/log counts prove identity evidence survives
-/// the ownership transfer, the reported strategy is an actual move, and an unmapped fixture does not report a module
-/// string.
+/// Verifies build-only identity strings and the later-reusable stable anchor move into their durable function
+/// manifest instead of remaining duplicated in FunctionWork. The output values and span/log counts prove identity
+/// evidence survives the staged ownership transfer, and an unmapped fixture does not report a module string.
 TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -6242,12 +6241,14 @@ TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutD
     ASSERT_EQ((*model)->functions.size(), 1U);
 
     const auto& function = (*model)->functions.front();
+    ASSERT_FALSE(function.function_anchor.empty());
     ASSERT_FALSE(function.function_anchor_material.empty());
     ASSERT_FALSE(function.function_content_id.empty());
     ASSERT_FALSE(function.module_identity)
         << "The fixture has no module manifest, so only the canonical anchor and content digest move.";
-    const auto expected_string_count = 2U;
-    const auto expected_payload_bytes = function.function_anchor_material.size() +
+    const auto expected_string_count = 3U;
+    const auto expected_payload_bytes = function.function_anchor.size() +
+                                        function.function_anchor_material.size() +
                                         function.function_content_id.size();
 
     const auto captured_spans = spans.spans();

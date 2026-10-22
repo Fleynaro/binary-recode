@@ -77,8 +77,8 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryIdentityTest.MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage`
-  verifies anchor-preimage/content-digest move counts and exact character bytes against the immutable function manifest
-  and lifecycle log. `ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` verifies copied
+  verifies stable-anchor, anchor-preimage, and content-digest move counts and exact character bytes against the
+  immutable function manifest and lifecycle log. `ClassRecoveryResidencyTest.ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` verifies copied
   branch fixture omits duplicate block predecessor/successor lists in favor of canonical `cfg_edges`, retains only the
   block head and function-entry membership from instruction addresses, and verifies canonical operation order before
   retaining only the final per-block operation needed for frontier explanations. An opaque call between repeated
