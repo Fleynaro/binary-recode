@@ -15510,6 +15510,90 @@ public:
                     "only for the listed source bit intervals.");
             }
         }
+        // All resolver calls are complete; retain only the final session label needed by a later local derivation.
+        const std::string query_environment_session_identity = query_environment->session_identity;
+        std::optional<telemetry::Span> query_environment_release_span;
+        query_environment_release_span.emplace("class_recovery.release_consumed_query_environment",
+                                                telemetry::current_operation_id(),
+                                                telemetry::SpanKind::internal, "class_recovery");
+        const auto target_overlay_epoch = analysis_target_overlay ? analysis_target_overlay->epoch : 0U;
+        const auto target_overlay_fact_count = analysis_target_overlay
+            ? static_cast<std::uint64_t>(analysis_target_overlay->facts_by_call_site.size())
+            : 0U;
+        const auto target_overlay_reverse_entry_count = analysis_target_overlay
+            ? static_cast<std::uint64_t>(analysis_target_overlay->call_sites_by_candidate_entry.size())
+            : 0U;
+        const auto memory_overlay_region_count = query_memory_overlay
+            ? static_cast<std::uint64_t>(query_memory_overlay->ranges_by_access.size())
+            : 0U;
+        const auto memory_overlay_no_write_target_count = query_memory_overlay
+            ? static_cast<std::uint64_t>(query_memory_overlay->no_write_call_targets.size())
+            : 0U;
+        const bool caller_target_overlay_supplied = policy.query.analysis_target_overlay != nullptr;
+        const bool caller_memory_overlay_supplied = policy.query.memory_region_overlay != nullptr;
+        const bool memory_overlay_is_private_composition =
+            query_memory_overlay && query_memory_overlay != policy.query.memory_region_overlay;
+        // The immutable query view has completed every resolver call. Later code needs only its session token, while
+        // caller-supplied overlays remain owned by the caller's build policy and are never mutated here.
+        query_environment.reset();
+        analysis_target_overlay.reset();
+        query_memory_overlay.reset();
+        const auto remaining_build_owned_environment_handle_count =
+            static_cast<std::uint64_t>(query_environment != nullptr) +
+            static_cast<std::uint64_t>(analysis_target_overlay != nullptr) +
+            static_cast<std::uint64_t>(query_memory_overlay != nullptr);
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.target_overlay_epoch",
+            bounded_telemetry_count(target_overlay_epoch));
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.target_overlay_fact_count",
+            bounded_telemetry_count(target_overlay_fact_count));
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.target_overlay_reverse_entry_count",
+            bounded_telemetry_count(target_overlay_reverse_entry_count));
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.memory_overlay_region_count",
+            bounded_telemetry_count(memory_overlay_region_count));
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.memory_overlay_no_write_target_count",
+            bounded_telemetry_count(memory_overlay_no_write_target_count));
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.session_identity_character_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(query_environment_session_identity.size())));
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.caller_target_overlay_supplied",
+            caller_target_overlay_supplied);
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.caller_memory_overlay_supplied",
+            caller_memory_overlay_supplied);
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.memory_overlay_is_private_composition",
+            memory_overlay_is_private_composition);
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.remaining_build_owned_handle_count",
+            bounded_telemetry_count(remaining_build_owned_environment_handle_count));
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.release_boundary", "last_memory_state_resolver_query");
+        query_environment_release_span->attribute(
+            "class_recovery.query_environment_release.estimate_scope",
+            "overlay_rows_only; associative_nodes_and_string_allocations_excluded");
+        query_environment_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed Global DFG query environment",
+            std::array{telemetry::Field{"target_overlay_fact_count",
+                                        bounded_telemetry_count(target_overlay_fact_count)},
+                       telemetry::Field{"memory_overlay_region_count",
+                                        bounded_telemetry_count(memory_overlay_region_count)},
+                       telemetry::Field{"memory_overlay_no_write_target_count",
+                                        bounded_telemetry_count(memory_overlay_no_write_target_count)},
+                       telemetry::Field{"caller_target_overlay_supplied", caller_target_overlay_supplied},
+                       telemetry::Field{"caller_memory_overlay_supplied", caller_memory_overlay_supplied},
+                       telemetry::Field{"memory_overlay_is_private_composition",
+                                        memory_overlay_is_private_composition},
+                       telemetry::Field{"remaining_build_owned_handle_count",
+                                        bounded_telemetry_count(remaining_build_owned_environment_handle_count)},
+                       telemetry::Field{"release_boundary", "last_memory_state_resolver_query"}});
+        query_environment_release_span.reset();
         // Every LOAD candidate decision is durable now; downstream projections consume model facts rather than these
         // per-function address-range trees, so release the nested summaries before staging later projection indexes.
         const auto interprocedural_writer_function_count = static_cast<std::uint64_t>(std::ranges::count(
@@ -17503,7 +17587,7 @@ public:
         // Region and escape rows are derived after context-qualified memory and call roles are final, so the index
         // preserves the difference between a published pointer value and the global/TLS slot that stores it.
         const auto points_to_budget_exhausted = derive_abstract_memory_facts(
-            *model, work, policy.maximum_work_items, query_environment->session_identity);
+            *model, work, policy.maximum_work_items, query_environment_session_identity);
         // Use-observation and abstract-memory derivation both inspect raw accesses, so reclaim them only after both
         // stages finish. Their durable role, points-to, and memory-state products now own the facts later projections use.
         std::optional<telemetry::Span> memory_access_release_span;

@@ -442,6 +442,10 @@ static-image observations can identify the exact bytes and relocation map used d
 Global DFG value, slice, and CALLIND query to one `GlobalDfgQueryTargetEnvironment` from its paged source inventory;
 productive indirect-target rounds create a new immutable environment for the newly published overlay epoch. This keeps
 service identity, graph/call revision, machine-data revision, and query-local target rows coherent across the build.
+After the final memory-state resolver query, the builder copies the small environment session identity needed by local
+points-to derivation, then drops its references to the query environment and both overlays. Caller-owned overlay
+objects are left untouched; `class_recovery.release_consumed_query_environment` reports bounded overlay row counts,
+caller ownership flags, and zero remaining build-local handles.
 Bounded indirect
 target discovery reads only complete read-only non-executable mappings or exact supported relocation expressions;
 its replaceable call-target contributions preserve residual Unknown and are recomputed after graph or image changes.

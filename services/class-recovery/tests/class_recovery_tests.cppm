@@ -5012,7 +5012,8 @@ TEST(ClassRecoveryIdentityTest, EquivalentModelsIgnoreUnrelatedMachineDataRevisi
 /// The fixture exercises branch targets, unique-space temporaries, CFG edges, SSA values, snapshot reload, and stale
 /// body rejection so no graph-local allocation detail can leak into a relocated semantic identity. It also proves
 /// inventory compaction preserves the exact function/revision validation guard, then releases both that guard and
-/// the rich inventory descriptors once the final source comparison succeeds.
+/// the rich inventory descriptors once the final source comparison succeeds. Caller-owned query overlays remain
+/// valid and unchanged after the builder drops its own query-environment references.
 TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -5047,12 +5048,56 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     };
     const auto first_source = make_source_manifest(first_base);
     const auto second_source = make_source_manifest(second_base);
-    const auto first_model = service->build(*first_global_dfg, "module-relative-anchor-v1", {}, first_source);
-    const auto second_model = service->build(*second_global_dfg, "module-relative-anchor-v1", {}, second_source);
+    const auto first_inventory_page = first_global_dfg->get_function_inventory_page({});
+    const auto second_inventory_page = second_global_dfg->get_function_inventory_page({});
+    ASSERT_TRUE(first_inventory_page) << first_inventory_page.error().message;
+    ASSERT_TRUE(second_inventory_page) << second_inventory_page.error().message;
+    auto first_caller_target_overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>();
+    first_caller_target_overlay->session_identity = "caller-owned-empty-target-overlay";
+    first_caller_target_overlay->source_target_snapshot_version = first_inventory_page->target_snapshot_version;
+    first_caller_target_overlay->epoch = 1U;
+    auto second_caller_target_overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>();
+    second_caller_target_overlay->session_identity = "caller-owned-empty-target-overlay";
+    second_caller_target_overlay->source_target_snapshot_version = second_inventory_page->target_snapshot_version;
+    second_caller_target_overlay->epoch = 1U;
+    auto first_caller_memory_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    first_caller_memory_overlay->session_identity = "caller-owned-empty-memory-overlay";
+    first_caller_memory_overlay->source_target_snapshot_version = first_inventory_page->target_snapshot_version;
+    first_caller_memory_overlay->epoch = 1U;
+    auto second_caller_memory_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    second_caller_memory_overlay->session_identity = "caller-owned-empty-memory-overlay";
+    second_caller_memory_overlay->source_target_snapshot_version = second_inventory_page->target_snapshot_version;
+    second_caller_memory_overlay->epoch = 1U;
+    ClassRecoveryBuildPolicy first_build_policy;
+    first_build_policy.query.analysis_target_overlay = first_caller_target_overlay;
+    first_build_policy.query.memory_region_overlay = first_caller_memory_overlay;
+    ClassRecoveryBuildPolicy second_build_policy;
+    second_build_policy.query.analysis_target_overlay = second_caller_target_overlay;
+    second_build_policy.query.memory_region_overlay = second_caller_memory_overlay;
+    const auto first_model = service->build(
+        *first_global_dfg, "module-relative-anchor-v1", first_build_policy, first_source);
+    const auto second_model = service->build(
+        *second_global_dfg, "module-relative-anchor-v1", second_build_policy, second_source);
     ASSERT_TRUE(first_model) << first_model.error().message;
     ASSERT_TRUE(second_model) << second_model.error().message;
     ASSERT_EQ((*first_model)->functions.size(), 1U);
     ASSERT_EQ((*second_model)->functions.size(), 1U);
+    EXPECT_EQ(first_build_policy.query.analysis_target_overlay.get(), first_caller_target_overlay.get());
+    EXPECT_EQ(first_build_policy.query.memory_region_overlay.get(), first_caller_memory_overlay.get());
+    EXPECT_EQ(first_caller_target_overlay->session_identity, "caller-owned-empty-target-overlay");
+    EXPECT_EQ(first_caller_memory_overlay->session_identity, "caller-owned-empty-memory-overlay");
+    EXPECT_EQ(second_build_policy.query.analysis_target_overlay.get(), second_caller_target_overlay.get());
+    EXPECT_EQ(second_build_policy.query.memory_region_overlay.get(), second_caller_memory_overlay.get());
+    EXPECT_EQ(second_caller_target_overlay->session_identity, "caller-owned-empty-target-overlay");
+    EXPECT_EQ(second_caller_memory_overlay->session_identity, "caller-owned-empty-memory-overlay");
+    EXPECT_EQ(first_caller_target_overlay->epoch, 1U);
+    EXPECT_EQ(first_caller_memory_overlay->epoch, 1U);
+    EXPECT_EQ(second_caller_target_overlay->epoch, 1U);
+    EXPECT_EQ(second_caller_memory_overlay->epoch, 1U);
+    EXPECT_TRUE(first_caller_target_overlay->facts_by_call_site.empty());
+    EXPECT_TRUE(first_caller_memory_overlay->ranges_by_access.empty());
+    EXPECT_TRUE(second_caller_target_overlay->facts_by_call_site.empty());
+    EXPECT_TRUE(second_caller_memory_overlay->ranges_by_access.empty());
 
     // The compact handoff must contain every exact unique-space range used by the first graph's P-code.
     std::set<std::pair<std::uint64_t, std::uint64_t>> expected_unique_ranges;
@@ -5223,6 +5268,57 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
         return remaining_rows != log.fields.end() && std::get_if<std::int64_t>(&remaining_rows->value) != nullptr &&
                *std::get_if<std::int64_t>(&remaining_rows->value) == 0;
     })) << "The exact revision guard should live only through the final ordered source comparison.";
+    const auto query_environment_release_span = std::ranges::find(
+        captured_handoff_spans, "class_recovery.release_consumed_query_environment",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(query_environment_release_span, captured_handoff_spans.end());
+    /// Finds one query-environment release metric without depending on lifecycle attribute order.
+    /// @param key Exact metric key emitted after the final Global DFG memory-state query.
+    /// @return Iterator to the metric or the span's end iterator when it is absent.
+    const auto query_environment_release_metric = [&](std::string_view key) {
+        return std::ranges::find(query_environment_release_span->attributes, key, &telemetry::Field::key);
+    };
+    const auto query_environment_remaining_handles = query_environment_release_metric(
+        "class_recovery.query_environment_release.remaining_build_owned_handle_count");
+    const auto query_environment_identity_characters = query_environment_release_metric(
+        "class_recovery.query_environment_release.session_identity_character_count");
+    const auto caller_target_overlay_supplied = query_environment_release_metric(
+        "class_recovery.query_environment_release.caller_target_overlay_supplied");
+    const auto caller_memory_overlay_supplied = query_environment_release_metric(
+        "class_recovery.query_environment_release.caller_memory_overlay_supplied");
+    const auto query_environment_release_boundary = query_environment_release_metric(
+        "class_recovery.query_environment_release.release_boundary");
+    ASSERT_NE(query_environment_remaining_handles, query_environment_release_span->attributes.end());
+    ASSERT_NE(query_environment_identity_characters, query_environment_release_span->attributes.end());
+    ASSERT_NE(caller_target_overlay_supplied, query_environment_release_span->attributes.end());
+    ASSERT_NE(caller_memory_overlay_supplied, query_environment_release_span->attributes.end());
+    ASSERT_NE(query_environment_release_boundary, query_environment_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&query_environment_remaining_handles->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&query_environment_identity_characters->value), nullptr);
+    ASSERT_NE(std::get_if<bool>(&caller_target_overlay_supplied->value), nullptr);
+    ASSERT_NE(std::get_if<bool>(&caller_memory_overlay_supplied->value), nullptr);
+    ASSERT_NE(std::get_if<std::string>(&query_environment_release_boundary->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&query_environment_remaining_handles->value), 0);
+    EXPECT_GT(*std::get_if<std::int64_t>(&query_environment_identity_characters->value), 0);
+    EXPECT_TRUE(*std::get_if<bool>(&caller_target_overlay_supplied->value));
+    EXPECT_TRUE(*std::get_if<bool>(&caller_memory_overlay_supplied->value));
+    EXPECT_EQ(*std::get_if<std::string>(&query_environment_release_boundary->value),
+              "last_memory_state_resolver_query");
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released consumed Global DFG query environment")
+            return false;
+        const auto remaining_handles = std::ranges::find(
+            log.fields, "remaining_build_owned_handle_count", &telemetry::Field::key);
+        const auto caller_memory_overlay = std::ranges::find(
+            log.fields, "caller_memory_overlay_supplied", &telemetry::Field::key);
+        return remaining_handles != log.fields.end() &&
+               std::get_if<std::int64_t>(&remaining_handles->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_handles->value) == 0 &&
+               caller_memory_overlay != log.fields.end() &&
+               std::get_if<bool>(&caller_memory_overlay->value) != nullptr &&
+               *std::get_if<bool>(&caller_memory_overlay->value);
+    })) << "The service must release only its query-environment references and preserve caller-owned overlays.";
 
     const auto& first_function = (*first_model)->functions.front();
     const auto& second_function = (*second_model)->functions.front();

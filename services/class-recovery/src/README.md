@@ -283,6 +283,11 @@ semantic model.
   its separate span/log reports descriptor count, capacity, and zero remaining rows. The compact revision guard is
   released at the same boundary after the exact ordered comparison, with its own row/capacity span and log. The
   module-relative relocation test checks all three lifecycle boundaries.
+- Global DFG query overlays stay pinned through CALLIND discovery, interprocedural input resolution, and memory-state
+  queries. Once the final memory-state query completes, the builder copies only the session identity used by local
+  points-to derivation and drops its environment/target/memory overlay references. This does not mutate caller-owned
+  overlays. The release span/log report target and memory row counts, overlay ownership flags, and zero remaining
+  build-local handles; the relocation test supplies caller-owned empty overlays and checks they remain unchanged.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

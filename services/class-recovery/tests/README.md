@@ -87,7 +87,9 @@ documentation-only oracles and are never passed to the analyzer.
   count is preserved with zero rich metadata rows remaining, and that telemetry reports positive descriptor capacity
   reclaimed alongside the released continuation key. It also checks that the final inventory reread is released after
   the ordered revision comparison and leaves zero descriptor rows in its staging snapshot; the compact revision guard
-  is also released only after the same exact comparison and reports zero remaining rows.
+  is also released only after the same exact comparison and reports zero remaining rows. The test pins empty
+  caller-owned target and memory overlays to both relocated services, then verifies their identities/pointers are
+  unchanged after the builder releases its own final query environment and overlay handles.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryIdentityTest.MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage`
