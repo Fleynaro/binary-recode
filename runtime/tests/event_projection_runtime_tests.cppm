@@ -297,7 +297,8 @@ TEST(RuntimeInfrastructureTest, ListingStateChangesAllowDistinctSnapshotsForSame
     std::filesystem::remove_all(directory, error);
 }
 
-/// Verifies typed-data candidates coexist with code at the same address and preserve selection, facts, and tombstones.
+/// Verifies typed-data candidates coexist with code and retain facts, tombstones, and complete memory-range identity.
+/// Both projected range endpoints must preserve their address space so listing traversal can validate mapped bytes.
 TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTombstones) {
     const auto directory = temporary_project_path("typed-data-candidates");
     const core::ProjectId project{"typed-data-candidates-project"};
@@ -399,6 +400,10 @@ TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTo
     EXPECT_EQ(string_search_span_count, 2U);
     const auto memory_regions = projection->memory_regions();
     ASSERT_EQ(memory_regions.size(), 1U);
+    EXPECT_EQ(memory_regions.front().range.start.space.name(), "ram");
+    EXPECT_EQ(memory_regions.front().range.end.space.name(), "ram");
+    EXPECT_EQ(memory_regions.front().range.start.offset, region.range.start.offset);
+    EXPECT_EQ(memory_regions.front().range.end.offset, region.range.end.offset);
     EXPECT_TRUE(memory_regions.front().initialized);
     EXPECT_TRUE(memory_regions.front().headers);
     EXPECT_TRUE(memory_regions.front().file_backed);
@@ -445,6 +450,10 @@ TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTo
     EXPECT_TRUE(replayed_string_search->matches.empty());
     const auto replayed_regions = projection->memory_regions();
     ASSERT_EQ(replayed_regions.size(), 1U);
+    EXPECT_EQ(replayed_regions.front().range.start.space.name(), "ram");
+    EXPECT_EQ(replayed_regions.front().range.end.space.name(), "ram");
+    EXPECT_EQ(replayed_regions.front().range.start.offset, region.range.start.offset);
+    EXPECT_EQ(replayed_regions.front().range.end.offset, region.range.end.offset);
     EXPECT_EQ(replayed_regions.front().artifact_range, region.artifact_range);
     EXPECT_TRUE(replayed_regions.front().file_backed);
     const auto replayed_code = projection->instruction_at(overlapping_code.key.address);

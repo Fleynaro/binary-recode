@@ -90,8 +90,12 @@ private:
         std::vector<core::Instruction> instructions;
         /// Canonical symbol snapshots indexed by name and address for RPC queries.
         std::vector<core::Symbol> symbols;
+        /// PE-only region catalog, bounded by the 16-bit section count plus Headers and released on project close.
+        std::vector<core::MemoryRegion> memory_regions;
         /// Projected listing rows returned for the requested range.
         std::vector<ListingRow> listing_rows;
+        /// Unknown mapped-byte runs kept as bounded descriptors instead of one resident row per byte.
+        std::vector<recode::runtime::rpc::service::ListingUnknownSpan> listing_unknown_spans;
         /// Instruction locations indexed for listing lookup.
         std::vector<std::size_t> instruction_positions;
         /// Map from function entry addresses to their positions in the function vector.

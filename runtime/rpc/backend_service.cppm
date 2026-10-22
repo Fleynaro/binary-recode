@@ -59,6 +59,7 @@ using recode::runtime::rpc::service::FunctionRpcContext;
 using recode::runtime::rpc::service::FunctionRpcService;
 using recode::runtime::rpc::service::listing_row_address;
 using recode::runtime::rpc::service::ListingRow;
+using recode::runtime::rpc::service::ListingUnknownSpan;
 using recode::runtime::rpc::service::ListingRpcContext;
 using recode::runtime::rpc::service::ListingRpcService;
 using recode::runtime::rpc::service::ProjectRpcContext;
@@ -1390,6 +1391,7 @@ private:
     void refresh_model(bool preserve_source_artifacts = false) {
         query_state_.project_query.reset();
         query_state_.instructions.clear();
+        query_state_.memory_regions.clear();
         query_state_.function_index_by_entry.clear();
         query_state_.instruction_index_by_address.clear();
         query_state_.function_instruction_indices.clear();
@@ -1398,6 +1400,7 @@ private:
         query_state_.functions.clear();
         query_state_.symbols.clear();
         query_state_.listing_rows.clear();
+        query_state_.listing_unknown_spans.clear();
         query_state_.instruction_positions.clear();
         if (!project_state_.facade)
             return;
@@ -1426,6 +1429,12 @@ private:
                     variable.name = rename->second.second;
         }
         query_state_.instructions = query->instructions();
+        query_state_.memory_regions = query->memory_regions();
+        // Only loader-owned PE image regions are section boundaries; debugger/trace ranges are a separate feature.
+        std::erase_if(query_state_.memory_regions,
+                      [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
+        std::ranges::sort(query_state_.memory_regions,
+                          [](const auto& left, const auto& right) { return left.range.start < right.range.start; });
         query_state_.symbols = query->symbols();
         // Entry ties use entity identity as a stable display choice while candidate APIs retain every function.
         std::ranges::sort(query_state_.functions, [](const auto& left, const auto& right) {
@@ -1473,56 +1482,195 @@ private:
         listing_state_.listing_version = query->current_revision().value;
     }
 
-    /// Rebuilds the stable logical Listing order from functions, canonical instructions, and standalone symbols.
+    /// Rebuilds the stable logical Listing order from PE regions, functions, canonical instructions, and symbols.
     /// Instruction snapshots can originate from the legacy project model or the chunk-backed candidate index.
-    /// @post Every row is address-sorted, with function headers preceding same-address instructions.
+    /// @post Every row is address-sorted, with segment and function headers preceding same-address entries.
     void rebuild_listing_rows() {
         query_state_.listing_rows.clear();
+        query_state_.listing_unknown_spans.clear();
+        std::vector<std::size_t> addressable_symbols;
+        addressable_symbols.reserve(query_state_.symbols.size());
+        for (std::size_t index{}; index < query_state_.symbols.size(); ++index)
+            if (query_state_.symbols[index].address)
+                addressable_symbols.push_back(index);
+        std::ranges::sort(addressable_symbols, [&](std::size_t left, std::size_t right) {
+            return *query_state_.symbols[left].address < *query_state_.symbols[right].address;
+        });
+        const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
+            const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
+                return candidate.range.contains(address);
+            });
+            return region == query_state_.memory_regions.end() ? nullptr : &*region;
+        };
+        const auto executable_address = [&](const core::Address& address) {
+            const auto* region = region_for_address(address);
+            return region != nullptr && region->permissions.executable;
+        };
         std::size_t next_function{};
         for (std::size_t instruction_index{}; instruction_index < query_state_.instructions.size(); ++instruction_index) {
             const auto& instruction = query_state_.instructions[instruction_index];
+            if (!executable_address(instruction.key.address))
+                continue;
             while (next_function < query_state_.functions.size() &&
                    query_state_.functions[next_function].key.entry.offset <= instruction.key.address.offset) {
-                query_state_.listing_rows.push_back(ListingRow{true, instruction_index, next_function});
+                if (executable_address(query_state_.functions[next_function].key.entry))
+                    query_state_.listing_rows.push_back(ListingRow{.instruction_index = instruction_index,
+                                                                   .function_index = next_function,
+                                                                   .function_header = true});
                 ++next_function;
             }
-            query_state_.listing_rows.push_back(ListingRow{false, instruction_index, 0});
+            query_state_.listing_rows.push_back(ListingRow{.instruction_index = instruction_index});
         }
         while (next_function < query_state_.functions.size()) {
-            query_state_.listing_rows.push_back(ListingRow{true, query_state_.instructions.size(), next_function});
+            if (executable_address(query_state_.functions[next_function].key.entry))
+                query_state_.listing_rows.push_back(ListingRow{.instruction_index = query_state_.instructions.size(),
+                                                               .function_index = next_function,
+                                                               .function_header = true});
             ++next_function;
         }
         for (std::size_t symbol_index{}; symbol_index < query_state_.symbols.size(); ++symbol_index) {
             const auto& symbol = query_state_.symbols[symbol_index];
             if (!symbol.address)
                 continue;
-            const auto covered = std::ranges::any_of(query_state_.instructions, [&](const auto& instruction) {
-                const auto start = instruction.key.address.offset;
-                const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
-                return instruction.key.address.space == symbol.address->space && symbol.address->offset >= start &&
-                       symbol.address->offset < end;
-            });
+            auto previous_instruction = query_state_.instruction_index_by_address.upper_bound(*symbol.address);
+            bool covered{};
+            if (previous_instruction != query_state_.instruction_index_by_address.begin()) {
+                --previous_instruction;
+                if (previous_instruction->second < query_state_.instructions.size()) {
+                    const auto& instruction = query_state_.instructions[previous_instruction->second];
+                    const auto length = std::max<std::uint64_t>(instruction.length, 1U);
+                    covered = executable_address(instruction.key.address) &&
+                              instruction.key.address.space == symbol.address->space &&
+                              symbol.address->offset >= instruction.key.address.offset &&
+                              symbol.address->offset - instruction.key.address.offset < length;
+                }
+            }
             if (!covered)
                 query_state_.listing_rows.push_back(
-                    ListingRow{false, query_state_.instructions.size(), 0, true, symbol_index});
+                    ListingRow{.instruction_index = query_state_.instructions.size(),
+                               .symbol_index = symbol_index,
+                               .data_row = true});
         }
+        if (query_state_.memory_regions.size() >= ListingRow::no_memory_region_index)
+            throw std::length_error("PE memory region count exceeds listing row index capacity");
+        for (std::size_t region_index{}; region_index < query_state_.memory_regions.size(); ++region_index)
+            query_state_.listing_rows.push_back(ListingRow{
+                .memory_region_index = static_cast<std::uint32_t>(region_index)});
         // The frontend scrolls by this logical stream, so every row must share one address order.
-        // Headers remain immediately before their entry instruction at equal addresses.
+        // Segment headers precede function headers, which remain immediately before same-address instructions.
         std::ranges::stable_sort(query_state_.listing_rows, [&](const auto& left, const auto& right) {
             const auto left_address =
-                listing_row_address(left, query_state_.functions, query_state_.instructions, query_state_.symbols);
+                listing_row_address(left, query_state_.functions, query_state_.instructions, query_state_.symbols,
+                                    query_state_.memory_regions);
             const auto right_address =
-                listing_row_address(right, query_state_.functions, query_state_.instructions, query_state_.symbols);
+                listing_row_address(right, query_state_.functions, query_state_.instructions, query_state_.symbols,
+                                    query_state_.memory_regions);
             if (left_address != right_address)
                 return left_address < right_address;
+            const auto left_segment = left.memory_region_index != ListingRow::no_memory_region_index;
+            const auto right_segment = right.memory_region_index != ListingRow::no_memory_region_index;
+            if (left_segment != right_segment)
+                return left_segment;
             if (left.function_header != right.function_header)
                 return left.function_header;
             return left.data_row < right.data_row;
         });
-        query_state_.instruction_positions.assign(query_state_.instructions.size(), query_state_.listing_rows.size());
-        for (std::size_t position{}; position < query_state_.listing_rows.size(); ++position) {
-            const auto& row = query_state_.listing_rows[position];
-            if (!row.function_header && !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
+
+        // Section permissions decide whether bytes may be rendered as code. All uncovered initialized image bytes
+        // become lazy one-byte rows; non-executable regions are therefore presented as data, never decoded code.
+        for (std::size_t region_index{}; region_index < query_state_.memory_regions.size(); ++region_index) {
+            const auto& region = query_state_.memory_regions[region_index];
+            if (region.range.start.space != region.range.end.space ||
+                region.range.end.offset < region.range.start.offset)
+                continue;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+            auto instruction_it = query_state_.instruction_index_by_address.lower_bound(region.range.start);
+            while (region.permissions.executable && instruction_it != query_state_.instruction_index_by_address.end() &&
+                   instruction_it->first.space == region.range.start.space &&
+                   instruction_it->first.offset <= region.range.end.offset) {
+                const auto& instruction = query_state_.instructions[instruction_it->second];
+                const auto length = std::max<std::uint64_t>(instruction.length, 1U);
+                const auto last = instruction.key.address.offset >
+                                          (std::numeric_limits<std::uint64_t>::max)() - (length - 1U)
+                                      ? (std::numeric_limits<std::uint64_t>::max)()
+                                      : instruction.key.address.offset + length - 1U;
+                covered.emplace_back(instruction.key.address.offset, std::min(last, region.range.end.offset));
+                ++instruction_it;
+            }
+            auto symbol_it = std::ranges::lower_bound(
+                addressable_symbols, region.range.start, std::ranges::less{}, [&](std::size_t index) {
+                    return *query_state_.symbols[index].address;
+                });
+            for (; symbol_it != addressable_symbols.end(); ++symbol_it) {
+                const auto& symbol = query_state_.symbols[*symbol_it];
+                if (symbol.address->space != region.range.start.space ||
+                    symbol.address->offset > region.range.end.offset)
+                    break;
+                if (symbol.address && symbol.address->space == region.range.start.space &&
+                    region.range.contains(*symbol.address))
+                    covered.emplace_back(symbol.address->offset, symbol.address->offset);
+            }
+            std::ranges::sort(covered);
+            std::uint64_t cursor = region.range.start.offset;
+            const auto append_unknown = [&](std::uint64_t first, std::uint64_t last) {
+                while (first <= last) {
+                    const auto remaining = last - first + 1U;
+                    const auto length = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        remaining, (std::numeric_limits<std::uint32_t>::max)()));
+                    const auto physical = std::ranges::upper_bound(
+                        query_state_.listing_rows, core::Address{region.range.start.space, first},
+                        std::ranges::less{}, [&](const ListingRow& row) {
+                            return listing_row_address(row, query_state_.functions, query_state_.instructions,
+                                                       query_state_.symbols, query_state_.memory_regions);
+                        });
+                    const auto physical_index = static_cast<std::uint32_t>(physical - query_state_.listing_rows.begin());
+                    const auto expanded_prefix = query_state_.listing_unknown_spans.empty()
+                                                     ? 0U
+                                                     : query_state_.listing_unknown_spans.back().expanded_prefix_count +
+                                                           query_state_.listing_unknown_spans.back().byte_count;
+                    query_state_.listing_unknown_spans.push_back(ListingUnknownSpan{
+                        .start_delta = static_cast<std::uint32_t>(first - region.range.start.offset),
+                        .byte_count = length,
+                        .memory_region_index = static_cast<std::uint32_t>(region_index),
+                        .physical_index = physical_index,
+                        .expanded_prefix_count = expanded_prefix});
+                    if (length == remaining)
+                        break;
+                    first += length;
+                }
+            };
+            for (const auto& [covered_start, covered_end] : covered) {
+                if (covered_end < cursor)
+                    continue;
+                if (covered_start > cursor)
+                    append_unknown(cursor, covered_start - 1U);
+                if (covered_end == (std::numeric_limits<std::uint64_t>::max)()) {
+                    cursor = covered_end;
+                    break;
+                }
+                cursor = std::max(cursor, covered_end + 1U);
+                if (cursor > region.range.end.offset)
+                    break;
+            }
+            if (cursor <= region.range.end.offset)
+                append_unknown(cursor, region.range.end.offset);
+        }
+
+        // Add lazy byte counts to each physical row's canonical position without allocating a row per image byte.
+        query_state_.instruction_positions.assign(query_state_.instructions.size(),
+                                                  (std::numeric_limits<std::size_t>::max)());
+        std::size_t span_index{};
+        std::uint64_t expanded_rows_before{};
+        for (std::size_t row_index{}; row_index < query_state_.listing_rows.size(); ++row_index) {
+            while (span_index < query_state_.listing_unknown_spans.size() &&
+                   query_state_.listing_unknown_spans[span_index].physical_index <= row_index) {
+                expanded_rows_before += query_state_.listing_unknown_spans[span_index].byte_count;
+                ++span_index;
+            }
+            const auto position = row_index + expanded_rows_before;
+            const auto& row = query_state_.listing_rows[row_index];
+            if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header &&
+                !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
                 query_state_.instruction_positions[row.instruction_index] = position;
         }
     }
@@ -1694,7 +1842,10 @@ private:
         query_state_.instruction_pcode_cache.clear();
         query_state_.instruction_pcode_cache_order.clear();
         query_state_.symbols.clear();
+        // Drop retained section strings and vector capacity so a closed PE project does not pin its image catalog.
+        std::vector<core::MemoryRegion>{}.swap(query_state_.memory_regions);
         query_state_.listing_rows.clear();
+        query_state_.listing_unknown_spans.clear();
         query_state_.instruction_positions.clear();
         listing_state_.bookmarks.clear();
         listing_state_.breakpoints.clear();
@@ -2256,7 +2407,8 @@ private:
         const auto project_query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
         std::unordered_map<std::string, std::string> type_name_cache;
         return ListingRpcService{ListingRpcContext{
-            query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
+            query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.memory_regions,
+            query_state_.listing_rows, query_state_.listing_unknown_spans,
             query_state_.instruction_positions, query_state_.instruction_index_by_address,
             query_state_.image_id, listing_state_.listing_version,
             listing_state_.bookmarks, listing_state_.breakpoints, listing_state_.settings,
@@ -2316,6 +2468,12 @@ private:
             },
             [this](std::string_view address, bool enabled, std::optional<std::string_view> session, bool one_shot) {
                 synchronize_listing_address(address, enabled, session, one_shot);
+            },
+            [this](core::Address address, std::size_t size) {
+                if (!project_state_.facade)
+                    return core::Result<core::Bytes>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Project primary image is unavailable"))};
+                return project_state_.facade->read_primary_image(std::move(address), size);
             }}};
     }
 
@@ -3088,20 +3246,28 @@ private:
         return value;
     }
 
-    /// Returns the first projected instruction address or zero for an empty image.
+    /// Returns the first projected listing address, including the PE headers row, or zero for an empty image.
     [[nodiscard]] std::string first_address() const {
         return query_state_.listing_rows.empty()
                    ? "0x0"
                    : address_string(listing_row_address(query_state_.listing_rows.front(), query_state_.functions,
-                                                        query_state_.instructions, query_state_.symbols));
+                                                        query_state_.instructions, query_state_.symbols,
+                                                        query_state_.memory_regions));
     }
 
-    /// Returns the last projected instruction address or zero for an empty image.
+    /// Returns the last mapped PE address even when no decoded row reaches that region's final byte.
     [[nodiscard]] std::string last_address() const {
-        return query_state_.listing_rows.empty()
-                   ? "0x0"
-                   : address_string(listing_row_address(query_state_.listing_rows.back(), query_state_.functions,
-                                                        query_state_.instructions, query_state_.symbols));
+        // PE regions define the mapped image extent even when later rows belong to another address space.
+        if (!query_state_.memory_regions.empty()) {
+            const auto last_region = std::ranges::max_element(
+                query_state_.memory_regions, {}, [](const auto& region) { return region.range.end; });
+            return address_string(last_region->range.end);
+        }
+        if (query_state_.listing_rows.empty())
+            return "0x0";
+        return address_string(listing_row_address(query_state_.listing_rows.back(), query_state_.functions,
+                                                  query_state_.instructions, query_state_.symbols,
+                                                  query_state_.memory_regions));
     }
 
     /// State bundles are shared with endpoint collaborators without transferring their ownership.

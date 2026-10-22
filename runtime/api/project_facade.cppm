@@ -203,6 +203,14 @@ public:
         return session_->decode_instruction(request);
     }
 
+    /// Reads a bounded byte range from the immutable primary PE image through its lock-free read handle.
+    /// @param address Starting preferred-image address requested by the Listing renderer.
+    /// @param size Number of bytes to copy, bounded by the caller's page size.
+    /// @return Exact primary-image bytes or a lifecycle/range diagnostic.
+    [[nodiscard]] core::Result<core::Bytes> read_primary_image(core::Address address, std::size_t size) const {
+        return session_->read_primary_image(address, size);
+    }
+
     /// Returns the processor register name for one storage range using the project's Sleigh decoder.
     /// @param space_name Address-space name to register or resolve.
     /// @param offset Register storage offset within the named address space.

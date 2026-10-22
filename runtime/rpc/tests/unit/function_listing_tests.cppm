@@ -45,7 +45,9 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
     std::vector<core::Symbol> symbols;
-    std::vector<rpc_service::ListingRow> rows{{.function_header = true, .function_index = 0U}};
+    std::vector<core::MemoryRegion> memory_regions;
+    std::vector<rpc_service::ListingRow> rows{{.function_index = 0U, .function_header = true}};
+    std::vector<rpc_service::ListingUnknownSpan> unknown_spans;
     std::vector<std::size_t> instruction_positions;
     std::map<core::Address, std::size_t> instruction_index_by_address;
     const std::string image_id{"image.fixture"};
@@ -70,7 +72,9 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
         functions,
         instructions,
         symbols,
+        memory_regions,
         rows,
+        unknown_spans,
         instruction_positions,
         instruction_index_by_address,
         image_id,
@@ -106,6 +110,125 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
         << "an unavailable reference count must not masquerade as a legitimate zero";
 }
 
+/// Verifies unknown PE bytes expand to byte rows by default, use one bounded image read per page, and fold to one data row when compact mode is selected.
+TEST(RuntimeRpcListing, UnknownBytesExpandByDefaultAndCompactAsDataRows) {
+    const core::AddressSpaceId space{"ram"};
+    const core::Address first_byte{space, 0x2000U};
+    const core::MemoryRegion region{
+        .id = core::EntityId{"region.fixture"},
+        .range = core::AddressRange{first_byte, core::Address{space, 0x2002U}},
+        .name = ".rdata",
+        .permissions = core::MemoryPermissions{.readable = true, .writable = false, .executable = false},
+        .initialized = true,
+        .headers = false,
+        .file_backed = true,
+        .provenance = "pe_loader",
+    };
+    std::vector<core::FunctionSnapshot> functions;
+    std::vector<core::Instruction> instructions;
+    std::vector<core::Symbol> symbols;
+    std::vector<core::MemoryRegion> memory_regions{region};
+    std::vector<rpc_service::ListingRow> rows{
+        rpc_service::ListingRow{.memory_region_index = 0U},
+    };
+    std::vector<rpc_service::ListingUnknownSpan> unknown_spans{
+        rpc_service::ListingUnknownSpan{
+            .start_delta = 0U,
+            .byte_count = 3U,
+            .memory_region_index = 0U,
+            .physical_index = 1U,
+            .expanded_prefix_count = 0U,
+        },
+    };
+    std::vector<std::size_t> instruction_positions;
+    std::map<core::Address, std::size_t> instruction_index_by_address;
+    const std::string image_id{"image.unknown-bytes"};
+    std::uint64_t listing_version{1U};
+    JsonValue::Array bookmarks;
+    JsonValue::Array breakpoints;
+    JsonValue settings{rpc_service::ListingRpcService::default_settings()};
+    std::uint64_t marker_sequence{};
+    std::uint64_t service_timestamp{};
+    std::size_t read_calls{};
+    std::size_t read_bytes{};
+
+    /// Returns one empty XREF page per requested address so optional metadata does not affect byte-row assertions.
+    const auto empty_reference_batch = [](std::span<const core::Address> addresses, std::size_t,
+                                          std::size_t) -> core::Result<std::vector<core::ReferencePage>> {
+        return std::vector<core::ReferencePage>(addresses.size());
+    };
+    /// Supplies the exact fixture bytes while recording reads to prove page materialization stays batched.
+    const auto read_fixture_bytes = [&read_calls, &read_bytes](core::Address, std::size_t size)
+        -> core::Result<core::Bytes> {
+        ++read_calls;
+        read_bytes += size;
+        return core::Bytes{std::vector<core::Byte>{0x00U, 0xa5U, 0xffU}};
+    };
+    rpc_service::ListingRpcService endpoint{rpc_service::ListingRpcContext{
+        functions,
+        instructions,
+        symbols,
+        memory_regions,
+        rows,
+        unknown_spans,
+        instruction_positions,
+        instruction_index_by_address,
+        image_id,
+        listing_version,
+        bookmarks,
+        breakpoints,
+        settings,
+        marker_sequence,
+        service_timestamp,
+        [](const JsonValue&) {},
+        [space](std::string_view) { return core::Address{space, 0x2002U}; },
+        [](const core::Address& address) { return core::format_address(address); },
+        [](const core::FunctionSnapshot&) { return object({}); },
+        [](const core::Instruction&, const core::FunctionSnapshot*) { return object({}); },
+        {},
+        {},
+        {},
+        {},
+        {},
+        empty_reference_batch,
+        {},
+        {},
+        read_fixture_bytes,
+    }};
+
+    const auto expanded = endpoint.listing_range(
+        object({{"imageId", image_id}, {"startPosition", std::int64_t{1}}, {"count", std::int64_t{3}}}));
+
+    ASSERT_EQ(expanded.at("entries").array().size(), 3U);
+    EXPECT_EQ(expanded.at("entries").array()[0].at("address").string(), "ram:0x2000");
+    EXPECT_EQ(expanded.at("entries").array()[0].at("bytes").string(), "00");
+    EXPECT_EQ(expanded.at("entries").array()[0].at("value").string(), "??");
+    EXPECT_EQ(expanded.at("entries").array()[0].at("region").string(), "RODATA");
+    EXPECT_EQ(expanded.at("entries").array()[2].at("bytes").string(), "ff");
+    EXPECT_EQ(read_calls, 1U);
+    EXPECT_EQ(read_bytes, 3U);
+    const auto expanded_position = endpoint.listing_resolve_position(object({
+        {"imageId", image_id}, {"address", "ram:0x2002"},
+    }));
+    EXPECT_EQ(expanded_position.at("position").integer(), 3);
+
+    settings.object().insert_or_assign("showUnknownBytes", false);
+    const auto compact = endpoint.listing_range(
+        object({{"imageId", image_id}, {"startPosition", std::int64_t{1}}, {"count", std::int64_t{1}}}));
+
+    ASSERT_EQ(compact.at("entries").array().size(), 1U);
+    const auto& compact_entry = compact.at("entries").array().front();
+    EXPECT_EQ(compact_entry.at("byteLength").integer(), 3);
+    EXPECT_EQ(compact_entry.at("bytes").string(), "");
+    EXPECT_EQ(compact_entry.at("value").string(), "Unknown data (3 bytes)");
+    EXPECT_EQ(compact_entry.at("region").string(), "RODATA");
+    EXPECT_EQ(read_calls, 1U);
+    const auto compact_position = endpoint.listing_resolve_position(object({
+        {"imageId", image_id}, {"address", "ram:0x2002"},
+    }));
+    EXPECT_EQ(compact_position.at("position").integer(), 1);
+}
+
 /// Verifies an unavailable SQLite reference batch omits optional edge overlays instead of failing the listing request.
 TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     const core::Address address{core::AddressSpaceId{"ram"}, 0x1000U};
@@ -115,7 +238,9 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     std::vector<core::FunctionSnapshot> functions;
     std::vector<core::Instruction> instructions{instruction};
     std::vector<core::Symbol> symbols;
+    std::vector<core::MemoryRegion> memory_regions;
     std::vector<rpc_service::ListingRow> rows{{.instruction_index = 0U}};
+    std::vector<rpc_service::ListingUnknownSpan> unknown_spans;
     std::vector<std::size_t> instruction_positions{0U};
     const std::map<core::Address, std::size_t> instruction_index_by_address{{address, 0U}};
     const std::string image_id{"image.fixture"};
@@ -140,7 +265,9 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
         functions,
         instructions,
         symbols,
+        memory_regions,
         rows,
+        unknown_spans,
         instruction_positions,
         instruction_index_by_address,
         image_id,
