@@ -451,6 +451,10 @@ schema v43 retains its explicit epoch and migrates the new cursor as empty. Sche
 relation-table cursor for deferred call-argument, return, PHI, and callback use roles.
 The cursor resumes from the canonical relation index without reacquiring graph bodies; its rows retain relation
 provenance, exact bit ranges, context, and evidence strength, while graph-only width and ABI-slot details remain unknown.
+During resume, the copied pending-cursor vector is released immediately after its rows move into the private deque; if
+the delta budget leaves a frontier, only the unprocessed deque rows are materialized back into the new immutable model.
+The caller's source snapshot remains unchanged, and a bounded lifecycle span/log reports row parity and the released
+vector-capacity payload estimate.
 Schema v40 persists multiple source STORE fragments per current-memory
 alternative; schema v39 persists caller guard-field bindings. Schema v38 persists recursive stack-frame activation ambiguity so
 static frame-relative offsets do not become must-alias proofs across dynamic recursive calls. Schema v19 stores an optional

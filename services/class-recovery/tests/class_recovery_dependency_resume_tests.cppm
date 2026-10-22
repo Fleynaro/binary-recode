@@ -186,6 +186,7 @@ namespace telemetry = recode::runtime::telemetry;
 /// queued exact pointer relation is processed once and does not rely on a retained graph body.
 TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDeltaWorklist) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t entry = 0x91A000U;
     constexpr std::size_t adjustment_count = 24U;
     auto input = pointer_adjustment_chain_fixture(entry, adjustment_count, 0U, true);
@@ -332,6 +333,8 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         << "Draining the only budget frontier must restore the model's pre-budget completeness.";
     EXPECT_FALSE(partial.pending_dependencies.empty())
         << "Delta processing must publish a new generation without consuming the caller's immutable snapshot.";
+    EXPECT_EQ(partial.pending_dependencies, (*decoded)->pending_dependencies)
+        << "Releasing the private resumed copy must not mutate the original source snapshot's queue.";
 
     const auto function = std::ranges::find(current->functions, input.function.key,
                                             &SemanticFunctionManifest::function);
@@ -354,6 +357,69 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     }
     EXPECT_EQ(chain_values_with_targets, adjustment_count)
         << "Every exact pointer adjustment must inherit the same reachable region after the worklist drains.";
+    /// Reads an integer attribute from a captured telemetry record without accepting missing or mistyped fields.
+    /// @param fields Captured span attributes or structured log fields to inspect.
+    /// @param key Exact lifecycle field name required by this assertion.
+    /// @return The integer field value when present and correctly typed.
+    const auto integer_attribute = [](const auto& fields, std::string_view key)
+        -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(fields, key, &telemetry::Field::key);
+        if (field == fields.end() || !std::holds_alternative<std::int64_t>(field->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(field->value);
+    };
+    const auto queue_handoff_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.release_copied_dependency_resume_vector";
+        });
+    ASSERT_NE(queue_handoff_span, spans.spans().end());
+    const auto copied_vector_rows = integer_attribute(
+        queue_handoff_span->attributes, "class_recovery.dependency_resume_vector_release.vector_row_count");
+    const auto copied_deque_rows = integer_attribute(
+        queue_handoff_span->attributes, "class_recovery.dependency_resume_vector_release.deque_row_count");
+    const auto released_vector_bytes = integer_attribute(
+        queue_handoff_span->attributes, "class_recovery.dependency_resume_vector_release.estimated_capacity_bytes");
+    ASSERT_TRUE(copied_vector_rows);
+    ASSERT_TRUE(copied_deque_rows);
+    ASSERT_TRUE(released_vector_bytes);
+    EXPECT_GT(*copied_vector_rows, 0);
+    EXPECT_EQ(*copied_vector_rows, *copied_deque_rows)
+        << "Every pending cursor must be owned by the work deque before the redundant vector is released.";
+    EXPECT_GT(*released_vector_bytes, 0);
+    const auto remaining_vector_rows = integer_attribute(
+        queue_handoff_span->attributes,
+        "class_recovery.dependency_resume_vector_release.remaining_vector_row_count");
+    const auto remaining_vector_bytes = integer_attribute(
+        queue_handoff_span->attributes,
+        "class_recovery.dependency_resume_vector_release.remaining_vector_capacity_bytes");
+    ASSERT_TRUE(remaining_vector_rows);
+    ASSERT_TRUE(remaining_vector_bytes);
+    EXPECT_EQ(*remaining_vector_rows, 0);
+    EXPECT_EQ(*remaining_vector_bytes, 0);
+    const auto queue_handoff_parity = std::ranges::find(
+        queue_handoff_span->attributes,
+        "class_recovery.dependency_resume_vector_release.row_count_matches_deque", &telemetry::Field::key);
+    ASSERT_NE(queue_handoff_parity, queue_handoff_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(queue_handoff_parity->value));
+    EXPECT_TRUE(std::get<bool>(queue_handoff_parity->value));
+
+    const auto queue_handoff_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released copied dependency-resume vector";
+        });
+    ASSERT_NE(queue_handoff_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "vector_row_count"), copied_vector_rows);
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "deque_row_count"), copied_deque_rows);
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "estimated_capacity_bytes"), released_vector_bytes);
+    const auto logged_remaining_vector_rows =
+        integer_attribute(queue_handoff_log->fields, "remaining_vector_row_count");
+    const auto logged_remaining_vector_bytes =
+        integer_attribute(queue_handoff_log->fields, "remaining_vector_capacity_bytes");
+    ASSERT_TRUE(logged_remaining_vector_rows);
+    ASSERT_TRUE(logged_remaining_vector_bytes);
+    EXPECT_EQ(*logged_remaining_vector_rows, 0);
+    EXPECT_EQ(*logged_remaining_vector_bytes, 0);
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.resume_pending_dependencies" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {

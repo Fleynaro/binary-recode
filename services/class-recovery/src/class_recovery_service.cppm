@@ -17630,7 +17630,66 @@ public:
         const bool may_restore_completeness = resumed->pending_dependency_drain_restores_completeness;
         std::deque<SemanticPendingDependency> pending(resumed->pending_dependencies.begin(),
                                                        resumed->pending_dependencies.end());
-        resumed->pending_dependencies.clear();
+        // The resumed model is private and the deque now owns every input cursor. Drop the copied vector capacity
+        // before rebuilding relation indexes; if a bounded resume leaves work behind, the durable vector is rebuilt
+        // later from the deque's remaining rows, while the caller's immutable snapshot remains untouched.
+        std::optional<telemetry::Span> resume_queue_handoff_release_span;
+        resume_queue_handoff_release_span.emplace(
+            "class_recovery.release_copied_dependency_resume_vector",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_resume_vector_row_count =
+            static_cast<std::uint64_t>(resumed->pending_dependencies.size());
+        const auto received_resume_deque_row_count = static_cast<std::uint64_t>(pending.size());
+        const auto released_resume_vector_capacity_bytes =
+            resumed->pending_dependencies.capacity() * sizeof(SemanticPendingDependency);
+        const bool resume_queue_handoff_row_count_matches =
+            released_resume_vector_row_count == received_resume_deque_row_count;
+        std::vector<SemanticPendingDependency>{}.swap(resumed->pending_dependencies);
+        const auto remaining_resume_vector_row_count =
+            static_cast<std::uint64_t>(resumed->pending_dependencies.size());
+        const auto remaining_resume_vector_capacity_bytes =
+            resumed->pending_dependencies.capacity() * sizeof(SemanticPendingDependency);
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.vector_row_count",
+            telemetry_count(released_resume_vector_row_count));
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.deque_row_count",
+            telemetry_count(received_resume_deque_row_count));
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.estimated_capacity_bytes",
+            telemetry_count(static_cast<std::uint64_t>(released_resume_vector_capacity_bytes)));
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.remaining_vector_row_count",
+            telemetry_count(remaining_resume_vector_row_count));
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.remaining_vector_capacity_bytes",
+            telemetry_count(static_cast<std::uint64_t>(remaining_resume_vector_capacity_bytes)));
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.row_count_matches_deque",
+            resume_queue_handoff_row_count_matches);
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.last_consumer",
+            "resume_deque_initialization");
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_vector_release.estimate_scope",
+            "std_vector_capacity_payload_only");
+        resume_queue_handoff_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released copied dependency-resume vector",
+            std::array{telemetry::Field{"vector_row_count", telemetry_count(released_resume_vector_row_count)},
+                       telemetry::Field{"deque_row_count", telemetry_count(received_resume_deque_row_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            released_resume_vector_capacity_bytes))},
+                       telemetry::Field{"remaining_vector_row_count",
+                                        telemetry_count(remaining_resume_vector_row_count)},
+                       telemetry::Field{"remaining_vector_capacity_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            remaining_resume_vector_capacity_bytes))},
+                       telemetry::Field{"row_count_matches_deque", resume_queue_handoff_row_count_matches},
+                       telemetry::Field{"last_consumer", "resume_deque_initialization"},
+                       telemetry::Field{"estimate_scope", "std_vector_capacity_payload_only"}});
+        resume_queue_handoff_release_span.reset();
 
         using PointsToKey = std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
                                        SemanticEvidenceStrength, bool, std::optional<std::int64_t>>;
