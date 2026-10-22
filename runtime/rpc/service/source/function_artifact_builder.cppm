@@ -315,6 +315,10 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::span<const core::DataObject> data_objects;
     /// Address-backed project symbols whose canonical data types may cover interior global references.
     std::span<const core::Symbol> symbols;
+    /// Optional indexed lookup into the same pinned type snapshot; empty callers fall back to the borrowed type span.
+    std::function<const core::DataTypeDescriptor*(std::string_view)> find_data_type;
+    /// Optional interval lookup for typed global references; empty callers scan the borrowed symbol span.
+    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol;
     /// Name overrides applied to variables in generated function sources.
     const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
     /// User-selected global names indexed by stable symbol identity.
@@ -562,8 +566,7 @@ public:
                                                         varnode.space == "stack" || varnode.space == "unique")) {
                 const bool global = varnode.space == "ram";
                 const auto* data_symbol = global ? typed_global_symbol_for(
-                                                        context.symbols, context.data_types,
-                                                        varnode.space, varnode.offset)
+                                                        context, varnode.space, varnode.offset)
                                                   : nullptr;
                 const auto global_offset = data_symbol && data_symbol->address
                                                ? data_symbol->address->offset
@@ -927,10 +930,8 @@ public:
                 continue;
             const auto type_resolver = [&context](std::string_view requested_id)
                 -> std::optional<core::DataTypeDescriptor> {
-                const auto type = std::ranges::find_if(context.data_types, [&](const auto& candidate) {
-                    return candidate.id == requested_id;
-                });
-                return type == context.data_types.end() ? std::nullopt : std::optional{*type};
+                const auto* type = type_descriptor(context, requested_id);
+                return type == nullptr ? std::nullopt : std::optional{*type};
             };
             const auto declaration = TypeRendering::source_declaration(type_id, *local_name, type_resolver);
             const auto function_rename = context.function_renames.find(function.key.entity.value());
@@ -1024,8 +1025,7 @@ public:
             if (varnode == result->varnode_provenance.end() || varnode->space != "ram" ||
                 varnode->high_variable_name.empty())
                 continue;
-            const auto* data_symbol = typed_global_symbol_for(
-                context.symbols, context.data_types, varnode->space, varnode->offset);
+            const auto* data_symbol = typed_global_symbol_for(context, varnode->space, varnode->offset);
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
                                            : varnode->offset;
@@ -1043,7 +1043,7 @@ public:
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
-            const auto* declared_type = type_descriptor(context.data_types, type_id);
+            const auto* declared_type = type_descriptor(context, type_id);
             const auto global_size = declared_type != nullptr && declared_type->size != 0U
                                          ? declared_type->size
                                          : varnode->size;
@@ -1422,9 +1422,8 @@ public:
             -> std::optional<std::tuple<std::string, std::string, std::string, std::string>> {
             std::set<std::string> visited;
             while (!root_type_id.empty() && visited.insert(root_type_id).second) {
-                const auto type = std::ranges::find_if(
-                    type_descriptors, [&](const auto& candidate) { return candidate.id == root_type_id; });
-                if (type == type_descriptors.end())
+                const auto* type = type_descriptor(context, root_type_id);
+                if (type == nullptr)
                     return std::nullopt;
                 if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
                     const auto field = std::ranges::find_if(type->fields, [&](const auto& candidate) {
@@ -1748,8 +1747,7 @@ public:
             }
             const bool parameter = parameter_ordinal.has_value();
             const auto* data_symbol = global ? typed_global_symbol_for(
-                                                   context.symbols, context.data_types,
-                                                   varnode->space, varnode->offset)
+                                                   context, varnode->space, varnode->offset)
                                              : nullptr;
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
@@ -1895,6 +1893,17 @@ private:
         return type == data_types.end() ? nullptr : &*type;
     }
 
+    /// Uses the service's revision-local type index when available while preserving span-only test and utility callers.
+    /// @param context Project metadata and optional indexed type resolver for this artifact build.
+    /// @param type_id Canonical identity carried by a symbol, local override, or field owner.
+    /// @return Descriptor borrowed from the callback or context span, or null when the ID is absent.
+    [[nodiscard]] static const core::DataTypeDescriptor* type_descriptor(
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view type_id) {
+        if (context.find_data_type)
+            return context.find_data_type(type_id);
+        return type_descriptor(context.data_types, type_id);
+    }
+
     /// Resolves an interior global reference to the most specific imported data object that contains it.
     /// @param symbols Project symbols captured from the same revision as the type descriptors.
     /// @param data_types Canonical descriptors used to bound each typed symbol's storage.
@@ -1902,15 +1911,16 @@ private:
     /// @param offset Address offset referenced by native p-code.
     /// @return A typed project data symbol containing the reference, with deterministic alias selection.
     [[nodiscard]] static const core::Symbol* typed_global_symbol_for(
-        std::span<const core::Symbol> symbols, std::span<const core::DataTypeDescriptor> data_types,
-        std::string_view space, std::uint64_t offset) {
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view space, std::uint64_t offset) {
+        if (context.find_typed_global_symbol)
+            return context.find_typed_global_symbol(space, offset);
         const core::Symbol* selected{};
         std::uint32_t selected_size = std::numeric_limits<std::uint32_t>::max();
-        for (const auto& symbol : symbols) {
+        for (const auto& symbol : context.symbols) {
             if (symbol.kind != core::SymbolKind::data || !symbol.address || !symbol.data_type ||
                 symbol.address->space.name() != space || offset < symbol.address->offset)
                 continue;
-            const auto* type = type_descriptor(data_types, symbol.data_type->value());
+            const auto* type = type_descriptor(context, symbol.data_type->value());
             if (type == nullptr || type->size == 0U || offset - symbol.address->offset >= type->size)
                 continue;
             const bool more_specific = selected == nullptr || type->size < selected_size;

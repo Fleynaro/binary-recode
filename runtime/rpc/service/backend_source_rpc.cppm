@@ -83,6 +83,51 @@ struct BackendSourceRpcContext final {
     std::function<core::Address(std::string_view)> parse_address;
 };
 
+/// Indexes global variable intervals in one address space for fast source and global-symbol resolution.
+struct SourceGlobalSymbolIntervalIndex final {
+    /// Indices into the immutable typed-global vector, ordered by address within one address space.
+    std::vector<std::size_t> symbol_indices;
+    /// Inclusive maximum covered address at every prefix, allowing backwards lookup to stop when no earlier interval fits.
+    std::vector<std::uint64_t> prefix_last_addresses;
+};
+
+/// Hashes owned project IDs and borrowed string views identically so hot metadata lookups do not allocate key copies.
+struct SourceMetadataStringHash final {
+    /// Enables heterogeneous lookup in the type index for string views borrowed from project descriptors.
+    using is_transparent = void;
+
+    /// Computes the same hash for a borrowed spelling and its equivalent owned string key.
+    /// @param value Project identifier or source spelling whose bytes are used as the hash input.
+    /// @return Stable process-local hash used only by the in-memory revision snapshot.
+    [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+};
+
+/// Holds source-generation metadata copied from one pinned project revision without retaining its SQLite reader.
+/// The source RPC service keeps at most one snapshot within an estimated byte budget so publishers do not replay the
+/// same type and symbol pages for every function in a project-wide generation pass.
+struct SourceProjectMetadata final {
+    /// Project identity used to prevent a same-path project replacement from reusing stale descriptors.
+    std::string project_id;
+    /// Project root used to distinguish metadata loaded from separate open workspaces.
+    std::string project_root;
+    /// Durable model revision represented by the copied descriptors and symbols.
+    std::uint64_t revision{};
+    /// Canonical descriptors used by source generation, retaining nested field layouts for field-token mappings.
+    std::vector<core::DataTypeDescriptor> data_types;
+    /// Address-backed typed data symbols; function, import, and untyped symbol rows are discarded during paging.
+    std::vector<core::Symbol> typed_global_symbols;
+    /// Stable type identity to descriptor index, allowing nested field resolution without repeated linear scans.
+    std::unordered_map<std::string, std::size_t, SourceMetadataStringHash, std::equal_to<>> type_indices;
+    /// Per-space interval indices for resolving global p-code addresses without scanning every typed symbol.
+    std::map<std::string, SourceGlobalSymbolIntervalIndex, std::less<>> global_symbol_intervals;
+    /// Normalized source spelling to canonical type ID for recovering prototypes from native generated C text.
+    std::map<std::string, core::DataTypeId> type_ids_by_source_spelling;
+    /// Approximate retained heap bytes used to enforce the process-local metadata cache budget.
+    std::size_t estimated_bytes{};
+};
+
 /// Coordinates RPC-facing generated-source, source-map, mutation, and type operations over backend-owned state.
 /// The persistent instance is required because its worker callbacks and asynchronous generation batch capture `this`.
 class BackendSourceRpcService final {
@@ -243,8 +288,268 @@ private:
 
     /// Request-scoped backend state and callbacks; only the service object persists beyond an individual RPC call.
     BackendSourceRpcContext context_;
+    /// Protects replacement and construction of the one revision-keyed source metadata snapshot.
+    mutable std::mutex source_project_metadata_mutex_;
+    /// Reuses immutable source metadata while its approximate heap estimate stays within the cache budget.
+    mutable std::shared_ptr<const SourceProjectMetadata> source_project_metadata_cache_;
 
 private:
+    /// Approximate maximum process-local heap estimate retained for the reusable source metadata snapshot.
+    static constexpr std::size_t source_project_metadata_cache_budget_bytes = 64U * 1024U * 1024U;
+
+    /// Adds estimated heap usage without allowing byte-counter wraparound to make an oversized snapshot cacheable.
+    /// @param current Bytes already counted for this revision's copied metadata.
+    /// @param additional Bytes attributed to the next stored value.
+    /// @return Saturated total suitable for the cache-budget comparison.
+    [[nodiscard]] static std::size_t add_estimated_bytes(std::size_t current, std::size_t additional) {
+        const auto maximum = std::numeric_limits<std::size_t>::max();
+        return additional > maximum - current ? maximum : current + additional;
+    }
+
+    /// Estimates descriptor-owned heap storage, including nested fields, enum members, and function parameters.
+    /// @param type Descriptor copied from one pinned project revision.
+    /// @return Conservative retained-byte estimate used only to enforce the metadata cache budget.
+    [[nodiscard]] static std::size_t estimate_data_type_bytes(const core::DataTypeDescriptor& type) {
+        std::size_t bytes = sizeof(type);
+        const auto add_string = [&bytes](const std::string& value) {
+            bytes = add_estimated_bytes(bytes, value.capacity() + 1U);
+        };
+        add_string(type.id);
+        add_string(type.path);
+        add_string(type.name);
+        add_string(type.namespace_name);
+        add_string(type.element_type);
+        add_string(type.declaration);
+        add_string(type.comment);
+        add_string(type.file_id);
+        bytes = add_estimated_bytes(bytes, type.fields.capacity() * sizeof(core::DataTypeField));
+        for (const auto& field : type.fields) {
+            add_string(field.id);
+            add_string(field.name);
+            add_string(field.type_id);
+            add_string(field.comment);
+        }
+        bytes = add_estimated_bytes(bytes, type.enum_values.capacity() * sizeof(core::DataTypeEnumValue));
+        for (const auto& value : type.enum_values) {
+            add_string(value.id);
+            add_string(value.name);
+            add_string(value.comment);
+        }
+        if (type.function_signature) {
+            const auto& signature = *type.function_signature;
+            bytes = add_estimated_bytes(bytes, sizeof(signature));
+            add_string(signature.return_type);
+            add_string(signature.calling_convention);
+            add_string(signature.return_storage);
+            bytes = add_estimated_bytes(bytes, signature.parameters.capacity() * sizeof(core::DataTypeParameter));
+            for (const auto& parameter : signature.parameters) {
+                add_string(parameter.id);
+                add_string(parameter.name);
+                add_string(parameter.type_id);
+                add_string(parameter.storage);
+                add_string(parameter.comment);
+            }
+        }
+        if (type.source_archive)
+            add_string(*type.source_archive);
+        return bytes;
+    }
+
+    /// Estimates the small set of strings and optional IDs retained for one typed global data symbol.
+    /// @param symbol Address-backed typed data symbol selected from a bounded SQLite enumeration page.
+    /// @return Conservative heap estimate for this cached symbol value.
+    [[nodiscard]] static std::size_t estimate_symbol_bytes(const core::Symbol& symbol) {
+        std::size_t bytes = sizeof(symbol);
+        bytes = add_estimated_bytes(bytes, symbol.id.value().capacity() + 1U);
+        bytes = add_estimated_bytes(bytes, symbol.external_identity.capacity() + 1U);
+        bytes = add_estimated_bytes(bytes, symbol.name.capacity() + 1U);
+        bytes = add_estimated_bytes(bytes, symbol.namespace_name.capacity() + 1U);
+        if (symbol.data_type)
+            bytes = add_estimated_bytes(bytes, symbol.data_type->value().capacity() + 1U);
+        return bytes;
+    }
+
+    /// Removes whitespace from a source type spelling so native declarators match canonical project names.
+    /// @param spelling C or C++ type spelling emitted by generated source.
+    /// @return Compact spelling used as the prototype-recovery lookup key.
+    [[nodiscard]] static std::string normalize_source_type_spelling(std::string_view spelling) {
+        std::string normalized;
+        normalized.reserve(spelling.size());
+        for (const auto character : spelling)
+            if (!std::isspace(static_cast<unsigned char>(character)))
+                normalized.push_back(character);
+        return normalized;
+    }
+
+    /// Loads source-generation descriptors once per pinned revision and reuses them within an estimated heap budget.
+    /// @param query Pinned project query whose revision and event snapshot stay stable for this read.
+    /// @return Immutable copied metadata, shared across builds only when its estimated heap fits the budget.
+    /// @throws RpcError when any metadata page is incomplete, has the wrong row family, or cannot be read.
+    [[nodiscard]] std::shared_ptr<const SourceProjectMetadata> source_project_metadata(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        telemetry::Span span{"source.project_metadata.snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        if (!query) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Project source metadata requires a pinned project query");
+            span.fail(error, "missing_query");
+            throw RpcError{-32001, error.message};
+        }
+        const auto project_id = context_.project_state.descriptor.id;
+        const auto project_root = context_.project_state.descriptor.rootPath;
+        const auto revision = query->current_revision().value;
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision));
+        // A single construction lock prevents the two source workers from replaying identical SQLite pages on a cold
+        // cache. The pinned query itself is short-lived and is never stored in the process-local cache.
+        std::scoped_lock cache_lock{source_project_metadata_mutex_};
+        if (source_project_metadata_cache_ && source_project_metadata_cache_->project_id == project_id &&
+            source_project_metadata_cache_->project_root == project_root &&
+            source_project_metadata_cache_->revision == revision) {
+            span.attribute("recode.source.metadata.cache_hit", true);
+            span.attribute("recode.source.metadata.type_count",
+                           static_cast<std::int64_t>(source_project_metadata_cache_->data_types.size()));
+            span.attribute("recode.source.metadata.typed_global_count",
+                           static_cast<std::int64_t>(source_project_metadata_cache_->typed_global_symbols.size()));
+            span.result("cache_hit");
+            return source_project_metadata_cache_;
+        }
+
+        source_project_metadata_cache_.reset();
+        auto metadata = std::make_shared<SourceProjectMetadata>();
+        metadata->project_id = project_id;
+        metadata->project_root = project_root;
+        metadata->revision = revision;
+        metadata->estimated_bytes = sizeof(SourceProjectMetadata) + project_id.capacity() + project_root.capacity();
+        using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
+        constexpr auto page_size = core::contracts::maximum_project_model_enumeration_page_size;
+        const auto append_pages = [&]<typename Row>(EnumerationKind kind, std::vector<Row>& destination,
+                                                    auto&& include_row, auto&& estimate_row) -> core::Result<void> {
+            std::size_t offset{};
+            std::optional<std::size_t> expected_total;
+            while (!expected_total || offset < *expected_total) {
+                auto page = query->project_model_enumeration_page({kind}, offset, page_size);
+                if (!page)
+                    return std::unexpected(page.error());
+                if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                        *page, kind, offset, page_size, expected_total);
+                    !valid)
+                    return std::unexpected(valid.error());
+                auto* rows = std::get_if<std::vector<Row>>(&page->rows);
+                if (rows == nullptr)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Source metadata page returned a different project-model row family"));
+                expected_total = page->total_count;
+                // Filter each short page before moving it into the snapshot so the complete symbol catalog is never
+                // accumulated in memory by this cache loader.
+                for (auto& row : *rows) {
+                    if (!include_row(row))
+                        continue;
+                    metadata->estimated_bytes = add_estimated_bytes(metadata->estimated_bytes, estimate_row(row));
+                    destination.push_back(std::move(row));
+                }
+                offset += rows->size();
+            }
+            return {};
+        };
+        const auto no_filter = [](const auto&) { return true; };
+        const auto type_estimate = [](const auto& type) { return estimate_data_type_bytes(type); };
+        if (const auto loaded = append_pages(EnumerationKind::data_types, metadata->data_types, no_filter,
+                                             type_estimate);
+            !loaded) {
+            span.fail(loaded.error(), "read_data_types");
+            throw RpcError{-32001, "Unable to read source data types: " + loaded.error().message};
+        }
+        const auto typed_data_symbol = [](const core::Symbol& symbol) {
+            return symbol.kind == core::SymbolKind::data && symbol.address.has_value() && symbol.data_type.has_value();
+        };
+        const auto symbol_estimate = [](const auto& symbol) { return estimate_symbol_bytes(symbol); };
+        if (const auto loaded = append_pages(EnumerationKind::symbols, metadata->typed_global_symbols,
+                                             typed_data_symbol, symbol_estimate);
+            !loaded) {
+            span.fail(loaded.error(), "read_typed_global_symbols");
+            throw RpcError{-32001, "Unable to read typed global symbols: " + loaded.error().message};
+        }
+        metadata->type_indices.reserve(metadata->data_types.size());
+        for (std::size_t index = 0; index < metadata->data_types.size(); ++index)
+            if (metadata->type_indices.try_emplace(metadata->data_types[index].id, index).second)
+                metadata->estimated_bytes = add_estimated_bytes(
+                    metadata->estimated_bytes, metadata->data_types[index].id.capacity() + 64U);
+        for (std::size_t symbol_index = 0; symbol_index < metadata->typed_global_symbols.size(); ++symbol_index) {
+            const auto& symbol = metadata->typed_global_symbols[symbol_index];
+            if (!symbol.address || !symbol.data_type)
+                continue;
+            const auto type = metadata->type_indices.find(symbol.data_type->value());
+            if (type == metadata->type_indices.end() || metadata->data_types[type->second].size == 0U)
+                continue;
+            auto& intervals = metadata->global_symbol_intervals[symbol.address->space.name()];
+            intervals.symbol_indices.push_back(symbol_index);
+        }
+        for (auto& [space, intervals] : metadata->global_symbol_intervals) {
+            std::ranges::sort(intervals.symbol_indices, [&](std::size_t left, std::size_t right) {
+                const auto& left_symbol = metadata->typed_global_symbols[left];
+                const auto& right_symbol = metadata->typed_global_symbols[right];
+                return std::tie(left_symbol.address->offset, left_symbol.name, left_symbol.id.value()) <
+                       std::tie(right_symbol.address->offset, right_symbol.name, right_symbol.id.value());
+            });
+            std::uint64_t prefix_maximum{};
+            intervals.prefix_last_addresses.reserve(intervals.symbol_indices.size());
+            for (const auto symbol_index : intervals.symbol_indices) {
+                const auto& symbol = metadata->typed_global_symbols[symbol_index];
+                const auto type = metadata->type_indices.find(symbol.data_type->value());
+                const auto size = metadata->data_types[type->second].size;
+                const auto start = symbol.address->offset;
+                const auto delta = static_cast<std::uint64_t>(size) - 1U;
+                const auto last = delta > std::numeric_limits<std::uint64_t>::max() - start
+                                      ? std::numeric_limits<std::uint64_t>::max()
+                                      : start + delta;
+                prefix_maximum = std::max(prefix_maximum, last);
+                intervals.prefix_last_addresses.push_back(prefix_maximum);
+            }
+            metadata->estimated_bytes = add_estimated_bytes(
+                metadata->estimated_bytes, space.capacity() + intervals.symbol_indices.capacity() * sizeof(std::size_t) +
+                                               intervals.prefix_last_addresses.capacity() * sizeof(std::uint64_t) + 96U);
+        }
+        metadata->estimated_bytes = add_estimated_bytes(
+            metadata->estimated_bytes,
+            (metadata->data_types.capacity() - metadata->data_types.size()) * sizeof(core::DataTypeDescriptor) +
+                (metadata->typed_global_symbols.capacity() - metadata->typed_global_symbols.size()) * sizeof(core::Symbol) +
+                metadata->global_symbol_intervals.size() * 96U);
+        // Prototype fallback runs only when analysis has no signature. Precompute its canonical spelling map once
+        // per revision so it does not enumerate all type pages for every signature-less function.
+        const auto resolve_descriptor = [metadata](std::string_view id)
+            -> std::optional<core::DataTypeDescriptor> {
+            const auto found = metadata->type_indices.find(id);
+            if (found == metadata->type_indices.end())
+                return std::nullopt;
+            return metadata->data_types[found->second];
+        };
+        for (const auto& type : metadata->data_types) {
+            const auto spelling = TypeRendering::source_spelling(type.id, resolve_descriptor);
+            const auto key = normalize_source_type_spelling(spelling);
+            metadata->type_ids_by_source_spelling.try_emplace(key, core::DataTypeId{type.id});
+            metadata->estimated_bytes = add_estimated_bytes(
+                metadata->estimated_bytes, key.capacity() + type.id.capacity() + 96U);
+        }
+        metadata->estimated_bytes = add_estimated_bytes(
+            metadata->estimated_bytes, metadata->type_indices.bucket_count() * sizeof(void*) +
+                                           metadata->type_indices.size() * 96U +
+                                           metadata->type_ids_by_source_spelling.size() * 96U);
+        const bool retained = metadata->estimated_bytes <= source_project_metadata_cache_budget_bytes;
+        span.attribute("recode.source.metadata.cache_hit", false);
+        span.attribute("recode.source.metadata.type_count", static_cast<std::int64_t>(metadata->data_types.size()));
+        span.attribute("recode.source.metadata.typed_global_count",
+                       static_cast<std::int64_t>(metadata->typed_global_symbols.size()));
+        span.attribute("recode.source.metadata.estimated_bytes",
+                       static_cast<std::int64_t>(std::min<std::size_t>(
+                           metadata->estimated_bytes, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.source.metadata.retained", retained);
+        if (retained)
+            source_project_metadata_cache_ = metadata;
+        span.result(retained ? "revision_snapshot_cached" : "request_scoped_budget_exceeded");
+        return metadata;
+    }
+
     /// Finds directly called project functions from the caller's precomputed instruction ownership index.
     /// @param function Caller snapshot whose precomputed instruction index bounds flow-target inspection.
     /// @return Stable pointers into the current function vector; the request lock must remain held while used.
@@ -833,16 +1138,29 @@ public:
     }
     /// Builds synchronous type lookups for generated-source rendering from one canonical query view.
     /// @param project_query Optional caller query shared by nested rendering lookups.
-    /// @return Rendering callbacks backed by a bounded per-render type cache.
+    /// @param metadata Optional descriptor snapshot already loaded for one source-generation revision.
+    /// @param include_type_files Whether to enumerate generated header bindings for renderers that need them.
+    /// @return Rendering callbacks backed by the supplied revision snapshot or a bounded per-render type cache.
     [[nodiscard]] source::GeneratedSourceTextContext generated_source_text_context(
-        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+        std::shared_ptr<const SourceProjectMetadata> metadata = {}, bool include_type_files = true) const {
         const auto live_query = project_query ? std::move(project_query)
                                               : context_.project_state.facade ? context_.project_state.facade->query()
                                                                               : nullptr;
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-        auto type_cache = std::make_shared<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
-        type_cache->reserve(64U);
-        const auto find_type = [query, type_cache](std::string_view id) -> const core::DataTypeDescriptor* {
+        std::shared_ptr<std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>> type_cache;
+        if (!metadata) {
+            type_cache = std::make_shared<
+                std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>>>();
+            type_cache->reserve(64U);
+        }
+        const auto find_type = [query, type_cache, metadata](std::string_view id) -> const core::DataTypeDescriptor* {
+            if (metadata) {
+                const auto found = metadata->type_indices.find(id);
+                return found == metadata->type_indices.end()
+                           ? nullptr
+                           : std::addressof(metadata->data_types[found->second]);
+            }
             const auto key = std::string{id};
             if (const auto found = type_cache->find(key); found != type_cache->end())
                 return found->second ? std::addressof(*found->second) : nullptr;
@@ -852,7 +1170,8 @@ public:
             return inserted->second ? std::addressof(*inserted->second) : nullptr;
         };
         return source::GeneratedSourceTextContext{
-            .data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{},
+            .data_type_files = query && include_type_files ? query->data_type_files()
+                                                           : std::vector<core::DataTypeFileBinding>{},
             .find_type = find_type,
             .source_type_spelling = [find_type](std::string_view id) {
                 return TypeRendering::source_spelling(id, find_type);
@@ -1526,13 +1845,62 @@ public:
         const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         if (!query)
             throw RpcError{-32001, "Unable to pin project metadata for generated function source."};
-        const auto data_types = query->data_types();
+        const auto metadata = source_project_metadata(query);
         const auto data_objects = query->data_objects();
-        const auto symbols = query->symbols();
         const source::GeneratedFunctionArtifactBuildContext context{
-            .data_types = std::span<const core::DataTypeDescriptor>{data_types},
+            .data_types = std::span<const core::DataTypeDescriptor>{metadata->data_types},
             .data_objects = std::span<const core::DataObject>{data_objects},
-            .symbols = std::span<const core::Symbol>{symbols},
+            .symbols = std::span<const core::Symbol>{metadata->typed_global_symbols},
+            .find_data_type = [metadata](std::string_view type_id) -> const core::DataTypeDescriptor* {
+                const auto found = metadata->type_indices.find(type_id);
+                return found == metadata->type_indices.end()
+                           ? nullptr
+                           : std::addressof(metadata->data_types[found->second]);
+            },
+            .find_typed_global_symbol = [metadata](std::string_view space, std::uint64_t offset)
+                -> const core::Symbol* {
+                const auto indexed_space = metadata->global_symbol_intervals.find(space);
+                if (indexed_space == metadata->global_symbol_intervals.end())
+                    return nullptr;
+                const auto& intervals = indexed_space->second;
+                const auto upper = std::upper_bound(
+                    intervals.symbol_indices.begin(), intervals.symbol_indices.end(), offset,
+                    [metadata](std::uint64_t address, std::size_t symbol_index) {
+                        return address < metadata->typed_global_symbols[symbol_index].address->offset;
+                    });
+                auto candidate_count = static_cast<std::size_t>(
+                    std::distance(intervals.symbol_indices.begin(), upper));
+                const core::Symbol* selected{};
+                std::uint32_t selected_size = std::numeric_limits<std::uint32_t>::max();
+                // The prefix maximum lets this backward interval search stop as soon as every earlier symbol ends
+                // before the requested address, without assuming that arbitrary aggregate sizes are uniform.
+                while (candidate_count != 0U) {
+                    --candidate_count;
+                    if (intervals.prefix_last_addresses[candidate_count] < offset)
+                        break;
+                    const auto& symbol = metadata->typed_global_symbols[intervals.symbol_indices[candidate_count]];
+                    const auto type = metadata->type_indices.find(symbol.data_type->value());
+                    if (type == metadata->type_indices.end())
+                        continue;
+                    const auto size = metadata->data_types[type->second].size;
+                    if (offset < symbol.address->offset || offset - symbol.address->offset >= size)
+                        continue;
+                    const bool more_specific = selected == nullptr || size < selected_size;
+                    const bool stronger_alias = selected != nullptr && size == selected_size &&
+                                                std::tie(symbol.primary, symbol.source_priority) >
+                                                    std::tie(selected->primary, selected->source_priority);
+                    const bool stable_tie_break = selected != nullptr && size == selected_size &&
+                                                  std::tie(symbol.primary, symbol.source_priority) ==
+                                                      std::tie(selected->primary, selected->source_priority) &&
+                                                  std::tie(symbol.name, symbol.id) <
+                                                      std::tie(selected->name, selected->id);
+                    if (more_specific || stronger_alias || stable_tie_break) {
+                        selected = std::addressof(symbol);
+                        selected_size = size;
+                    }
+                }
+                return selected;
+            },
             .variable_renames = context_.source_state.variable_renames,
             .global_renames = context_.source_state.global_renames,
             .function_renames = context_.source_state.function_renames,
@@ -1543,15 +1911,24 @@ public:
             .parameter_symbol_names = context_.source_state.parameter_symbol_names,
             .local_symbol_names = context_.source_state.local_symbol_names,
             .signature_for_source =
-                [this, query](const auto& target, std::string_view source_text) {
-                    return function_signature_for_source(target, source_text, query);
+                [this, query, metadata](const auto& target, std::string_view source_text) {
+                    return function_signature_for_source(target, source_text, query, metadata.get());
                 },
             .render_function_declaration =
-                [this, query](const auto& target, std::string_view source_text, const auto& signature) {
+                [this, query, metadata](const auto& target, std::string_view source_text, const auto& signature) {
                     return source::GeneratedSourceTextBuilder::render_function_declaration(
-                        target, source_text, signature, generated_source_text_context(query));
+                        target, source_text, signature, generated_source_text_context(query, metadata, false));
                 },
-            .type_name = [this, query](std::string_view type_id) { return type_name_for_id(type_id, query); },
+            .type_name = [metadata](std::string_view type_id) {
+                const auto resolver = [metadata](std::string_view requested_id)
+                    -> std::optional<core::DataTypeDescriptor> {
+                    const auto found = metadata->type_indices.find(requested_id);
+                    if (found == metadata->type_indices.end())
+                        return std::nullopt;
+                    return metadata->data_types[found->second];
+                };
+                return TypeRendering::display_name(type_id, resolver);
+            },
             .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
                 // A missing project context can only occur while a stale artifact is being assembled; leave the
                 // optional name absent so the client can retain the raw storage coordinates for diagnostics.
@@ -1571,12 +1948,13 @@ public:
                     return preceding_branch_condition_address(target, address);
                 },
             .append_declaration_entries =
-                [this](auto& entries, const auto& target, const auto& signature, std::string_view source_text,
+                [this, metadata](auto& entries, const auto& target, const auto& signature, std::string_view source_text,
                        std::size_t search_start) {
                     if (signature)
                         append_function_comment_entries(entries, target, *signature, source_text);
                     append_function_prototype_name_entry(entries, target, source_text, search_start);
-                    append_function_signature_type_entries(entries, target, source_text, signature, search_start, true);
+                    append_function_signature_type_entries(entries, target, source_text, signature, search_start, true,
+                                                           metadata);
                     append_function_prototype_range_entry(entries, target, source_text, search_start);
                 }};
         std::optional<core::Decompilation> owned_decompilation;
@@ -1882,11 +2260,13 @@ public:
     /// @param function Function identity or snapshot to process.
     /// @param source Source text to inspect or transform.
     /// @param project_query Optional caller query reused while resolving type names.
+    /// @param metadata Optional revision snapshot containing the precomputed source-spelling index.
     /// @return The preserved or recovered function ABI, or no value when no usable prototype exists.
     [[nodiscard]] std::optional<core::FunctionSignature>
     function_signature_for_source(
         const core::FunctionSnapshot& function, std::string_view source,
-        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+        const SourceProjectMetadata* metadata = nullptr) const {
         if (function.signature)
             return function.signature;
         if (const auto preserved = context_.source_state.local_type_signature_overrides.find(function.key.entity.value());
@@ -2007,25 +2387,25 @@ public:
             cursor = token_end + 1U;
         }
         return_type = std::move(type_spelling);
-        const auto normalize = [](std::string_view spelling) {
-            std::string normalized;
-            for (const auto character : spelling)
-                if (!std::isspace(static_cast<unsigned char>(character)))
-                    normalized.push_back(character);
-            return normalized;
-        };
-        std::map<std::string, core::DataTypeId> type_ids_by_spelling;
-        const auto live_query = project_query ? std::move(project_query) : context_.project_state.facade->query();
-        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
-        if (!query)
-            return std::nullopt;
-        for (const auto& candidate : query->data_types())
-            type_ids_by_spelling.try_emplace(normalize(source_type_spelling_for_id(candidate.id, query)),
-                                             core::DataTypeId{candidate.id});
+        std::map<std::string, core::DataTypeId> fallback_type_ids_by_spelling;
+        const std::map<std::string, core::DataTypeId>* type_ids_by_spelling{};
+        if (metadata != nullptr) {
+            type_ids_by_spelling = std::addressof(metadata->type_ids_by_source_spelling);
+        } else {
+            const auto live_query = project_query ? std::move(project_query) : context_.project_state.facade->query();
+            const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!query)
+                return std::nullopt;
+            for (const auto& candidate : query->data_types())
+                fallback_type_ids_by_spelling.try_emplace(
+                    normalize_source_type_spelling(source_type_spelling_for_id(candidate.id, query)),
+                    core::DataTypeId{candidate.id});
+            type_ids_by_spelling = std::addressof(fallback_type_ids_by_spelling);
+        }
         const auto resolve_type = [&](std::string_view spelling) -> std::optional<core::DataTypeId> {
-            const auto resolved = type_ids_by_spelling.find(normalize(spelling));
-            return resolved == type_ids_by_spelling.end() ? std::nullopt
-                                                          : std::optional<core::DataTypeId>{resolved->second};
+            const auto resolved = type_ids_by_spelling->find(normalize_source_type_spelling(spelling));
+            return resolved == type_ids_by_spelling->end() ? std::nullopt
+                                                           : std::optional<core::DataTypeId>{resolved->second};
         };
         const auto resolve_return_type = [&](std::string spelling) -> std::optional<core::DataTypeId> {
             while (!spelling.empty()) {
@@ -2281,11 +2661,13 @@ public:
     /// @param signature Function signature to assign or inspect.
     /// @param search_start Initial replay position for the search.
     /// @param include_parameter_names Whether parameter names are included in the generated signature type.
+    /// @param metadata Optional revision snapshot used to resolve type IDs without reopening SQLite lookups.
     void append_function_signature_type_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
                                                 std::string_view source,
                                                 const std::optional<core::FunctionSignature>& signature,
                                                 std::size_t search_start = 0U,
-                                                bool include_parameter_names = false) const {
+                                                bool include_parameter_names = false,
+                                                std::shared_ptr<const SourceProjectMetadata> metadata = {}) const {
         if (!context_.project_state.facade || !signature)
             return;
         const auto function_id = function.key.entity.value();
@@ -2311,14 +2693,27 @@ public:
             const auto [end_line, end_character] = position(end);
             return source_range(start_line, start_character, end_line, end_character);
         };
+        const auto live_query = metadata || !context_.project_state.facade ? nullptr
+                                                                            : context_.project_state.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
         const auto type_token = [&](std::string_view type_id) -> std::optional<std::string> {
             if (type_id == "type.void")
                 return "void";
+            const auto descriptor_for = [&](std::string_view requested_id)
+                -> std::optional<core::DataTypeDescriptor> {
+                if (metadata) {
+                    const auto found = metadata->type_indices.find(requested_id);
+                    return found == metadata->type_indices.end()
+                               ? std::nullopt
+                               : std::optional<core::DataTypeDescriptor>{metadata->data_types[found->second]};
+                }
+                return query ? query->data_type(requested_id) : std::nullopt;
+            };
             std::set<std::string> visited;
-            auto type = context_.project_state.facade->query()->data_type(type_id);
+            auto type = descriptor_for(type_id);
             while (type && (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
                    visited.insert(type->id).second)
-                type = context_.project_state.facade->query()->data_type(type->element_type);
+                type = descriptor_for(type->element_type);
             if (!type)
                 return std::nullopt;
             return type->name;
