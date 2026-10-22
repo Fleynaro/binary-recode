@@ -14,6 +14,7 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/listing_row.cppm
     service/listing.cppm
     service/project.cppm
+    service/pcode_snapshot_rpc.cppm
     service/runtime_patch.cppm
     service/search.cppm
     service/snapshot_targets.cppm
@@ -60,6 +61,7 @@ target_sources(recode_runtime_rpc PUBLIC
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::RuntimeProject
+    ReCode::PcodeEmulator
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
     ReCode::TtdRecorder

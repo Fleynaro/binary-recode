@@ -65,6 +65,7 @@ set(RECODE_CORE_MODULES
     contracts/resource_manager.cppm
     contracts/debugger_execution.cppm
     contracts/debugger.cppm
+    contracts/virtual_machine.cppm
     contracts/runtime_library_loader.cppm
     contracts/trace_recorder.cppm
     contracts/trace_analysis.cppm

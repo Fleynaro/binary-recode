@@ -7,6 +7,7 @@ Services perform feature operations against core contracts and return immutable 
 - [`sleigh`](sleigh/README.md) adapts compiled-SLA decoding and shared-pool batch work.
 - [`function_id`](function_id/README.md) and [`decompiler`](decompiler/README.md) contain their native engines, contract adapters, CLIs, fixtures, and tests.
 - [`test_snapshots`](test_snapshots/README.md) records caller-prepared function state through the optional provider-neutral debugger execution facet and publishes deterministic JSON snapshots.
+- [pcode_emulator](pcode_emulator/README.md) executes bounded Low P-Code VM sessions and adapts snapshot-backed execution to the existing live debugger.
 - [`bsim`](bsim/README.md) ports normalized graph signatures and weighted sparse vector similarity without database/server infrastructure.
 - [`analyzers`](analyzers/README.md) contains all migrated analyzer implementations/tests and never owns runtime scheduling.
 - [`hello`](hello/README.md) preserves the smoke-test service.

@@ -26,6 +26,7 @@ import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
 import recode.runtime.rpc.service.trace_recording_rpc;
 import recode.runtime.rpc.service.trace_test_snapshot_rpc;
+import recode.runtime.rpc.service.pcode_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
@@ -215,6 +216,14 @@ public:
             return trace_recording_rpc(method, params);
         if (method.starts_with("traceTestSnapshot/"))
             return trace_test_snapshot_rpc(method, params);
+        if (method == "pcodeSnapshot/test")
+            return pcode_snapshot_rpc(params);
+        if (method == "debug/pcodeSnapshot/launch") {
+            auto result = pcode_snapshot_rpc(params, true);
+            const auto session_id = result.at("session").at("sessionId").string();
+            sync_listing_breakpoints_for_session(session_id);
+            return result;
+        }
         if (method.starts_with("runtimePatch/"))
             return runtime_patch_rpc(method, params);
         if (method.starts_with("debug/")) {
@@ -576,6 +585,27 @@ private:
                 .instruction_processor_context = [this] { return instruction_processor_context(); },
             }}
             .handle(method, params);
+    }
+
+    /// Delegates P-Code snapshot verification and debugger launch to the isolated emulator service.
+    /// @param params Function identity and snapshot artifact selected from the active project's snapshot catalog.
+    /// @param launch_debugger Whether to adopt the prepared VM into the live debugger lifecycle.
+    /// @return Comparison outcome or the normal live debugger launch DTO.
+    [[nodiscard]] JsonValue pcode_snapshot_rpc(const JsonValue& params, bool launch_debugger = false) {
+        if (!project_state_.facade || !project_state_.analyzed)
+            throw RpcError{-32001, "Load and analyze a project before running a P-Code snapshot"};
+        service::PcodeSnapshotRpcContext context{
+            .facade = project_state_.facade,
+            .project_root = std::filesystem::path{project_state_.descriptor.rootPath},
+            .binary_path = std::filesystem::path{project_state_.descriptor.binaryPath},
+            .preferred_image_base = query_state_.preferred_image_base,
+            .functions = &query_state_.functions,
+            .instructions = &query_state_.instructions,
+            .function_instruction_indices = &query_state_.function_instruction_indices,
+            .debugger_registry = &debug_sessions_,
+        };
+        service::PcodeSnapshotRpcService runner{std::move(context)};
+        return launch_debugger ? runner.launch_debugger(params) : runner.test_snapshot(params);
     }
 
     /// Delegates provider-neutral trace-recorder DTO handling to the request-scoped service adapter.
@@ -2688,6 +2718,7 @@ private:
                            static_cast<std::int64_t>(spans.size()));
             std::size_t updated_rows{};
             std::size_t fallback_rows{};
+            std::size_t zero_memory_fallback_rows{};
             // A single decoder or type-formatting failure must not discard live bytes already read for the page.
             const auto show_runtime_data_bytes = [](JsonValue& entry,
                                                     std::span<const std::uint8_t> runtime_bytes) {
@@ -2758,6 +2789,15 @@ private:
                         continue;
                     }
 
+                    if (std::ranges::all_of(runtime_bytes, [](std::uint8_t value) { return value == 0U; })) {
+                        // Undefined VM memory reads as zero, so keep the PE decode but mark it session-owned; the UI
+                        // only replaces static rows with runtimeOverlay entries and uses the fallback flag for tinting.
+                        entry.object()["zeroMemoryFallback"] = true;
+                        entry.object()["runtimeOverlay"] = true;
+                        ++zero_memory_fallback_rows;
+                        continue;
+                    }
+
                     try {
                         const core::contracts::DecodeRequest decode_request{
                             target.static_address, core::Bytes{std::vector<std::uint8_t>{runtime_bytes.begin(),
@@ -2811,6 +2851,8 @@ private:
             span.attribute("recode.listing.runtime_overlay.row_count", static_cast<std::int64_t>(updated_rows));
             span.attribute("recode.listing.runtime_overlay.fallback_row_count",
                            static_cast<std::int64_t>(fallback_rows));
+            span.attribute("recode.listing.runtime_overlay.zero_memory_fallback_row_count",
+                           static_cast<std::int64_t>(zero_memory_fallback_rows));
             span.result(fallback_rows == 0U ? "ok" : "partial");
             telemetry::log(fallback_rows == 0U ? telemetry::Severity::debug : telemetry::Severity::warning,
                            "listing", fallback_rows == 0U ? "Runtime listing page overlaid"
@@ -2820,7 +2862,9 @@ private:
                                       telemetry::Field{"recode.listing.runtime_overlay.memory_read_count",
                                                        static_cast<std::int64_t>(spans.size())},
                                       telemetry::Field{"recode.listing.runtime_overlay.fallback_row_count",
-                                                       static_cast<std::int64_t>(fallback_rows)}});
+                                                       static_cast<std::int64_t>(fallback_rows)},
+                                      telemetry::Field{"recode.listing.runtime_overlay.zero_memory_fallback_row_count",
+                                                       static_cast<std::int64_t>(zero_memory_fallback_rows)}});
             return response;
         } catch (const RpcError& error) {
             span.attribute("recode.listing.runtime_overlay.failure_stage", failure_stage);
