@@ -5105,7 +5105,12 @@ struct VirtualTableMetadataReadCapture final {
 /// @param entry_input_overrides Exact caller-side evaluations substituted for callee local-entry values.
 /// @param interprocedural_return_count Optional aggregate counter for call-effect return expansions.
 /// @param query_environment Complete immutable service, graph/target, image, and overlay snapshot for this epoch.
+/// @param dense_value_lookup_rows_avoided Optional saturating count of value rows whose temporary pointer map is avoided.
+/// @param dense_operation_lookup_rows_avoided Optional saturating count of operation rows whose temporary pointer map is avoided.
+/// @param dense_memory_access_lookup_rows_avoided Optional saturating count of memory rows whose temporary pointer map is avoided.
 /// @return Exact candidate scalar alternatives, image-read provenance, and an explicit resolution status.
+/// @sideeffects May query immutable graph/image revisions and increments only the supplied aggregate telemetry counters.
+/// @invariants Every local lookup validates its one-based record ID against the borrowed vector position.
 [[nodiscard]] StaticDispatchEvaluation evaluate_static_dispatch_target(
     const GlobalDfgLocalGraph& graph, GlobalDfgId root_value,
     IGlobalDataFlowService& global_dfg, const SemanticProgramSourceManifest& source_manifest,
@@ -5114,20 +5119,30 @@ struct VirtualTableMetadataReadCapture final {
     std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> target_overlay = {},
     const std::unordered_map<GlobalDfgId, StaticDispatchEvaluation>* entry_input_overrides = nullptr,
     std::uint64_t* interprocedural_return_count = nullptr,
-    std::shared_ptr<const GlobalDfgQueryTargetEnvironment> query_environment = {}) {
+    std::shared_ptr<const GlobalDfgQueryTargetEnvironment> query_environment = {},
+    std::uint64_t* dense_value_lookup_rows_avoided = nullptr,
+    std::uint64_t* dense_operation_lookup_rows_avoided = nullptr,
+    std::uint64_t* dense_memory_access_lookup_rows_avoided = nullptr) {
     constexpr std::size_t maximum_alternatives = 64U;
-    std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
-    std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
-    std::unordered_map<GlobalDfgId, const GlobalDfgMemoryAccess*> memory_accesses;
-    values.reserve(graph.values.size());
-    operations.reserve(graph.operations.size());
-    memory_accesses.reserve(graph.memory_accesses.size());
-    for (const auto& value : graph.values)
-        values.emplace(value.id, &value);
-    for (const auto& operation : graph.operations)
-        operations.emplace(operation.id, &operation);
-    for (const auto& access : graph.memory_accesses)
-        memory_accesses.emplace(access.id, &access);
+    /// Counts pointer-directory rows avoided without allowing recursive evaluation totals to wrap telemetry values.
+    /// @param total Optional aggregate counter; absent when a caller does not need allocation-avoidance telemetry.
+    /// @param rows Number of graph rows whose pointer-map nodes and buckets were not allocated.
+    /// @sideeffects Saturating-adds to total when supplied and otherwise leaves state unchanged.
+    // Recursive dispatch evaluation can visit several graphs, so bound aggregate row accounting before it reaches
+    // the signed telemetry domain; the borrowed indexes themselves remain constant-size views.
+    const auto count_avoided_rows = [](std::uint64_t* total, std::size_t rows) {
+        if (!total)
+            return;
+        const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        const auto increment = std::min(static_cast<std::uint64_t>(rows), maximum);
+        *total = *total > maximum - increment ? maximum : *total + increment;
+    };
+    const DenseGraphRecordPointerIndex<GlobalDfgValue> values{graph.values};
+    const DenseGraphRecordPointerIndex<GlobalDfgOperation> operations{graph.operations};
+    const DenseGraphRecordPointerIndex<GlobalDfgMemoryAccess> memory_accesses{graph.memory_accesses};
+    count_avoided_rows(dense_value_lookup_rows_avoided, graph.values.size());
+    count_avoided_rows(dense_operation_lookup_rows_avoided, graph.operations.size());
+    count_avoided_rows(dense_memory_access_lookup_rows_avoided, graph.memory_accesses.size());
 
     std::unordered_map<GlobalDfgId, StaticDispatchEvaluation> memoized;
     std::set<GlobalDfgId> active;
@@ -5298,14 +5313,10 @@ struct VirtualTableMetadataReadCapture final {
                     continue;
                 }
                 const auto& callee_graph = **callee_lease;
-                std::unordered_map<GlobalDfgId, const GlobalDfgValue*> callee_values;
-                std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> callee_operations;
-                callee_values.reserve(callee_graph.values.size());
-                callee_operations.reserve(callee_graph.operations.size());
-                for (const auto& callee_value : callee_graph.values)
-                    callee_values.emplace(callee_value.id, &callee_value);
-                for (const auto& callee_operation : callee_graph.operations)
-                    callee_operations.emplace(callee_operation.id, &callee_operation);
+                const DenseGraphRecordPointerIndex<GlobalDfgValue> callee_values{callee_graph.values};
+                const DenseGraphRecordPointerIndex<GlobalDfgOperation> callee_operations{callee_graph.operations};
+                count_avoided_rows(dense_value_lookup_rows_avoided, callee_graph.values.size());
+                count_avoided_rows(dense_operation_lookup_rows_avoided, callee_graph.operations.size());
 
                 // Only resolve actual arguments that feed this exact returned value; unrelated formals carry no
                 // evidence about the dispatch expression and must not reduce its completeness.
@@ -5414,7 +5425,9 @@ struct VirtualTableMetadataReadCapture final {
                 const auto returned_evaluation = evaluate_static_dispatch_target(
                     callee_graph, *alternative.value.value_id, global_dfg, source_manifest,
                     image_revision, target_revision, remaining_depth - 1U, maximum_states,
-                    target_overlay, &substituted_entries, interprocedural_return_count, query_environment);
+                    target_overlay, &substituted_entries, interprocedural_return_count, query_environment,
+                    dense_value_lookup_rows_avoided, dense_operation_lookup_rows_avoided,
+                    dense_memory_access_lookup_rows_avoided);
                 result.values.insert(returned_evaluation.values.begin(), returned_evaluation.values.end());
                 result.reads.insert(result.reads.end(), returned_evaluation.reads.begin(),
                                     returned_evaluation.reads.end());
@@ -7964,6 +7977,9 @@ public:
         std::uint64_t preserved_call_effect_rebase_count{};
         std::uint64_t dense_value_lookup_rows_avoided{};
         std::uint64_t dense_operation_lookup_rows_avoided{};
+        std::uint64_t static_dispatch_dense_value_lookup_rows_avoided{};
+        std::uint64_t static_dispatch_dense_operation_lookup_rows_avoided{};
+        std::uint64_t static_dispatch_dense_memory_access_lookup_rows_avoided{};
 
         // Discover callee register formals used as memory addresses before quantity grouping. This avoids
         // interpreting a thunk's `this + constant` as an integer quantity merely because the dereference happens
@@ -9193,7 +9209,10 @@ public:
                                 inventory.machine_data_snapshot_version,
                                 inventory.target_snapshot_version,
                                 policy.maximum_address_expression_depth,
-                                policy.maximum_work_items, {}, nullptr, nullptr, query_environment)).first;
+                                policy.maximum_work_items, {}, nullptr, nullptr, query_environment,
+                                &static_dispatch_dense_value_lookup_rows_avoided,
+                                &static_dispatch_dense_operation_lookup_rows_avoided,
+                                &static_dispatch_dense_memory_access_lookup_rows_avoided)).first;
                     }
                     retain_static_image_reads(evaluation->second);
                     runtime_address_evaluation = &evaluation->second;
@@ -9408,7 +9427,10 @@ public:
                                         inventory.machine_data_snapshot_version,
                                         inventory.target_snapshot_version,
                                         policy.maximum_address_expression_depth,
-                                        policy.maximum_work_items, {}, nullptr, nullptr, query_environment);
+                                        policy.maximum_work_items, {}, nullptr, nullptr, query_environment,
+                                        &static_dispatch_dense_value_lookup_rows_avoided,
+                                        &static_dispatch_dense_operation_lookup_rows_avoided,
+                                        &static_dispatch_dense_memory_access_lookup_rows_avoided);
                                     retain_static_image_reads(parent_evaluation);
                                     if (!parent_evaluation.complete || parent_evaluation.values.size() != 1U)
                                         return;
@@ -10723,7 +10745,10 @@ public:
                             *caller.graph, *call.target_value, global_dfg, canonical_source_manifest,
                             inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                             policy.maximum_pointer_depth, policy.maximum_work_items, analysis_target_overlay,
-                            nullptr, &static_dispatch_interprocedural_return_count, query_environment);
+                            nullptr, &static_dispatch_interprocedural_return_count, query_environment,
+                            &static_dispatch_dense_value_lookup_rows_avoided,
+                            &static_dispatch_dense_operation_lookup_rows_avoided,
+                            &static_dispatch_dense_memory_access_lookup_rows_avoided);
                         // An expression with no concrete scalar contributes no candidate, but its unresolved state
                         // is revisited in the next productive round after other callsites may add useful effects.
                         if (evaluated.values.empty())
@@ -10801,7 +10826,10 @@ public:
                         inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                         policy.maximum_pointer_depth,
                         policy.maximum_work_items, analysis_target_overlay, nullptr,
-                        &static_dispatch_interprocedural_return_count, query_environment);
+                        &static_dispatch_interprocedural_return_count, query_environment,
+                        &static_dispatch_dense_value_lookup_rows_avoided,
+                        &static_dispatch_dense_operation_lookup_rows_avoided,
+                        &static_dispatch_dense_memory_access_lookup_rows_avoided);
                     const auto call_operation = caller.operation_occurrences.find(call.operation);
                     if (call_operation == caller.operation_occurrences.end()) {
                         model->complete = false;
@@ -11128,6 +11156,12 @@ public:
                        static_cast<std::int64_t>(static_dispatch_candidate_count));
         span.attribute("class_recovery.static_dispatch_interprocedural_return_count",
                        static_cast<std::int64_t>(static_dispatch_interprocedural_return_count));
+        span.attribute("class_recovery.static_dispatch_dense_value_lookup_rows_avoided",
+                       bounded_handoff_count(static_dispatch_dense_value_lookup_rows_avoided));
+        span.attribute("class_recovery.static_dispatch_dense_operation_lookup_rows_avoided",
+                       bounded_handoff_count(static_dispatch_dense_operation_lookup_rows_avoided));
+        span.attribute("class_recovery.static_dispatch_dense_memory_access_lookup_rows_avoided",
+                       bounded_handoff_count(static_dispatch_dense_memory_access_lookup_rows_avoided));
         span.attribute("class_recovery.machine_data_read_fact_count",
                        static_cast<std::int64_t>(model->machine_data_reads.size()));
         span.attribute("class_recovery.indirect_call_fact_count",
@@ -14461,7 +14495,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 65>{
+            std::array<telemetry::Field, 68>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -14567,6 +14601,12 @@ public:
                                  static_cast<std::int64_t>(static_dispatch_candidate_count)},
                 telemetry::Field{"static_dispatch_interprocedural_return_count",
                                  static_cast<std::int64_t>(static_dispatch_interprocedural_return_count)},
+                telemetry::Field{"static_dispatch_dense_value_lookup_rows_avoided",
+                                 bounded_handoff_count(static_dispatch_dense_value_lookup_rows_avoided)},
+                telemetry::Field{"static_dispatch_dense_operation_lookup_rows_avoided",
+                                 bounded_handoff_count(static_dispatch_dense_operation_lookup_rows_avoided)},
+                telemetry::Field{"static_dispatch_dense_memory_access_lookup_rows_avoided",
+                                 bounded_handoff_count(static_dispatch_dense_memory_access_lookup_rows_avoided)},
                 telemetry::Field{"static_dispatch_feedback_round_count",
                                  static_cast<std::int64_t>(static_dispatch_feedback_round_count)},
                 telemetry::Field{"static_dispatch_feedback_productive_round_count",

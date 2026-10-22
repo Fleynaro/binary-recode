@@ -326,6 +326,9 @@ documentation-only oracles and are never passed to the analyzer.
   stable independent `+0x00` evidence, unchanged graph/target revisions, and persistence of each selected target fact.
   Every stage writes a semantic-model report and a matching raw Global DFG report under the existing report
   categories, making target additions, removals, closure, and reopening directly comparable.
+  `ClassRecoveryStaticDispatchIntegration.DiscoversAndRetractsRelocationBackedVirtualTargets` also checks that
+  recursive CALLIND-expression evaluation uses dense value/operation/memory row views instead of per-query pointer
+  maps; its build-span and completion-log row counters must all be nonzero for the image-backed fixture.
   `ClassRecoveryStaticDispatchIntegration.ExternalObjectDispatchShapeRemainsUnknown` closes S3.13 with an externally
   supplied receiver, dependent `LOAD [p+0]` / `LOAD [vfptr+8]` operations, and one unresolved `CALLIND`. It verifies
   both exact field offsets and code-pointer use while requiring an empty candidate set, residual unknown target

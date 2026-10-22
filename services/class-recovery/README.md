@@ -120,8 +120,11 @@ views over one-based operation/value vectors rather than constructing temporary 
 tables. Every lookup verifies that the row at `id - 1` carries the exact requested ID, including graphs scanned after a
 durable occurrence budget has stopped identity publication. The grouping span reports the first two passes; the
 `class_recovery.build` span and aggregate log report value and operation pointer rows avoided across all converted
-passes. These are exact row counts, not estimated bytes. Static-dispatch evaluator maps and other algorithm-state
-indexes remain separate because they have different lifetimes or key semantics.
+passes. The static-dispatch evaluator also uses the checked views for value, operation, and memory-access rows, both
+for caller expressions and recursively leased callee-return dependencies. Its build span and completion log report
+the separately aggregated rows that no longer need per-evaluation pointer maps. These are exact row counts, not
+estimated bytes. Memoization, active-cycle detection, entry substitutions, and call-target maps remain separate
+because they hold recursive state or multi-key relationships rather than immutable graph-row directories.
 Operation identities are materialized once into the model's append-order node index; values that name a defining
 operation resolve its stable anchor and stability directly through the occurrence descriptor. The
 `class_recovery.build_durable_identity_index` span reports

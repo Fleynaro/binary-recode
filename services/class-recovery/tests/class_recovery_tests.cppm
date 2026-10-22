@@ -9611,6 +9611,45 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
                           std::get<std::int64_t>(attribute.value) >= 1;
                });
     }));
+    /// Finds one build span that both discovered a static target and reports the dense lookup rows it avoided.
+    /// @param span Completed span retained by the test capture.
+    /// @return True when this span summarizes at least one candidate target.
+    /// @pre The fixture has produced one or more image-backed CALLIND target candidates.
+    const auto target_build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.build")
+            return false;
+        const auto candidate_count = std::ranges::find(
+            span.attributes, "class_recovery.static_dispatch_candidate_count", &telemetry::Field::key);
+        return candidate_count != span.attributes.end() &&
+               std::holds_alternative<std::int64_t>(candidate_count->value) &&
+               std::get<std::int64_t>(candidate_count->value) >= 1;
+    });
+    ASSERT_NE(target_build_span, spans.spans().end());
+    // These counters prove every graph-row directory in the evaluator uses the checked dense lookup view.
+    for (const auto key : std::array<std::string_view, 3>{
+             "class_recovery.static_dispatch_dense_value_lookup_rows_avoided",
+             "class_recovery.static_dispatch_dense_operation_lookup_rows_avoided",
+             "class_recovery.static_dispatch_dense_memory_access_lookup_rows_avoided"}) {
+        const auto row_count = std::ranges::find(target_build_span->attributes, key, &telemetry::Field::key);
+        ASSERT_NE(row_count, target_build_span->attributes.end()) << key;
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(row_count->value)) << key;
+        EXPECT_GT(std::get<std::int64_t>(row_count->value), 0) << key;
+    }
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" || !log.message.starts_with("Program Semantic Model build") ||
+            log.fields.size() < 3U)
+            return false;
+        return std::ranges::all_of(
+            std::array<std::string_view, 3>{
+                "static_dispatch_dense_value_lookup_rows_avoided",
+                "static_dispatch_dense_operation_lookup_rows_avoided",
+                "static_dispatch_dense_memory_access_lookup_rows_avoided"},
+            [&](std::string_view key) {
+                const auto field = std::ranges::find(log.fields, key, &telemetry::Field::key);
+                return field != log.fields.end() && std::holds_alternative<std::int64_t>(field->value) &&
+                       std::get<std::int64_t>(field->value) > 0;
+            });
+    })) << "Completion logs must carry aggregate dense static-dispatch lookup counters.";
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
                std::ranges::any_of(log.fields, [](const telemetry::Field& field) {

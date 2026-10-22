@@ -908,3 +908,38 @@ The continuation took approximately sixteen minutes wall-clock, measured from th
 ### Final Outcome
 
 Detached Global DFG graph projections are released at their actual last-use boundary before guard normalization, while the compact alpha maps survive until their own last consumer. Three correctly bounded spans expose and test that order, the semantic model retains its field facts and scan statistics, and focused plus complete Class Recovery VERIFY pass after the final telemetry recount. The final semantic model, its corpus-wide build worklist and remaining indexes, bounded active-state storage, full P2 acceptance, the complete PSM feature matrix, and P10 spill/persistence remain incomplete. This is a saved incremental checkpoint, not completion of the active PSM implementation goal.
+
+## Continuation Addendum (2026-10-22 01:39 UTC - complete)
+
+### Task Statement
+
+Continue the active Program Semantic Model implementation after checkpoint `3fff0b90`. Audit the two remaining per-function Global DFG ID-to-row pointer maps in static-dispatch evaluation. Replace them with checked dense views only if their lifetimes and lookup semantics are a pure immutable-row directory; preserve separate evaluator maps that retain memoized outcomes or cross-function relations. Add focused telemetry/regression coverage, update documentation and the design ledger, and run focused plus complete Class Recovery VERIFY. This continues P2 memory reduction and does not claim completion of P2, P10, or the complete PSM feature matrix.
+
+### Execution Timeline
+
+- 2026-10-22 01:39:47 UTC - Confirmed checkpoint `3fff0b90` is committed and the worktree is clean. Began auditing the remaining two pointer-map pairs in static-dispatch evaluation.
+- 2026-10-22 01:48 UTC - Replaced the caller and recursively leased callee graph row maps with checked dense views, threaded saturating aggregate counters through recursive evaluations, and added CALLIND span/log assertions and documentation updates.
+- 2026-10-22 01:49 UTC - Focused static-dispatch VERIFY and complete Class Recovery VERIFY both passed; reviewed the final diff, checked whitespace, and prepared this checkpoint commit.
+
+### Implementation Details
+
+Static-dispatch target evaluation now constructs `DenseGraphRecordPointerIndex` views over the caller's values, operations, and memory accesses, plus values and operations of recursively leased callee graphs. This avoids repeated per-expression pointer hash-map allocations while retaining the exact ID-versus-row validation. Recursive evaluator calls share three saturating counters, bounded to the signed telemetry range; the build span and completion log expose the value, operation, and memory-access rows visited without temporary pointer directories. The relocation-backed CALLIND integration regression asserts all three counters are positive in both telemetry surfaces. Updated [service documentation](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and the [PSM design ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+Several patch-context attempts were rejected without source changes while aligning the test and report edits with the current wording; they were corrected after reading the exact surrounding context. A PowerShell search initially used an invalid `rg` glob form; rerunning the search with an explicit path resolved it. These were navigation/tooling issues. The evaluator uses the same checked borrowed view abstraction already covered by the zero-cache residency regression, and the focused plus full suite found no compile, behavior, snapshot, or Mermaid failures. Retained memoization, cycle state, argument substitutions, and call-target relationships remain maps because they encode algorithm state or non-dense relationship keys rather than simple graph ID directories.
+
+### Validation
+
+- `git diff --check` - passed; Git printed only the repository's expected LF-to-CRLF working-copy notices.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryStaticDispatchIntegration.DiscoversAndRetractsRelocationBackedVirtualTargets` - passed. The class-recovery test executable passed (0.21 seconds) and Mermaid validation passed (31.37 seconds); the selected CTest entries completed successfully. The cold 54-target wrapper build was already running when this continuation resumed; about 61 seconds of its remaining execution were observed in this turn, and its total elapsed time is unavailable after compaction.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both registered entries: class-recovery tests in 20.76 seconds and Mermaid validation in 30.23 seconds, 51.03 seconds total CTest time and about 51 seconds wrapper wall time. All checked-in semantic snapshots matched.
+- The source diff was reviewed for the five replaced indexes, recursive counter propagation, telemetry names, and regression assertions. No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+The continuation lasted about 9 minutes 47 seconds by comparing its recorded 01:39:47 UTC start with 01:49:34 UTC final review. Approximately five minutes went to code and lifetime/lookup review, telemetry and regression changes, and documentation; about three minutes to report and diff review; and at least 61 seconds of focused build/test plus 51 seconds of full VERIFY were directly observed. The focused wrapper and complete wrapper each ran once and passed; the test executable and Mermaid validator each ran twice overall. The focused command included a cold 54-target dependent rebuild whose full duration preceded this continuation's resumed polling and cannot be measured exactly from the retained session, so it is not estimated beyond the observed remaining 61 seconds. Several patch-context/tool-command retries took under a minute total and did not change source on failed attempts. No agent, worktree, or toolchain conflicts occurred. Full Class Recovery VERIFY was appropriate because static dispatch recursively interprets values, operations, memory accesses, and callee returns. Full-project validation and formatter/static-analysis tools were intentionally skipped.
+
+### Final Outcome
+
+The static-dispatch evaluator's graph-row pointer directories have been replaced by checked dense views, with recursive aggregation and telemetry regression coverage. Focused and complete Class Recovery VERIFY both pass, including Mermaid validation and semantic snapshots. This checkpoint is ready to commit. The remaining use-observation directory, retained model projections and semantic facts, complete P2/P10 acceptance, and the full PSM design matrix remain open; this continuation does not complete the active PSM objective.
