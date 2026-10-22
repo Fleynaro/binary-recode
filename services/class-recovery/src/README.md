@@ -81,6 +81,11 @@ semantic model.
   contextual discriminator pass, its final lookup site. It is then swapped out before current-memory analysis begins;
   `class_recovery.release_consumed_field_indexes` and its lifecycle log report released functions/rows, vector-capacity
   bytes, strategy, and a measured zero-row remainder. Durable field occurrences and group postings carry later work.
+- The sparse per-function map that rebases ABI-preserved stack-pointer call effects remains available to address
+  resolution, invocation binding, and pointer-adjustment candidate discovery. Immediately after the latter's final
+  lookup, `class_recovery.release_consumed_preserved_call_effect_inputs` swaps out the map and reports row counts,
+  a bounded bucket-plus-value-payload estimate, the last-consumer boundary, and zero remaining rows. The copied exact
+  bit relations and their original MUST/MAY certainty are model facts and remain available to all later stages.
 - [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
   sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a

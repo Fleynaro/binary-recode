@@ -12409,6 +12409,72 @@ public:
             }
         }
 
+        // Every address-expression consumer has now copied its result into semantic relations, fields, call bindings,
+        // or pointer-adjustment candidates. Reclaim the per-function lookup maps before the following projection
+        // stages grow larger whole-program memory-state tables; unresolved stack effects remain opaque in the graph.
+        std::optional<telemetry::Span> preserved_call_effect_input_release_span;
+        preserved_call_effect_input_release_span.emplace(
+            "class_recovery.release_consumed_preserved_call_effect_inputs",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_preserved_call_effect_function_count{};
+        std::uint64_t released_preserved_call_effect_input_count{};
+        std::uint64_t estimated_released_preserved_call_effect_bytes{};
+        for (auto& item : work) {
+            auto& inputs = item.preserved_call_effect_inputs;
+            if (!inputs.empty())
+                add_saturated(released_preserved_call_effect_function_count, 1U);
+            add_saturated(released_preserved_call_effect_input_count, static_cast<std::uint64_t>(inputs.size()));
+            // This bounded estimate counts the bucket-pointer array and stored key/value payload, excluding node
+            // links and allocator metadata whose representation is implementation-specific.
+            add_capacity_bytes(estimated_released_preserved_call_effect_bytes, inputs.bucket_count(), sizeof(void*));
+            add_capacity_bytes(estimated_released_preserved_call_effect_bytes, inputs.size(),
+                               sizeof(std::pair<const GlobalDfgId, PreservedCallEffectInput>));
+            std::unordered_map<GlobalDfgId, PreservedCallEffectInput>{}.swap(inputs);
+        }
+        std::uint64_t remaining_preserved_call_effect_input_count{};
+        for (const auto& item : work)
+            add_saturated(remaining_preserved_call_effect_input_count,
+                          static_cast<std::uint64_t>(item.preserved_call_effect_inputs.size()));
+        preserved_call_effect_input_release_span->attribute(
+            "class_recovery.preserved_call_effect_input_release.function_count",
+            bounded_telemetry_count(released_preserved_call_effect_function_count));
+        preserved_call_effect_input_release_span->attribute(
+            "class_recovery.preserved_call_effect_input_release.row_count",
+            bounded_telemetry_count(released_preserved_call_effect_input_count));
+        preserved_call_effect_input_release_span->attribute(
+            "class_recovery.preserved_call_effect_input_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_released_preserved_call_effect_bytes));
+        preserved_call_effect_input_release_span->attribute(
+            "class_recovery.preserved_call_effect_input_release.remaining_row_count",
+            bounded_telemetry_count(remaining_preserved_call_effect_input_count));
+        preserved_call_effect_input_release_span->attribute(
+            "class_recovery.preserved_call_effect_input_release.strategy",
+            "swap_after_pointer_adjustment_candidate_scan");
+        preserved_call_effect_input_release_span->attribute(
+            "class_recovery.preserved_call_effect_input_release.last_consumer",
+            "pointer_adjustment_candidate_scan");
+        preserved_call_effect_input_release_span->attribute(
+            "class_recovery.preserved_call_effect_input_release.estimate_scope",
+            "bucket_pointer_and_value_payload_only");
+        preserved_call_effect_input_release_span->result("released");
+        span.attribute("class_recovery.preserved_call_effect_input_release.row_count",
+                       bounded_telemetry_count(released_preserved_call_effect_input_count));
+        span.attribute("class_recovery.preserved_call_effect_input_release.estimated_capacity_bytes",
+                       bounded_telemetry_count(estimated_released_preserved_call_effect_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed preserved call-effect inputs",
+            std::array{telemetry::Field{"function_count",
+                                        bounded_telemetry_count(released_preserved_call_effect_function_count)},
+                       telemetry::Field{"row_count",
+                                        bounded_telemetry_count(released_preserved_call_effect_input_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_released_preserved_call_effect_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_telemetry_count(remaining_preserved_call_effect_input_count)},
+                       telemetry::Field{"last_consumer", "pointer_adjustment_candidate_scan"},
+                       telemetry::Field{"strategy", "swap_after_pointer_adjustment_candidate_scan"}});
+        preserved_call_effect_input_release_span.reset();
+
         using AddressRelationKey =
             std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t, std::string>;
         std::set<AddressRelationKey> emitted_pointer_adjustments;

@@ -117,6 +117,12 @@ matching the former map insertion behavior. After the discriminator pass perform
 per-function flat indexes are swapped out before memory-state projection; the release span and lifecycle log report
 row counts, a vector-capacity-only byte estimate, and a zero-row remainder. `FunctionWork` remains for other later
 consumers, but no longer pins this completed join directory through those stages.
+The sparse stack-pointer call-effect predecessor map is retained through address-expression consumers in memory
+projection, call binding, and pointer-adjustment candidate discovery. It is swapped out immediately after its final
+lookup, before later pointer-relation and memory-state projections. The release span and lifecycle log report nonempty
+function count, exact row count, zero remaining rows, last-consumer stage, and an explicitly scoped estimate of bucket
+pointers plus key/value payload (excluding implementation-specific hash-node and allocator overhead). The exact-bit
+semantic relation, boundary, and resolver certainty are already materialized before release.
 Function-local unique-space alpha-renaming ranges are also retained as a sorted flat vector, keeping the first-use
 ordinal required for relocation-stable operation/value identities while avoiding one map node per temporary range.
 The short per-function map used to assign first-use ordinals is discarded before the function projection is retained;

@@ -8796,6 +8796,7 @@ TEST(ClassRecoveryStress, NonFirstAbiPointerArgumentOwnsItsFieldView) {
 /// call-binding assertions protect ABI port identity from source-level parameter naming or position guesses.
 TEST(ClassRecoveryStress, HiddenSretAndExplicitReceiverKeepAbiPortsSeparate) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t caller_entry = 0xA46000U;
     constexpr std::uint64_t callee_entry = 0xA46100U;
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
@@ -8981,6 +8982,55 @@ TEST(ClassRecoveryStress, HiddenSretAndExplicitReceiverKeepAbiPortsSeparate) {
                relation.strength == SemanticEvidenceStrength::may &&
                relation.transformation == SemanticTransformationKind::exact_identity;
     })) << "A preserved RSP effect must retain an exact bit map and the resolver's MAY certainty.";
+
+    // The exact semantic relation above must survive after the resolver-only pre-call lookup map is reclaimed.
+    const auto captured_spans = spans.spans();
+    const auto input_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_preserved_call_effect_inputs",
+        &telemetry::CapturedSpanRecord::name);
+    const auto memory_projection_span = std::ranges::find(
+        captured_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(input_release_span, captured_spans.end());
+    ASSERT_NE(memory_projection_span, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), input_release_span),
+              std::ranges::distance(captured_spans.begin(), memory_projection_span))
+        << "Call-effect lookup rows must be released after address resolution and before memory-state projection.";
+    const auto release_metric = [&](std::string_view key) {
+        return std::ranges::find_if(input_release_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto released_input_rows = release_metric(
+        "class_recovery.preserved_call_effect_input_release.row_count");
+    ASSERT_NE(released_input_rows, input_release_span->attributes.end());
+    const auto* released_input_count = std::get_if<std::int64_t>(&released_input_rows->value);
+    ASSERT_NE(released_input_count, nullptr);
+    EXPECT_EQ(*released_input_count, 1)
+        << "The fixture's single proven preserved-RSP call effect must exercise a nonempty lookup row.";
+    const auto remaining_input_rows = release_metric(
+        "class_recovery.preserved_call_effect_input_release.remaining_row_count");
+    ASSERT_NE(remaining_input_rows, input_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_input_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_input_rows->value), 0);
+    const auto released_capacity = release_metric(
+        "class_recovery.preserved_call_effect_input_release.estimated_capacity_bytes");
+    ASSERT_NE(released_capacity, input_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_capacity->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&released_capacity->value), 0);
+    const auto release_boundary = release_metric(
+        "class_recovery.preserved_call_effect_input_release.last_consumer");
+    ASSERT_NE(release_boundary, input_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&release_boundary->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&release_boundary->value), "pointer_adjustment_candidate_scan");
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released consumed preserved call-effect inputs")
+            return false;
+        const auto remaining = std::ranges::find(log.fields, "remaining_row_count", &telemetry::Field::key);
+        return remaining != log.fields.end() && std::get_if<std::int64_t>(&remaining->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining->value) == 0;
+    })) << "The lifecycle log must report that no preserved call-effect lookup rows remain.";
+
     const auto sret_formal_occurrence = fixture_occurrence(
         model, FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, sret_formal->id});
     const auto receiver_formal_occurrence = fixture_occurrence(

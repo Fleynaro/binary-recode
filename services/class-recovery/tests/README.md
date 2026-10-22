@@ -98,6 +98,10 @@ documentation-only oracles and are never passed to the analyzer.
   pair vector; it also checks the compact-row and duplicate-ID telemetry. The same case verifies that all three join
   rows and their capacity estimate are reported and released after discriminator analysis, before the memory-state
   span starts, with structured-log parity and unchanged output observations. The
+  `ClassRecoveryStress.HiddenSretAndExplicitReceiverKeepAbiPortsSeparate` case verifies an ABI-preserved RSP call effect
+  retains its exact 64-bit relation and MAY certainty after the resolver-only predecessor map is released. It checks
+  the map's nonempty row count, estimate, zero-row remainder, release-before-memory-stage ordering, and lifecycle-log
+  parity. The
   `ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` case additionally verifies that value-group
   construction walks the dense per-function occurrence ranges directly, reports the corresponding avoided
   32-bit-row payload, and preserves the field evidence after the Global DFG body has been evicted. Its ABI-backed
