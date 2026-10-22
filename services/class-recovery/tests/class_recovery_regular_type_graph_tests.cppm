@@ -2173,6 +2173,53 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldThroughAffineCallReceiverWithIn
     EXPECT_EQ(std::get<std::string>(receiver_last_consumer->value),
               "interprocedural_field_projection_worklist");
 
+    // The affine receiver fixture queues a real callee-field projection. Its queue and dedup set must both contain
+    // work before release, agree on the scheduled pair count, and leave the already-asserted field/snapshot intact.
+    const auto worklist_release = std::ranges::find(
+        spans.spans(), "class_recovery.release_consumed_field_projection_worklist_staging",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(worklist_release, spans.spans().end());
+    const auto released_work_items = integer_attribute(
+        worklist_release->attributes, "class_recovery.field_projection_worklist_release.work_item_count");
+    const auto released_work_keys = integer_attribute(
+        worklist_release->attributes, "class_recovery.field_projection_worklist_release.dedup_key_count");
+    const auto released_worklist_bytes = integer_attribute(
+        worklist_release->attributes, "class_recovery.field_projection_worklist_release.estimated_capacity_bytes");
+    ASSERT_TRUE(released_work_items);
+    ASSERT_TRUE(released_work_keys);
+    ASSERT_TRUE(released_worklist_bytes);
+    EXPECT_GT(*released_work_items, 0);
+    EXPECT_EQ(*released_work_items, *released_work_keys);
+    EXPECT_GT(*released_worklist_bytes, 0);
+    const auto remaining_work_items = integer_attribute(
+        worklist_release->attributes,
+        "class_recovery.field_projection_worklist_release.remaining_work_item_count");
+    const auto remaining_work_keys = integer_attribute(
+        worklist_release->attributes,
+        "class_recovery.field_projection_worklist_release.remaining_dedup_key_count");
+    ASSERT_TRUE(remaining_work_items);
+    ASSERT_TRUE(remaining_work_keys);
+    EXPECT_EQ(*remaining_work_items, 0);
+    EXPECT_EQ(*remaining_work_keys, 0);
+    const auto queue_dedup_parity = std::ranges::find(
+        worklist_release->attributes,
+        "class_recovery.field_projection_worklist_release.queue_matches_dedup_index", &telemetry::Field::key);
+    ASSERT_NE(queue_dedup_parity, worklist_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(queue_dedup_parity->value));
+    EXPECT_TRUE(std::get<bool>(queue_dedup_parity->value));
+    const auto budget_status = std::ranges::find(
+        worklist_release->attributes,
+        "class_recovery.field_projection_worklist_release.work_budget_exhausted", &telemetry::Field::key);
+    ASSERT_NE(budget_status, worklist_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(budget_status->value));
+    EXPECT_FALSE(std::get<bool>(budget_status->value));
+    const auto worklist_last_consumer = std::ranges::find(
+        worklist_release->attributes,
+        "class_recovery.field_projection_worklist_release.last_consumer", &telemetry::Field::key);
+    ASSERT_NE(worklist_last_consumer, worklist_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(worklist_last_consumer->value));
+    EXPECT_EQ(std::get<std::string>(worklist_last_consumer->value), "interprocedural_field_projection_loop");
+
     const auto receiver_release_log = std::ranges::find_if(
         logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
             return log.component == "class_recovery" &&
@@ -2190,6 +2237,34 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldThroughAffineCallReceiverWithIn
     ASSERT_TRUE(log_remaining_receiver_terms);
     EXPECT_EQ(*log_remaining_receiver_entries, 0);
     EXPECT_EQ(*log_remaining_receiver_terms, 0);
+
+    const auto worklist_release_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed field-projection worklist staging";
+        });
+    ASSERT_NE(worklist_release_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(worklist_release_log->fields, "work_item_count"), released_work_items);
+    EXPECT_EQ(integer_attribute(worklist_release_log->fields, "dedup_key_count"), released_work_keys);
+    EXPECT_EQ(integer_attribute(worklist_release_log->fields, "estimated_capacity_bytes"), released_worklist_bytes);
+    const auto logged_remaining_work_items =
+        integer_attribute(worklist_release_log->fields, "remaining_work_item_count");
+    const auto logged_remaining_work_keys =
+        integer_attribute(worklist_release_log->fields, "remaining_dedup_key_count");
+    ASSERT_TRUE(logged_remaining_work_items);
+    ASSERT_TRUE(logged_remaining_work_keys);
+    EXPECT_EQ(*logged_remaining_work_items, 0);
+    EXPECT_EQ(*logged_remaining_work_keys, 0);
+    const auto logged_queue_dedup_parity = std::ranges::find(
+        worklist_release_log->fields, "queue_matches_dedup_index", &telemetry::Field::key);
+    ASSERT_NE(logged_queue_dedup_parity, worklist_release_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(logged_queue_dedup_parity->value));
+    EXPECT_TRUE(std::get<bool>(logged_queue_dedup_parity->value));
+    const auto logged_budget_status = std::ranges::find(
+        worklist_release_log->fields, "work_budget_exhausted", &telemetry::Field::key);
+    ASSERT_NE(logged_budget_status, worklist_release_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(logged_budget_status->value));
+    EXPECT_FALSE(std::get<bool>(logged_budget_status->value));
 }
 
 } // namespace recode::services::class_recovery::regular_type_graph_tests

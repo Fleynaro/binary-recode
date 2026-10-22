@@ -94,6 +94,11 @@ transitive field-projection worklist finishes its last lookup. Projected field r
 coordinates and provenance. The release span and log report receiver rows, nested address-term counts, a scoped map
 value/vector-capacity estimate, the final consumer, and zero remaining rows/terms; map-node and allocator overhead are
 excluded.
+After the bounded projection loop exits, its queued work items and scheduled-pair deduplication set also have no
+remaining consumer. Both are released before the incoming-relation indexes; lifecycle telemetry reports queue/set
+parity, their scoped vector-capacity and set-key estimate, whether the work budget truncated processing, and zero
+remaining entries. A budget-truncated loop has already recorded the model's partial-analysis frontier before its
+unprocessed staging rows are reclaimed.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is

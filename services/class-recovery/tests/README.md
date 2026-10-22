@@ -334,7 +334,9 @@ documentation-only oracles and are never passed to the analyzer.
   regular type-shape graph and snapshot codec retain this affine coordinate. It also proves that the temporary
   call-binding receiver-address map is populated for this route, reports its nested index-term payload and a zero
   remainder at its last-consumer boundary, and mirrors the release counts in a structured log; the projected field
-  and snapshot retain the same coordinate after that map is gone. See its paired
+  and snapshot retain the same coordinate after that map is gone. The same case confirms the actual field-projection
+  work queue and scheduled-pair dedup set contain matching nonempty rows, record that the work budget was not hit,
+  and release to zero with matching span/log counts after the field and snapshot have been checked. See its paired
   [semantic report](reports/semantic_model/RegularTypeGraphAffineCallReceiverProjection.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
   `ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` follows a call receiver

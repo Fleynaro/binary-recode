@@ -16191,6 +16191,77 @@ public:
                            "estimate_scope",
                            "map_value_objects_and_nested_address_term_vector_capacity_excludes_tree_nodes_and_allocator_metadata"}});
         projection_receiver_release_span.reset();
+        // The bounded loop may stop early when its work budget is exhausted, but neither queued pairs nor their
+        // deduplication keys have a consumer after this point. Projected facts and any partial-analysis frontier are
+        // already durable, so reclaim both staging containers before the later projection-index releases.
+        std::optional<telemetry::Span> projection_worklist_release_span;
+        projection_worklist_release_span.emplace(
+            "class_recovery.release_consumed_field_projection_worklist_staging",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_projection_work_item_count =
+            static_cast<std::uint64_t>(projection_worklist.size());
+        const auto released_projection_work_key_count =
+            static_cast<std::uint64_t>(scheduled_projection_work.size());
+        std::uint64_t estimated_projection_worklist_bytes{};
+        add_capacity_bytes(estimated_projection_worklist_bytes, projection_worklist.capacity(),
+                           sizeof(FieldProjectionWorkItem));
+        add_capacity_bytes(estimated_projection_worklist_bytes, scheduled_projection_work.size(),
+                           sizeof(decltype(scheduled_projection_work)::value_type));
+        const bool projection_work_queue_matches_dedup_index =
+            released_projection_work_item_count == released_projection_work_key_count;
+        std::vector<FieldProjectionWorkItem>{}.swap(projection_worklist);
+        decltype(scheduled_projection_work){}.swap(scheduled_projection_work);
+        const auto remaining_projection_work_item_count =
+            static_cast<std::uint64_t>(projection_worklist.size());
+        const auto remaining_projection_work_key_count =
+            static_cast<std::uint64_t>(scheduled_projection_work.size());
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.work_item_count",
+            bounded_telemetry_count(released_projection_work_item_count));
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.dedup_key_count",
+            bounded_telemetry_count(released_projection_work_key_count));
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_projection_worklist_bytes));
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.remaining_work_item_count",
+            bounded_telemetry_count(remaining_projection_work_item_count));
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.remaining_dedup_key_count",
+            bounded_telemetry_count(remaining_projection_work_key_count));
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.queue_matches_dedup_index",
+            projection_work_queue_matches_dedup_index);
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.work_budget_exhausted",
+            projection_budget_exhausted);
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.last_consumer",
+            "interprocedural_field_projection_loop");
+        projection_worklist_release_span->attribute(
+            "class_recovery.field_projection_worklist_release.estimate_scope",
+            "vector_capacity_and_set_key_payload_excludes_tree_nodes_and_allocator_metadata");
+        projection_worklist_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed field-projection worklist staging",
+            std::array{telemetry::Field{"work_item_count",
+                                        bounded_telemetry_count(released_projection_work_item_count)},
+                       telemetry::Field{"dedup_key_count",
+                                        bounded_telemetry_count(released_projection_work_key_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_projection_worklist_bytes)},
+                       telemetry::Field{"remaining_work_item_count",
+                                        bounded_telemetry_count(remaining_projection_work_item_count)},
+                       telemetry::Field{"remaining_dedup_key_count",
+                                        bounded_telemetry_count(remaining_projection_work_key_count)},
+                       telemetry::Field{"queue_matches_dedup_index", projection_work_queue_matches_dedup_index},
+                       telemetry::Field{"work_budget_exhausted", projection_budget_exhausted},
+                       telemetry::Field{"last_consumer", "interprocedural_field_projection_loop"},
+                       telemetry::Field{
+                           "estimate_scope",
+                           "vector_capacity_and_set_key_payload_excludes_tree_nodes_and_allocator_metadata"}});
+        projection_worklist_release_span.reset();
         // Release these build-only indexes after the address walk's last lookup. Their compact rows borrow only fact
         // table ordinals, so no queryable semantic fact or snapshot row depends on these staging allocations.
         const auto exact_incoming_capacity_bytes_before_release =
