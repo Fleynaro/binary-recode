@@ -64,6 +64,12 @@ Whole-program builds enumerate revision-pinned metadata pages, acquire each sour
 Global DFG lease, and hand later stages a detached projection of the operation, value, memory, call, CFG, guard, and
 ABI facts they consume. The source body lease ends immediately after the projection is built, so `FunctionWork` no
 longer pins the full service-owned graph. The `class_recovery.compact_graph_handoff` span records aggregate counts.
+After local CFG lifetime epochs are projected, the build releases every copied basic block and its nested instruction,
+operation-membership, predecessor, and successor vectors before memory-state and packed-flow analysis. The
+`class_recovery.release_consumed_cfg_blocks` span reports released row counts and a vector-capacity-only byte
+estimate; the following `class_recovery.memory_state_projection` span records the remaining block count and reports
+zero when release completed. The byte estimate excludes allocator bookkeeping and dynamic data owned indirectly by
+address-space values.
 FunctionWork's operation/value occurrence indexes are fixed base/count descriptors over the model's append-order
 occurrence rows. The builder emits one-based operation and value IDs in vector order, so each dense local namespace
 maps arithmetically into its own contiguous occurrence range. Class Recovery validates every ID against that order

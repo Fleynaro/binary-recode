@@ -6133,6 +6133,56 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
         << "One function retains exactly two fixed base/count descriptors, regardless of its local node count.";
 }
 
+/// Verifies Class Recovery reclaims basic-block vectors immediately after their final lifetime-analysis use.
+/// The fixture keeps a real CFG body alive in Global DFG while the semantic build executes; telemetry must report
+/// releasing those exact blocks before memory-state projection begins, with a nonzero capacity estimate.
+TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProjection) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto input = arithmetic_fixture(0x80fc80U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_FALSE((*graph)->blocks.empty()) << "The regression requires owned CFG block storage to reclaim.";
+    const auto expected_block_count = (*graph)->blocks.size();
+
+    const auto model = service->build(*global_dfg, "cfg-projection-release-v1");
+    ASSERT_TRUE(model) << model.error().message;
+
+    const auto captured_spans = spans.spans();
+    const auto release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_cfg_blocks", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(release_span, captured_spans.end());
+    const auto memory_span = std::ranges::find(
+        captured_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(memory_span, captured_spans.end());
+    const auto released_blocks = std::ranges::find_if(release_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.cfg_block_release.block_count";
+    });
+    ASSERT_NE(released_blocks, release_span->attributes.end());
+    const auto* block_count = std::get_if<std::int64_t>(&released_blocks->value);
+    ASSERT_NE(block_count, nullptr);
+    EXPECT_EQ(*block_count, static_cast<std::int64_t>(expected_block_count));
+
+    const auto released_bytes = std::ranges::find_if(release_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.cfg_block_release.estimated_bytes";
+    });
+    ASSERT_NE(released_bytes, release_span->attributes.end());
+    const auto* byte_count = std::get_if<std::int64_t>(&released_bytes->value);
+    ASSERT_NE(byte_count, nullptr);
+    EXPECT_GT(*byte_count, 0)
+        << "The release metric must account for outer block slots and nested instruction/edge memberships.";
+
+    const auto remaining_blocks = std::ranges::find_if(memory_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.memory_state_projection.remaining_cfg_block_count";
+    });
+    ASSERT_NE(remaining_blocks, memory_span->attributes.end());
+    const auto* remaining_block_count = std::get_if<std::int64_t>(&remaining_blocks->value);
+    ASSERT_NE(remaining_block_count, nullptr);
+    EXPECT_EQ(*remaining_block_count, 0)
+        << "The downstream memory phase must begin after the copied CFG block vectors were reclaimed.";
+}
+
 /// Verifies ABI metadata participates in durable function provenance even when the Low P-code bytes stay identical.
 /// A convention profile can change argument, return, stack, or preserved-register interpretation, so source-node
 /// references from the previous profile must not silently resolve into the replacement semantic model.

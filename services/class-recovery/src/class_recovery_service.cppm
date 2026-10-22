@@ -199,10 +199,10 @@ struct PreservedCallEffectInput final {
     SemanticEvidenceStrength certainty{SemanticEvidenceStrength::unknown};
 };
 
-/// Holds the compact machine facts that cross Class Recovery analysis stages without pinning a Global DFG body.
+/// Holds compact machine facts between Class Recovery stages without pinning a Global DFG body.
 struct FunctionWork final {
-    /// Detached projection containing only graph facts consumed by later Class Recovery stages.
-    std::shared_ptr<const GlobalDfgLocalGraph> graph;
+    /// Detached private projection; its consumed CFG block vectors are released after lifetime epochs are built.
+    std::shared_ptr<GlobalDfgLocalGraph> graph;
     /// Dense position assigned after deterministic function ordering.
     std::uint32_t function_index{};
     /// Content-independent function key digest.
@@ -229,12 +229,13 @@ struct FunctionWork final {
 
 /// Copies the selected graph facts used by Class Recovery and omits Global DFG indexes and traversal accelerators.
 /// The returned projection is detached from the source body so a caller can release its move-only graph lease as soon
-/// as source identity and local evidence have been indexed. Canonical operations, values, memory facts, and CFG facts
-/// remain available to existing analysis stages; Global DFG-owned query indexes and dominance accelerators are
-/// intentionally not retained.
+/// as source identity and local evidence have been indexed. It is privately mutable only so large staged components,
+/// such as basic-block instruction/adjacency vectors, can be reclaimed as soon as their last analysis stage finishes.
+/// Canonical operations, values, memory facts, and required CFG facts remain available to their consuming stages;
+/// Global DFG-owned query indexes and dominance accelerators are intentionally not retained.
 /// @param source Revision-pinned immutable graph body leased from Global DFG during the inventory handoff.
-/// @return Shared immutable Class Recovery projection with no ownership edge back to the Global DFG body.
-[[nodiscard]] std::shared_ptr<const GlobalDfgLocalGraph> make_function_work_graph_projection(
+/// @return Private Class Recovery projection with no ownership edge back to the Global DFG body.
+[[nodiscard]] std::shared_ptr<GlobalDfgLocalGraph> make_function_work_graph_projection(
     const GlobalDfgLocalGraph& source) {
     auto projection = std::make_shared<GlobalDfgLocalGraph>();
     projection->function = source.function;
@@ -8612,6 +8613,79 @@ public:
             }
             // Operations absent from block membership keep the implicit empty epoch and remain queryable.
         }
+
+        // Basic-block instruction and adjacency vectors are no longer consulted after lifetime epochs are built.
+        // Reclaim their backing storage before the later memory and packed-flow stages amplify model-side facts.
+        telemetry::Span cfg_block_release_span{"class_recovery.release_consumed_cfg_blocks",
+                                               telemetry::current_operation_id(),
+                                               telemetry::SpanKind::internal, "class_recovery"};
+        std::uint64_t released_cfg_block_count{};
+        std::uint64_t released_cfg_instruction_count{};
+        std::uint64_t released_cfg_operation_membership_count{};
+        std::uint64_t released_cfg_edge_membership_count{};
+        std::uint64_t estimated_released_cfg_block_bytes{};
+        const auto add_saturated = [](std::uint64_t& total, std::uint64_t amount) {
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            total = amount > maximum - total ? maximum : total + amount;
+        };
+        const auto add_capacity_bytes = [&](std::size_t count, std::size_t element_size) {
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            if (count > maximum / element_size) {
+                estimated_released_cfg_block_bytes = maximum;
+                return;
+            }
+            add_saturated(estimated_released_cfg_block_bytes,
+                          static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(element_size));
+        };
+        for (auto& item : work) {
+            auto& blocks = item.graph->blocks;
+            add_saturated(released_cfg_block_count, static_cast<std::uint64_t>(blocks.size()));
+            add_capacity_bytes(blocks.capacity(), sizeof(GlobalDfgBlock));
+            for (const auto& block : blocks) {
+                add_saturated(released_cfg_instruction_count,
+                              static_cast<std::uint64_t>(block.instructions.size()));
+                add_saturated(released_cfg_operation_membership_count,
+                              static_cast<std::uint64_t>(block.operations.size()));
+                add_saturated(released_cfg_edge_membership_count,
+                              static_cast<std::uint64_t>(block.predecessors.size()));
+                add_saturated(released_cfg_edge_membership_count,
+                              static_cast<std::uint64_t>(block.successors.size()));
+                add_capacity_bytes(block.instructions.capacity(), sizeof(Address));
+                add_capacity_bytes(block.operations.capacity(), sizeof(GlobalDfgId));
+                add_capacity_bytes(block.predecessors.capacity(), sizeof(GlobalDfgId));
+                add_capacity_bytes(block.successors.capacity(), sizeof(GlobalDfgId));
+            }
+            std::vector<GlobalDfgBlock>{}.swap(blocks);
+        }
+        const auto bounded_cfg_release_count = [](std::uint64_t count) {
+            return static_cast<std::int64_t>(std::min(
+                count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        };
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.block_count",
+                                         bounded_cfg_release_count(released_cfg_block_count));
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.instruction_count",
+                                         bounded_cfg_release_count(released_cfg_instruction_count));
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.operation_membership_count",
+                                         bounded_cfg_release_count(released_cfg_operation_membership_count));
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.edge_membership_count",
+                                         bounded_cfg_release_count(released_cfg_edge_membership_count));
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.estimated_bytes",
+                                         bounded_cfg_release_count(estimated_released_cfg_block_bytes));
+        cfg_block_release_span.attribute("class_recovery.cfg_block_release.estimate_scope",
+                                         "vector_capacity_only");
+        cfg_block_release_span.result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed CFG block projection storage",
+            std::array{telemetry::Field{"block_count", bounded_cfg_release_count(released_cfg_block_count)},
+                       telemetry::Field{"instruction_count",
+                                        bounded_cfg_release_count(released_cfg_instruction_count)},
+                       telemetry::Field{"operation_membership_count",
+                                        bounded_cfg_release_count(released_cfg_operation_membership_count)},
+                       telemetry::Field{"edge_membership_count",
+                                        bounded_cfg_release_count(released_cfg_edge_membership_count)},
+                       telemetry::Field{"estimated_bytes",
+                                        bounded_cfg_release_count(estimated_released_cfg_block_bytes)}});
+
         std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> first_root_lifetime_epoch;
         std::map<std::string, std::uint32_t, std::less<>> context_ids;
         std::map<ValueKey, std::uint32_t> field_for_memory_access;
@@ -12203,6 +12277,13 @@ public:
         telemetry::Span memory_state_span{"class_recovery.memory_state_projection",
                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                           "class_recovery"};
+        std::uint64_t cfg_block_count_at_memory_state_start{};
+        for (const auto& item : work)
+            add_saturated(cfg_block_count_at_memory_state_start,
+                          static_cast<std::uint64_t>(item.graph->blocks.size()));
+        memory_state_span.attribute(
+            "class_recovery.memory_state_projection.remaining_cfg_block_count",
+            bounded_cfg_release_count(cfg_block_count_at_memory_state_start));
         std::uint64_t memory_state_candidate_count{};
         std::uint64_t memory_state_query_count{};
         std::uint64_t memory_state_fact_count{};
