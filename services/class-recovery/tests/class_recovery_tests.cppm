@@ -32,6 +32,7 @@ namespace recode::services::class_recovery::tests {
 
 using namespace recode::core::contracts;
 using namespace recode::services::class_recovery::tests::fixture_oracle;
+using recode::core::Address;
 using recode::core::AddressSpaceId;
 using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
@@ -2599,6 +2600,49 @@ export void verify_semantic_reports(
         }, return_flow()),
     });
     return input;
+}
+
+/// Builds a guarded memory-field reader with multiple instructions in its payload CFG block.
+/// @param entry Function address used to keep independently built fixture graphs content-distinct.
+/// @return Low P-code function with a tag branch, one fallthrough return, and a three-instruction guarded payload path.
+[[nodiscard]] GlobalDfgFunctionInput cfg_projection_lifetime_fixture(std::uint64_t entry) {
+    using recode::services::global_dfg::tests::conditional_flow;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const auto function_name = std::string{"cfg_projection_release"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto tag_address = storage("unique", entry + 0x100U, 8U);
+    const auto tag_value = storage("unique", entry + 0x108U, 4U);
+    const auto condition = storage("unique", entry + 0x10cU, 1U);
+    const auto payload_address = storage("unique", entry + 0x110U, 8U);
+    const auto payload_value = storage("unique", entry + 0x118U, 4U);
+    const auto copied_payload = storage("unique", entry + 0x120U, 4U);
+    return function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, tag_value,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, condition, {tag_value, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), condition}),
+        }, conditional_flow("ram", entry + 3U)),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::int_add, payload_address, {receiver, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, payload_value,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+        }),
+        one_operation_instruction(function_name, "ram", entry + 4U,
+            operation(PcodeOpcode::copy, copied_payload, {payload_value})),
+        one_operation_instruction(function_name, "ram", entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
 }
 
 /// Builds one function that reads and writes fixed image addresses through explicit RAM-space P-code operands.
@@ -6172,12 +6216,14 @@ TEST(ClassRecoveryIdentityTest, OverlappingOperationAndValueIdsRemainKindQualifi
 
 /// Verifies Class Recovery omits redundant block adjacency at handoff and reclaims the remaining block projection
 /// after lifetime analysis. A guarded branch exercises both directions of canonical cfg_edges; semantic CFG identities
-/// and the guarded payload field must survive even though detached blocks carry no predecessor/successor ID lists.
+/// and the guarded payload field must survive even though detached blocks carry no predecessor/successor ID lists and
+/// retain only the block head plus function-entry membership address.
 TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProjection) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
-    const auto input = typed_guard_field_fixture("cfg_projection_release", 0x80fc80U);
+    const auto input = cfg_projection_lifetime_fixture(0x80fc80U);
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
     ASSERT_FALSE((*graph)->blocks.empty()) << "The regression requires owned CFG block storage to reclaim.";
@@ -6186,14 +6232,26 @@ TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProject
     std::uint64_t expected_predecessor_links{};
     std::uint64_t expected_successor_links{};
     std::uint64_t expected_adjacency_capacity_bytes{};
+    std::uint64_t expected_instruction_rows{};
+    std::uint64_t expected_retained_instruction_rows{};
     for (const auto& block : (*graph)->blocks) {
         expected_predecessor_links += block.predecessors.size();
         expected_successor_links += block.successors.size();
         expected_adjacency_capacity_bytes +=
             (block.predecessors.capacity() + block.successors.capacity()) * sizeof(GlobalDfgId);
+        expected_instruction_rows += block.instructions.size();
+        if (!block.instructions.empty()) {
+            const auto entry_instruction = std::ranges::find(block.instructions, (*graph)->function.entry);
+            expected_retained_instruction_rows +=
+                entry_instruction != block.instructions.end() && *entry_instruction != block.instructions.front()
+                    ? 2U
+                    : 1U;
+        }
     }
     ASSERT_GT(expected_predecessor_links + expected_successor_links, 0U)
         << "The branch fixture must carry adjacency rows that can be omitted from the detached projection.";
+    ASSERT_GT(expected_instruction_rows, expected_retained_instruction_rows)
+        << "The fixture must contain non-head instruction addresses that are unnecessary for Class Recovery.";
 
     const auto model = service->build(*global_dfg, "cfg-projection-release-v1");
     ASSERT_TRUE(model) << model.error().message;
@@ -6231,6 +6289,47 @@ TEST(ClassRecoveryResidencyTest, ConsumedCfgBlocksAreReleasedBeforeMemoryProject
     ASSERT_NE(adjacency_strategy, handoff_span->attributes.end());
     ASSERT_NE(std::get_if<std::string>(&adjacency_strategy->value), nullptr);
     EXPECT_EQ(*std::get_if<std::string>(&adjacency_strategy->value), "canonical_cfg_edges_only");
+    const auto instruction_source_rows = handoff_metric("class_recovery.graph_handoff.block_instruction_rows_source");
+    ASSERT_NE(instruction_source_rows, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&instruction_source_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&instruction_source_rows->value),
+              static_cast<std::int64_t>(expected_instruction_rows));
+    const auto instruction_retained_rows =
+        handoff_metric("class_recovery.graph_handoff.block_instruction_rows_retained");
+    ASSERT_NE(instruction_retained_rows, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&instruction_retained_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&instruction_retained_rows->value),
+              static_cast<std::int64_t>(expected_retained_instruction_rows));
+    const auto instruction_omitted_rows =
+        handoff_metric("class_recovery.graph_handoff.block_instruction_rows_omitted");
+    ASSERT_NE(instruction_omitted_rows, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&instruction_omitted_rows->value), nullptr);
+    const auto expected_instruction_rows_omitted = expected_instruction_rows - expected_retained_instruction_rows;
+    EXPECT_EQ(*std::get_if<std::int64_t>(&instruction_omitted_rows->value),
+              static_cast<std::int64_t>(expected_instruction_rows_omitted));
+    const auto instruction_bytes_avoided =
+        handoff_metric("class_recovery.graph_handoff.block_instruction_payload_bytes_avoided");
+    ASSERT_NE(instruction_bytes_avoided, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&instruction_bytes_avoided->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&instruction_bytes_avoided->value),
+              static_cast<std::int64_t>(expected_instruction_rows_omitted * sizeof(Address)));
+    const auto instruction_strategy = handoff_metric("class_recovery.graph_handoff.block_instruction_strategy");
+    ASSERT_NE(instruction_strategy, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&instruction_strategy->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&instruction_strategy->value),
+              "block_head_plus_function_entry_membership");
+
+    const auto handoff_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Detached compact graph facts for semantic staging";
+    });
+    ASSERT_NE(handoff_log, logs.logs().end());
+    const auto logged_instruction_rows = std::ranges::find(
+        handoff_log->fields, "block_instruction_rows_omitted", &telemetry::Field::key);
+    ASSERT_NE(logged_instruction_rows, handoff_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_instruction_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_instruction_rows->value),
+              static_cast<std::int64_t>(expected_instruction_rows_omitted));
 
     const auto release_span = std::ranges::find(
         captured_spans, "class_recovery.release_consumed_cfg_blocks", &telemetry::CapturedSpanRecord::name);

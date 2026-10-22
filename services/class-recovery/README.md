@@ -126,11 +126,13 @@ lookups binary-search that vector directly instead of retaining a second `std::m
 tree node per function. Equal anchors select the first content-sorted row, matching the former map's insertion result.
 The graph-handoff span and log expose the bounded lookup-strategy name; the existing function count describes its
 search corpus.
-Detached block rows keep only their identity, instruction/operation membership, and loop-header marker. Their nested
-predecessor/successor edge-ID arrays are not copied because the same edge occurrences are already present in
-`cfg_edges`, from which the lifetime pass constructs both adjacency directions. The graph-handoff span and log report
-omitted link rows and source vector-capacity bytes avoided; `ConsumedCfgBlocksAreReleasedBeforeMemoryProjection`
-checks these exact counts on a guarded branch and verifies that CFG identities and guarded payload evidence survive.
+Detached block rows keep only block identity, the first instruction address, function-entry membership when distinct,
+ordered operation membership, and the loop-header marker. Other instruction addresses are not used after this compact
+handoff. Nested predecessor/successor edge-ID arrays are also omitted because the same edge occurrences are already
+present in `cfg_edges`, from which the lifetime pass constructs both adjacency directions. The graph-handoff span and
+log report omitted address/link rows and estimated row-payload bytes avoided;
+`ConsumedCfgBlocksAreReleasedBeforeMemoryProjection` checks these exact counts on a guarded branch and verifies that
+CFG identities and guarded payload evidence survive.
 After observed-layout derivation, the builder releases each detached graph projection before normalizing guard text.
 At this point operation/value, call, CFG, and raw memory rows have no remaining consumers; guard normalization still
 uses the compact per-function unique-space alpha maps retained in `FunctionWork`. The

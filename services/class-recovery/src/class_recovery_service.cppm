@@ -358,11 +358,12 @@ struct FunctionWork final {
 /// Copies the selected graph facts used by Class Recovery and omits Global DFG indexes and traversal accelerators.
 /// The returned projection is detached from the source body so a caller can release its move-only graph lease as soon
 /// as source identity and local evidence have been indexed. It is privately mutable only so large staged components,
-/// such as basic-block instruction/operation-membership vectors, can be reclaimed as soon as their last analysis stage
-/// finishes. Block predecessor/successor membership rows are intentionally omitted because the canonical `cfg_edges`
-/// table already supplies both directions to the Class Recovery lifetime pass. Canonical operations, values, memory
-/// facts, and required CFG facts remain available to their consuming stages; Global DFG-owned query indexes and
-/// dominance accelerators are intentionally not retained.
+/// such as basic-block entry/operation-membership vectors, can be reclaimed as soon as their last analysis stage
+/// finishes. Each block retains its first instruction address for stable block identity and, when distinct, the
+/// function-entry address for reachability/lifetime membership. Block predecessor/successor membership rows are
+/// intentionally omitted because the canonical `cfg_edges` table already supplies both directions to the Class
+/// Recovery lifetime pass. Canonical operations, values, memory facts, and required CFG facts remain available to their
+/// consuming stages; Global DFG-owned query indexes and dominance accelerators are intentionally not retained.
 /// @param source Revision-pinned immutable graph body leased from Global DFG during the inventory handoff.
 /// @return Private Class Recovery projection with no ownership edge back to the Global DFG body.
 [[nodiscard]] std::shared_ptr<GlobalDfgLocalGraph> make_function_work_graph_projection(
@@ -372,13 +373,21 @@ struct FunctionWork final {
     projection->graph_version = source.graph_version;
     projection->schema_version = source.schema_version;
     projection->source_body_manifest = source.source_body_manifest;
-    // Keep block coordinates, instruction membership, operation order, and loop status. Incoming and outgoing edge-ID
-    // vectors duplicate cfg_edges, which the Class Recovery lifetime pass indexes as its canonical adjacency source.
+    // Class Recovery only consults the block head for durable identities and membership of the function entry for
+    // lifetime reachability. Retaining other instruction addresses and block-local edge IDs would duplicate facts.
     projection->blocks.reserve(source.blocks.size());
     for (const auto& source_block : source.blocks) {
         GlobalDfgBlock block;
         block.id = source_block.id;
-        block.instructions = source_block.instructions;
+        if (!source_block.instructions.empty()) {
+            const auto entry_instruction = std::ranges::find(source_block.instructions, source.function.entry);
+            const bool entry_is_distinct = entry_instruction != source_block.instructions.end() &&
+                                           *entry_instruction != source_block.instructions.front();
+            block.instructions.reserve(entry_is_distinct ? 2U : 1U);
+            block.instructions.push_back(source_block.instructions.front());
+            if (entry_is_distinct)
+                block.instructions.push_back(*entry_instruction);
+        }
         block.operations = source_block.operations;
         block.is_loop_header = source_block.is_loop_header;
         projection->blocks.push_back(std::move(block));
@@ -7236,6 +7245,10 @@ public:
         std::uint64_t graph_handoff_block_predecessor_links_omitted{};
         std::uint64_t graph_handoff_block_successor_links_omitted{};
         std::uint64_t graph_handoff_block_adjacency_capacity_bytes_avoided{};
+        std::uint64_t graph_handoff_block_instruction_rows_source{};
+        std::uint64_t graph_handoff_block_instruction_rows_retained{};
+        std::uint64_t graph_handoff_block_instruction_rows_omitted{};
+        std::uint64_t graph_handoff_block_instruction_payload_bytes_avoided{};
         /// Saturates aggregate handoff counters to the signed range accepted by OpenTelemetry attributes.
         /// @param count Unsigned function, operation, or value count accumulated during this staging pass.
         /// @return Exact count when representable, otherwise the largest signed 64-bit telemetry value.
@@ -7305,6 +7318,23 @@ public:
                                          predecessor_bytes);
                 accumulate_handoff_count(graph_handoff_block_adjacency_capacity_bytes_avoided,
                                          successor_bytes);
+                accumulate_handoff_count(graph_handoff_block_instruction_rows_source,
+                                         block.instructions.size());
+                if (!block.instructions.empty()) {
+                    const auto entry_instruction = std::ranges::find(block.instructions, graph.function.entry);
+                    const bool entry_is_distinct = entry_instruction != block.instructions.end() &&
+                                                   *entry_instruction != block.instructions.front();
+                    const auto retained_rows = entry_is_distinct ? 2U : 1U;
+                    accumulate_handoff_count(graph_handoff_block_instruction_rows_retained, retained_rows);
+                    const auto omitted_rows = block.instructions.size() - retained_rows;
+                    accumulate_handoff_count(graph_handoff_block_instruction_rows_omitted, omitted_rows);
+                    constexpr auto maximum_size = std::numeric_limits<std::size_t>::max();
+                    const auto omitted_bytes = omitted_rows > maximum_size / sizeof(Address)
+                                                   ? maximum_size
+                                                   : omitted_rows * sizeof(Address);
+                    accumulate_handoff_count(graph_handoff_block_instruction_payload_bytes_avoided,
+                                             omitted_bytes);
+                }
             }
             item.graph = make_function_work_graph_projection(graph);
             item.unique_storage_slots = make_unique_storage_slots(graph);
@@ -7350,6 +7380,17 @@ public:
                                      bounded_handoff_count(graph_handoff_block_adjacency_capacity_bytes_avoided));
         graph_handoff_span.attribute("class_recovery.graph_handoff.cfg_adjacency_strategy",
                                      "canonical_cfg_edges_only");
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_instruction_rows_source",
+                                     bounded_handoff_count(graph_handoff_block_instruction_rows_source));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_instruction_rows_retained",
+                                     bounded_handoff_count(graph_handoff_block_instruction_rows_retained));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_instruction_rows_omitted",
+                                     bounded_handoff_count(graph_handoff_block_instruction_rows_omitted));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_instruction_payload_bytes_avoided",
+                                     bounded_handoff_count(
+                                         graph_handoff_block_instruction_payload_bytes_avoided));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.block_instruction_strategy",
+                                     "block_head_plus_function_entry_membership");
         graph_handoff_span.attribute("class_recovery.graph_handoff.anchor_lookup_strategy",
                                      "sorted_function_work_binary_search");
         graph_handoff_span.result("complete");
@@ -7370,6 +7411,17 @@ public:
                                         bounded_handoff_count(
                                             graph_handoff_block_adjacency_capacity_bytes_avoided)},
                        telemetry::Field{"cfg_adjacency_strategy", "canonical_cfg_edges_only"},
+                       telemetry::Field{"block_instruction_rows_source",
+                                        bounded_handoff_count(graph_handoff_block_instruction_rows_source)},
+                       telemetry::Field{"block_instruction_rows_retained",
+                                        bounded_handoff_count(graph_handoff_block_instruction_rows_retained)},
+                       telemetry::Field{"block_instruction_rows_omitted",
+                                        bounded_handoff_count(graph_handoff_block_instruction_rows_omitted)},
+                       telemetry::Field{"block_instruction_payload_bytes_avoided",
+                                        bounded_handoff_count(
+                                            graph_handoff_block_instruction_payload_bytes_avoided)},
+                       telemetry::Field{"block_instruction_strategy",
+                                        "block_head_plus_function_entry_membership"},
                        telemetry::Field{"anchor_lookup_strategy", "sorted_function_work_binary_search"}});
         std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
             return std::tie(left.function_anchor, left.content_id) <
