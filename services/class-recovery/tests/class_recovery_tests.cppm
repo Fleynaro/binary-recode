@@ -4995,6 +4995,37 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     ASSERT_EQ((*first_model)->functions.size(), 1U);
     ASSERT_EQ((*second_model)->functions.size(), 1U);
 
+    // The compact handoff must contain every exact unique-space range used by the first graph's P-code.
+    std::set<std::pair<std::uint64_t, std::uint64_t>> expected_unique_ranges;
+    for (const auto& operation : (*first_graph)->operations) {
+        if (operation.low_pcode.output && operation.low_pcode.output->space.name() == "unique")
+            expected_unique_ranges.emplace(operation.low_pcode.output->offset, operation.low_pcode.output->size);
+        for (const auto& input : operation.low_pcode.inputs)
+            if (input.space.name() == "unique")
+                expected_unique_ranges.emplace(input.offset, input.size);
+    }
+    ASSERT_FALSE(expected_unique_ranges.empty()) << "The relocation fixture must exercise unique-space alpha slots.";
+    const auto captured_handoff_spans = spans.spans();
+    const auto handoff_span = std::ranges::find(
+        captured_handoff_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff_span, captured_handoff_spans.end());
+    const auto unique_slot_count_field = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.unique_storage_slot_count", &telemetry::Field::key);
+    ASSERT_NE(unique_slot_count_field, handoff_span->attributes.end());
+    const auto* unique_slot_count = std::get_if<std::int64_t>(&unique_slot_count_field->value);
+    ASSERT_NE(unique_slot_count, nullptr);
+    EXPECT_EQ(*unique_slot_count, static_cast<std::int64_t>(expected_unique_ranges.size()));
+    const auto unique_slot_capacity_field = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.unique_storage_slot_capacity_bytes",
+        &telemetry::Field::key);
+    ASSERT_NE(unique_slot_capacity_field, handoff_span->attributes.end());
+    const auto* unique_slot_capacity = std::get_if<std::int64_t>(&unique_slot_capacity_field->value);
+    ASSERT_NE(unique_slot_capacity, nullptr);
+    EXPECT_GE(*unique_slot_capacity,
+              *unique_slot_count * static_cast<std::int64_t>(
+                                       sizeof(std::pair<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>)))
+        << "The measured flat index capacity must cover each unique temporary range row.";
+
     const auto& first_function = (*first_model)->functions.front();
     const auto& second_function = (*second_model)->functions.front();
     EXPECT_EQ(first_function.function_anchor, second_function.function_anchor);

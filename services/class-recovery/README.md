@@ -83,6 +83,12 @@ allocation per observed field. `class_recovery.compact_field_index` records row 
 duplicate access-ID diagnostics; duplicates mark the model incomplete while retaining the lowest creation-order row,
 matching the former map insertion behavior. The flat index remains temporary build state and is released with
 `FunctionWork` after its final consumer.
+Function-local unique-space alpha-renaming ranges are also retained as a sorted flat vector, keeping the first-use
+ordinal required for relocation-stable operation/value identities while avoiding one map node per temporary range.
+The short per-function map used to assign first-use ordinals is discarded before the function projection is retained;
+`class_recovery.compact_graph_handoff` reports the resulting row count and vector-capacity bytes. Identity construction
+uses exact binary-search lookup, guard normalization scans the deterministic flat index, and the vector is included in
+detached-projection release accounting.
 After final guard normalization, the builder also destroys the entire detached `FunctionWork` collection before
 constructing the semantic model's secondary query index. At this point durable operations, values, fields, relations,
 contexts, memory facts, and normalized guards are owned by the model. The

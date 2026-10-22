@@ -641,3 +641,43 @@ This continuation took about 10 minutes wall-clock: approximately 1 minute for s
 ### Final Outcome
 
 The allocation-heavy temporary field join is compacted, its three relevant consumer paths use binary search, duplicate IDs remain conservative and diagnosable, and the new regression plus complete Class Recovery VERIFY pass. This checkpoint improves only one temporary index; retained model/query-index size, immutable graph-body residency, and the remaining P2/P10 gates are still open. Commit this checkpoint and continue the active Program Semantic Model goal.
+
+## Continuation Addendum (2026-10-22 00:34-00:42 UTC)
+
+### Task Statement
+
+Continue P2 residency work by compacting the per-function unique-storage alpha-renaming index retained across semantic build stages. Preserve first-use slot numbering and stable durable identities, add an aggregate handoff metric and regression coverage, update documentation, and run focused plus complete Class Recovery validation.
+
+### Execution Timeline
+
+- 2026-10-22 00:34 UTC - Started after clean checkpoint `7be68046`; source inspection identified `FunctionWork::unique_storage_slots` as a per-unique-range `std::map` retained across the build and consulted by identity/rendering code.
+- 2026-10-22 00:35-00:38 UTC - Changed the retained representation to sorted `(range, first-use ordinal)` rows. The per-function ordered map now exists only while assigning first-use ordinals, and is destroyed after conversion.
+- 2026-10-22 00:38-00:40 UTC - Added handoff slot-count/capacity metrics, release accounting, and assertions to the existing module-base relocation test.
+- 2026-10-22 00:40-00:42 UTC - Focused relocation VERIFY and complete Class Recovery VERIFY passed; reviewed the diff and updated service/test/design documentation.
+
+### Implementation Details
+
+`UniqueStorageSlot` stores the exact `(offset, width)` lookup key and its original first-use ordinal. `make_unique_storage_slots` still scans Low P-code in order and uses a short-lived ordered map to assign the same ordinal as before, then converts the result into a compact sorted vector before retaining the graph projection. Durable operation/value identities use binary search against that vector; guard text normalization iterates the same deterministic key order. The vector is included in the detached-projection byte estimate and row count.
+
+The existing `class_recovery.compact_graph_handoff` span and its structured log now report aggregate unique-slot rows and vector-capacity bytes. `ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation` compares that row count with the distinct unique-space ranges in the actual Low P-code, checks the capacity lower bound, and continues to require stable operation, value, PHI, and CFG-edge identities across two load bases. [Class Recovery README](../services/class-recovery/README.md) and [test README](../services/class-recovery/tests/README.md) describe the compact representation.
+
+### Problems and Resolutions
+
+- Two documentation patch attempts had stale line context and were rejected without changing files; I reread the exact paragraph and applied a corrected patch.
+- No compilation, assertion, snapshot, or Mermaid failures occurred. Full VERIFY confirms all pre-existing model identities and reports remain unchanged.
+
+### Validation
+
+- `git diff --check` - passed before validation; only expected Git LF-to-CRLF working-copy notices were emitted.
+- `rg` audit confirmed the only remaining ordered map with the unique-range key is the local temporary used to assign first-use ordinals; no retained `unique_storage_slots.find/end` operations remain.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation` - passed the filtered test executable (0.09 seconds) and Mermaid validation (19.12 seconds); total CTest time 19.46 seconds. The cold wrapper recompiled 54 dependent targets and took approximately 2 minutes 32 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: test executable 16.79 seconds, Mermaid validation 19.51 seconds, total CTest time 36.33 seconds; wrapper elapsed about 37 seconds. All checked-in snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about eight minutes wall-clock: roughly two minutes for source/call-site audit, two minutes editing and test instrumentation, two minutes 32 seconds for the focused cold build, 37 seconds for complete VERIFY, and the remainder for documentation and diff review. The focused wrapper ran once and passed; the complete Class Recovery wrapper ran once and passed. The full suite reused the focused build. No failed shell commands, environment failures, agent/worktree conflicts, rebases, or duplicated work occurred; two rejected patch-context attempts cost less than one second each. A smaller test target would reduce the repeated module-test rebuild cost. Full Class Recovery VERIFY was appropriate because the index feeds durable content identity and reports.
+
+### Final Outcome
+
+The retained per-function unique-range index is now flat and compact while preserving first-use numbering and relocation-stable identities. Telemetry exposes retained rows/capacity at handoff and reclamation, and focused plus full Class Recovery validation pass. This is another bounded P2 staging improvement; whole-program fact/query-index scaling, Global DFG cold-body routes, P10 persistence and the remaining P2/P10 gates are still open. Save this checkpoint and continue the active PSM implementation.

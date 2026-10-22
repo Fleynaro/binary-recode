@@ -194,6 +194,26 @@ private:
 /// Stores one sorted association from a Global DFG memory-access ID to its semantic field observation row.
 using FieldIndexEntry = std::pair<GlobalDfgId, std::uint32_t>;
 
+/// Stores one relocation-stable alpha-renaming slot for an exact unique-space temporary range.
+struct UniqueStorageSlot final {
+    /// Exact byte offset and width used as the function-local lookup key.
+    std::pair<std::uint64_t, std::uint64_t> range;
+    /// First-use ordinal that replaces the producer's allocation-dependent unique-space offset in identities.
+    std::uint32_t ordinal{};
+};
+
+/// Finds one unique-space alpha-renaming slot in the sorted per-function range index.
+/// @param slots Sorted temporary ranges and their first-use ordinals.
+/// @param range Exact byte offset and width to resolve.
+/// @return Canonical first-use ordinal when the range was observed, or no value otherwise.
+[[nodiscard]] std::optional<std::uint32_t> find_unique_storage_slot(
+    std::span<const UniqueStorageSlot> slots, std::pair<std::uint64_t, std::uint64_t> range) noexcept {
+    const auto found = std::ranges::lower_bound(slots, range, {}, &UniqueStorageSlot::range);
+    if (found == slots.end() || found->range != range)
+        return std::nullopt;
+    return found->ordinal;
+}
+
 /// Finds a field observation after the per-function flat index has been sorted by canonical memory-access ID.
 /// A flat vector avoids one tree node allocation per observed field while retaining deterministic logarithmic lookup.
 /// @param entries Sorted access-ID-to-field-row associations for one function.
@@ -235,8 +255,8 @@ struct FunctionWork final {
     DenseGlobalDfgOccurrenceIndex value_occurrences;
     /// Base/count descriptor mapping local P-code operation IDs to compact model occurrences.
     DenseGlobalDfgOccurrenceIndex operation_occurrences;
-    /// Per-function alpha-renaming slots used to remove relocation-dependent unique-space IDs from display guards.
-    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> unique_storage_slots;
+    /// Sorted flat alpha-renaming slots used to remove relocation-dependent unique-space IDs from identities.
+    std::vector<UniqueStorageSlot> unique_storage_slots;
     /// Sorted flat access-ID-to-field-row associations compacted after local field discovery.
     std::vector<FieldIndexEntry> field_indexes;
     /// Pre-call candidates and their original certainty for ABI-preserved stack-pointer effects.
@@ -3498,9 +3518,10 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
 
 /// Assigns deterministic alpha-renaming slots to function-local temporary ranges in first-use order.
 /// @param graph Immutable body whose temporary varnodes may contain producer-local or relocation-dependent offsets.
-/// @return Exact storage-range to canonical-slot map shared by operation and SSA identity construction.
-[[nodiscard]] std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>
-make_unique_storage_slots(const GlobalDfgLocalGraph& graph) {
+/// @return Sorted flat exact-range index shared by operation, SSA, and guard identity construction.
+[[nodiscard]] std::vector<UniqueStorageSlot> make_unique_storage_slots(const GlobalDfgLocalGraph& graph) {
+    // The short-lived map preserves first-use ordinal assignment during the single pass over P-code. The returned
+    // vector keeps those ordinals but drops per-node tree allocations before the graph joins whole-program staging.
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> slots;
     const auto add = [&](const StorageLocation& storage) {
         if (storage.space.name() == "unique")
@@ -3512,20 +3533,23 @@ make_unique_storage_slots(const GlobalDfgLocalGraph& graph) {
         for (const auto& input : operation.low_pcode.inputs)
             add(input);
     }
-    return slots;
+    std::vector<UniqueStorageSlot> compacted;
+    compacted.reserve(slots.size());
+    for (const auto& [range, ordinal] : slots)
+        compacted.push_back(UniqueStorageSlot{range, ordinal});
+    return compacted;
 }
 
 /// Rewrites unique-space coordinates in bounded display expressions using the same alpha-renaming as node anchors.
 /// @param expression Guard or relation text produced by Global DFG for one function-local graph.
-/// @param unique_slots Exact function-local temporary ranges paired with their deterministic first-use slot.
+/// @param unique_slots Sorted function-local temporary ranges paired with their deterministic first-use slot.
 /// @return Display text whose temporary names remain stable when a function is relocated in memory.
 [[nodiscard]] std::string normalize_unique_storage_text(
-    std::string expression,
-    const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
-    for (const auto& [range, slot] : unique_slots) {
-        const auto [offset, size] = range;
+    std::string expression, std::span<const UniqueStorageSlot> unique_slots) {
+    for (const auto& slot : unique_slots) {
+        const auto [offset, size] = slot.range;
         const auto original = "unique:" + std::to_string(offset) + ":" + std::to_string(size);
-        const auto normalized = "unique:slot" + std::to_string(slot) + ":" + std::to_string(size);
+        const auto normalized = "unique:slot" + std::to_string(slot.ordinal) + ":" + std::to_string(size);
         std::size_t position{};
         while ((position = expression.find(original, position)) != std::string::npos) {
             expression.replace(position, original.size(), normalized);
@@ -3538,19 +3562,19 @@ make_unique_storage_slots(const GlobalDfgLocalGraph& graph) {
 /// Appends one graph storage slice while alpha-renaming unique-space temporaries by their canonical first-use slot.
 /// @param destination Canonical identity bytes under construction.
 /// @param storage Optional graph storage range to encode.
-/// @param unique_slots Per-function first-use map created from the complete ordered P-code body.
+/// @param unique_slots Sorted flat per-function first-use index created from the complete ordered P-code body.
 /// @return No value; absent storage and unmapped ranges retain their exact typed coordinates.
 void append_graph_storage(std::string& destination, const std::optional<StorageLocation>& storage,
-                          const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+                          std::span<const UniqueStorageSlot> unique_slots) {
     if (!storage) {
         append_component(destination, "no-storage");
         return;
     }
     if (storage->space.name() == "unique") {
-        const auto slot = unique_slots.find({storage->offset, storage->size});
-        if (slot != unique_slots.end()) {
+        const auto slot = find_unique_storage_slot(unique_slots, {storage->offset, storage->size});
+        if (slot) {
             append_component(destination, "unique-temporary-slot");
-            append_integer(destination, slot->second);
+            append_integer(destination, *slot);
             append_integer(destination, storage->size);
             return;
         }
@@ -3684,13 +3708,13 @@ void append_graph_storage(std::string& destination, const std::optional<StorageL
 /// @param ordinal Ordered input position of storage.
 /// @param storage Input storage description retained by the original P-code.
 /// @param source_manifest Validated provider mappings used to normalize mapped addresses.
-/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @param unique_slots Sorted flat per-function alpha-renaming index for temporary-space ranges.
 /// @return No value; unresolved and nonlocal operands retain their exact stored bits.
 void append_pcode_operand(std::string& destination, const GlobalDfgLocalGraph& graph,
                           const GlobalDfgOperation& operation,
                           std::size_t ordinal, const StorageLocation& storage,
                           const SemanticProgramSourceManifest& source_manifest,
-                          const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+                          std::span<const UniqueStorageSlot> unique_slots) {
     if (pcode_operand_is_address(operation.low_pcode.opcode, ordinal) && storage.space.name() == "const") {
         const Address target{graph.function.entry.space, storage.offset};
         if (const auto* module = semantic_module_for_address(source_manifest, target)) {
@@ -3723,12 +3747,12 @@ void append_pcode_operand(std::string& destination, const GlobalDfgLocalGraph& g
 /// @param graph Local graph proving address-space and in-body branch-target facts.
 /// @param operation P-code operation and its exact ordered operands.
 /// @param source_manifest Validated mapped-image facts for address normalization.
-/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @param unique_slots Sorted flat per-function alpha-renaming index for temporary-space ranges.
 /// @return No value; operation identity preserves opcode, width, order, memory space, volatility, and atomicity.
 void append_pcode_fingerprint(std::string& destination, const GlobalDfgLocalGraph& graph,
                               const GlobalDfgOperation& operation,
                               const SemanticProgramSourceManifest& source_manifest,
-                              const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+                              std::span<const UniqueStorageSlot> unique_slots) {
     append_integer(destination, std::to_underlying(operation.low_pcode.opcode));
     append_graph_storage(destination, operation.low_pcode.output, unique_slots);
     append_integer(destination, operation.low_pcode.inputs.size());
@@ -3778,12 +3802,12 @@ struct DurableNodeIdentityMaterial final {
 /// @param graph Local graph providing the operation's function-relative address frame.
 /// @param operation Exact P-code operation whose identity is being derived.
 /// @param source_manifest Validated mapped-image coordinates for absolute address operands.
-/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @param unique_slots Sorted flat per-function alpha-renaming index for temporary-space ranges.
 /// @return Stable operation digest, compact node descriptor, and identity stability classification.
 [[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability> make_operation_identity(
     std::string_view function_anchor, const GlobalDfgLocalGraph& graph,
     const GlobalDfgOperation& operation, const SemanticProgramSourceManifest& source_manifest,
-    const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    std::span<const UniqueStorageSlot> unique_slots) {
     std::string node_material{"operation"};
     const bool relative_address = append_relocatable_address(
         node_material, operation.instruction_address, graph.function, source_manifest);
@@ -3818,14 +3842,14 @@ struct DurableNodeIdentityMaterial final {
 /// @param node_index_by_occurrence Operation identities appended before this value and aligned with occurrence IDs.
 /// @param operation_occurrences Dense graph-local range mapping operation IDs to model occurrence indexes.
 /// @param source_manifest Validated module mappings used to normalize PHI block coordinates.
-/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @param unique_slots Sorted flat per-function alpha-renaming index for temporary-space ranges.
 /// @return Stable value digest, compact node descriptor, and identity stability classification.
 [[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability> make_value_identity(
     std::string_view function_anchor, const GlobalDfgLocalGraph& graph, const GlobalDfgValue& value,
     const std::vector<SemanticNodeIndexEntry>& node_index_by_occurrence,
     const DenseGlobalDfgOccurrenceIndex& operation_occurrences,
     const SemanticProgramSourceManifest& source_manifest,
-    const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    std::span<const UniqueStorageSlot> unique_slots) {
     std::string node_material{"value"};
     append_integer(node_material, std::to_underlying(value.kind));
     if (value.defining_operation) {
@@ -7068,6 +7092,8 @@ public:
         std::uint64_t graph_handoff_count{};
         std::uint64_t graph_handoff_operation_count{};
         std::uint64_t graph_handoff_value_count{};
+        std::uint64_t graph_handoff_unique_storage_slot_count{};
+        std::uint64_t graph_handoff_unique_storage_slot_capacity_bytes{};
         /// Saturates aggregate handoff counters to the signed range accepted by OpenTelemetry attributes.
         /// @param count Unsigned function, operation, or value count accumulated during this staging pass.
         /// @return Exact count when representable, otherwise the largest signed 64-bit telemetry value.
@@ -7121,6 +7147,17 @@ public:
             FunctionWork item;
             item.graph = make_function_work_graph_projection(graph);
             item.unique_storage_slots = make_unique_storage_slots(graph);
+            accumulate_handoff_count(graph_handoff_unique_storage_slot_count,
+                                     item.unique_storage_slots.size());
+            constexpr auto maximum_telemetry_size =
+                static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+            const auto unique_slot_capacity = item.unique_storage_slots.capacity();
+            const auto unique_slot_capacity_bytes =
+                unique_slot_capacity > maximum_telemetry_size / sizeof(UniqueStorageSlot)
+                    ? maximum_telemetry_size
+                    : unique_slot_capacity * sizeof(UniqueStorageSlot);
+            accumulate_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes,
+                                     unique_slot_capacity_bytes);
             item.function_anchor_material = make_function_anchor_material(graph.function, canonical_source_manifest);
             item.function_anchor = make_function_anchor(graph.function, canonical_source_manifest);
             if (const auto* module = semantic_module_for_address(canonical_source_manifest,
@@ -7140,12 +7177,20 @@ public:
                                      bounded_handoff_count(graph_handoff_operation_count));
         graph_handoff_span.attribute("class_recovery.graph_handoff.value_count",
                                      bounded_handoff_count(graph_handoff_value_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.unique_storage_slot_count",
+                                     bounded_handoff_count(graph_handoff_unique_storage_slot_count));
+        graph_handoff_span.attribute("class_recovery.graph_handoff.unique_storage_slot_capacity_bytes",
+                                     bounded_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes));
         graph_handoff_span.result("complete");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Detached compact graph facts for semantic staging",
             std::array{telemetry::Field{"function_count", bounded_handoff_count(graph_handoff_count)},
                        telemetry::Field{"operation_count", bounded_handoff_count(graph_handoff_operation_count)},
-                       telemetry::Field{"value_count", bounded_handoff_count(graph_handoff_value_count)}});
+                       telemetry::Field{"value_count", bounded_handoff_count(graph_handoff_value_count)},
+                       telemetry::Field{"unique_storage_slot_count",
+                                        bounded_handoff_count(graph_handoff_unique_storage_slot_count)},
+                       telemetry::Field{"unique_storage_slot_capacity_bytes",
+                                        bounded_handoff_count(graph_handoff_unique_storage_slot_capacity_bytes)}});
         std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
             return std::tie(left.function_anchor, left.content_id) <
                    std::tie(right.function_anchor, right.content_id);
@@ -13913,12 +13958,17 @@ public:
         std::uint64_t released_projection_call_count{};
         std::uint64_t released_projection_local_input_read_count{};
         std::uint64_t released_projection_guard_count{};
+        std::uint64_t released_projection_unique_storage_slot_count{};
         std::uint64_t estimated_released_projection_vector_bytes{};
         add_saturated(released_projection_function_count, static_cast<std::uint64_t>(work.size()));
         add_capacity_bytes(estimated_released_projection_vector_bytes, work.capacity(), sizeof(FunctionWork));
         add_capacity_bytes(estimated_released_projection_vector_bytes, function_work_by_index.capacity(),
                            sizeof(const FunctionWork*));
         for (const auto& item : work) {
+            add_saturated(released_projection_unique_storage_slot_count,
+                          static_cast<std::uint64_t>(item.unique_storage_slots.size()));
+            add_capacity_bytes(estimated_released_projection_vector_bytes, item.unique_storage_slots.capacity(),
+                               sizeof(UniqueStorageSlot));
             if (!item.graph)
                 continue;
             const auto& graph = *item.graph;
@@ -13996,6 +14046,9 @@ public:
         projection_release_span.attribute(
             "class_recovery.projection_release.guard_count",
             bounded_telemetry_count(released_projection_guard_count));
+        projection_release_span.attribute(
+            "class_recovery.projection_release.unique_storage_slot_count",
+            bounded_telemetry_count(released_projection_unique_storage_slot_count));
         projection_release_span.attribute(
             "class_recovery.projection_release.estimated_vector_bytes",
             bounded_telemetry_count(estimated_released_projection_vector_bytes));
