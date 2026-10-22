@@ -2122,6 +2122,74 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldThroughAffineCallReceiverWithIn
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(projected_affine_log_count->value));
     EXPECT_GE(std::get<std::int64_t>(projected_affine_log_count->value), 1)
         << "The build lifecycle log summarizes computed-receiver projections without per-operation details.";
+
+    // The indexed call receiver is staging-only: its root and index terms must survive in the projected field and
+    // snapshot, while the call-binding lookup map itself must be empty before field projection completes.
+    /// Reads an integer-valued telemetry field while rejecting absent or differently typed attributes.
+    /// @param fields Captured span attributes or structured-log fields to inspect.
+    /// @param key Exact field name required by the lifecycle assertion.
+    /// @return The integer value when the field exists with the expected type.
+    const auto integer_attribute = [](const auto& fields, std::string_view key)
+        -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find(fields, key, &telemetry::Field::key);
+        if (found == fields.end() || !std::holds_alternative<std::int64_t>(found->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(found->value);
+    };
+    const auto receiver_address_release = std::ranges::find(
+        spans.spans(), "class_recovery.release_consumed_projection_receiver_addresses",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(receiver_address_release, spans.spans().end());
+    const auto released_receiver_entries = integer_attribute(
+        receiver_address_release->attributes, "class_recovery.projection_receiver_address_release.entry_count");
+    const auto released_receiver_terms = integer_attribute(
+        receiver_address_release->attributes, "class_recovery.projection_receiver_address_release.address_term_count");
+    const auto released_receiver_bytes = integer_attribute(
+        receiver_address_release->attributes,
+        "class_recovery.projection_receiver_address_release.estimated_capacity_bytes");
+    ASSERT_TRUE(released_receiver_entries);
+    ASSERT_TRUE(released_receiver_terms);
+    ASSERT_TRUE(released_receiver_bytes);
+    EXPECT_EQ(*released_receiver_entries, 1)
+        << "This fixture has one indexed actual receiver for the affine call binding.";
+    EXPECT_EQ(*released_receiver_terms, 1)
+        << "The staged receiver formula carries the caller's one symbolic array index.";
+    EXPECT_GT(*released_receiver_bytes, 0);
+    const auto remaining_receiver_entries = integer_attribute(
+        receiver_address_release->attributes,
+        "class_recovery.projection_receiver_address_release.remaining_entry_count");
+    const auto remaining_receiver_terms = integer_attribute(
+        receiver_address_release->attributes,
+        "class_recovery.projection_receiver_address_release.remaining_address_term_count");
+    ASSERT_TRUE(remaining_receiver_entries);
+    ASSERT_TRUE(remaining_receiver_terms);
+    EXPECT_EQ(*remaining_receiver_entries, 0);
+    EXPECT_EQ(*remaining_receiver_terms, 0);
+    const auto receiver_last_consumer = std::ranges::find(
+        receiver_address_release->attributes,
+        "class_recovery.projection_receiver_address_release.last_consumer", &telemetry::Field::key);
+    ASSERT_NE(receiver_last_consumer, receiver_address_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(receiver_last_consumer->value));
+    EXPECT_EQ(std::get<std::string>(receiver_last_consumer->value),
+              "interprocedural_field_projection_worklist");
+
+    const auto receiver_release_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed projection receiver addresses";
+        });
+    ASSERT_NE(receiver_release_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(receiver_release_log->fields, "entry_count"), released_receiver_entries);
+    EXPECT_EQ(integer_attribute(receiver_release_log->fields, "address_term_count"), released_receiver_terms);
+    EXPECT_EQ(integer_attribute(receiver_release_log->fields, "estimated_capacity_bytes"), released_receiver_bytes);
+    const auto log_remaining_receiver_entries =
+        integer_attribute(receiver_release_log->fields, "remaining_entry_count");
+    const auto log_remaining_receiver_terms =
+        integer_attribute(receiver_release_log->fields, "remaining_address_term_count");
+    ASSERT_TRUE(log_remaining_receiver_entries);
+    ASSERT_TRUE(log_remaining_receiver_terms);
+    EXPECT_EQ(*log_remaining_receiver_entries, 0);
+    EXPECT_EQ(*log_remaining_receiver_terms, 0);
 }
 
 } // namespace recode::services::class_recovery::regular_type_graph_tests

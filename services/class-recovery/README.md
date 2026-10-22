@@ -89,6 +89,11 @@ guard context. Contextual caller comparisons therefore refine only their caller-
 reach one shared callee under different tag guards retain separate alternatives, while the callee's local field row
 keeps its own CFG guard. Regular type-graph queries attach guarded type-use facts only to a matching helper-local
 route.
+The call-binding map that carries normalized affine receiver roots and index terms is released immediately after the
+transitive field-projection worklist finishes its last lookup. Projected field rows already own the durable caller
+coordinates and provenance. The release span and log report receiver rows, nested address-term counts, a scoped map
+value/vector-capacity estimate, the final consumer, and zero remaining rows/terms; map-node and allocator overhead are
+excluded.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is

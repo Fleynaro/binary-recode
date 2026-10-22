@@ -16131,6 +16131,66 @@ public:
                     break;
             }
         }
+        // Affine receiver routes are consulted only while the transitive field-projection worklist is drained. Their
+        // normalized coordinates have already been copied into projected field rows, so no durable model fact owns
+        // or refers to this call-binding lookup map after this boundary.
+        std::optional<telemetry::Span> projection_receiver_release_span;
+        projection_receiver_release_span.emplace(
+            "class_recovery.release_consumed_projection_receiver_addresses",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_projection_receiver_entry_count =
+            static_cast<std::uint64_t>(receiver_addresses_by_binding.size());
+        std::uint64_t released_projection_receiver_address_term_count{};
+        std::uint64_t estimated_projection_receiver_payload_bytes{};
+        add_capacity_bytes(estimated_projection_receiver_payload_bytes, receiver_addresses_by_binding.size(),
+                           sizeof(decltype(receiver_addresses_by_binding)::value_type));
+        for (const auto& [binding_index, receiver_address] : receiver_addresses_by_binding) {
+            static_cast<void>(binding_index);
+            released_projection_receiver_address_term_count +=
+                static_cast<std::uint64_t>(receiver_address.address_terms.size());
+            add_capacity_bytes(estimated_projection_receiver_payload_bytes,
+                               receiver_address.address_terms.capacity(), sizeof(SemanticAddressIndexTerm));
+        }
+        decltype(receiver_addresses_by_binding){}.swap(receiver_addresses_by_binding);
+        const auto remaining_projection_receiver_entry_count =
+            static_cast<std::uint64_t>(receiver_addresses_by_binding.size());
+        projection_receiver_release_span->attribute(
+            "class_recovery.projection_receiver_address_release.entry_count",
+            bounded_telemetry_count(released_projection_receiver_entry_count));
+        projection_receiver_release_span->attribute(
+            "class_recovery.projection_receiver_address_release.address_term_count",
+            bounded_telemetry_count(released_projection_receiver_address_term_count));
+        projection_receiver_release_span->attribute(
+            "class_recovery.projection_receiver_address_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_projection_receiver_payload_bytes));
+        projection_receiver_release_span->attribute(
+            "class_recovery.projection_receiver_address_release.remaining_entry_count",
+            bounded_telemetry_count(remaining_projection_receiver_entry_count));
+        projection_receiver_release_span->attribute(
+            "class_recovery.projection_receiver_address_release.remaining_address_term_count", std::int64_t{0});
+        projection_receiver_release_span->attribute(
+            "class_recovery.projection_receiver_address_release.last_consumer",
+            "interprocedural_field_projection_worklist");
+        projection_receiver_release_span->attribute(
+            "class_recovery.projection_receiver_address_release.estimate_scope",
+            "map_value_objects_and_nested_address_term_vector_capacity_excludes_tree_nodes_and_allocator_metadata");
+        projection_receiver_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed projection receiver addresses",
+            std::array{telemetry::Field{"entry_count",
+                                        bounded_telemetry_count(released_projection_receiver_entry_count)},
+                       telemetry::Field{"address_term_count",
+                                        bounded_telemetry_count(released_projection_receiver_address_term_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_projection_receiver_payload_bytes)},
+                       telemetry::Field{"remaining_entry_count",
+                                        bounded_telemetry_count(remaining_projection_receiver_entry_count)},
+                       telemetry::Field{"remaining_address_term_count", std::int64_t{0}},
+                       telemetry::Field{"last_consumer", "interprocedural_field_projection_worklist"},
+                       telemetry::Field{
+                           "estimate_scope",
+                           "map_value_objects_and_nested_address_term_vector_capacity_excludes_tree_nodes_and_allocator_metadata"}});
+        projection_receiver_release_span.reset();
         // Release these build-only indexes after the address walk's last lookup. Their compact rows borrow only fact
         // table ordinals, so no queryable semantic fact or snapshot row depends on these staging allocations.
         const auto exact_incoming_capacity_bytes_before_release =

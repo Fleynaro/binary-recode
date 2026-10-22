@@ -331,7 +331,10 @@ documentation-only oracles and are never passed to the analyzer.
   [raw Global DFG](reports/global_dfg/interprocedural/RegularTypeGraphTransitiveCycleSafeFieldProjection.md). A
   computed `base + index * 0x20` receiver then proves a callee's `+0x08` field projects with the caller's exact RDX
   occurrence and stride, without asserting that the base and selected element are the same value or object. The public
-  regular type-shape graph and snapshot codec retain this affine coordinate; see its paired
+  regular type-shape graph and snapshot codec retain this affine coordinate. It also proves that the temporary
+  call-binding receiver-address map is populated for this route, reports its nested index-term payload and a zero
+  remainder at its last-consumer boundary, and mirrors the release counts in a structured log; the projected field
+  and snapshot retain the same coordinate after that map is gone. See its paired
   [semantic report](reports/semantic_model/RegularTypeGraphAffineCallReceiverProjection.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
   `ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` follows a call receiver
