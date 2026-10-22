@@ -194,7 +194,7 @@ docker compose --env-file .env -f observability/compose.yaml up -d --wait
 docker compose --env-file .env -f observability/compose.yaml --profile mcp-bootstrap run --rm grafana-mcp-bootstrap
 ```
 
-Open `http://127.0.0.1:3001` with user `admin` and the local password in the ignored `.env`. Port 3001 avoids the existing service already bound to local port 3000; override `GRAFANA_PORT` and `GRAFANA_URL` together if necessary. Stop the stack without deleting persisted telemetry with `docker compose --env-file .env -f observability/compose.yaml down`. To permanently clear all local Grafana, Loki log, and Tempo trace history, run [`observability/clear_telemetry.bat`](../observability/clear_telemetry.bat) and type `DELETE` at its confirmation prompt. The script removes the persistent volumes declared by the local Compose project.
+Open `http://127.0.0.1:3001` with user `admin` and the local password in the ignored `.env`. Port 3001 avoids the existing service already bound to local port 3000; override `GRAFANA_PORT` and `GRAFANA_URL` together if necessary. Stop the stack without deleting persisted telemetry with `docker compose --env-file .env -f observability/compose.yaml down`. To permanently clear local Loki log and Tempo trace history while preserving Grafana users, dashboards, and the Viewer token, run [`observability/clear_telemetry.bat`](../observability/clear_telemetry.bat) and type `DELETE` at its confirmation prompt. The script removes the Loki and Tempo volumes declared by the local Compose project.
 
 ## Grafana MCP
 

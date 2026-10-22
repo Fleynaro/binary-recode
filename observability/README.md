@@ -16,7 +16,8 @@ Grafana, Loki, and Tempo.
 - [`compose.yaml`](compose.yaml) provisions the local Collector and
   storage/viewer stack used for development.
 - [`clear_telemetry.bat`](clear_telemetry.bat) stops the local stack and removes
-  its persistent Grafana, Loki, and Tempo volumes after an explicit confirmation.
+  Loki and Tempo data volumes after explicit confirmation, while preserving the
+  Grafana database and Viewer service-account token.
 - [`grafana/`](grafana/) contains provisioned dashboards and data-source
   assets.
 - [`../observability.bat`](../observability.bat) starts the local stack.
@@ -30,7 +31,7 @@ provider/export failures are reported while analysis and service work continue.
 ## Reset Local Telemetry
 
 Run [`clear_telemetry.bat`](clear_telemetry.bat) from any working directory and
-type `DELETE` at its prompt to remove the local Grafana database, Loki logs, and
-Tempo traces stored by this Compose project. The script removes the persistent
-volumes declared in [`compose.yaml`](compose.yaml); start a fresh stack with the
-repository-root [`observability.bat`](../observability.bat).
+type `DELETE` at its prompt to remove the Loki logs and Tempo traces stored by
+this Compose project. The Grafana database, users, dashboards, and Viewer token
+remain in the Grafana volume. Start the stack with the repository-root
+[`observability.bat`](../observability.bat).

@@ -44,3 +44,4 @@ Create a Windows `.bat` script in the observability area that completely clears 
 
 - Added a Windows batch script that clears persisted Grafana state, Loki logs, and Tempo traces from the local Compose project after a typed confirmation, and documented how to run it and restart the stack.
 - No telemetry was deleted during implementation. The script's scope is the local Compose project's declared volumes; it does not target telemetry stored by unrelated/external services.
+- Follow-up: after the script was run, the user clarified that the Grafana MCP token should be preserved. The Grafana volume had already been deleted in that run; the current script was then revised to retain Grafana state and clear only Loki and Tempo volumes. See [`restart-observability-stack`](2026-10-22_22-27-23_restart-observability-stack.md).
