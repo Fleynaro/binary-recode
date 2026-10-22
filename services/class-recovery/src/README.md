@@ -258,6 +258,13 @@ semantic model.
   the `class_recovery.compact_graph_handoff` span reports aggregate function/operation/value counts. This removes PSM's
   ownership of full Global DFG bodies, but the projection still retains core per-function records, and Global DFG's
   compatibility input catalog and handles remain outside the service body-cache budget.
+- After graph projections and memory routes are consumed, guard rendering needs only each function's sorted unique-space
+  alpha slots. The builder moves those nested vectors into an index-preserving compact directory and releases the
+  larger `FunctionWork` array before normalizing guards; the compaction span/log reports index parity, moved slot rows,
+  retained nested-buffer capacity, and estimated outer-container capacity reclaimed. Once all field, memory-route,
+  relation, and context guard strings have stable alpha names, a second span/log releases the directory and every nested
+  slot buffer before query-index construction. The directory's saved function indexes preserve the old defensive
+  positional check, and normalization still uses the same canonical slots.
 - Once `FunctionWork` is deterministically sorted, the function-anchor preimage, content digest, and optional module
   identity have no build-only consumer after manifest creation. They are moved into the durable function manifest so
   one build no longer holds copied string payloads in both the staging row and output row; the identity span and

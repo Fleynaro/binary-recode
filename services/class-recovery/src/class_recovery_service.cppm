@@ -17402,6 +17402,89 @@ public:
                        telemetry::Field{"estimated_vector_bytes",
                                         bounded_telemetry_count(estimated_released_graph_projection_vector_bytes)}});
         graph_projection_release_span.reset();
+        // Guard text needs only sorted unique-space alpha slots after graph processing has finished. Move these nested
+        // vectors into a narrow directory so the larger per-function work records can leave before normalization.
+        std::optional<telemetry::Span> guard_alpha_compaction_span;
+        guard_alpha_compaction_span.emplace("class_recovery.compact_function_work_for_guard_normalization",
+                                             telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "class_recovery");
+        using GuardAlphaSlotDirectoryRow = std::pair<std::uint32_t, std::vector<UniqueStorageSlot>>;
+        std::vector<GuardAlphaSlotDirectoryRow> guard_alpha_slots_by_work;
+        guard_alpha_slots_by_work.reserve(work.size());
+        const auto compacted_function_count = static_cast<std::uint64_t>(work.size());
+        std::uint64_t compacted_unique_slot_count{};
+        std::uint64_t retained_unique_slot_capacity_bytes{};
+        bool guard_alpha_directory_matches_manifest = work.size() == model->functions.size();
+        for (std::size_t index = 0; index < work.size(); ++index) {
+            auto& item = work[index];
+            guard_alpha_directory_matches_manifest =
+                guard_alpha_directory_matches_manifest && item.function_index == index;
+            add_saturated(compacted_unique_slot_count,
+                          static_cast<std::uint64_t>(item.unique_storage_slots.size()));
+            add_capacity_bytes(retained_unique_slot_capacity_bytes, item.unique_storage_slots.capacity(),
+                               sizeof(UniqueStorageSlot));
+            guard_alpha_slots_by_work.emplace_back(item.function_index, std::move(item.unique_storage_slots));
+        }
+        std::uint64_t released_function_work_row_capacity_bytes{};
+        add_capacity_bytes(released_function_work_row_capacity_bytes, work.capacity(), sizeof(FunctionWork));
+        std::uint64_t retained_guard_alpha_directory_bytes{};
+        add_capacity_bytes(retained_guard_alpha_directory_bytes, guard_alpha_slots_by_work.capacity(),
+                           sizeof(GuardAlphaSlotDirectoryRow));
+        const auto estimated_reclaimed_function_work_container_bytes =
+            released_function_work_row_capacity_bytes > retained_guard_alpha_directory_bytes
+                ? released_function_work_row_capacity_bytes - retained_guard_alpha_directory_bytes
+                : 0U;
+        std::vector<FunctionWork>{}.swap(work);
+        const auto remaining_function_work_count = static_cast<std::uint64_t>(work.size());
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.function_count",
+            bounded_telemetry_count(compacted_function_count));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.unique_slot_count",
+            bounded_telemetry_count(compacted_unique_slot_count));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.retained_directory_entry_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(guard_alpha_slots_by_work.size())));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.retained_unique_slot_capacity_bytes",
+            bounded_telemetry_count(retained_unique_slot_capacity_bytes));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.released_function_work_capacity_bytes",
+            bounded_telemetry_count(released_function_work_row_capacity_bytes));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.retained_directory_capacity_bytes",
+            bounded_telemetry_count(retained_guard_alpha_directory_bytes));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.estimated_reclaimed_container_bytes",
+            bounded_telemetry_count(estimated_reclaimed_function_work_container_bytes));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.function_order_matches_manifest",
+            guard_alpha_directory_matches_manifest);
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.remaining_function_work_count",
+            bounded_telemetry_count(remaining_function_work_count));
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.last_consumer", "guard_alpha_slot_directory_compaction");
+        guard_alpha_compaction_span->attribute(
+            "class_recovery.guard_alpha_compaction.estimate_scope",
+            "outer_function_work_and_replacement_directory_capacities; nested_unique_slot_buffers_are_moved");
+        guard_alpha_compaction_span->result("compacted");
+        span.attribute("class_recovery.guard_alpha_compaction.remaining_function_work_count",
+                       bounded_telemetry_count(remaining_function_work_count));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Compacted function work to guard alpha-slot directory",
+            std::array{telemetry::Field{"function_count", bounded_telemetry_count(compacted_function_count)},
+                       telemetry::Field{"unique_slot_count", bounded_telemetry_count(compacted_unique_slot_count)},
+                       telemetry::Field{"released_function_work_capacity_bytes",
+                                        bounded_telemetry_count(released_function_work_row_capacity_bytes)},
+                       telemetry::Field{"retained_directory_capacity_bytes",
+                                        bounded_telemetry_count(retained_guard_alpha_directory_bytes)},
+                       telemetry::Field{"estimated_reclaimed_container_bytes",
+                                        bounded_telemetry_count(estimated_reclaimed_function_work_container_bytes)},
+                       telemetry::Field{"function_order_matches_manifest", guard_alpha_directory_matches_manifest},
+                       telemetry::Field{"remaining_function_work_count",
+                                        bounded_telemetry_count(remaining_function_work_count)}});
+        guard_alpha_compaction_span.reset();
         // Global DFG's human-readable guard expressions name unique-space allocations directly. Replacing those
         // values with per-function alpha slots keeps both reports and the semantic fingerprint stable under ASLR.
         std::optional<telemetry::Span> guard_normalization_span;
@@ -17410,13 +17493,13 @@ public:
                                          telemetry::SpanKind::internal, "class_recovery");
         std::uint64_t normalized_guard_text_count{};
         const auto function_work_pointer_rows_avoided = static_cast<std::uint64_t>(model->functions.size());
-        // Function indices were frozen from the sorted work-vector position before occurrences were emitted, and
-        // model functions are appended in that same order. Valid model contexts therefore index work directly.
+        // The compact directory preserves work-vector order and its saved function index, so model-local function IDs
+        // still use a checked positional lookup without keeping graph-processing records alive.
         const auto normalize_guard = [&](std::uint32_t function_index, std::string& guard) {
-            if (function_index < model->functions.size() && function_index < work.size() &&
-                work[function_index].function_index == function_index) {
+            if (function_index < model->functions.size() && function_index < guard_alpha_slots_by_work.size() &&
+                guard_alpha_slots_by_work[function_index].first == function_index) {
                 guard = normalize_unique_storage_text(std::move(guard),
-                                                      work[function_index].unique_storage_slots);
+                                                      guard_alpha_slots_by_work[function_index].second);
                 add_saturated(normalized_guard_text_count, 1U);
             }
         };
@@ -17450,13 +17533,14 @@ public:
             "class_recovery.guard_normalization.guard_text_count",
             bounded_telemetry_count(normalized_guard_text_count));
         guard_normalization_span->attribute(
-            "class_recovery.guard_normalization.function_work_count",
-            bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
+            "class_recovery.guard_normalization.alpha_slot_directory_entry_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(guard_alpha_slots_by_work.size())));
         guard_normalization_span->attribute(
             "class_recovery.guard_normalization.pointer_directory_entries_avoided",
             bounded_telemetry_count(function_work_pointer_rows_avoided));
         guard_normalization_span->attribute(
-            "class_recovery.guard_normalization.lookup_strategy", "checked_sorted_work_position");
+            "class_recovery.guard_normalization.lookup_strategy",
+            "checked_sorted_guard_alpha_slot_directory_position");
         guard_normalization_span->attribute(
             "class_recovery.guard_normalization.remaining_graph_projection_count",
             bounded_telemetry_count(remaining_graph_projection_count));
@@ -17465,50 +17549,65 @@ public:
                        bounded_telemetry_count(remaining_graph_projection_count));
         guard_normalization_span.reset();
 
-        // Guard normalization needs only the compact alpha maps. Now reclaim those maps and their owner work items
-        // before rebuilding the query index, without holding the operation/value projections through that phase.
-        std::optional<telemetry::Span> function_work_release_span;
-        function_work_release_span.emplace("class_recovery.release_consumed_function_work",
-                                           telemetry::current_operation_id(),
-                                           telemetry::SpanKind::internal, "class_recovery");
-        std::uint64_t released_function_work_count{};
-        std::uint64_t released_projection_unique_storage_slot_count{};
-        std::uint64_t estimated_released_function_work_vector_bytes{};
-        add_saturated(released_function_work_count, static_cast<std::uint64_t>(work.size()));
-        add_capacity_bytes(estimated_released_function_work_vector_bytes, work.capacity(), sizeof(FunctionWork));
-        for (const auto& item : work) {
-            add_saturated(released_projection_unique_storage_slot_count,
-                          static_cast<std::uint64_t>(item.unique_storage_slots.size()));
-            add_capacity_bytes(estimated_released_function_work_vector_bytes, item.unique_storage_slots.capacity(),
+        // Normalized guards now carry stable alpha names; the compact per-function slot directory has no later reader.
+        std::optional<telemetry::Span> guard_alpha_release_span;
+        guard_alpha_release_span.emplace("class_recovery.release_consumed_guard_alpha_slot_directory",
+                                         telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_guard_alpha_function_count{};
+        std::uint64_t released_guard_alpha_slot_count{};
+        std::uint64_t estimated_released_guard_alpha_capacity_bytes{};
+        add_saturated(released_guard_alpha_function_count,
+                      static_cast<std::uint64_t>(guard_alpha_slots_by_work.size()));
+        add_capacity_bytes(estimated_released_guard_alpha_capacity_bytes, guard_alpha_slots_by_work.capacity(),
+                           sizeof(GuardAlphaSlotDirectoryRow));
+        for (const auto& row : guard_alpha_slots_by_work) {
+            add_saturated(released_guard_alpha_slot_count, static_cast<std::uint64_t>(row.second.size()));
+            add_capacity_bytes(estimated_released_guard_alpha_capacity_bytes, row.second.capacity(),
                                sizeof(UniqueStorageSlot));
         }
-        function_work_release_span->attribute(
-            "class_recovery.function_work_release.function_count",
-            bounded_telemetry_count(released_function_work_count));
-        function_work_release_span->attribute(
-            "class_recovery.function_work_release.unique_storage_slot_count",
-            bounded_telemetry_count(released_projection_unique_storage_slot_count));
-        function_work_release_span->attribute(
-            "class_recovery.function_work_release.estimated_vector_bytes",
-            bounded_telemetry_count(estimated_released_function_work_vector_bytes));
-        function_work_release_span->attribute(
-            "class_recovery.function_work_release.estimate_scope", "selected_vector_capacities_only");
-        std::vector<FunctionWork>{}.swap(work);
-        function_work_release_span->attribute(
-            "class_recovery.function_work_release.remaining_function_count",
-            bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
-        function_work_release_span->result("released");
-        span.attribute("class_recovery.function_work_release.remaining_function_count",
-                      bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
+        decltype(guard_alpha_slots_by_work){}.swap(guard_alpha_slots_by_work);
+        const auto remaining_guard_alpha_function_count =
+            static_cast<std::uint64_t>(guard_alpha_slots_by_work.size());
+        std::uint64_t remaining_guard_alpha_slot_count{};
+        for (const auto& row : guard_alpha_slots_by_work)
+            add_saturated(remaining_guard_alpha_slot_count, static_cast<std::uint64_t>(row.second.size()));
+        guard_alpha_release_span->attribute(
+            "class_recovery.guard_alpha_slot_directory_release.function_count",
+            bounded_telemetry_count(released_guard_alpha_function_count));
+        guard_alpha_release_span->attribute(
+            "class_recovery.guard_alpha_slot_directory_release.unique_slot_count",
+            bounded_telemetry_count(released_guard_alpha_slot_count));
+        guard_alpha_release_span->attribute(
+            "class_recovery.guard_alpha_slot_directory_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_released_guard_alpha_capacity_bytes));
+        guard_alpha_release_span->attribute(
+            "class_recovery.guard_alpha_slot_directory_release.remaining_function_count",
+            bounded_telemetry_count(remaining_guard_alpha_function_count));
+        guard_alpha_release_span->attribute(
+            "class_recovery.guard_alpha_slot_directory_release.remaining_unique_slot_count",
+            bounded_telemetry_count(remaining_guard_alpha_slot_count));
+        guard_alpha_release_span->attribute(
+            "class_recovery.guard_alpha_slot_directory_release.last_consumer", "normalize_guard_text");
+        guard_alpha_release_span->attribute(
+            "class_recovery.guard_alpha_slot_directory_release.estimate_scope",
+            "directory_and_nested_unique_slot_vector_capacities_only");
+        guard_alpha_release_span->result("released");
+        span.attribute("class_recovery.guard_alpha_slot_directory_release.remaining_function_count",
+                       bounded_telemetry_count(remaining_guard_alpha_function_count));
         telemetry::log_required(
-            telemetry::Severity::info, "class_recovery", "Released guard-normalization work before model indexing",
+            telemetry::Severity::info, "class_recovery", "Released consumed guard alpha-slot directory",
             std::array{telemetry::Field{"function_count",
-                                        bounded_telemetry_count(released_function_work_count)},
-                       telemetry::Field{"unique_storage_slot_count",
-                                        bounded_telemetry_count(released_projection_unique_storage_slot_count)},
-                       telemetry::Field{"estimated_vector_bytes",
-                                        bounded_telemetry_count(estimated_released_function_work_vector_bytes)}});
-        function_work_release_span.reset();
+                                        bounded_telemetry_count(released_guard_alpha_function_count)},
+                       telemetry::Field{"unique_slot_count", bounded_telemetry_count(released_guard_alpha_slot_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_released_guard_alpha_capacity_bytes)},
+                       telemetry::Field{"remaining_function_count",
+                                        bounded_telemetry_count(remaining_guard_alpha_function_count)},
+                       telemetry::Field{"remaining_unique_slot_count",
+                                        bounded_telemetry_count(remaining_guard_alpha_slot_count)},
+                       telemetry::Field{"last_consumer", "normalize_guard_text"}});
+        guard_alpha_release_span.reset();
 
         const auto only_resumable_dependency_frontiers = std::ranges::all_of(
             model->frontiers, [](const SemanticFrontier& frontier) {

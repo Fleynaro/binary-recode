@@ -229,15 +229,16 @@ behavior on a guarded branch with an opaque call between two reads of the same f
 identities and guarded payload evidence survive.
 After observed-layout derivation, the builder releases each detached graph projection before normalizing guard text.
 At this point operation/value, call, CFG, and raw memory rows have no remaining consumers; guard normalization still
-uses the compact per-function unique-space alpha maps retained in `FunctionWork`. The
+needs the compact per-function unique-space alpha maps. The
 `class_recovery.release_consumed_graph_projections` span records released graph row/input counts, selected nested
-vector-capacity bytes, and zero remaining projections. A following
-`class_recovery.normalize_guard_text` span records how many guard strings use those alpha maps. Once normalization
-finishes, `class_recovery.release_consumed_function_work` records the compact-work release and zero remaining work
-before the secondary query index is built. The byte estimates cover only their named vector capacities; they exclude
+vector-capacity bytes, and zero remaining projections. The builder then moves the alpha maps into a compact
+function-index directory, releases the larger `FunctionWork` rows, and runs
+`class_recovery.normalize_guard_text` against that directory. A final
+`class_recovery.release_consumed_guard_alpha_slot_directory` span records the moved slot count and releases the
+directory after guard strings are stable. Lifecycle estimates cover only the named vector capacities; they exclude
 map nodes, allocator metadata, dynamically allocated strings, and other indirect payloads. This sequencing releases
-the largest temporary graph rows earlier while preserving relocation-stable guard rendering. It is not an on-disk
-spill format and does not bound the final semantic model itself.
+the largest temporary graph rows and per-function staging records earlier while preserving relocation-stable guard
+rendering. It is not an on-disk spill format and does not bound the final semantic model itself.
 FunctionWork's operation/value occurrence indexes are fixed base/count descriptors over the model's append-order
 occurrence rows. The builder emits one-based operation and value IDs in vector order, so each dense local namespace
 maps arithmetically into its own contiguous occurrence range. Class Recovery validates every ID against that order
@@ -302,9 +303,13 @@ module identity are moved from `FunctionWork` into the output manifest instead o
 live. The stable function anchor is likewise retained only through operation/value and CFG-edge identity construction,
 then moved to its durable function row; later provenance and context keys read that row by the frozen function index.
 The identity span and lifecycle log report the moved string count and exact character payload bytes.
-Guard normalization indexes the sorted `FunctionWork` collection by its already-frozen positional function index,
-avoiding a second whole-program vector of `FunctionWork*` rows. The guard-normalization span and build completion
-telemetry report the exact pointer-directory entries avoided and the checked positional lookup strategy.
+After graph-backed stages finish, only the sorted unique-space alpha maps remain needed from `FunctionWork`. Those
+per-function vectors are moved into a compact index-preserving directory, and the larger `FunctionWork` backing array
+is released before guard normalization. Its lifecycle span/log reports function-order parity, moved slot counts,
+retained nested-buffer bytes, and estimated net container capacity reclaimed. Guard normalization then indexes the
+compact directory by its frozen positional function index, avoiding a second whole-program `FunctionWork*` directory;
+the normalization span and build completion telemetry report the checked lookup strategy. After the last guard rewrite,
+the compact directory and its nested slot buffers are released before query-index construction.
 This projection is still proportional to the analyzed operation/value/memory corpus; fully bounded stage residency
 also requires further fact compression, release/reload of Global DFG canonical `source_inputs_`, and moving body
 reload work outside the service publication lock.

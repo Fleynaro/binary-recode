@@ -6594,8 +6594,8 @@ TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldPro
         << "All raw access rows must be gone after memory-state, use-role, and points-to consumers finish.";
 }
 
-/// Verifies graph bodies are released before guard normalization while compact alpha maps remain until their last use.
-/// The model must retain its scanned rows and field facts after graph projections and then FunctionWork are reclaimed.
+/// Verifies graph bodies and bulky FunctionWork rows are released before guard normalization while compact alpha maps
+/// survive in a narrow directory through their last use. The model must preserve its scanned rows and field facts.
 TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormalization) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -6623,17 +6623,25 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
         &telemetry::CapturedSpanRecord::name);
     const auto guard_normalization_span = std::ranges::find(
         captured_spans, "class_recovery.normalize_guard_text", &telemetry::CapturedSpanRecord::name);
-    const auto function_work_release_span = std::ranges::find(
-        captured_spans, "class_recovery.release_consumed_function_work", &telemetry::CapturedSpanRecord::name);
+    const auto guard_alpha_compaction_span = std::ranges::find(
+        captured_spans, "class_recovery.compact_function_work_for_guard_normalization",
+        &telemetry::CapturedSpanRecord::name);
+    const auto guard_alpha_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_guard_alpha_slot_directory",
+        &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(graph_release_span, captured_spans.end());
     ASSERT_NE(guard_normalization_span, captured_spans.end());
-    ASSERT_NE(function_work_release_span, captured_spans.end());
+    ASSERT_NE(guard_alpha_compaction_span, captured_spans.end());
+    ASSERT_NE(guard_alpha_release_span, captured_spans.end());
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), graph_release_span),
+              std::ranges::distance(captured_spans.begin(), guard_alpha_compaction_span))
+        << "Graph projections must be released before their remaining alpha maps are moved out of FunctionWork.";
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), guard_alpha_compaction_span),
               std::ranges::distance(captured_spans.begin(), guard_normalization_span))
-        << "Large graph rows must be released before guard normalization starts.";
+        << "Bulky FunctionWork rows must be reclaimed before guard normalization starts.";
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), guard_normalization_span),
-              std::ranges::distance(captured_spans.begin(), function_work_release_span))
-        << "Unique-space alpha maps must remain alive through guard normalization and be released immediately after.";
+              std::ranges::distance(captured_spans.begin(), guard_alpha_release_span))
+        << "The compact unique-space alpha directory must remain alive through guard normalization and release after.";
     // Keyed lookup avoids coupling the lifecycle regression to attribute registration order.
     const auto metric = [&](std::string_view key) {
         return std::ranges::find_if(graph_release_span->attributes, [&](const telemetry::Field& field) {
@@ -6671,7 +6679,58 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     const auto* retained_work_count = std::get_if<std::int64_t>(&retained_work_field->value);
     ASSERT_NE(retained_work_count, nullptr);
     EXPECT_GT(*retained_work_count, 0)
-        << "Per-function alpha maps must survive graph reclamation until all guard strings are normalized.";
+        << "The source work records remain populated until their alpha maps are transferred to the compact directory.";
+
+    const auto compacted_function_count = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.function_count";
+        });
+    ASSERT_NE(compacted_function_count, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&compacted_function_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&compacted_function_count->value),
+              static_cast<std::int64_t>((*model)->functions.size()));
+    const auto compacted_directory_count = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.retained_directory_entry_count";
+        });
+    ASSERT_NE(compacted_directory_count, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&compacted_directory_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&compacted_directory_count->value),
+              static_cast<std::int64_t>((*model)->functions.size()));
+    const auto compacted_work_remainder = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.remaining_function_work_count";
+        });
+    ASSERT_NE(compacted_work_remainder, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&compacted_work_remainder->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&compacted_work_remainder->value), 0)
+        << "No heavy per-function work row should survive into guard normalization.";
+    const auto estimated_reclaimed_bytes = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.estimated_reclaimed_container_bytes";
+        });
+    ASSERT_NE(estimated_reclaimed_bytes, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&estimated_reclaimed_bytes->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&estimated_reclaimed_bytes->value), 0)
+        << "The compact alpha directory must replace a measurably larger outer FunctionWork allocation.";
+    const auto compacted_index_parity = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.function_order_matches_manifest";
+        });
+    ASSERT_NE(compacted_index_parity, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&compacted_index_parity->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&compacted_index_parity->value));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Compacted function work to guard alpha-slot directory")
+            return false;
+        const auto bytes = std::ranges::find(log.fields, "estimated_reclaimed_container_bytes", &telemetry::Field::key);
+        const auto remaining = std::ranges::find(log.fields, "remaining_function_work_count", &telemetry::Field::key);
+        return bytes != log.fields.end() && std::get_if<std::int64_t>(&bytes->value) != nullptr &&
+               *std::get_if<std::int64_t>(&bytes->value) > 0 && remaining != log.fields.end() &&
+               std::get_if<std::int64_t>(&remaining->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining->value) == 0;
+    })) << "The lifecycle log must record positive row-container reclamation and an empty FunctionWork vector.";
 
     const auto normalized_projection_count = std::ranges::find_if(
         guard_normalization_span->attributes, [](const telemetry::Field& field) {
@@ -6697,7 +6756,8 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
         });
     ASSERT_NE(lookup_strategy, guard_normalization_span->attributes.end());
     ASSERT_NE(std::get_if<std::string>(&lookup_strategy->value), nullptr);
-    EXPECT_EQ(*std::get_if<std::string>(&lookup_strategy->value), "checked_sorted_work_position");
+    EXPECT_EQ(*std::get_if<std::string>(&lookup_strategy->value),
+              "checked_sorted_guard_alpha_slot_directory_position");
 
     const auto build_span = std::ranges::find(captured_spans, "class_recovery.build",
                                               &telemetry::CapturedSpanRecord::name);
@@ -6721,15 +6781,39 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
                    static_cast<std::int64_t>((*model)->functions.size());
     })) << "The completion log must report the same exact avoided work-pointer rows.";
 
-    const auto remaining_work_field = std::ranges::find_if(
-        function_work_release_span->attributes, [](const telemetry::Field& field) {
-            return field.key == "class_recovery.function_work_release.remaining_function_count";
+    const auto remaining_alpha_directory_field = std::ranges::find_if(
+        guard_alpha_release_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_slot_directory_release.remaining_function_count";
         });
-    ASSERT_NE(remaining_work_field, function_work_release_span->attributes.end());
-    const auto* remaining_work_count = std::get_if<std::int64_t>(&remaining_work_field->value);
-    ASSERT_NE(remaining_work_count, nullptr);
-    EXPECT_EQ(*remaining_work_count, 0)
+    ASSERT_NE(remaining_alpha_directory_field, guard_alpha_release_span->attributes.end());
+    const auto* remaining_alpha_directory_count =
+        std::get_if<std::int64_t>(&remaining_alpha_directory_field->value);
+    ASSERT_NE(remaining_alpha_directory_count, nullptr);
+    EXPECT_EQ(*remaining_alpha_directory_count, 0)
         << "Function-local normalization maps are reclaimed after their last guard-text consumer.";
+    const auto remaining_alpha_slot_field = std::ranges::find_if(
+        guard_alpha_release_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_slot_directory_release.remaining_unique_slot_count";
+        });
+    ASSERT_NE(remaining_alpha_slot_field, guard_alpha_release_span->attributes.end());
+    const auto* remaining_alpha_slot_count = std::get_if<std::int64_t>(&remaining_alpha_slot_field->value);
+    ASSERT_NE(remaining_alpha_slot_count, nullptr);
+    EXPECT_EQ(*remaining_alpha_slot_count, 0)
+        << "No nested unique-space range rows should remain after the alpha directory is swapped out.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released consumed guard alpha-slot directory")
+            return false;
+        const auto remaining_functions =
+            std::ranges::find(log.fields, "remaining_function_count", &telemetry::Field::key);
+        const auto remaining_slots =
+            std::ranges::find(log.fields, "remaining_unique_slot_count", &telemetry::Field::key);
+        return remaining_functions != log.fields.end() &&
+               std::get_if<std::int64_t>(&remaining_functions->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_functions->value) == 0 &&
+               remaining_slots != log.fields.end() && std::get_if<std::int64_t>(&remaining_slots->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_slots->value) == 0;
+    })) << "The lifecycle log must confirm that both the directory and all nested slot rows are gone.";
 }
 
 /// Verifies the temporary access-to-field join uses a compact sorted array, is released after its final discriminator

@@ -97,10 +97,11 @@ documentation-only oracles and are never passed to the analyzer.
   check exact access and predecessor counts, nonzero released-capacity telemetry, and zero raw access rows after the
   memory-state, use-role, and abstract-memory passes have finished. The
   `ClassRecoveryResidencyTest.GraphProjectionsAreReleasedBeforeGuardNormalization` regression compares released row
-  counts to the exact source graph, checks that graph rows are gone before guard normalization while its alpha maps
-  remain live, verifies field evidence and scan statistics survive, and confirms the work collection reaches zero
-  before query-index construction. It also verifies guard normalization uses checked positional work lookup and avoids
-  the former one-pointer-per-function directory in both stage and build telemetry.
+  counts to the exact source graph, checks that graph rows and the large `FunctionWork` array are gone before guard
+  normalization, and verifies the moved alpha-slot directory survives through normalization before reaching zero.
+  Field evidence and scan statistics remain intact. The test also checks function-index parity, positive reclaimed
+  outer-container capacity, checked positional alpha-directory lookup, and avoidance of the former
+  one-pointer-per-function directory in stage and build telemetry.
   `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies three exact-address
   memory observations remain visible after the temporary per-function access-to-field join switches to a sorted flat
   pair vector; it also checks the compact-row and duplicate-ID telemetry. The same case verifies that all three join
