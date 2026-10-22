@@ -166,11 +166,11 @@ revision is returned afterward.
   direct CALL whose cold callee writes that location. It checks the stable result retains callee STORE provenance,
   blocks a later exact body reload while unrelated publication completes, then requires a conflict instead of mixing
   target snapshots; reload telemetry must report that the service lock was released.
-- `GlobalDfgServiceBodyResidency.MultiTargetMemoryEffectReloadRunsOutsideServiceLock` replaces one direct call's
-  target set with two exhaustive writer candidates and blocks the second cold body read. It verifies the first target
-  completed loading, publication proceeds while the later target is blocked, snapshot mixing is rejected, and a fresh
-  query retains each candidate's own guard and STORE provenance. Both candidates also return distinct RAX values, and
-  the call-output query must keep those exact values associated with their respective target guards.
+- `GlobalDfgServiceBodyResidency.MultiTargetMemoryAndReturnEffectsReloadOutsideServiceLock` replaces one direct
+  call's target set with two exhaustive writer candidates. Separate barriers block the second cold body read in both
+  memory-effect and `resolve_call_output` queries; each time, unrelated publication must finish before release and the
+  in-flight query must reject its mixed target epoch. Fresh queries retain each candidate's own guard, STORE
+  provenance, and exact RAX return route.
 - `GlobalDfgServiceBodyResidency.CallInputConventionFilterUsesBodyFreeTargetMetadata` drops a target body under a
   zero-byte cache and asks for a register excluded by its ABI profile; the resolver returns the explicit unresolved
   convention result without reading the cold body store.

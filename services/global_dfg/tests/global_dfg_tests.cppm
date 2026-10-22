@@ -2451,10 +2451,10 @@ TEST(GlobalDfgServiceBodyResidency, MemoryEffectCalleeReloadRunsOutsideServiceLo
     ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
-/// Verifies a multi-target memory query releases the service lock for every candidate body, including later targets.
-/// The first candidate reload proceeds; a barrier on the second proves the loop does not regress to loading a body
-/// while the query snapshot lock is held, and publication during that wait must invalidate the combined result.
-TEST(GlobalDfgServiceBodyResidency, MultiTargetMemoryEffectReloadRunsOutsideServiceLock) {
+/// Verifies multi-target memory and return queries release the service lock for each cold candidate body.
+/// Separate barriers on each resolver path ensure publication can proceed during the second target reload and that
+/// mixed target epochs are rejected without losing either candidate's exact effects on a fresh query.
+TEST(GlobalDfgServiceBodyResidency, MultiTargetMemoryAndReturnEffectsReloadOutsideServiceLock) {
     telemetry::SpanCaptureScope spans;
     const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-multi-memory-effect-reload-" + sequence);
@@ -2608,7 +2608,57 @@ TEST(GlobalDfgServiceBodyResidency, MultiTargetMemoryEffectReloadRunsOutsideServ
         return alternative.guard.find("multi_memory_effect_beta") != std::string::npos;
     }));
 
-    // The same cold candidates must also remain independently attributable when queried through their return port.
+    // A second unrelated publication isolates the return-effects query's own target-epoch revalidation.
+    const auto return_publication_input = function_input(
+        "multi_return_effect_unrelated_publication", "ram", 0x82080U,
+        {one_operation_instruction("multi_return_effect_unrelated_publication", "ram", 0x82080U,
+                                   operation(PcodeOpcode::copy, storage("unique", 0x70U, 8U),
+                                             {storage("register", 0x08U, 8U)}))});
+    const auto return_read_begin = blocking_store->read_function_identities().size();
+    blocking_store->block_read_after(1U);
+    auto blocked_return_query = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return service.resolve_call_output(
+            call_site, GlobalDfgLocation{storage("register", 0U, 8U), false, {}});
+    });
+    const bool second_return_target_reached_barrier =
+        blocking_store->wait_until_read_blocked(std::chrono::seconds{5});
+    if (!second_return_target_reached_barrier) {
+        blocking_store->release_blocked_read();
+        static_cast<void>(blocked_return_query.get());
+        FAIL() << "The second cold return-target body did not reach the controlled storage barrier.";
+        return;
+    }
+    const auto return_read_identities = blocking_store->read_function_identities();
+    const bool first_return_target_loaded_first = return_read_identities.size() >= return_read_begin + 2U &&
+        return_read_identities[return_read_begin].find("multi_memory_effect_alpha") != std::string::npos;
+    const bool barrier_covers_second_return_target = return_read_identities.size() >= return_read_begin + 2U &&
+        return_read_identities[return_read_begin + 1U].find("multi_memory_effect_beta") != std::string::npos;
+
+    std::promise<void> return_publication_started;
+    auto return_publisher = std::async(std::launch::async, [&, propagated_context] {
+        telemetry::ContextScope context_scope{propagated_context};
+        return_publication_started.set_value();
+        return service.build_function(return_publication_input);
+    });
+    return_publication_started.get_future().wait();
+    const bool return_publication_finished_before_release =
+        return_publisher.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+    blocking_store->release_blocked_read();
+    const auto stale_return_result = blocked_return_query.get();
+    const auto return_published = return_publisher.get();
+    ASSERT_TRUE(return_published) << (return_published ? std::string{} : return_published.error().message);
+    EXPECT_TRUE(first_return_target_loaded_first)
+        << "The first return target must finish reloading before the second target is blocked.";
+    EXPECT_TRUE(barrier_covers_second_return_target)
+        << "The return-effects barrier must cover the later target after the first target completed.";
+    EXPECT_TRUE(return_publication_finished_before_release)
+        << "A cold multi-target return-body read must not retain the service lock needed by publication.";
+    ASSERT_FALSE(stale_return_result);
+    EXPECT_EQ(stale_return_result.error().code, DiagnosticCode::conflict)
+        << "Return effects gathered across distinct target epochs must be rejected.";
+
+    // A fresh call-output query must recover both candidate-specific return routes after the stale attempt is rejected.
     const auto return_result = service.resolve_call_output(
         call_site, GlobalDfgLocation{storage("register", 0U, 8U), false, {}});
     ASSERT_TRUE(return_result) << (return_result ? std::string{} : return_result.error().message);

@@ -322,9 +322,11 @@ retained nested-buffer bytes, and estimated net container capacity reclaimed. Gu
 compact directory by its frozen positional function index, avoiding a second whole-program `FunctionWork*` directory;
 the normalization span and build completion telemetry report the checked lookup strategy. After the last guard rewrite,
 the compact directory and its nested slot buffers are released before query-index construction.
-This projection is still proportional to the analyzed operation/value/memory corpus; fully bounded stage residency
-also requires further fact compression, release/reload of Global DFG canonical `source_inputs_`, and moving body
-reload work outside the service publication lock.
+This projection is still proportional to the analyzed operation/value/memory corpus, so it does not yet bound total
+whole-program PSM working memory. Store-backed Global DFG services now release duplicate canonical `source_inputs_`
+after publication and reload exact revisions from immutable records; no-store compatibility services intentionally
+retain those inputs. The remaining residency work requires further fact compression or scoped streaming, plus a full
+audit of query paths and cancellation behavior around cold body reloads.
 
 ## Navigation
 

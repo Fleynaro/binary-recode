@@ -1518,6 +1518,8 @@ The final Global DFG VERIFY initially caught a page-continuation regression in v
 
 2026-10-21 continuation: `effective_input_locked` now forwards its active query lock into local CALL-boundary state resolution. A consecutive-call fixture makes the second boundary resolve the first callee's RAX return while an effective-input query holds its snapshot; exact body reload now drops the lock, allows concurrent publication, and converts the changed epoch into the existing bounded summary retry contract. `EffectiveInputBoundaryResolverReloadDoesNotHoldQueryLock` verifies the returned summary is revision-coherent and the body-reload span records the unlocked state. Other unscoped resolver and multi-target/effect paths, detached PSM-fact scaling, and immutable-record collection remain open; P2 and the PSM goal remain incomplete.
 
+2026-10-22 continuation: The multi-target residency fixture now adds a separate blocked `resolve_call_output` pass after the memory-effect pass. It lets the first return target reload, blocks the second, proves unrelated publication completes while the body-store read waits, and rejects the result after the target snapshot changes. A fresh query must still retain both candidate-specific RAX routes. This closes the missing focused return-effect lock-release regression only; P2 remains open for bounded detached PSM fact residency, repository-wide body-record collection, all remaining nested-query/cancellation paths, and scale validation.
+
 ### P3 — Automatic observations and value relations
 
 - [x] Scan every operation and SSA value in deterministic order, with priority observations followed by fallback coverage.
