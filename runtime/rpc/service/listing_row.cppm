@@ -1,5 +1,6 @@
-// Module purpose: This module defines the complete listing-row value and shared address projection over borrowed
-// function, instruction, and symbol snapshots.
+// Module purpose: This module defines compact stored listing rows, lazy unknown-byte runs, and shared address
+// projection over borrowed function, instruction, symbol, and PE-region snapshots. Unknown bytes remain run metadata
+// here and are materialized only when a bounded RPC page asks for them.
 export module recode.runtime.rpc.service.listing_row;
 
 import recode.core;
@@ -26,6 +27,23 @@ struct ListingRow final {
     /// Whether this row represents projected data rather than an instruction.
     bool data_row{};
 };
+
+/// Describes an address-contiguous run whose individual byte rows are synthesized only for requested pages.
+/// The narrow indexes keep sparse gaps affordable beside the existing million-row instruction projection.
+struct ListingUnknownSpan final {
+    /// Byte offset from the owning PE region start represented by the run.
+    std::uint32_t start_delta{};
+    /// Number of mapped bytes in this run; the PE image size limit keeps this below 2^32.
+    std::uint32_t byte_count{};
+    /// PE region index that supplies permissions and the run's address space.
+    std::uint32_t memory_region_index{};
+    /// Number of materialized listing descriptors ordered before this run.
+    std::uint32_t physical_index{};
+    /// Total expanded unknown-byte rows ordered before this run.
+    std::uint32_t expanded_prefix_count{};
+};
+
+static_assert(sizeof(ListingUnknownSpan) <= 20U, "Unknown-byte run metadata must remain compact");
 
 // Keep the hot million-row projection compact: segment identity uses one narrow index instead of an embedded region.
 static_assert(sizeof(ListingRow) <= 32U, "Listing rows must remain within the bounded 32-byte layout");

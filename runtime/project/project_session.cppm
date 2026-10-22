@@ -524,6 +524,7 @@ public:
         // Decoder lookups can be nested under pinned SQLite readers, so close revokes the separate read handle without
         // waiting for the session mutex from those callers.
         decoder_read_handle_.store({}, std::memory_order_release);
+        image_read_handle_.store({}, std::memory_order_release);
         // Keep the journal writable until an in-flight coordinator can persist its cancelled terminal marker.
         if (active_analysis_operation_)
             active_analysis_operation_->request_cancel();
@@ -1402,6 +1403,18 @@ private:
     }
 
 public:
+    /// Reads bounded immutable PE bytes without acquiring the project mutex held across analysis commits.
+    /// @param address Starting preferred-image address supplied by a bounded listing page.
+    /// @param size Number of bytes requested; listing pages keep this at or below 512.
+    /// @return Exact bytes from the retained primary image, or a checked lifecycle/range diagnostic.
+    [[nodiscard]] core::Result<core::Bytes> read_primary_image(core::Address address, std::size_t size) const {
+        const auto image = image_read_handle_.load(std::memory_order_acquire);
+        if (!image)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Primary image bytes are unavailable"));
+        return image->read(address, size);
+    }
+
     /// Decodes one instruction using the project-scoped decoder.
     /// @param request Address and bytes supplied to the project decoder.
     /// @return Decoded instruction or a diagnostic when the decoder is unavailable or rejects the input.
@@ -1567,6 +1580,8 @@ public:
         // Publish a separate reader handle only after loading has fully installed the decoder used by RPC lookups.
         if (loaded)
             decoder_read_handle_.store(decoder_, std::memory_order_release);
+        if (loaded)
+            image_read_handle_.store(image_, std::memory_order_release);
         return loaded;
     }
 
@@ -3250,6 +3265,8 @@ private:
     mutable std::mutex mutex_;
     /// Atomic decoder ownership for read-only requests that cannot wait on the session commit mutex.
     std::atomic<std::shared_ptr<sleigh_service::SleighService>> decoder_read_handle_;
+    /// Read-only primary-image handle revoked before project teardown so bounded listing pages never pin the session lock.
+    std::atomic<std::shared_ptr<pe_service::PeImage>> image_read_handle_;
     /// Wakes close() after the active coordinator commits a terminal state and releases its shared operation handle.
     std::condition_variable analysis_finished_;
     /// True from coordinator entry until analyze_impl has reacquired the session lock after every exit.

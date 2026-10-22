@@ -30,6 +30,8 @@ struct ListingRpcContext final {
     const std::vector<core::MemoryRegion>& memory_regions;
     /// Projected listing rows returned for the requested range.
     const std::vector<ListingRow>& listing_rows;
+    /// Compact unknown-byte spans used to synthesize one row per byte on demand.
+    const std::vector<ListingUnknownSpan>& unknown_spans;
     /// Instruction locations indexed for listing lookup.
     const std::vector<std::size_t>& instruction_positions;
     /// Instruction addresses indexed in order for logarithmic containing-instruction lookup.
@@ -80,6 +82,8 @@ struct ListingRpcContext final {
     std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
                                                                  std::size_t)>
         reference_pages_from;
+    /// Callback that reads a bounded range from the immutable primary image for unknown-byte presentation.
+    std::function<core::Result<core::Bytes>(core::Address, std::size_t)> read_primary_image;
     /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
 
@@ -89,6 +93,7 @@ struct ListingRpcContext final {
     /// @param active_symbols Projected symbols used to build the listing response.
     /// @param active_memory_regions Projected PE regions used to build segment headers and image bounds.
     /// @param active_rows Listing rows captured for the active project revision.
+    /// @param active_unknown_spans Mapped byte gaps retained as compact descriptors for bounded lazy page reads.
     /// @param active_instruction_positions Index from instruction addresses to listing positions.
     /// @param active_instruction_index_by_address Ordered index from instruction addresses to instruction positions.
     /// @param active_image_id Identity of the binary image currently loaded in the project.
@@ -115,6 +120,7 @@ struct ListingRpcContext final {
         const std::vector<core::FunctionSnapshot>& active_functions,
         const std::vector<core::Instruction>& active_instructions, const std::vector<core::Symbol>& active_symbols,
         const std::vector<core::MemoryRegion>& active_memory_regions, const std::vector<ListingRow>& active_rows,
+        const std::vector<ListingUnknownSpan>& active_unknown_spans,
         const std::vector<std::size_t>& active_instruction_positions,
         const std::map<core::Address, std::size_t>& active_instruction_index_by_address,
         const std::string& active_image_id, const std::uint64_t& active_listing_version,
@@ -139,10 +145,11 @@ struct ListingRpcContext final {
         std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
                                                                      std::size_t)>
             source_reference_pages,
-        std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> breakpoint_synchronizer)
+        std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> breakpoint_synchronizer,
+        std::function<core::Result<core::Bytes>(core::Address, std::size_t)> image_reader = {})
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           memory_regions(active_memory_regions),
-          listing_rows(active_rows), instruction_positions(active_instruction_positions),
+          listing_rows(active_rows), unknown_spans(active_unknown_spans), instruction_positions(active_instruction_positions),
           instruction_index_by_address(active_instruction_index_by_address), image_id(active_image_id),
           listing_version(active_listing_version), bookmarks(active_bookmarks), breakpoints(active_breakpoints),
           settings(active_settings), marker_sequence(active_marker_sequence),
@@ -154,6 +161,7 @@ struct ListingRpcContext final {
           reference_page_from(std::move(source_reference_page)), reference_page_to(std::move(target_reference_page)),
           reference_pages_to(std::move(target_reference_pages)),
           reference_pages_from(std::move(source_reference_pages)),
+          read_primary_image(std::move(image_reader)),
           synchronize_listing_address(std::move(breakpoint_synchronizer)) {}
 };
 
@@ -178,6 +186,8 @@ public:
             {"showDataTypes", true},
             {"showBreakpoints", true},
             {"showBookmarks", true},
+            // Ghidra-style byte rows are the default; compact mode folds each unknown run into one row.
+            {"showUnknownBytes", true},
             {"maxPCodeLines", std::int64_t{20}},
             {"columnWidths",
              object({{"address", std::int64_t{128}}, {"bytes", std::int64_t{160}}, {"code", std::int64_t{120}}})},
@@ -189,6 +199,104 @@ public:
     [[nodiscard]] core::Address listing_row_address(const ListingRow& row) const {
         return recode::runtime::rpc::service::listing_row_address(row, context_.functions, context_.instructions,
                                                                   context_.symbols, context_.memory_regions);
+    }
+
+    /// Reports whether the current layout expands each unknown byte into its own logical row.
+    [[nodiscard]] bool show_unknown_bytes() const noexcept {
+        const auto* setting = context_.settings.find("showUnknownBytes");
+        return setting == nullptr || !setting->is_boolean() || setting->boolean();
+    }
+
+    /// Resolves a run-relative byte offset while keeping the retained span descriptor compact.
+    /// @param span Unknown-byte run whose mapped region supplies the base address.
+    /// @return Absolute offset in the run's address space.
+    [[nodiscard]] std::uint64_t unknown_span_start_offset(const ListingUnknownSpan& span) const noexcept {
+        return context_.memory_regions[span.memory_region_index].range.start.offset + span.start_delta;
+    }
+
+    /// Returns the current logical row count while retaining only compact byte-run descriptors in memory.
+    [[nodiscard]] std::size_t logical_entry_count() const noexcept {
+        std::uint64_t count = context_.listing_rows.size();
+        for (const auto& span : context_.unknown_spans)
+            count += show_unknown_bytes() ? span.byte_count : 1U;
+        return static_cast<std::size_t>(std::min<std::uint64_t>(count, std::numeric_limits<std::size_t>::max()));
+    }
+
+    /// Converts a physical descriptor index to its canonical logical position using the preceding byte runs.
+    /// @param physical_index Index into the bounded vector of stored listing descriptors.
+    /// @return Position in the expanded or compact logical listing document.
+    [[nodiscard]] std::size_t logical_position_for_physical(std::size_t physical_index) const noexcept {
+        const auto after = std::ranges::upper_bound(
+            context_.unknown_spans, physical_index, std::ranges::less{},
+            [](const ListingUnknownSpan& span) { return static_cast<std::size_t>(span.physical_index); });
+        const auto span_count = static_cast<std::size_t>(after - context_.unknown_spans.begin());
+        if (span_count == 0U)
+            return physical_index;
+        const auto& previous = *(after - 1);
+        const auto inserted = show_unknown_bytes()
+                                  ? static_cast<std::size_t>(previous.expanded_prefix_count) + previous.byte_count
+                                  : span_count;
+        return physical_index + inserted;
+    }
+
+    /// Finds a compact unknown-byte run containing a logical row position without scanning the run inventory.
+    /// @param position Canonical position in the currently selected expanded or compact layout.
+    /// @return Run index and byte offset, or no value when the position refers to a stored descriptor.
+    [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> unknown_run_at_position(
+        std::size_t position) const noexcept {
+        std::size_t low{};
+        std::size_t high = context_.unknown_spans.size();
+        while (low < high) {
+            const auto middle = low + (high - low) / 2U;
+            const auto& span = context_.unknown_spans[middle];
+            const auto start = static_cast<std::size_t>(span.physical_index) +
+                               (show_unknown_bytes() ? span.expanded_prefix_count : middle);
+            if (start <= position)
+                low = middle + 1U;
+            else
+                high = middle;
+        }
+        if (low == 0U)
+            return std::nullopt;
+        const auto index = low - 1U;
+        const auto& span = context_.unknown_spans[index];
+        const auto start = static_cast<std::size_t>(span.physical_index) +
+                           (show_unknown_bytes() ? span.expanded_prefix_count : index);
+        const auto count = show_unknown_bytes() ? span.byte_count : 1U;
+        if (position < start || position - start >= count)
+            return std::nullopt;
+        return std::pair{index, show_unknown_bytes() ? position - start : 0U};
+    }
+
+    /// Maps a logical position back to one stored descriptor index when it is not an unknown-byte row.
+    /// @param position Canonical position in the current listing layout.
+    /// @return Physical descriptor index for ordinary rows, or empty when the position is an unknown-byte row.
+    [[nodiscard]] std::optional<std::size_t> physical_index_at_position(std::size_t position) const noexcept {
+        if (unknown_run_at_position(position))
+            return std::nullopt;
+        std::size_t low{};
+        std::size_t high = context_.unknown_spans.size();
+        while (low < high) {
+            const auto middle = low + (high - low) / 2U;
+            const auto& span = context_.unknown_spans[middle];
+            const auto start = static_cast<std::size_t>(span.physical_index) +
+                               (show_unknown_bytes() ? span.expanded_prefix_count : middle);
+            if (start < position)
+                low = middle + 1U;
+            else
+                high = middle;
+        }
+        std::size_t inserted{};
+        if (low > 0U) {
+            const auto& previous = context_.unknown_spans[low - 1U];
+            inserted = show_unknown_bytes()
+                           ? static_cast<std::size_t>(previous.expanded_prefix_count) + previous.byte_count
+                           : low;
+        }
+        if (position < inserted)
+            return std::nullopt;
+        const auto physical = position - inserted;
+        return physical < context_.listing_rows.size() ? std::optional{physical} : std::nullopt;
     }
 
     /// Resolves an exact row or containing instruction without scanning every listing entry.
@@ -203,7 +311,8 @@ public:
         for (auto row_it = first_at_or_after; row_it != context_.listing_rows.end(); ++row_it) {
             if (listing_row_address(*row_it) != address)
                 break;
-            const auto position = static_cast<std::size_t>(row_it - context_.listing_rows.begin());
+            const auto position = logical_position_for_physical(
+                static_cast<std::size_t>(row_it - context_.listing_rows.begin()));
             if (row_it->memory_region_index != ListingRow::no_memory_region_index) {
                 // A section start remains navigable even if no instruction or data symbol owns that address.
                 if (!standalone_header_position.has_value()) standalone_header_position = position;
@@ -231,6 +340,26 @@ public:
         }
         if (standalone_header_position.has_value()) return standalone_header_position;
 
+        // A mapped byte with no code, symbol, or boundary fact still owns an addressable Listing row.
+        auto span = std::ranges::upper_bound(context_.unknown_spans, address.offset, std::ranges::less{},
+                                             [this](const ListingUnknownSpan& value) {
+                                                 return unknown_span_start_offset(value);
+                                             });
+        if (span != context_.unknown_spans.begin()) {
+            --span;
+            if (span->memory_region_index < context_.memory_regions.size()) {
+                const auto& region = context_.memory_regions[span->memory_region_index];
+                const auto span_start = unknown_span_start_offset(*span);
+                if (region.range.start.space == address.space && address.offset >= span_start &&
+                    address.offset - span_start < span->byte_count) {
+                    const auto index = static_cast<std::size_t>(span - context_.unknown_spans.begin());
+                    const auto start = static_cast<std::size_t>(span->physical_index) +
+                                       (show_unknown_bytes() ? span->expanded_prefix_count : index);
+                    return start + (show_unknown_bytes() ? address.offset - span_start : 0U);
+                }
+            }
+        }
+
         // An in-instruction address has no exact listing row; the ordered instruction map finds its predecessor.
         auto instruction_it = context_.instruction_index_by_address.upper_bound(address);
         if (instruction_it == context_.instruction_index_by_address.begin()) return std::nullopt;
@@ -244,7 +373,7 @@ public:
         const auto length = std::max<std::uint64_t>(instruction.length, 1U);
         const auto position = context_.instruction_positions[instruction_index];
         if (instruction.key.address.space == address.space && address.offset >= start &&
-            address.offset - start < length && position < context_.listing_rows.size())
+            address.offset - start < length && position < logical_entry_count())
             return position;
         return std::nullopt;
     }
@@ -262,12 +391,42 @@ public:
         return "entry." + context_.address_string(context_.instructions[row.instruction_index].key.address);
     }
 
+    /// Resolves a logical row identity while keeping synthesized unknown bytes stable across page requests.
+    /// @param position Canonical logical listing position.
+    /// @return Stable entry identity for a stored row or synthesized byte row.
+    [[nodiscard]] std::string listing_entry_id_at(std::size_t position) const {
+        if (const auto unknown = unknown_run_at_position(position)) {
+            const auto& span = context_.unknown_spans[unknown->first];
+            const auto address = core::Address{
+                context_.memory_regions[span.memory_region_index].range.start.space,
+                unknown_span_start_offset(span) + unknown->second};
+            return "byte." + context_.address_string(address);
+        }
+        const auto physical = physical_index_at_position(position);
+        return physical ? listing_entry_id(context_.listing_rows[*physical]) : "entry.0x0";
+    }
+
+    /// Resolves the address represented by a logical row, including the first byte of a compact unknown run.
+    /// @param position Canonical logical listing position.
+    /// @return Address used by selection, scrolling, and edge presentation.
+    [[nodiscard]] core::Address listing_address_at(std::size_t position) const {
+        if (const auto unknown = unknown_run_at_position(position)) {
+            const auto& span = context_.unknown_spans[unknown->first];
+            return core::Address{context_.memory_regions[span.memory_region_index].range.start.space,
+                                 unknown_span_start_offset(span) + unknown->second};
+        }
+        const auto physical = physical_index_at_position(position);
+        if (!physical)
+            throw RpcError{-32001, "Listing position does not resolve to an address"};
+        return listing_row_address(context_.listing_rows[*physical]);
+    }
+
     /// Resolves the stable source identity used by an incoming XREF, retaining address navigation for off-listing rows.
     /// @param source Exact reference source address.
     /// @return Existing Listing identity or the deterministic instruction-style identity for an external row.
     [[nodiscard]] std::string reference_source_id(const core::Address& source) const {
         if (const auto position = listing_position(source))
-            return listing_entry_id(context_.listing_rows[*position]);
+            return listing_entry_id_at(*position);
         return "entry." + context_.address_string(source);
     }
 
@@ -397,6 +556,8 @@ public:
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", context_.address_string(region.range.start)},
                            {"endAddress", context_.address_string(region.range.end)},
+                           {"segmentEndPosition",
+                            static_cast<std::int64_t>(listing_position(region.range.end).value_or(position))},
                            {"segmentName", region.name},
                            {"byteLength", std::int64_t{0}},
                            {"bytes", ""},
@@ -430,11 +591,17 @@ public:
             const auto& symbol = context_.symbols[row.symbol_index];
             const auto entry_id = "data." + symbol.id.value();
             auto [xrefs, xref_count] = incoming_xrefs(*symbol.address, entry_id, prefetched);
+            std::string bytes;
+            if (context_.read_primary_image) {
+                const auto raw = context_.read_primary_image(*symbol.address, 1U);
+                if (raw && raw->size() == 1U)
+                    bytes = std::format("{:02x}", static_cast<unsigned int>(raw->values().front()));
+            }
             return object({{"id", "data." + symbol.id.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", context_.address_string(*symbol.address)},
                            {"byteLength", std::int64_t{1}},
-                           {"bytes", ""},
+                           {"bytes", std::move(bytes)},
                            {"region", "DATA"},
                            {"xrefs", std::move(xrefs)},
                            {"xrefCount", static_cast<std::int64_t>(xref_count)},
@@ -500,11 +667,11 @@ public:
             span.fail("Listing metadata request used an unknown image");
             throw;
         }
-        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(context_.listing_rows.size()));
+        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(logical_entry_count()));
         span.attribute("recode.listing.segment_count", static_cast<std::int64_t>(context_.memory_regions.size()));
         span.result("ok");
         return object({{"imageId", context_.image_id},
-                       {"entryCount", static_cast<std::int64_t>(context_.listing_rows.size())},
+                       {"entryCount", static_cast<std::int64_t>(logical_entry_count())},
                        {"firstAddress", first_address()},
                        {"lastAddress", last_address()},
                        {"version", static_cast<std::int64_t>(context_.listing_version)},
@@ -523,21 +690,26 @@ public:
         if (start == nullptr || count == nullptr || !start->is_number() || !count->is_number() ||
             start->integer() < 0 || count->integer() <= 0)
             throw RpcError{-32602, "listing range requires non-negative start and positive count"};
-        const auto begin =
-            std::min<std::size_t>(static_cast<std::size_t>(start->integer()), context_.listing_rows.size());
-        const auto end =
-            std::min<std::size_t>(begin + std::min<std::size_t>(static_cast<std::size_t>(count->integer()), 512U),
-                                  context_.listing_rows.size());
+        const auto total_count = logical_entry_count();
+        const auto begin = std::min<std::size_t>(static_cast<std::size_t>(start->integer()), total_count);
+        const auto end = std::min<std::size_t>(begin +
+                                                   std::min<std::size_t>(static_cast<std::size_t>(count->integer()),
+                                                                         512U),
+                                               total_count);
         span.attribute("recode.listing.requested_start_position", start->integer());
         span.attribute("recode.listing.requested_count", count->integer());
         span.attribute("recode.listing.effective_start_position", static_cast<std::int64_t>(begin));
         span.attribute("recode.listing.effective_end_position", static_cast<std::int64_t>(end));
-        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(context_.listing_rows.size()));
+        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(total_count));
         span.attribute("recode.listing.returned_row_count", static_cast<std::int64_t>(end - begin));
         span.attribute("recode.listing.page_limit_applied", count->integer() > 512);
+        span.attribute("recode.listing.unknown_byte_layout", show_unknown_bytes() ? "expanded" : "compact");
         std::set<core::Address> unique_targets;
         for (std::size_t position = begin; position < end; ++position) {
-            const auto& row = context_.listing_rows[position];
+            const auto physical = physical_index_at_position(position);
+            if (!physical)
+                continue;
+            const auto& row = context_.listing_rows[*physical];
             if (row.function_header && row.function_index < context_.functions.size()) {
                 unique_targets.insert(context_.functions[row.function_index].key.entry);
             } else if (row.data_row && row.symbol_index < context_.symbols.size() &&
@@ -580,9 +752,74 @@ public:
                 prefetched.emplace(target_addresses[index], std::move((*reference_pages)[index]));
         }
         span.attribute("recode.listing.xref.batch_address_count", static_cast<std::int64_t>(target_addresses.size()));
+        std::vector<std::optional<core::Byte>> unknown_page_bytes(end - begin);
+        if (show_unknown_bytes()) {
+            // Read adjacent unknown bytes as one bounded memory slice so the hot RPC path never performs a read per row.
+            for (std::size_t position = begin; position < end;) {
+                const auto first = unknown_run_at_position(position);
+                if (!first) {
+                    ++position;
+                    continue;
+                }
+                const auto first_offset = first->second;
+                auto run_end = position + 1U;
+                while (run_end < end) {
+                    const auto next = unknown_run_at_position(run_end);
+                    if (!next || next->first != first->first || next->second != first_offset + run_end - position)
+                        break;
+                    ++run_end;
+                }
+                if (!context_.read_primary_image)
+                    throw RpcError{-32001, "Primary image bytes are unavailable for unknown Listing rows"};
+                const auto& span = context_.unknown_spans[first->first];
+                const auto& region = context_.memory_regions[span.memory_region_index];
+                const auto address = core::Address{region.range.start.space,
+                                                   unknown_span_start_offset(span) + first_offset};
+                const auto raw = context_.read_primary_image(address, run_end - position);
+                if (!raw || raw->size() != run_end - position)
+                    throw RpcError{-32001, raw ? "Primary image returned an incomplete byte read"
+                                               : "Unable to read unknown Listing bytes: " + raw.error().message};
+                for (std::size_t index{}; index < raw->size(); ++index)
+                    unknown_page_bytes[position - begin + index] = raw->values()[index];
+                position = run_end;
+            }
+        }
         JsonValue::Array entries;
         for (std::size_t position = begin; position < end; ++position) {
-            auto entry = listing_row_value(context_.listing_rows[position], position, &prefetched);
+            JsonValue entry;
+            if (const auto unknown = unknown_run_at_position(position)) {
+                const auto& span = context_.unknown_spans[unknown->first];
+                const auto& region = context_.memory_regions[span.memory_region_index];
+                const auto address = core::Address{region.range.start.space,
+                                                   unknown_span_start_offset(span) + unknown->second};
+                const bool expanded = show_unknown_bytes();
+                std::string bytes;
+                if (expanded) {
+                    const auto raw = unknown_page_bytes[position - begin];
+                    if (!raw)
+                        throw RpcError{-32001, "Unknown Listing byte was not included in its bounded image read"};
+                    bytes = std::format("{:02x}", static_cast<unsigned int>(*raw));
+                }
+                const auto address_text = context_.address_string(address);
+                const auto count = expanded ? 1U : span.byte_count;
+                const auto category = region.permissions.executable
+                                          ? "CODE"
+                                          : region.permissions.writable ? "DATA" : "RODATA";
+                entry = object({{"id", "byte." + address_text},
+                                {"position", static_cast<std::int64_t>(position)},
+                                {"address", address_text},
+                                {"byteLength", static_cast<std::int64_t>(count)},
+                                {"bytes", std::move(bytes)},
+                                {"region", category},
+                                {"xrefs", JsonValue::Array{}},
+                                {"kind", "padding"},
+                                {"value", expanded ? "??" : "Unknown data (" + std::to_string(count) + " bytes)"}});
+            } else {
+                const auto physical = physical_index_at_position(position);
+                if (!physical)
+                    throw RpcError{-32001, "Listing position does not resolve to a row"};
+                entry = listing_row_value(context_.listing_rows[*physical], position, &prefetched);
+            }
             if (reference_error) {
                 // Omit unavailable counts so callers can distinguish a failed preview from a true zero-reference row.
                 auto& fields = entry.object();
@@ -593,7 +830,7 @@ public:
             }
             entries.push_back(std::move(entry));
         }
-        const auto page_result = end < context_.listing_rows.size() ? "page_returned_more_rows" : "page_reached_end";
+        const auto page_result = end < total_count ? "page_returned_more_rows" : "page_reached_end";
         span.result(reference_error ? std::string{page_result} + "_without_xrefs" : page_result);
         return object({{"imageId", context_.image_id},
                        {"startPosition", static_cast<std::int64_t>(begin)},
@@ -730,7 +967,7 @@ public:
         const auto limit = std::min<std::size_t>(static_cast<std::size_t>(limit_value->integer()), maximum_page_size);
         const auto target = context_.parse_address(required_string(params, "address"));
         const auto target_position = listing_position(target);
-        const auto target_id = target_position ? listing_entry_id(context_.listing_rows[*target_position])
+        const auto target_id = target_position ? listing_entry_id_at(*target_position)
                                                : "entry." + context_.address_string(target);
         const auto page_result = context_.reference_page_to(target, offset, limit);
         if (!page_result)
@@ -763,7 +1000,7 @@ public:
     [[nodiscard]] JsonValue listing_resolve_position(const JsonValue& params) const {
         telemetry::Span span{"rpc.listing.resolve_position", telemetry::current_operation_id(),
                              telemetry::SpanKind::server, "rpc"};
-        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(context_.listing_rows.size()));
+        span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(logical_entry_count()));
         context_.validate_image(params);
         const auto address = context_.parse_address(required_string(params, "address"));
         const auto position = listing_position(address);
@@ -771,17 +1008,12 @@ public:
             span.result("address_not_found");
             throw RpcError{-32602, "Address does not identify a listing entry"};
         }
-        const auto& row = context_.listing_rows[*position];
-        const auto resolved_address = row.function_header ? context_.functions[row.function_index].key.entry
-                                      : row.data_row      ? *context_.symbols[row.symbol_index].address
-                                                          : context_.instructions[row.instruction_index].key.address;
+        const auto resolved_address = listing_address_at(*position);
         span.result("position_resolved");
         return object(
             {{"imageId", context_.image_id},
              {"position", static_cast<std::int64_t>(*position)},
-             {"entryId", row.function_header ? "header." + context_.functions[row.function_index].key.entity.value()
-                         : row.data_row      ? "data." + context_.symbols[row.symbol_index].id.value()
-                                             : "entry." + context_.address_string(resolved_address)},
+             {"entryId", listing_entry_id_at(*position)},
              {"address", context_.address_string(resolved_address)}});
     }
 
@@ -796,11 +1028,12 @@ public:
         const auto* end = params.find("endPosition");
         if (start == nullptr || end == nullptr || !start->is_number() || !end->is_number())
             throw RpcError{-32602, "listing edges require startPosition and endPosition"};
+        const auto total_count = logical_entry_count();
         const auto range_start = std::min<std::size_t>(
-            context_.listing_rows.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer())));
+            total_count, static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer())));
         const auto range_end = std::max(
             range_start,
-            std::min<std::size_t>(context_.listing_rows.size(),
+            std::min<std::size_t>(total_count,
                                   static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer()))));
         span.attribute("recode.listing.edge.requested_start_position", start->integer());
         span.attribute("recode.listing.edge.requested_end_position", end->integer());
@@ -812,7 +1045,10 @@ public:
         std::set<core::Address> source_addresses;
         std::set<core::Address> target_addresses;
         for (std::size_t position = range_start; position < range_end; ++position) {
-            const auto& row = context_.listing_rows[position];
+            const auto physical = physical_index_at_position(position);
+            if (!physical)
+                continue;
+            const auto& row = context_.listing_rows[*physical];
             if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header)
                 target_addresses.insert(listing_row_address(row));
             if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header &&
@@ -839,10 +1075,9 @@ public:
             const auto source_row_position = listing_position(source.key.address);
             if (!source_row_position)
                 return;
-            const auto source_id = listing_entry_id(context_.listing_rows[*source_row_position]);
-            const auto target_row = context_.listing_rows[*target_position];
-            const auto target_address = listing_row_address(target_row);
-            const auto target_id = listing_entry_id(target_row);
+            const auto source_id = listing_entry_id_at(*source_row_position);
+            const auto target_address = listing_address_at(*target_position);
+            const auto target_id = listing_entry_id_at(*target_position);
             const bool call = core::is_call_reference(reference.kind);
             const bool conditional = reference.kind == core::ReferenceKind::conditional_jump ||
                                      reference.kind == core::ReferenceKind::conditional_call ||
@@ -1096,7 +1331,7 @@ public:
         const auto& defaults = default_settings();
         const auto boolean_keys = {"showPCode",       "showAddresses",  "showHexBytes",        "showEolComments",
                                    "showXRefs",       "showJumpArrows", "showFunctionHeaders", "showDataTypes",
-                                   "showBreakpoints", "showBookmarks"};
+                                   "showBreakpoints", "showBookmarks",  "showUnknownBytes"};
         auto normalized = defaults.object();
         for (const auto key : boolean_keys) {
             const auto* value = params.find(key);

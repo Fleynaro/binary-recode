@@ -2624,9 +2624,10 @@ private:
                                                          "Memory artifact mapping state is invalid"));
             core::MemoryRegion region;
             region.id = core::EntityId{std::move(*id)};
-            region.range =
-                core::AddressRange{core::Address{core::AddressSpaceId{std::move(*space)}, *start},
-                                   core::Address{core::AddressSpaceId{region.range.start.space.name()}, *end}};
+            // Keep both bounds in the event space; region.range.start is still default-constructed here.
+            const core::AddressSpaceId address_space{std::move(*space)};
+            region.range = core::AddressRange{core::Address{address_space, *start},
+                                              core::Address{address_space, *end}};
             region.name = std::move(*name);
             region.permissions.readable = fields.contains("r") && fields.at("r") == "1";
             region.permissions.writable = fields.contains("w") && fields.at("w") == "1";
