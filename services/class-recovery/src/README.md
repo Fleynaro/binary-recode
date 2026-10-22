@@ -112,6 +112,11 @@ semantic model.
   and drained work deque are released before per-function CFG epoch assignment. Dedicated spans/logs report SCC scratch
   rows, call slots/edges, scoped vector-capacity estimates, and zero remaining storage; later epoch analysis keeps only
   durable function summaries and per-operation results.
+- Static/resolved SameObject keys, resolved SubobjectAt keys, and the pending resolved-subobject relation buffer are
+  released after the final relation-to-object-group join. Durable relation facts
+  and symmetric related-group links are materialized first; no later type, guard, or layout pass reads the discovery
+  containers. The release span/log expose per-container counts, zero residual rows, and a scoped key-value plus vector
+  buffer estimate that excludes tree-node allocator overhead and nested payloads transferred into model relations.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

@@ -211,6 +211,12 @@ address-key directory before metadata probing. Its span/log expose the interned 
 and zero remaining entries; the machine-read facts themselves remain in the model. Memoization, active-cycle detection,
 entry substitutions, and call-target maps remain separate
 because they hold recursive state or multi-key relationships rather than immutable graph-row directories.
+Resolved object and subobject relations similarly shed their build-only deduplication sets and pending relation buffer
+once address roots have been mapped to object groups and the accepted proofs have moved into `model.relations`.
+`class_recovery.release_consumed_object_relation_staging` reports each key/row count, a scoped key-value plus vector
+buffer estimate, the last-consumer boundary, and zero remaining rows; tree-node allocator overhead and nested relation
+payloads transferred to the model are excluded. The constructor-phase vbtable integration fixture verifies that its
+MUST `SubobjectAt(+0x40)` proof remains in the durable model across the release.
 Local use-observation extraction resolves operation memory-access IDs through the checked dense view and joins
 ordered operation/call-boundary rows with a streaming cursor. Its stage span and aggregate build span/log report both
 avoided index row counts. The one-access zero-cache regression and two-tail-boundary role regression check exact

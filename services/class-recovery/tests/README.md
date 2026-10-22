@@ -410,6 +410,8 @@ documentation-only oracles and are never passed to the analyzer.
   construction-phase vbptr case: two exact vbptr STORE/LOAD routes select separate vbtable and vtable candidates,
   and the first route proves `SubobjectAt(+0x40)` from its signed table LOAD. After the first `CALLIND`, the second
   candidate is retained but no second MUST layout relation is claimed because the call leaves memory effects open.
+  The fixture also requires the first table-backed relation to remain durable while the relation-key sets and pending
+  relation buffer report a zero-row release boundary through span and structured-log telemetry.
   Its paired [semantic-model report](reports/semantic_model/VbptrConstructionPhaseTableSelection.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/VbptrConstructionPhaseTableSelection.md) show both phases,
   traversals, and the unresolved boundary. The same phase

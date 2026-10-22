@@ -3085,10 +3085,57 @@ TEST(ClassRecoveryDispatchIntegration, TracksVbptrTableSelectionAcrossConstructi
          "CALLIND inputs remain explicitly partial at the existing memory/interprocedural relation boundaries; only "
          "the first phase has a MUST subobject relation because the next phase crosses an unresolved call effect."});
 
+    const auto captured_spans = spans.spans();
+    const auto captured_logs = logs.logs();
     const auto build_span = std::ranges::find(
-        spans.spans(), "class_recovery.build", &recode::runtime::telemetry::CapturedSpanRecord::name);
-    ASSERT_NE(build_span, spans.spans().end());
-    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        captured_spans, "class_recovery.build", &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, captured_spans.end());
+    const auto relation_staging_release = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_object_relation_staging",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(relation_staging_release, captured_spans.end());
+    /// Reads one integer metric from the captured staging lifecycle span.
+    /// @param span Span record that emitted the lifecycle measurement.
+    /// @param key Fully qualified telemetry attribute key to inspect.
+    /// @return The signed integer value, or no value when the key is absent or has a different type.
+    /// @pre The record is a stable copy from the active span capture scope and the key is a bounded metric name.
+    /// @post The capture record and telemetry state remain unchanged.
+    const auto staging_integer_attribute = [](const recode::runtime::telemetry::CapturedSpanRecord& span,
+                                               std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(span.attributes, key,
+                                                 &recode::runtime::telemetry::Field::key);
+        if (attribute == span.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    // This fixture has one exact base-phase table route. Its proof is already durable in model.relations when the
+    // discovery keys and moved-from staging row are dropped; the release metrics pin that ownership boundary.
+    EXPECT_EQ(staging_integer_attribute(
+                  *relation_staging_release,
+                  "class_recovery.object_relation_staging_release.pending_subobject_key_count"),
+              std::optional<std::int64_t>{1});
+    EXPECT_EQ(staging_integer_attribute(
+                  *relation_staging_release,
+                  "class_recovery.object_relation_staging_release.pending_subobject_row_count"),
+              std::optional<std::int64_t>{1});
+    EXPECT_GT(staging_integer_attribute(
+                  *relation_staging_release,
+                  "class_recovery.object_relation_staging_release.estimated_payload_bytes").value_or(0), 0);
+    EXPECT_EQ(staging_integer_attribute(
+                  *relation_staging_release,
+                  "class_recovery.object_relation_staging_release.remaining_row_count"),
+              std::optional<std::int64_t>{0});
+    EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Released consumed object-relation staging" &&
+               std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
+                   return field.key == "remaining_row_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 0;
+               });
+    })) << "The lifecycle log must confirm all object-relation staging is released.";
+    EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
         return record.component == "class_recovery";
     }));
 }

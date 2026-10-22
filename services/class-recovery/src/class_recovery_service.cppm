@@ -10674,6 +10674,92 @@ public:
             }
         }
 
+        // The relation facts now own every accepted proof and the related-group links are durable. None of the
+        // discovery-time deduplication keys participates in later type, guard, or layout passes, so release their
+        // tree nodes and the moved-from relation buffer before those model tables begin growing.
+        std::optional<telemetry::Span> object_relation_staging_release_span;
+        object_relation_staging_release_span.emplace(
+            "class_recovery.release_consumed_object_relation_staging",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto emitted_static_relation_key_count =
+            static_cast<std::uint64_t>(emitted_static_object_relations.size());
+        const auto emitted_resolved_relation_key_count =
+            static_cast<std::uint64_t>(emitted_resolved_address_relations.size());
+        const auto pending_subobject_key_count =
+            static_cast<std::uint64_t>(pending_resolved_subobject_keys.size());
+        const auto pending_subobject_row_count =
+            static_cast<std::uint64_t>(pending_resolved_subobject_relations.size());
+        std::uint64_t estimated_object_relation_staging_payload_bytes{};
+        add_capacity_bytes(estimated_object_relation_staging_payload_bytes,
+                           emitted_static_object_relations.size(),
+                           sizeof(decltype(emitted_static_object_relations)::value_type));
+        add_capacity_bytes(estimated_object_relation_staging_payload_bytes,
+                           emitted_resolved_address_relations.size(),
+                           sizeof(decltype(emitted_resolved_address_relations)::value_type));
+        add_capacity_bytes(estimated_object_relation_staging_payload_bytes,
+                           pending_resolved_subobject_keys.size(),
+                           sizeof(decltype(pending_resolved_subobject_keys)::value_type));
+        add_capacity_bytes(estimated_object_relation_staging_payload_bytes,
+                           pending_resolved_subobject_relations.capacity(), sizeof(SemanticRelationFact));
+        decltype(emitted_static_object_relations){}.swap(emitted_static_object_relations);
+        decltype(emitted_resolved_address_relations){}.swap(emitted_resolved_address_relations);
+        decltype(pending_resolved_subobject_keys){}.swap(pending_resolved_subobject_keys);
+        std::vector<SemanticRelationFact>{}.swap(pending_resolved_subobject_relations);
+        std::uint64_t remaining_object_relation_staging_row_count{};
+        add_saturated(remaining_object_relation_staging_row_count,
+                      static_cast<std::uint64_t>(emitted_static_object_relations.size()));
+        add_saturated(remaining_object_relation_staging_row_count,
+                      static_cast<std::uint64_t>(emitted_resolved_address_relations.size()));
+        add_saturated(remaining_object_relation_staging_row_count,
+                      static_cast<std::uint64_t>(pending_resolved_subobject_keys.size()));
+        add_saturated(remaining_object_relation_staging_row_count,
+                      static_cast<std::uint64_t>(pending_resolved_subobject_relations.size()));
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.static_relation_key_count",
+            bounded_telemetry_count(emitted_static_relation_key_count));
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.resolved_address_key_count",
+            bounded_telemetry_count(emitted_resolved_relation_key_count));
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.pending_subobject_key_count",
+            bounded_telemetry_count(pending_subobject_key_count));
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.pending_subobject_row_count",
+            bounded_telemetry_count(pending_subobject_row_count));
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.estimated_payload_bytes",
+            bounded_telemetry_count(estimated_object_relation_staging_payload_bytes));
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.remaining_row_count",
+            bounded_telemetry_count(remaining_object_relation_staging_row_count));
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.last_consumer",
+            "subobject_relation_group_resolution_and_object_access_deduplication");
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.strategy", "swap_after_relation_fact_materialization");
+        object_relation_staging_release_span->attribute(
+            "class_recovery.object_relation_staging_release.estimate_scope",
+            "set_key_values_and_vector_buffer_excludes_tree_nodes_allocator_and_transferred_nested_payloads");
+        object_relation_staging_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed object-relation staging",
+            std::array{telemetry::Field{"static_relation_key_count",
+                                        bounded_telemetry_count(emitted_static_relation_key_count)},
+                       telemetry::Field{"resolved_address_key_count",
+                                        bounded_telemetry_count(emitted_resolved_relation_key_count)},
+                       telemetry::Field{"pending_subobject_key_count",
+                                        bounded_telemetry_count(pending_subobject_key_count)},
+                       telemetry::Field{"pending_subobject_row_count",
+                                        bounded_telemetry_count(pending_subobject_row_count)},
+                       telemetry::Field{"estimated_payload_bytes",
+                                        bounded_telemetry_count(estimated_object_relation_staging_payload_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_telemetry_count(remaining_object_relation_staging_row_count)},
+                       telemetry::Field{"last_consumer",
+                                        "subobject_relation_group_resolution_and_object_access_deduplication"},
+                       telemetry::Field{"strategy", "swap_after_relation_fact_materialization"}});
+        object_relation_staging_release_span.reset();
+
         for (auto& item : work) {
             const auto& graph = *item.graph;
             for (const auto& operation : graph.operations) {
