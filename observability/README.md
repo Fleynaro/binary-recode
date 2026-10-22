@@ -15,6 +15,8 @@ Grafana, Loki, and Tempo.
   because it instruments another process using a different runtime.
 - [`compose.yaml`](compose.yaml) provisions the local Collector and
   storage/viewer stack used for development.
+- [`clear_telemetry.bat`](clear_telemetry.bat) stops the local stack and removes
+  its persistent Grafana, Loki, and Tempo volumes after an explicit confirmation.
 - [`grafana/`](grafana/) contains provisioned dashboards and data-source
   assets.
 - [`../observability.bat`](../observability.bat) starts the local stack.
@@ -24,3 +26,11 @@ Grafana, Loki, and Tempo.
 The backend C++ facade depends on the vcpkg `opentelemetry-cpp[otlp-http]`
 package. Collector availability is optional at process startup:
 provider/export failures are reported while analysis and service work continue.
+
+## Reset Local Telemetry
+
+Run [`clear_telemetry.bat`](clear_telemetry.bat) from any working directory and
+type `DELETE` at its prompt to remove the local Grafana database, Loki logs, and
+Tempo traces stored by this Compose project. The script removes the persistent
+volumes declared in [`compose.yaml`](compose.yaml); start a fresh stack with the
+repository-root [`observability.bat`](../observability.bat).
