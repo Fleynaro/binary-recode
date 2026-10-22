@@ -18,6 +18,7 @@ Continue the PSM P2 detached-projection residency audit after checkpoint `369c4e
 - 2026-10-22 04:10 UTC - Tightened the test to require distinct zero/nonzero lifetime epochs and completed the required declaration/body comments.
 - 2026-10-22 04:13 UTC - Repeated focused VERIFY after the final test/comment edits; the C++ case and Mermaid validation passed.
 - 2026-10-22 04:15 UTC - Repeated full Class Recovery VERIFY after all edits; the complete service executable and Mermaid validation passed.
+- 2026-10-22 04:15 UTC - Created checkpoint `e21af8a3` (`perf(class-recovery): compact CFG operation memberships`) after the final staged-diff check.
 
 ## Implementation Details
 
@@ -45,4 +46,4 @@ The slice took about 19 minutes 41 seconds from 03:55:53 through 04:15:34 UTC. S
 
 ## Final Outcome
 
-Verified canonical graphs now omit duplicate per-block operation-ID payload while retaining CFG-frontier provenance and exact lifetime-boundary behavior. Structural mismatches preserve full block membership as a conservative fallback. Focused and full Class Recovery VERIFY, generated Mermaid validation, and whitespace checks all pass. This slice is ready for a checkpoint commit. Broader P2 whole-build residency bounds, scoped streaming, remaining Global DFG locked reload paths, and P10 persistence remain open; the larger PSM objective continues.
+Verified canonical graphs now omit duplicate per-block operation-ID payload while retaining CFG-frontier provenance and exact lifetime-boundary behavior. Structural mismatches preserve full block membership as a conservative fallback. Focused and full Class Recovery VERIFY, generated Mermaid validation, and whitespace checks all pass. Checkpoint `e21af8a3` contains the implementation, regression, telemetry, module documentation, and PSM ledger update. Broader P2 whole-build residency bounds, scoped streaming, remaining Global DFG locked reload paths, and P10 persistence remain open; the larger PSM objective continues.
