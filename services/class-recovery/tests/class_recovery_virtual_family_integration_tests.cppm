@@ -1663,6 +1663,62 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
     const auto metadata_span = std::ranges::find(
         spans.spans(), "class_recovery.probe_virtual_table_metadata", &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(metadata_span, spans.spans().end());
+    const auto captured_spans = spans.spans();
+    const auto relocation_index_release = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_relocation_probe_index",
+        &telemetry::CapturedSpanRecord::name);
+    const auto memory_state_projection = std::ranges::find(
+        captured_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(relocation_index_release, captured_spans.end());
+    ASSERT_NE(memory_state_projection, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), relocation_index_release),
+              std::ranges::distance(captured_spans.begin(), memory_state_projection))
+        << "The image relocation lookup ends after metadata probing and before whole-program memory-state projection.";
+    const auto relocation_release_metric = [&](std::string_view key) {
+        return std::ranges::find(relocation_index_release->attributes, key, &telemetry::Field::key);
+    };
+    const auto relocation_entry_count = relocation_release_metric(
+        "class_recovery.relocation_probe_index_release.entry_count");
+    ASSERT_NE(relocation_entry_count, relocation_index_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&relocation_entry_count->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&relocation_entry_count->value), 0);
+    const auto source_relocation_count = relocation_release_metric(
+        "class_recovery.relocation_probe_index_release.source_relocation_record_count");
+    ASSERT_NE(source_relocation_count, relocation_index_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&source_relocation_count->value), nullptr);
+    EXPECT_GE(*std::get_if<std::int64_t>(&source_relocation_count->value),
+              *std::get_if<std::int64_t>(&relocation_entry_count->value));
+    const auto relocation_index_bytes = relocation_release_metric(
+        "class_recovery.relocation_probe_index_release.estimated_capacity_bytes");
+    ASSERT_NE(relocation_index_bytes, relocation_index_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&relocation_index_bytes->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&relocation_index_bytes->value), 0);
+    const auto remaining_relocation_entries = relocation_release_metric(
+        "class_recovery.relocation_probe_index_release.remaining_entry_count");
+    ASSERT_NE(remaining_relocation_entries, relocation_index_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_relocation_entries->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_relocation_entries->value), 0);
+    const auto relocation_index_last_consumer = relocation_release_metric(
+        "class_recovery.relocation_probe_index_release.last_consumer");
+    ASSERT_NE(relocation_index_last_consumer, relocation_index_release->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&relocation_index_last_consumer->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&relocation_index_last_consumer->value),
+              "virtual_table_metadata_probe_loop");
+    const auto relocation_index_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed relocation probe index";
+        });
+    ASSERT_NE(relocation_index_log, logs.logs().end());
+    EXPECT_TRUE(std::ranges::any_of(relocation_index_log->fields, [&](const telemetry::Field& field) {
+        return field.key == "entry_count" && std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) ==
+                   *std::get_if<std::int64_t>(&relocation_entry_count->value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(relocation_index_log->fields, [](const telemetry::Field& field) {
+        return field.key == "remaining_entry_count" && std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 0;
+    }));
     const auto metadata_result = std::ranges::find(
         metadata_span->attributes, "recode.result", &telemetry::Field::key);
     ASSERT_NE(metadata_result, metadata_span->attributes.end());

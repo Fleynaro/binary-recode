@@ -143,6 +143,12 @@ transfer indexing have appended their semantic relations. It is released before 
 the relation rows remain in the model, and later local relations intentionally retain their own append behavior.
 `class_recovery.release_consumed_flow_relation_keys` reports the dedup-key count, key/guard-string payload estimate,
 last consumer, and zero remainder, with tree-node and allocator overhead excluded.
+The relocation-by-place map used for optional virtual-table metadata probing now ends after the last CALLIND image-read
+lookup. Its relocation pointers refer to records still owned by the pinned machine-data manifest; validated or
+unresolved metadata rows and their read provenance have already been copied into the semantic model. The
+`class_recovery.release_consumed_relocation_probe_index` span/log records distinct map entries, manifest relocation
+rows, an address-space-name payload estimate, the last consumer, and a zero remainder, excluding map-node and
+allocator overhead.
 The pointer-formal prepass also caches resolver results for the later ABI call-argument scan. That scan borrows cached
 alternatives instead of copying their provenance payload; immediately after its final lookup, the cache is swapped out
 before callback and memory-state projection. The

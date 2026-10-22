@@ -503,6 +503,11 @@ documentation-only oracles and are never passed to the analyzer.
   target is published to shared Global DFG state; it emits paired semantic-model and raw graph reports. The test also
   proves all durable machine-read facts remain after the static-dispatch interning map is released before metadata
   probing, with matching span/log row counts and a zero remaining entry count.
+  `ClassRecoveryVirtualFamilyIntegration.ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`
+  additionally checks that the relocation-by-place map is released after its metadata-probe loop and before memory
+  state projection, while both supported schemas, the unresolved decoy fact, and snapshot metadata remain intact.
+  Its release span/log agree on populated map entries, relocation-source count, scoped byte estimate, last consumer,
+  and zero residual entries.
 - ClassRecoveryDispatchIntegration.NewMayTargetInvalidatesGuarantee uses one loop-carried CALLIND whose canonical
   RAX PHI joins a read-only image relocation with a backedge reload. The initially discovered preserving target writes
   a mutator address into the shared slot; feedback then adds the mutator as a MAY candidate at the same static callsite.

@@ -12418,6 +12418,63 @@ public:
                 }
             }
         }
+        // The metadata probe loop has finished every address lookup. Relocation records remain owned by the pinned
+        // machine-data manifest, while this ordered map is only a temporary index from slot address to record.
+        std::optional<telemetry::Span> relocation_probe_index_release_span;
+        relocation_probe_index_release_span.emplace(
+            "class_recovery.release_consumed_relocation_probe_index",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_relocation_probe_entry_count =
+            static_cast<std::uint64_t>(relocations_by_place.size());
+        const auto source_relocation_record_count =
+            static_cast<std::uint64_t>(global_data_manifest_result->relocations.size());
+        std::uint64_t estimated_relocation_probe_index_bytes{};
+        add_capacity_bytes(estimated_relocation_probe_index_bytes, relocations_by_place.size(),
+                           sizeof(decltype(relocations_by_place)::value_type));
+        for (const auto& [place, relocation] : relocations_by_place) {
+            static_cast<void>(relocation);
+            add_capacity_bytes(estimated_relocation_probe_index_bytes, place.space.name().capacity(), sizeof(char));
+        }
+        std::map<Address, const GlobalDfgMachineDataRelocation*>{}.swap(relocations_by_place);
+        const auto remaining_relocation_probe_entry_count =
+            static_cast<std::uint64_t>(relocations_by_place.size());
+        relocation_probe_index_release_span->attribute(
+            "class_recovery.relocation_probe_index_release.entry_count",
+            bounded_telemetry_count(released_relocation_probe_entry_count));
+        relocation_probe_index_release_span->attribute(
+            "class_recovery.relocation_probe_index_release.source_relocation_record_count",
+            bounded_telemetry_count(source_relocation_record_count));
+        relocation_probe_index_release_span->attribute(
+            "class_recovery.relocation_probe_index_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_relocation_probe_index_bytes));
+        relocation_probe_index_release_span->attribute(
+            "class_recovery.relocation_probe_index_release.remaining_entry_count",
+            bounded_telemetry_count(remaining_relocation_probe_entry_count));
+        relocation_probe_index_release_span->attribute(
+            "class_recovery.relocation_probe_index_release.last_consumer",
+            "virtual_table_metadata_probe_loop");
+        relocation_probe_index_release_span->attribute(
+            "class_recovery.relocation_probe_index_release.estimate_scope",
+            "map_value_objects_and_address_space_name_capacity_excludes_tree_nodes_allocator");
+        relocation_probe_index_release_span->result("released");
+        metadata_probe_span.attribute("class_recovery.relocation_probe_index_release.entry_count",
+                                      bounded_telemetry_count(released_relocation_probe_entry_count));
+        metadata_probe_span.attribute("class_recovery.relocation_probe_index_release.estimated_capacity_bytes",
+                                      bounded_telemetry_count(estimated_relocation_probe_index_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed relocation probe index",
+            std::array{telemetry::Field{"entry_count",
+                                        bounded_telemetry_count(released_relocation_probe_entry_count)},
+                       telemetry::Field{"source_relocation_record_count",
+                                        bounded_telemetry_count(source_relocation_record_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_relocation_probe_index_bytes)},
+                       telemetry::Field{"remaining_entry_count",
+                                        bounded_telemetry_count(remaining_relocation_probe_entry_count)},
+                       telemetry::Field{"last_consumer", "virtual_table_metadata_probe_loop"},
+                       telemetry::Field{"estimate_scope",
+                                        "map_value_objects_and_address_space_name_capacity_excludes_tree_nodes_allocator"}});
+        relocation_probe_index_release_span.reset();
         metadata_probe_span.attribute("class_recovery.virtual_table_metadata_candidate_count",
                                       static_cast<std::int64_t>(metadata_candidate_count));
         metadata_probe_span.attribute("class_recovery.virtual_table_metadata_schema_validated_count",
