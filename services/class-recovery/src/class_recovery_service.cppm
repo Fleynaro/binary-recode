@@ -9121,6 +9121,64 @@ public:
                        telemetry::Field{"recursive_function_count",
                                         static_cast<std::int64_t>(recursive_function_count)}});
 
+        // SCC membership is durable in the compact per-function recursion flags; the traversal order and visited
+        // scratch rows no longer participate in lifetime-effect propagation or the later field walk.
+        std::optional<telemetry::Span> recursive_staging_release_span;
+        recursive_staging_release_span.emplace(
+            "class_recovery.release_consumed_recursive_component_staging",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_recursive_visited_function_count =
+            static_cast<std::uint64_t>(visited_functions.size());
+        const auto released_recursive_finish_order_function_count =
+            static_cast<std::uint64_t>(function_finish_order.size());
+        std::uint64_t estimated_recursive_staging_capacity_bytes{};
+        const auto visited_bit_capacity = static_cast<std::uint64_t>(visited_functions.capacity());
+        const auto visited_bit_capacity_bytes = visited_bit_capacity / 8U +
+            (visited_bit_capacity % 8U == 0U ? 0U : 1U);
+        add_saturated(estimated_recursive_staging_capacity_bytes, visited_bit_capacity_bytes);
+        add_capacity_bytes(estimated_recursive_staging_capacity_bytes, function_finish_order.capacity(),
+                           sizeof(std::uint32_t));
+        std::vector<bool>{}.swap(visited_functions);
+        std::vector<std::uint32_t>{}.swap(function_finish_order);
+        std::uint64_t remaining_recursive_staging_row_count{};
+        add_saturated(remaining_recursive_staging_row_count,
+                      static_cast<std::uint64_t>(visited_functions.size()));
+        add_saturated(remaining_recursive_staging_row_count,
+                      static_cast<std::uint64_t>(function_finish_order.size()));
+        recursive_staging_release_span->attribute(
+            "class_recovery.recursive_component_staging_release.visited_function_count",
+            bounded_telemetry_count(released_recursive_visited_function_count));
+        recursive_staging_release_span->attribute(
+            "class_recovery.recursive_component_staging_release.finish_order_function_count",
+            bounded_telemetry_count(released_recursive_finish_order_function_count));
+        recursive_staging_release_span->attribute(
+            "class_recovery.recursive_component_staging_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_recursive_staging_capacity_bytes));
+        recursive_staging_release_span->attribute(
+            "class_recovery.recursive_component_staging_release.remaining_row_count",
+            bounded_telemetry_count(remaining_recursive_staging_row_count));
+        recursive_staging_release_span->attribute(
+            "class_recovery.recursive_component_staging_release.last_consumer", "iterative_scc_classification");
+        recursive_staging_release_span->attribute(
+            "class_recovery.recursive_component_staging_release.strategy", "swap_after_component_labels_materialized");
+        recursive_staging_release_span->attribute(
+            "class_recovery.recursive_component_staging_release.estimate_scope",
+            "packed_visited_bit_payload_plus_finish_order_capacity_excludes_allocator");
+        recursive_staging_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released recursive component traversal staging",
+            std::array{telemetry::Field{"visited_function_count",
+                                        bounded_telemetry_count(released_recursive_visited_function_count)},
+                       telemetry::Field{"finish_order_function_count",
+                                        bounded_telemetry_count(released_recursive_finish_order_function_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_recursive_staging_capacity_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_telemetry_count(remaining_recursive_staging_row_count)},
+                       telemetry::Field{"last_consumer", "iterative_scc_classification"},
+                       telemetry::Field{"strategy", "swap_after_component_labels_materialized"}});
+        recursive_staging_release_span.reset();
+
         for (std::uint32_t function_index = 0U; function_index < function_may_end_object_lifetime.size();
              ++function_index) {
             if (!function_may_end_object_lifetime[function_index])
@@ -9137,6 +9195,92 @@ public:
                 lifetime_effect_worklist.push_back(caller);
             }
         }
+
+        // The effect fixed point is complete, and its per-function summary remains available for boundary labeling;
+        // release only the temporary call adjacency plus drained queue before assigning local CFG epochs.
+        std::optional<telemetry::Span> lifetime_call_adjacency_release_span;
+        lifetime_call_adjacency_release_span.emplace(
+            "class_recovery.release_consumed_lifetime_call_adjacency",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t lifetime_direct_callee_edge_count{};
+        std::uint64_t lifetime_direct_caller_edge_count{};
+        std::uint64_t estimated_lifetime_call_adjacency_capacity_bytes{};
+        add_capacity_bytes(estimated_lifetime_call_adjacency_capacity_bytes, local_direct_callees.capacity(),
+                           sizeof(std::vector<std::uint32_t>));
+        add_capacity_bytes(estimated_lifetime_call_adjacency_capacity_bytes, direct_callers.capacity(),
+                           sizeof(std::vector<std::uint32_t>));
+        for (const auto& callees : local_direct_callees) {
+            add_saturated(lifetime_direct_callee_edge_count, static_cast<std::uint64_t>(callees.size()));
+            add_capacity_bytes(estimated_lifetime_call_adjacency_capacity_bytes, callees.capacity(),
+                               sizeof(std::uint32_t));
+        }
+        for (const auto& callers : direct_callers) {
+            add_saturated(lifetime_direct_caller_edge_count, static_cast<std::uint64_t>(callers.size()));
+            add_capacity_bytes(estimated_lifetime_call_adjacency_capacity_bytes, callers.capacity(),
+                               sizeof(std::uint32_t));
+        }
+        const auto lifetime_call_adjacency_function_slot_count =
+            static_cast<std::uint64_t>(local_direct_callees.size());
+        const auto drained_lifetime_effect_worklist_entry_count =
+            static_cast<std::uint64_t>(lifetime_effect_worklist.size());
+        std::vector<std::vector<std::uint32_t>>{}.swap(local_direct_callees);
+        std::vector<std::vector<std::uint32_t>>{}.swap(direct_callers);
+        std::deque<std::uint32_t>{}.swap(lifetime_effect_worklist);
+        std::uint64_t remaining_lifetime_call_adjacency_slot_count{};
+        add_saturated(remaining_lifetime_call_adjacency_slot_count,
+                      static_cast<std::uint64_t>(local_direct_callees.size()));
+        add_saturated(remaining_lifetime_call_adjacency_slot_count,
+                      static_cast<std::uint64_t>(direct_callers.size()));
+        const auto remaining_lifetime_effect_worklist_entry_count =
+            static_cast<std::uint64_t>(lifetime_effect_worklist.size());
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.function_slot_count",
+            bounded_telemetry_count(lifetime_call_adjacency_function_slot_count));
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.forward_edge_count",
+            bounded_telemetry_count(lifetime_direct_callee_edge_count));
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.reverse_edge_count",
+            bounded_telemetry_count(lifetime_direct_caller_edge_count));
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_lifetime_call_adjacency_capacity_bytes));
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.drained_worklist_entry_count",
+            bounded_telemetry_count(drained_lifetime_effect_worklist_entry_count));
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.remaining_function_slot_count",
+            bounded_telemetry_count(remaining_lifetime_call_adjacency_slot_count));
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.remaining_worklist_entry_count",
+            bounded_telemetry_count(remaining_lifetime_effect_worklist_entry_count));
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.last_consumer", "transitive_lifetime_effect_propagation");
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.strategy", "swap_after_effect_worklist_drains");
+        lifetime_call_adjacency_release_span->attribute(
+            "class_recovery.lifetime_call_adjacency_release.estimate_scope",
+            "outer_and_inner_vector_capacity_excludes_allocator_and_deque_blocks");
+        lifetime_call_adjacency_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released lifetime call-effect adjacency",
+            std::array{telemetry::Field{"function_slot_count",
+                                        bounded_telemetry_count(lifetime_call_adjacency_function_slot_count)},
+                       telemetry::Field{"forward_edge_count",
+                                        bounded_telemetry_count(lifetime_direct_callee_edge_count)},
+                       telemetry::Field{"reverse_edge_count",
+                                        bounded_telemetry_count(lifetime_direct_caller_edge_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_lifetime_call_adjacency_capacity_bytes)},
+                       telemetry::Field{"drained_worklist_entry_count",
+                                        bounded_telemetry_count(drained_lifetime_effect_worklist_entry_count)},
+                       telemetry::Field{"remaining_function_slot_count",
+                                        bounded_telemetry_count(remaining_lifetime_call_adjacency_slot_count)},
+                       telemetry::Field{"remaining_worklist_entry_count",
+                                        bounded_telemetry_count(remaining_lifetime_effect_worklist_entry_count)},
+                       telemetry::Field{"last_consumer", "transitive_lifetime_effect_propagation"},
+                       telemetry::Field{"strategy", "swap_after_effect_worklist_drains"}});
+        lifetime_call_adjacency_release_span.reset();
 
         for (const auto& item : work) {
             const auto& graph = *item.graph;

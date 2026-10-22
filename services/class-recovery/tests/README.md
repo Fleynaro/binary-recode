@@ -446,7 +446,9 @@ documentation-only oracles and are never passed to the analyzer.
   function and one mutually recursive pair. It confirms repeated and adjacent RSP-relative coordinates remain MAY
   across potentially distinct activations, while the acyclic control still proves exact same-slot alias and adjacent
   slot disjointness. Schema-v38 round-trip preserves the explicit ambiguity marker, and the paired reports show the
-  query results beside each raw function graph.
+  query results beside each raw function graph. The same fixture checks the post-SCC scratch release, the exact three
+  forward/reverse call edges released after effect propagation, release ordering before local CFG epoch rows, zero
+  remainders, and matching lifecycle logs.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
   round-trips the contract through current schema-v45 persistence, checks span attributes, and emits paired semantic/raw

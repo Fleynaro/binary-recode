@@ -107,6 +107,11 @@ semantic model.
   `class_recovery.release_consumed_machine_read_fact_index` span/log releases that keyed map before metadata probing
   and reports its entry count, scoped address-key payload estimate, and zero remainder. The referenced machine-read
   facts stay in the durable model.
+- Recursive lifetime classification releases its `visited_functions` bit vector and DFS finish order once recursion
+  flags are durable. After transitive may-end effects reach their fixed point, the forward/reverse direct-call vectors
+  and drained work deque are released before per-function CFG epoch assignment. Dedicated spans/logs report SCC scratch
+  rows, call slots/edges, scoped vector-capacity estimates, and zero remaining storage; later epoch analysis keeps only
+  durable function summaries and per-operation results.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

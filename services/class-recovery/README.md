@@ -62,6 +62,11 @@ vectors. Sorting by both keys retains ascending formal iteration and the former 
 duplicate field rows; the eligible-field index is released immediately after initial worklist seeding, while binding
 ranges stay live through transitive scheduling. Stage telemetry records rows, groups, lookups, visits, capacity, and
 each index's separate last-use release boundary.
+The lifetime prepass releases iterative-SCC visitation/order rows after recursive components have been labeled, then
+releases its forward/reverse local-call adjacency after transitive may-end effects reach a fixed point. The remaining
+per-function recursion and lifetime summaries are the only inputs kept for local CFG epoch assignment. Lifecycle spans
+and logs report function/edge counts, scoped vector-buffer estimates, drained work, and zero remaining staging rows;
+allocator metadata and deque block capacities are excluded from the estimates.
 Typed invocation contexts expose their caller predicates separately from the exact call-argument or return binding;
 `query_context_call_bindings` retrieves those primary substitution relations through a compact context posting, so a
 client can inspect the matched actual/formal edge without scanning or conflating shared-callee calls. `find_node_views`

@@ -655,6 +655,7 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
 /// and disjointness results. The paired report shows all four machine graphs and the query-time alias outcomes.
 TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpen) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t self_entry = 0xA21400U;
     constexpr std::uint64_t mutual_a_entry = 0xA21500U;
     constexpr std::uint64_t mutual_b_entry = 0xA21600U;
@@ -811,15 +812,17 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
     EXPECT_EQ(decoded_alias->kind, SemanticMemoryAliasKind::may_alias);
     EXPECT_EQ(decoded_alias->reason, "recursive_stack_activation_identity_unknown");
 
+    const auto captured_lifetime_spans = spans.spans();
     const auto recursive_span = std::ranges::find(
-        spans.spans(), "class_recovery.classify_recursive_stack_activations", &telemetry::CapturedSpanRecord::name);
-    ASSERT_NE(recursive_span, spans.spans().end());
+        captured_lifetime_spans, "class_recovery.classify_recursive_stack_activations",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(recursive_span, captured_lifetime_spans.end());
     EXPECT_TRUE(std::ranges::any_of(recursive_span->attributes, [](const telemetry::Field& attribute) {
         return attribute.key == "class_recovery.recursive_call_component_count" &&
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) == 2;
     })) << "The iterative SCC pass must distinguish self recursion from one two-function component.";
-    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+    EXPECT_TRUE(std::ranges::any_of(captured_lifetime_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.query_memory_alias" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
                    return attribute.key == "class_recovery.memory_alias_recursive_stack_activation" &&
@@ -827,10 +830,97 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
                });
     })) << "The public alias-query span must report when recursion prevented an exact answer.";
 
-    const auto graph = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+    // The SCC rows and call adjacency must end at separate last-consumer boundaries before local CFG epoch work.
+    const auto recursive_staging_release = std::ranges::find(
+        captured_lifetime_spans, "class_recovery.release_consumed_recursive_component_staging",
+        &telemetry::CapturedSpanRecord::name);
+    const auto adjacency_release = std::ranges::find(
+        captured_lifetime_spans, "class_recovery.release_consumed_lifetime_call_adjacency",
+        &telemetry::CapturedSpanRecord::name);
+    const auto address_root_release = std::ranges::find(
+        captured_lifetime_spans, "class_recovery.release_consumed_interprocedural_address_roots",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(recursive_staging_release, captured_lifetime_spans.end());
+    ASSERT_NE(adjacency_release, captured_lifetime_spans.end());
+    ASSERT_NE(address_root_release, captured_lifetime_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_lifetime_spans.begin(), recursive_staging_release),
+              std::ranges::distance(captured_lifetime_spans.begin(), adjacency_release));
+    EXPECT_LT(std::ranges::distance(captured_lifetime_spans.begin(), adjacency_release),
+              std::ranges::distance(captured_lifetime_spans.begin(), address_root_release));
+    /// Reads one signed integer attribute from a captured span to verify the release contract.
+    /// @param record Immutable captured span whose lifecycle metric is inspected.
+    /// @param key Exact bounded attribute name emitted by the corresponding staging-release span.
+    /// @return The integer value, or no value when the attribute is absent or has a different telemetry type.
+    const auto integer_span_attribute = [](const telemetry::CapturedSpanRecord& record,
+                                           std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(record.attributes, key, &telemetry::Field::key);
+        if (attribute == record.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    ASSERT_EQ(integer_span_attribute(*recursive_staging_release,
+                                     "class_recovery.recursive_component_staging_release.visited_function_count"),
+              4);
+    ASSERT_EQ(integer_span_attribute(*recursive_staging_release,
+                                     "class_recovery.recursive_component_staging_release.finish_order_function_count"),
+              4);
+    ASSERT_GT(integer_span_attribute(*recursive_staging_release,
+                                     "class_recovery.recursive_component_staging_release.estimated_capacity_bytes"),
+              0);
+    EXPECT_EQ(integer_span_attribute(*recursive_staging_release,
+                                     "class_recovery.recursive_component_staging_release.remaining_row_count"),
+              0);
+    EXPECT_EQ(integer_span_attribute(*adjacency_release,
+                                     "class_recovery.lifetime_call_adjacency_release.function_slot_count"),
+              4);
+    EXPECT_EQ(integer_span_attribute(*adjacency_release,
+                                     "class_recovery.lifetime_call_adjacency_release.forward_edge_count"),
+              3);
+    EXPECT_EQ(integer_span_attribute(*adjacency_release,
+                                     "class_recovery.lifetime_call_adjacency_release.reverse_edge_count"),
+              3);
+    ASSERT_GT(integer_span_attribute(*adjacency_release,
+                                     "class_recovery.lifetime_call_adjacency_release.estimated_capacity_bytes"),
+              0);
+    EXPECT_EQ(integer_span_attribute(*adjacency_release,
+                                     "class_recovery.lifetime_call_adjacency_release.drained_worklist_entry_count"),
+              0);
+    EXPECT_EQ(integer_span_attribute(*adjacency_release,
+                                     "class_recovery.lifetime_call_adjacency_release.remaining_function_slot_count"),
+              0);
+    EXPECT_EQ(integer_span_attribute(*adjacency_release,
+                                     "class_recovery.lifetime_call_adjacency_release.remaining_worklist_entry_count"),
+              0);
+    const auto captured_lifetime_logs = logs.logs();
+    EXPECT_TRUE(std::ranges::any_of(captured_lifetime_logs, [](const telemetry::CapturedDiagnosticLog& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Released recursive component traversal staging" &&
+               std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                   return field.key == "remaining_row_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 0;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(captured_lifetime_logs, [](const telemetry::CapturedDiagnosticLog& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Released lifetime call-effect adjacency" &&
+               std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                   return field.key == "forward_edge_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 3;
+               }) &&
+               std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                   return field.key == "remaining_function_slot_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 0;
+               });
+    }));
+
+    const auto graph = std::ranges::find_if(captured_lifetime_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.build";
     });
-    ASSERT_NE(graph, spans.spans().end());
+    ASSERT_NE(graph, captured_lifetime_spans.end());
     EXPECT_TRUE(std::ranges::any_of(graph->attributes, [](const telemetry::Field& attribute) {
         return attribute.key == "class_recovery.recursive_stack_view_count" &&
                std::holds_alternative<std::int64_t>(attribute.value) &&
