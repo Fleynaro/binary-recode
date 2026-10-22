@@ -99,6 +99,10 @@ remaining consumer. Both are released before the incoming-relation indexes; life
 parity, their scoped vector-capacity and set-key estimate, whether the work budget truncated processing, and zero
 remaining entries. A budget-truncated loop has already recorded the model's partial-analysis frontier before its
 unprocessed staging rows are reclaimed.
+Three parallel per-field vectors track projection depth, hops within a recursive call component, and the original field
+row only while that loop is active. After projection, each durable field record carries its source-field provenance,
+so the vectors are released before incoming-relation-index cleanup. Their lifecycle span/log compare all three row
+counts with the durable field count, report vector-capacity bytes, and confirm zero residual rows.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is

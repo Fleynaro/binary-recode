@@ -2265,6 +2265,66 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldThroughAffineCallReceiverWithIn
     ASSERT_NE(logged_budget_status, worklist_release_log->fields.end());
     ASSERT_TRUE(std::holds_alternative<bool>(logged_budget_status->value));
     EXPECT_FALSE(std::get<bool>(logged_budget_status->value));
+
+    // Per-field hop and origin arrays mirror rows only while recursive/transitive projections are being built; the
+    // published model's own field rows must remain complete after these three bookkeeping vectors are reclaimed.
+    const auto field_bookkeeping_release = std::ranges::find(
+        spans.spans(), "class_recovery.release_consumed_field_projection_bookkeeping",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(field_bookkeeping_release, spans.spans().end());
+    const auto projection_hop_rows = integer_attribute(
+        field_bookkeeping_release->attributes,
+        "class_recovery.field_projection_bookkeeping_release.projection_hop_row_count");
+    const auto recursive_hop_rows = integer_attribute(
+        field_bookkeeping_release->attributes,
+        "class_recovery.field_projection_bookkeeping_release.recursive_hop_row_count");
+    const auto original_field_rows = integer_attribute(
+        field_bookkeeping_release->attributes,
+        "class_recovery.field_projection_bookkeeping_release.original_field_row_count");
+    const auto durable_field_rows = integer_attribute(
+        field_bookkeeping_release->attributes,
+        "class_recovery.field_projection_bookkeeping_release.durable_field_row_count");
+    const auto bookkeeping_bytes = integer_attribute(
+        field_bookkeeping_release->attributes,
+        "class_recovery.field_projection_bookkeeping_release.estimated_capacity_bytes");
+    ASSERT_TRUE(projection_hop_rows);
+    ASSERT_TRUE(recursive_hop_rows);
+    ASSERT_TRUE(original_field_rows);
+    ASSERT_TRUE(durable_field_rows);
+    ASSERT_TRUE(bookkeeping_bytes);
+    EXPECT_GT(*projection_hop_rows, 0);
+    EXPECT_EQ(*projection_hop_rows, *recursive_hop_rows);
+    EXPECT_EQ(*projection_hop_rows, *original_field_rows);
+    EXPECT_EQ(*projection_hop_rows, *durable_field_rows);
+    EXPECT_EQ(*durable_field_rows, static_cast<std::int64_t>(model.fields.size()));
+    EXPECT_GT(*bookkeeping_bytes, 0);
+    for (const auto key : {
+             "class_recovery.field_projection_bookkeeping_release.remaining_projection_hop_row_count",
+             "class_recovery.field_projection_bookkeeping_release.remaining_recursive_hop_row_count",
+             "class_recovery.field_projection_bookkeeping_release.remaining_original_field_row_count"}) {
+        const auto remaining_rows = integer_attribute(field_bookkeeping_release->attributes, key);
+        ASSERT_TRUE(remaining_rows) << key;
+        EXPECT_EQ(*remaining_rows, 0) << key;
+    }
+    const auto bookkeeping_parity = std::ranges::find(
+        field_bookkeeping_release->attributes,
+        "class_recovery.field_projection_bookkeeping_release.rows_match_durable_fields",
+        &telemetry::Field::key);
+    ASSERT_NE(bookkeeping_parity, field_bookkeeping_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(bookkeeping_parity->value));
+    EXPECT_TRUE(std::get<bool>(bookkeeping_parity->value));
+
+    const auto field_bookkeeping_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed field-projection bookkeeping";
+        });
+    ASSERT_NE(field_bookkeeping_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "projection_hop_row_count"), projection_hop_rows);
+    EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "recursive_hop_row_count"), recursive_hop_rows);
+    EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "original_field_row_count"), original_field_rows);
+    EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "durable_field_row_count"), durable_field_rows);
+    EXPECT_EQ(integer_attribute(field_bookkeeping_log->fields, "estimated_capacity_bytes"), bookkeeping_bytes);
 }
 
 } // namespace recode::services::class_recovery::regular_type_graph_tests

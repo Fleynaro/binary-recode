@@ -336,7 +336,9 @@ documentation-only oracles and are never passed to the analyzer.
   remainder at its last-consumer boundary, and mirrors the release counts in a structured log; the projected field
   and snapshot retain the same coordinate after that map is gone. The same case confirms the actual field-projection
   work queue and scheduled-pair dedup set contain matching nonempty rows, record that the work budget was not hit,
-  and release to zero with matching span/log counts after the field and snapshot have been checked. See its paired
+  and release to zero with matching span/log counts after the field and snapshot have been checked. Additional lifecycle
+  assertions verify that all three per-field hop/original-row vectors covered every durable field before release, that
+  each vector is empty afterward, and that span/log counts agree. See its paired
   [semantic report](reports/semantic_model/RegularTypeGraphAffineCallReceiverProjection.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphAffineCallReceiverProjection.md).
   `ClassRecoveryRegularTypeGraph.CompactIncomingIndexesPreserveCopyAndAdjustorTraversal` follows a call receiver

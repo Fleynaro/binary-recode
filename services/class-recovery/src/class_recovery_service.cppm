@@ -16262,6 +16262,95 @@ public:
                            "estimate_scope",
                            "vector_capacity_and_set_key_payload_excludes_tree_nodes_and_allocator_metadata"}});
         projection_worklist_release_span.reset();
+        // Projection depth, recursive-component hops, and the original-row back-reference drive only this work loop.
+        // The projected SemanticFieldObservation rows already retain their source-field and callsite provenance.
+        std::optional<telemetry::Span> projection_field_bookkeeping_release_span;
+        projection_field_bookkeeping_release_span.emplace(
+            "class_recovery.release_consumed_field_projection_bookkeeping",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_projection_hop_row_count =
+            static_cast<std::uint64_t>(projection_hops_by_field.size());
+        const auto released_projection_scc_hop_row_count =
+            static_cast<std::uint64_t>(projection_scc_hops_by_field.size());
+        const auto released_original_field_row_count =
+            static_cast<std::uint64_t>(original_field_by_projection.size());
+        const auto durable_projection_field_row_count = static_cast<std::uint64_t>(model->fields.size());
+        const bool projection_bookkeeping_rows_match_model =
+            released_projection_hop_row_count == durable_projection_field_row_count &&
+            released_projection_scc_hop_row_count == durable_projection_field_row_count &&
+            released_original_field_row_count == durable_projection_field_row_count;
+        std::uint64_t estimated_projection_field_bookkeeping_bytes{};
+        add_capacity_bytes(estimated_projection_field_bookkeeping_bytes, projection_hops_by_field.capacity(),
+                           sizeof(std::uint32_t));
+        add_capacity_bytes(estimated_projection_field_bookkeeping_bytes, projection_scc_hops_by_field.capacity(),
+                           sizeof(std::uint32_t));
+        add_capacity_bytes(estimated_projection_field_bookkeeping_bytes, original_field_by_projection.capacity(),
+                           sizeof(std::uint32_t));
+        std::vector<std::uint32_t>{}.swap(projection_hops_by_field);
+        std::vector<std::uint32_t>{}.swap(projection_scc_hops_by_field);
+        std::vector<std::uint32_t>{}.swap(original_field_by_projection);
+        const auto remaining_projection_hop_row_count =
+            static_cast<std::uint64_t>(projection_hops_by_field.size());
+        const auto remaining_projection_scc_hop_row_count =
+            static_cast<std::uint64_t>(projection_scc_hops_by_field.size());
+        const auto remaining_original_field_row_count =
+            static_cast<std::uint64_t>(original_field_by_projection.size());
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.projection_hop_row_count",
+            bounded_telemetry_count(released_projection_hop_row_count));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.recursive_hop_row_count",
+            bounded_telemetry_count(released_projection_scc_hop_row_count));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.original_field_row_count",
+            bounded_telemetry_count(released_original_field_row_count));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.durable_field_row_count",
+            bounded_telemetry_count(durable_projection_field_row_count));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_projection_field_bookkeeping_bytes));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.remaining_projection_hop_row_count",
+            bounded_telemetry_count(remaining_projection_hop_row_count));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.remaining_recursive_hop_row_count",
+            bounded_telemetry_count(remaining_projection_scc_hop_row_count));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.remaining_original_field_row_count",
+            bounded_telemetry_count(remaining_original_field_row_count));
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.rows_match_durable_fields",
+            projection_bookkeeping_rows_match_model);
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.last_consumer",
+            "interprocedural_field_projection_loop");
+        projection_field_bookkeeping_release_span->attribute(
+            "class_recovery.field_projection_bookkeeping_release.estimate_scope",
+            "three_uint32_vector_capacities_only");
+        projection_field_bookkeeping_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed field-projection bookkeeping",
+            std::array{telemetry::Field{"projection_hop_row_count",
+                                        bounded_telemetry_count(released_projection_hop_row_count)},
+                       telemetry::Field{"recursive_hop_row_count",
+                                        bounded_telemetry_count(released_projection_scc_hop_row_count)},
+                       telemetry::Field{"original_field_row_count",
+                                        bounded_telemetry_count(released_original_field_row_count)},
+                       telemetry::Field{"durable_field_row_count",
+                                        bounded_telemetry_count(durable_projection_field_row_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_projection_field_bookkeeping_bytes)},
+                       telemetry::Field{"remaining_projection_hop_row_count",
+                                        bounded_telemetry_count(remaining_projection_hop_row_count)},
+                       telemetry::Field{"remaining_recursive_hop_row_count",
+                                        bounded_telemetry_count(remaining_projection_scc_hop_row_count)},
+                       telemetry::Field{"remaining_original_field_row_count",
+                                        bounded_telemetry_count(remaining_original_field_row_count)},
+                       telemetry::Field{"rows_match_durable_fields", projection_bookkeeping_rows_match_model},
+                       telemetry::Field{"last_consumer", "interprocedural_field_projection_loop"},
+                       telemetry::Field{"estimate_scope", "three_uint32_vector_capacities_only"}});
+        projection_field_bookkeeping_release_span.reset();
         // Release these build-only indexes after the address walk's last lookup. Their compact rows borrow only fact
         // table ordinals, so no queryable semantic fact or snapshot row depends on these staging allocations.
         const auto exact_incoming_capacity_bytes_before_release =
