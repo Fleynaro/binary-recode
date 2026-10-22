@@ -507,7 +507,9 @@ documentation-only oracles and are never passed to the analyzer.
   additionally checks that the relocation-by-place map is released after its metadata-probe loop and before memory
   state projection, while both supported schemas, the unresolved decoy fact, and snapshot metadata remain intact.
   Its release span/log agree on populated map entries, relocation-source count, scoped byte estimate, last consumer,
-  and zero residual entries.
+  and zero residual entries. The same case verifies `metadata_rows_by_identity` has exactly one entry per durable
+  metadata fact before release, then checks its zero remainder and span/log parity while the metadata snapshot still
+  round-trips unchanged.
 - ClassRecoveryDispatchIntegration.NewMayTargetInvalidatesGuarantee uses one loop-carried CALLIND whose canonical
   RAX PHI joins a read-only image relocation with a backedge reload. The initially discovered preserving target writes
   a mutator address into the shared slot; feedback then adds the mutator as a MAY candidate at the same static callsite.

@@ -1719,6 +1719,60 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
         return field.key == "remaining_entry_count" && std::holds_alternative<std::int64_t>(field.value) &&
                std::get<std::int64_t>(field.value) == 0;
     }));
+    const auto metadata_dedup_release = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_virtual_table_metadata_dedup_index",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(metadata_dedup_release, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), metadata_dedup_release),
+              std::ranges::distance(captured_spans.begin(), memory_state_projection))
+        << "The metadata fact-to-row directory ends before subsequent memory analysis.";
+    const auto metadata_dedup_metric = [&](std::string_view key) {
+        return std::ranges::find(metadata_dedup_release->attributes, key, &telemetry::Field::key);
+    };
+    const auto dedup_entry_count = metadata_dedup_metric(
+        "class_recovery.virtual_table_metadata_dedup_release.entry_count");
+    ASSERT_NE(dedup_entry_count, metadata_dedup_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&dedup_entry_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&dedup_entry_count->value),
+              static_cast<std::int64_t>(model.virtual_table_metadata.size()));
+    EXPECT_GT(*std::get_if<std::int64_t>(&dedup_entry_count->value), 0);
+    const auto durable_metadata_fact_count = metadata_dedup_metric(
+        "class_recovery.virtual_table_metadata_dedup_release.durable_fact_count");
+    ASSERT_NE(durable_metadata_fact_count, metadata_dedup_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&durable_metadata_fact_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&durable_metadata_fact_count->value),
+              static_cast<std::int64_t>(model.virtual_table_metadata.size()));
+    const auto metadata_dedup_bytes = metadata_dedup_metric(
+        "class_recovery.virtual_table_metadata_dedup_release.estimated_capacity_bytes");
+    ASSERT_NE(metadata_dedup_bytes, metadata_dedup_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&metadata_dedup_bytes->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&metadata_dedup_bytes->value), 0);
+    const auto metadata_dedup_remainder = metadata_dedup_metric(
+        "class_recovery.virtual_table_metadata_dedup_release.remaining_entry_count");
+    ASSERT_NE(metadata_dedup_remainder, metadata_dedup_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&metadata_dedup_remainder->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&metadata_dedup_remainder->value), 0);
+    const auto metadata_dedup_consumer = metadata_dedup_metric(
+        "class_recovery.virtual_table_metadata_dedup_release.last_consumer");
+    ASSERT_NE(metadata_dedup_consumer, metadata_dedup_release->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&metadata_dedup_consumer->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&metadata_dedup_consumer->value),
+              "virtual_table_metadata_fact_publication");
+    const auto metadata_dedup_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed virtual-table metadata dedup index";
+        });
+    ASSERT_NE(metadata_dedup_log, logs.logs().end());
+    EXPECT_TRUE(std::ranges::any_of(metadata_dedup_log->fields, [&](const telemetry::Field& field) {
+        return field.key == "entry_count" && std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) ==
+                   *std::get_if<std::int64_t>(&dedup_entry_count->value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(metadata_dedup_log->fields, [](const telemetry::Field& field) {
+        return field.key == "remaining_entry_count" && std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 0;
+    }));
     const auto metadata_result = std::ranges::find(
         metadata_span->attributes, "recode.result", &telemetry::Field::key);
     ASSERT_NE(metadata_result, metadata_span->attributes.end());

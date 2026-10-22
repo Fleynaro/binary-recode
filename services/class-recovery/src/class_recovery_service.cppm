@@ -12475,6 +12475,63 @@ public:
                        telemetry::Field{"estimate_scope",
                                         "map_value_objects_and_address_space_name_capacity_excludes_tree_nodes_allocator"}});
         relocation_probe_index_release_span.reset();
+        // Metadata facts and merged CALLIND provenance now live in the model vector; this key-to-row map only
+        // supported duplicate suppression and conflict checks while candidates were being published.
+        std::optional<telemetry::Span> metadata_dedup_index_release_span;
+        metadata_dedup_index_release_span.emplace(
+            "class_recovery.release_consumed_virtual_table_metadata_dedup_index",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_metadata_dedup_entry_count =
+            static_cast<std::uint64_t>(metadata_rows_by_identity.size());
+        std::uint64_t estimated_metadata_dedup_index_bytes{};
+        add_capacity_bytes(estimated_metadata_dedup_index_bytes, metadata_rows_by_identity.size(),
+                           sizeof(decltype(metadata_rows_by_identity)::value_type));
+        for (const auto& [key, row_index] : metadata_rows_by_identity) {
+            static_cast<void>(row_index);
+            add_capacity_bytes(estimated_metadata_dedup_index_bytes, std::get<0>(key).space.name().capacity(),
+                               sizeof(char));
+        }
+        decltype(metadata_rows_by_identity){}.swap(metadata_rows_by_identity);
+        const auto remaining_metadata_dedup_entry_count =
+            static_cast<std::uint64_t>(metadata_rows_by_identity.size());
+        metadata_dedup_index_release_span->attribute(
+            "class_recovery.virtual_table_metadata_dedup_release.entry_count",
+            bounded_telemetry_count(released_metadata_dedup_entry_count));
+        metadata_dedup_index_release_span->attribute(
+            "class_recovery.virtual_table_metadata_dedup_release.durable_fact_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(model->virtual_table_metadata.size())));
+        metadata_dedup_index_release_span->attribute(
+            "class_recovery.virtual_table_metadata_dedup_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_metadata_dedup_index_bytes));
+        metadata_dedup_index_release_span->attribute(
+            "class_recovery.virtual_table_metadata_dedup_release.remaining_entry_count",
+            bounded_telemetry_count(remaining_metadata_dedup_entry_count));
+        metadata_dedup_index_release_span->attribute(
+            "class_recovery.virtual_table_metadata_dedup_release.last_consumer",
+            "virtual_table_metadata_fact_publication");
+        metadata_dedup_index_release_span->attribute(
+            "class_recovery.virtual_table_metadata_dedup_release.estimate_scope",
+            "map_value_objects_and_address_space_name_capacity_excludes_tree_nodes_allocator");
+        metadata_dedup_index_release_span->result("released");
+        metadata_probe_span.attribute("class_recovery.virtual_table_metadata_dedup_release.entry_count",
+                                      bounded_telemetry_count(released_metadata_dedup_entry_count));
+        metadata_probe_span.attribute("class_recovery.virtual_table_metadata_dedup_release.estimated_capacity_bytes",
+                                      bounded_telemetry_count(estimated_metadata_dedup_index_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed virtual-table metadata dedup index",
+            std::array{telemetry::Field{"entry_count",
+                                        bounded_telemetry_count(released_metadata_dedup_entry_count)},
+                       telemetry::Field{"durable_fact_count",
+                                        bounded_telemetry_count(
+                                            static_cast<std::uint64_t>(model->virtual_table_metadata.size()))},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_metadata_dedup_index_bytes)},
+                       telemetry::Field{"remaining_entry_count",
+                                        bounded_telemetry_count(remaining_metadata_dedup_entry_count)},
+                       telemetry::Field{"last_consumer", "virtual_table_metadata_fact_publication"},
+                       telemetry::Field{"estimate_scope",
+                                        "map_value_objects_and_address_space_name_capacity_excludes_tree_nodes_allocator"}});
+        metadata_dedup_index_release_span.reset();
         metadata_probe_span.attribute("class_recovery.virtual_table_metadata_candidate_count",
                                       static_cast<std::int64_t>(metadata_candidate_count));
         metadata_probe_span.attribute("class_recovery.virtual_table_metadata_schema_validated_count",

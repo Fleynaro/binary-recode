@@ -149,6 +149,10 @@ unresolved metadata rows and their read provenance have already been copied into
 `class_recovery.release_consumed_relocation_probe_index` span/log records distinct map entries, manifest relocation
 rows, an address-space-name payload estimate, the last consumer, and a zero remainder, excluding map-node and
 allocator overhead.
+The metadata fact-identity map, `metadata_rows_by_identity`, is released at the same probe boundary after all
+candidate facts have been deduplicated or merged and conflict checks are complete. The durable metadata vector and
+each fact's CALLIND provenance remain available to query, explain, and snapshot operations. Its own release span/log
+reports dedup entries against durable facts, address-space-name payload estimate, last consumer, and zero remainder.
 The pointer-formal prepass also caches resolver results for the later ABI call-argument scan. That scan borrows cached
 alternatives instead of copying their provenance payload; immediately after its final lookup, the cache is swapped out
 before callback and memory-state projection. The
