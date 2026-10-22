@@ -13971,9 +13971,10 @@ public:
             *model, work, policy.maximum_work_items, query_environment->session_identity);
         // Use-observation and abstract-memory derivation both inspect raw accesses, so reclaim them only after both
         // stages finish. Their durable role, points-to, and memory-state products now own the facts later projections use.
-        telemetry::Span memory_access_release_span{"class_recovery.release_consumed_memory_accesses",
-                                                   telemetry::current_operation_id(),
-                                                   telemetry::SpanKind::internal, "class_recovery"};
+        std::optional<telemetry::Span> memory_access_release_span;
+        memory_access_release_span.emplace("class_recovery.release_consumed_memory_accesses",
+                                           telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "class_recovery");
         std::uint64_t released_memory_access_count{};
         std::uint64_t released_memory_predecessor_count{};
         std::uint64_t estimated_released_memory_access_bytes{};
@@ -13990,20 +13991,20 @@ public:
             }
             std::vector<GlobalDfgMemoryAccess>{}.swap(accesses);
         }
-        memory_access_release_span.attribute(
+        memory_access_release_span->attribute(
             "class_recovery.memory_access_release.access_count",
             bounded_telemetry_count(released_memory_access_count));
-        memory_access_release_span.attribute(
+        memory_access_release_span->attribute(
             "class_recovery.memory_access_release.predecessor_count",
             bounded_telemetry_count(released_memory_predecessor_count));
-        memory_access_release_span.attribute(
+        memory_access_release_span->attribute(
             "class_recovery.memory_access_release.estimated_bytes",
             bounded_telemetry_count(estimated_released_memory_access_bytes));
-        memory_access_release_span.attribute(
+        memory_access_release_span->attribute(
             "class_recovery.memory_access_release.remaining_access_count", std::int64_t{0});
-        memory_access_release_span.attribute(
+        memory_access_release_span->attribute(
             "class_recovery.memory_access_release.estimate_scope", "vector_capacity_only");
-        memory_access_release_span.result("released");
+        memory_access_release_span->result("released");
         span.attribute("class_recovery.memory_access_release.remaining_access_count", std::int64_t{0});
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Released consumed memory-access projection storage",
@@ -14012,17 +14013,152 @@ public:
                                         bounded_telemetry_count(released_memory_predecessor_count)},
                        telemetry::Field{"estimated_bytes",
                                         bounded_telemetry_count(estimated_released_memory_access_bytes)}});
+        memory_access_release_span.reset();
         derive_observed_layout_shapes(*model);
+        // Every graph-backed evidence pass has finished at this point. Guard text still needs each function's compact
+        // unique-space alpha map, but it does not need the large operation/value/CFG projection beside that map.
+        std::optional<telemetry::Span> graph_projection_release_span;
+        graph_projection_release_span.emplace(
+            "class_recovery.release_consumed_graph_projections", telemetry::current_operation_id(),
+            telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_graph_projection_function_count{};
+        std::uint64_t released_graph_projection_operation_count{};
+        std::uint64_t released_graph_projection_value_count{};
+        std::uint64_t released_graph_projection_operation_input_count{};
+        std::uint64_t released_graph_projection_value_input_count{};
+        std::uint64_t released_graph_projection_phi_edge_count{};
+        std::uint64_t released_graph_projection_cfg_edge_count{};
+        std::uint64_t released_graph_projection_call_count{};
+        std::uint64_t released_graph_projection_local_input_read_count{};
+        std::uint64_t released_graph_projection_guard_count{};
+        std::uint64_t estimated_released_graph_projection_vector_bytes{};
+        for (auto& item : work) {
+            if (!item.graph)
+                continue;
+            const auto& graph = *item.graph;
+            add_saturated(released_graph_projection_function_count, 1U);
+            add_saturated(released_graph_projection_operation_count,
+                          static_cast<std::uint64_t>(graph.operations.size()));
+            add_saturated(released_graph_projection_value_count, static_cast<std::uint64_t>(graph.values.size()));
+            add_saturated(released_graph_projection_cfg_edge_count, static_cast<std::uint64_t>(graph.cfg_edges.size()));
+            add_saturated(released_graph_projection_call_count,
+                          static_cast<std::uint64_t>(graph.call_boundaries.size()));
+            add_saturated(released_graph_projection_local_input_read_count,
+                          static_cast<std::uint64_t>(graph.local_input_reads.size()));
+            add_saturated(released_graph_projection_guard_count,
+                          static_cast<std::uint64_t>(graph.operation_guards.size()));
+            add_capacity_bytes(estimated_released_graph_projection_vector_bytes,
+                               graph.source_body_manifest.exact_ranges.capacity(),
+                               sizeof(GlobalDfgSourceBodyRange));
+            add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.cfg_edges.capacity(),
+                               sizeof(GlobalDfgCfgEdge));
+            add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.operations.capacity(),
+                               sizeof(GlobalDfgOperation));
+            add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.values.capacity(),
+                               sizeof(GlobalDfgValue));
+            add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.call_boundaries.capacity(),
+                               sizeof(GlobalDfgCallBoundary));
+            add_capacity_bytes(estimated_released_graph_projection_vector_bytes, graph.local_input_reads.capacity(),
+                               sizeof(GlobalDfgLocalInputRead));
+            for (const auto& operation : graph.operations) {
+                add_saturated(released_graph_projection_operation_input_count,
+                              static_cast<std::uint64_t>(operation.inputs.size()));
+                add_capacity_bytes(estimated_released_graph_projection_vector_bytes, operation.inputs.capacity(),
+                                   sizeof(GlobalDfgId));
+                add_capacity_bytes(estimated_released_graph_projection_vector_bytes,
+                                   operation.low_pcode.inputs.capacity(), sizeof(StorageLocation));
+            }
+            for (const auto& value : graph.values) {
+                add_saturated(released_graph_projection_value_input_count,
+                              static_cast<std::uint64_t>(value.inputs.size()));
+                add_saturated(released_graph_projection_phi_edge_count,
+                              static_cast<std::uint64_t>(value.phi_incoming_edges.size()));
+                add_capacity_bytes(estimated_released_graph_projection_vector_bytes, value.inputs.capacity(),
+                                   sizeof(GlobalDfgId));
+                add_capacity_bytes(estimated_released_graph_projection_vector_bytes,
+                                   value.phi_incoming_edges.capacity(), sizeof(GlobalDfgId));
+                add_capacity_bytes(estimated_released_graph_projection_vector_bytes, value.uses.capacity(),
+                                   sizeof(GlobalDfgUseRef));
+            }
+            // FunctionWork retains unique_storage_slots for the upcoming ASLR-stable guard normalization only.
+            item.graph.reset();
+        }
+        // Recount after resetting owners so the bounded stage metric records an observed remainder, not an assumption.
+        const auto remaining_graph_projection_count = static_cast<std::uint64_t>(std::ranges::count_if(
+            work, [](const FunctionWork& item) { return item.graph != nullptr; }));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.function_count",
+            bounded_telemetry_count(released_graph_projection_function_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.operation_count",
+            bounded_telemetry_count(released_graph_projection_operation_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.value_count",
+            bounded_telemetry_count(released_graph_projection_value_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.operation_input_count",
+            bounded_telemetry_count(released_graph_projection_operation_input_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.value_input_count",
+            bounded_telemetry_count(released_graph_projection_value_input_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.phi_edge_count",
+            bounded_telemetry_count(released_graph_projection_phi_edge_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.cfg_edge_count",
+            bounded_telemetry_count(released_graph_projection_cfg_edge_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.call_count",
+            bounded_telemetry_count(released_graph_projection_call_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.local_input_read_count",
+            bounded_telemetry_count(released_graph_projection_local_input_read_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.guard_count",
+            bounded_telemetry_count(released_graph_projection_guard_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.remaining_projection_count",
+            bounded_telemetry_count(remaining_graph_projection_count));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.retained_function_work_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.estimated_vector_bytes",
+            bounded_telemetry_count(estimated_released_graph_projection_vector_bytes));
+        graph_projection_release_span->attribute(
+            "class_recovery.graph_projection_release.estimate_scope", "tracked_graph_vector_capacities_only");
+        graph_projection_release_span->result("released");
+        span.attribute("class_recovery.graph_projection_release.remaining_projection_count",
+                       bounded_telemetry_count(remaining_graph_projection_count));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed graph projections before guard normalization",
+            std::array{telemetry::Field{"function_count",
+                                        bounded_telemetry_count(released_graph_projection_function_count)},
+                       telemetry::Field{"operation_count",
+                                        bounded_telemetry_count(released_graph_projection_operation_count)},
+                       telemetry::Field{"value_count", bounded_telemetry_count(released_graph_projection_value_count)},
+                       telemetry::Field{"cfg_edge_count",
+                                        bounded_telemetry_count(released_graph_projection_cfg_edge_count)},
+                       telemetry::Field{"estimated_vector_bytes",
+                                        bounded_telemetry_count(estimated_released_graph_projection_vector_bytes)}});
+        graph_projection_release_span.reset();
         // Global DFG's human-readable guard expressions name unique-space allocations directly. Replacing those
         // values with per-function alpha slots keeps both reports and the semantic fingerprint stable under ASLR.
+        std::optional<telemetry::Span> guard_normalization_span;
+        guard_normalization_span.emplace("class_recovery.normalize_guard_text",
+                                         telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t normalized_guard_text_count{};
         std::vector<const FunctionWork*> function_work_by_index(model->functions.size());
         for (const auto& item : work)
             if (item.function_index < function_work_by_index.size())
                 function_work_by_index[item.function_index] = &item;
         const auto normalize_guard = [&](std::uint32_t function_index, std::string& guard) {
-            if (function_index < function_work_by_index.size() && function_work_by_index[function_index])
+            if (function_index < function_work_by_index.size() && function_work_by_index[function_index]) {
                 guard = normalize_unique_storage_text(
                     std::move(guard), function_work_by_index[function_index]->unique_storage_slots);
+                add_saturated(normalized_guard_text_count, 1U);
+            }
         };
         for (auto& field : model->fields) {
             if (field.operation_occurrence < model->occurrences.size())
@@ -14050,138 +14186,67 @@ public:
         }
         for (auto& context : model->contexts)
             normalize_guard(context.function_index, context.predicate);
+        guard_normalization_span->attribute(
+            "class_recovery.guard_normalization.guard_text_count",
+            bounded_telemetry_count(normalized_guard_text_count));
+        guard_normalization_span->attribute(
+            "class_recovery.guard_normalization.function_work_count",
+            bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
+        guard_normalization_span->attribute(
+            "class_recovery.guard_normalization.remaining_graph_projection_count",
+            bounded_telemetry_count(remaining_graph_projection_count));
+        guard_normalization_span->result("complete");
+        span.attribute("class_recovery.guard_normalization.remaining_graph_projection_count",
+                       bounded_telemetry_count(remaining_graph_projection_count));
+        guard_normalization_span.reset();
 
-        // Guard rendering is the final consumer of the per-function normalization maps. Release the entire detached
-        // graph working set before building the model's secondary query index, so both representations are not kept
-        // live at once; semantic occurrences, relations, and evidence are already owned by the model.
-        telemetry::Span projection_release_span{"class_recovery.release_consumed_detached_projections",
-                                                telemetry::current_operation_id(),
-                                                telemetry::SpanKind::internal, "class_recovery"};
-        std::uint64_t released_projection_function_count{};
-        std::uint64_t released_projection_operation_count{};
-        std::uint64_t released_projection_value_count{};
-        std::uint64_t released_projection_operation_input_count{};
-        std::uint64_t released_projection_value_input_count{};
-        std::uint64_t released_projection_phi_edge_count{};
-        std::uint64_t released_projection_cfg_edge_count{};
-        std::uint64_t released_projection_call_count{};
-        std::uint64_t released_projection_local_input_read_count{};
-        std::uint64_t released_projection_guard_count{};
+        // Guard normalization needs only the compact alpha maps. Now reclaim those maps and their owner work items
+        // before rebuilding the query index, without holding the operation/value projections through that phase.
+        std::optional<telemetry::Span> function_work_release_span;
+        function_work_release_span.emplace("class_recovery.release_consumed_function_work",
+                                           telemetry::current_operation_id(),
+                                           telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_function_work_count{};
         std::uint64_t released_projection_unique_storage_slot_count{};
-        std::uint64_t estimated_released_projection_vector_bytes{};
-        add_saturated(released_projection_function_count, static_cast<std::uint64_t>(work.size()));
-        add_capacity_bytes(estimated_released_projection_vector_bytes, work.capacity(), sizeof(FunctionWork));
-        add_capacity_bytes(estimated_released_projection_vector_bytes, function_work_by_index.capacity(),
+        std::uint64_t estimated_released_function_work_vector_bytes{};
+        add_saturated(released_function_work_count, static_cast<std::uint64_t>(work.size()));
+        add_capacity_bytes(estimated_released_function_work_vector_bytes, work.capacity(), sizeof(FunctionWork));
+        add_capacity_bytes(estimated_released_function_work_vector_bytes, function_work_by_index.capacity(),
                            sizeof(const FunctionWork*));
         for (const auto& item : work) {
             add_saturated(released_projection_unique_storage_slot_count,
                           static_cast<std::uint64_t>(item.unique_storage_slots.size()));
-            add_capacity_bytes(estimated_released_projection_vector_bytes, item.unique_storage_slots.capacity(),
+            add_capacity_bytes(estimated_released_function_work_vector_bytes, item.unique_storage_slots.capacity(),
                                sizeof(UniqueStorageSlot));
-            if (!item.graph)
-                continue;
-            const auto& graph = *item.graph;
-            add_saturated(released_projection_operation_count,
-                          static_cast<std::uint64_t>(graph.operations.size()));
-            add_saturated(released_projection_value_count, static_cast<std::uint64_t>(graph.values.size()));
-            add_saturated(released_projection_cfg_edge_count, static_cast<std::uint64_t>(graph.cfg_edges.size()));
-            add_saturated(released_projection_call_count,
-                          static_cast<std::uint64_t>(graph.call_boundaries.size()));
-            add_saturated(released_projection_local_input_read_count,
-                          static_cast<std::uint64_t>(graph.local_input_reads.size()));
-            add_saturated(released_projection_guard_count,
-                          static_cast<std::uint64_t>(graph.operation_guards.size()));
-            add_capacity_bytes(estimated_released_projection_vector_bytes,
-                               graph.source_body_manifest.exact_ranges.capacity(),
-                               sizeof(GlobalDfgSourceBodyRange));
-            add_capacity_bytes(estimated_released_projection_vector_bytes, graph.cfg_edges.capacity(),
-                               sizeof(GlobalDfgCfgEdge));
-            add_capacity_bytes(estimated_released_projection_vector_bytes, graph.operations.capacity(),
-                               sizeof(GlobalDfgOperation));
-            add_capacity_bytes(estimated_released_projection_vector_bytes, graph.values.capacity(),
-                               sizeof(GlobalDfgValue));
-            add_capacity_bytes(estimated_released_projection_vector_bytes, graph.call_boundaries.capacity(),
-                               sizeof(GlobalDfgCallBoundary));
-            add_capacity_bytes(estimated_released_projection_vector_bytes, graph.local_input_reads.capacity(),
-                               sizeof(GlobalDfgLocalInputRead));
-            for (const auto& operation : graph.operations) {
-                add_saturated(released_projection_operation_input_count,
-                              static_cast<std::uint64_t>(operation.inputs.size()));
-                add_capacity_bytes(estimated_released_projection_vector_bytes, operation.inputs.capacity(),
-                                   sizeof(GlobalDfgId));
-                add_capacity_bytes(estimated_released_projection_vector_bytes,
-                                   operation.low_pcode.inputs.capacity(), sizeof(StorageLocation));
-            }
-            for (const auto& value : graph.values) {
-                add_saturated(released_projection_value_input_count,
-                              static_cast<std::uint64_t>(value.inputs.size()));
-                add_saturated(released_projection_phi_edge_count,
-                              static_cast<std::uint64_t>(value.phi_incoming_edges.size()));
-                add_capacity_bytes(estimated_released_projection_vector_bytes, value.inputs.capacity(),
-                                   sizeof(GlobalDfgId));
-                add_capacity_bytes(estimated_released_projection_vector_bytes, value.phi_incoming_edges.capacity(),
-                                   sizeof(GlobalDfgId));
-                add_capacity_bytes(estimated_released_projection_vector_bytes, value.uses.capacity(),
-                                   sizeof(GlobalDfgUseRef));
-            }
         }
-        projection_release_span.attribute(
-            "class_recovery.projection_release.function_count",
-            bounded_telemetry_count(released_projection_function_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.operation_count",
-            bounded_telemetry_count(released_projection_operation_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.value_count",
-            bounded_telemetry_count(released_projection_value_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.operation_input_count",
-            bounded_telemetry_count(released_projection_operation_input_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.value_input_count",
-            bounded_telemetry_count(released_projection_value_input_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.phi_edge_count",
-            bounded_telemetry_count(released_projection_phi_edge_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.cfg_edge_count",
-            bounded_telemetry_count(released_projection_cfg_edge_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.call_count",
-            bounded_telemetry_count(released_projection_call_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.local_input_read_count",
-            bounded_telemetry_count(released_projection_local_input_read_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.guard_count",
-            bounded_telemetry_count(released_projection_guard_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.unique_storage_slot_count",
+        function_work_release_span->attribute(
+            "class_recovery.function_work_release.function_count",
+            bounded_telemetry_count(released_function_work_count));
+        function_work_release_span->attribute(
+            "class_recovery.function_work_release.unique_storage_slot_count",
             bounded_telemetry_count(released_projection_unique_storage_slot_count));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.estimated_vector_bytes",
-            bounded_telemetry_count(estimated_released_projection_vector_bytes));
-        projection_release_span.attribute(
-            "class_recovery.projection_release.estimate_scope", "tracked_vector_capacities_only");
+        function_work_release_span->attribute(
+            "class_recovery.function_work_release.estimated_vector_bytes",
+            bounded_telemetry_count(estimated_released_function_work_vector_bytes));
+        function_work_release_span->attribute(
+            "class_recovery.function_work_release.estimate_scope", "selected_vector_capacities_only");
         std::vector<const FunctionWork*>{}.swap(function_work_by_index);
         std::vector<FunctionWork>{}.swap(work);
-        projection_release_span.attribute(
-            "class_recovery.projection_release.remaining_function_count",
+        function_work_release_span->attribute(
+            "class_recovery.function_work_release.remaining_function_count",
             bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
-        projection_release_span.result("released");
-        span.attribute("class_recovery.projection_release.remaining_function_count",
+        function_work_release_span->result("released");
+        span.attribute("class_recovery.function_work_release.remaining_function_count",
                       bounded_telemetry_count(static_cast<std::uint64_t>(work.size())));
         telemetry::log_required(
-            telemetry::Severity::info, "class_recovery", "Released detached graph projections before model indexing",
+            telemetry::Severity::info, "class_recovery", "Released guard-normalization work before model indexing",
             std::array{telemetry::Field{"function_count",
-                                        bounded_telemetry_count(released_projection_function_count)},
-                       telemetry::Field{"operation_count",
-                                        bounded_telemetry_count(released_projection_operation_count)},
-                       telemetry::Field{"value_count", bounded_telemetry_count(released_projection_value_count)},
-                       telemetry::Field{"cfg_edge_count",
-                                        bounded_telemetry_count(released_projection_cfg_edge_count)},
+                                        bounded_telemetry_count(released_function_work_count)},
+                       telemetry::Field{"unique_storage_slot_count",
+                                        bounded_telemetry_count(released_projection_unique_storage_slot_count)},
                        telemetry::Field{"estimated_vector_bytes",
-                                        bounded_telemetry_count(estimated_released_projection_vector_bytes)}});
+                                        bounded_telemetry_count(estimated_released_function_work_vector_bytes)}});
+        function_work_release_span.reset();
 
         const auto only_resumable_dependency_frontiers = std::ranges::all_of(
             model->frontiers, [](const SemanticFrontier& frontier) {

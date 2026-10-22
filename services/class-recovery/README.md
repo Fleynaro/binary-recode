@@ -94,14 +94,17 @@ lookups binary-search that vector directly instead of retaining a second `std::m
 tree node per function. Equal anchors select the first content-sorted row, matching the former map's insertion result.
 The graph-handoff span and log expose the bounded lookup-strategy name; the existing function count describes its
 search corpus.
-After final guard normalization, the builder also destroys the entire detached `FunctionWork` collection before
-constructing the semantic model's secondary query index. At this point durable operations, values, fields, relations,
-contexts, memory facts, and normalized guards are owned by the model. The
-`class_recovery.release_consumed_detached_projections` span records row/input counts and an estimate of selected
-vector capacities, then reports zero remaining function work. The estimate excludes map nodes, allocator metadata,
-and dynamically allocated strings or other indirect payloads. Releasing this temporary graph representation before
-query-index construction avoids keeping both full representations live at once; it is not an on-disk spill format and
-does not bound the final semantic model itself.
+After observed-layout derivation, the builder releases each detached graph projection before normalizing guard text.
+At this point operation/value, call, CFG, and raw memory rows have no remaining consumers; guard normalization still
+uses the compact per-function unique-space alpha maps retained in `FunctionWork`. The
+`class_recovery.release_consumed_graph_projections` span records released graph row/input counts, selected nested
+vector-capacity bytes, and zero remaining projections. A following
+`class_recovery.normalize_guard_text` span records how many guard strings use those alpha maps. Once normalization
+finishes, `class_recovery.release_consumed_function_work` records the compact-work release and zero remaining work
+before the secondary query index is built. The byte estimates cover only their named vector capacities; they exclude
+map nodes, allocator metadata, dynamically allocated strings, and other indirect payloads. This sequencing releases
+the largest temporary graph rows earlier while preserving relocation-stable guard rendering. It is not an on-disk
+spill format and does not bound the final semantic model itself.
 FunctionWork's operation/value occurrence indexes are fixed base/count descriptors over the model's append-order
 occurrence rows. The builder emits one-based operation and value IDs in vector order, so each dense local namespace
 maps arithmetically into its own contiguous occurrence range. Class Recovery validates every ID against that order

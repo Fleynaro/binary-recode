@@ -80,10 +80,10 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryResidencyTest.ConsumedMemoryAccessesAreReleasedBeforeFieldProjection` uses three raw memory reads to
   check exact access and predecessor counts, nonzero released-capacity telemetry, and zero raw access rows after the
   memory-state, use-role, and abstract-memory passes have finished. The
-  `ClassRecoveryResidencyTest.DetachedGraphProjectionsAreReleasedBeforeModelIndexing` regression compares counts to
-  the exact source graph, verifies
-  semantic scan statistics remain intact, and checks the detached work collection reaches zero before query-index
-  construction.
+  `ClassRecoveryResidencyTest.GraphProjectionsAreReleasedBeforeGuardNormalization` regression compares released row
+  counts to the exact source graph, checks that graph rows are gone before guard normalization while its alpha maps
+  remain live, verifies field evidence and scan statistics survive, and confirms the work collection reaches zero
+  before query-index construction.
   `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies three exact-address
   memory observations remain visible after the temporary per-function access-to-field join switches to a sorted flat
   pair vector; it also checks the compact-row and duplicate-ID telemetry. The

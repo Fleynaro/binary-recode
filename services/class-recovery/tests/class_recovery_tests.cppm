@@ -6278,10 +6278,9 @@ TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldPro
         << "All raw access rows must be gone after memory-state, use-role, and points-to consumers finish.";
 }
 
-/// Verifies all detached graph projections are released after guard normalization but before final query indexing.
-/// The model statistics must retain the exact machine scan counts even though the temporary operation/value graph
-/// vectors are gone before the build returns.
-TEST(ClassRecoveryResidencyTest, DetachedGraphProjectionsAreReleasedBeforeModelIndexing) {
+/// Verifies graph bodies are released before guard normalization while compact alpha maps remain until their last use.
+/// The model must retain its scanned rows and field facts after graph projections and then FunctionWork are reclaimed.
+TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormalization) {
     telemetry::SpanCaptureScope spans;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
@@ -6298,42 +6297,83 @@ TEST(ClassRecoveryResidencyTest, DetachedGraphProjectionsAreReleasedBeforeModelI
     EXPECT_EQ((*model)->statistics.operations_scanned, expected_operations);
     EXPECT_EQ((*model)->statistics.values_scanned, expected_values);
 
+    EXPECT_FALSE((*model)->fields.empty())
+        << "Graph-body reclamation must preserve the memory-backed field evidence already transferred to the model.";
+
     const auto captured_spans = spans.spans();
-    const auto release_span = std::ranges::find(
-        captured_spans, "class_recovery.release_consumed_detached_projections",
+    const auto graph_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_graph_projections",
         &telemetry::CapturedSpanRecord::name);
-    ASSERT_NE(release_span, captured_spans.end());
+    const auto guard_normalization_span = std::ranges::find(
+        captured_spans, "class_recovery.normalize_guard_text", &telemetry::CapturedSpanRecord::name);
+    const auto function_work_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_function_work", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(graph_release_span, captured_spans.end());
+    ASSERT_NE(guard_normalization_span, captured_spans.end());
+    ASSERT_NE(function_work_release_span, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), graph_release_span),
+              std::ranges::distance(captured_spans.begin(), guard_normalization_span))
+        << "Large graph rows must be released before guard normalization starts.";
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), guard_normalization_span),
+              std::ranges::distance(captured_spans.begin(), function_work_release_span))
+        << "Unique-space alpha maps must remain alive through guard normalization and be released immediately after.";
     // Keyed lookup avoids coupling the lifecycle regression to attribute registration order.
     const auto metric = [&](std::string_view key) {
-        return std::ranges::find_if(release_span->attributes, [&](const telemetry::Field& field) {
+        return std::ranges::find_if(graph_release_span->attributes, [&](const telemetry::Field& field) {
             return field.key == key;
         });
     };
-    const auto operation_count_field = metric("class_recovery.projection_release.operation_count");
-    ASSERT_NE(operation_count_field, release_span->attributes.end());
+    const auto operation_count_field = metric("class_recovery.graph_projection_release.operation_count");
+    ASSERT_NE(operation_count_field, graph_release_span->attributes.end());
     const auto* operation_count = std::get_if<std::int64_t>(&operation_count_field->value);
     ASSERT_NE(operation_count, nullptr);
     EXPECT_EQ(*operation_count, static_cast<std::int64_t>(expected_operations));
 
-    const auto value_count_field = metric("class_recovery.projection_release.value_count");
-    ASSERT_NE(value_count_field, release_span->attributes.end());
+    const auto value_count_field = metric("class_recovery.graph_projection_release.value_count");
+    ASSERT_NE(value_count_field, graph_release_span->attributes.end());
     const auto* value_count = std::get_if<std::int64_t>(&value_count_field->value);
     ASSERT_NE(value_count, nullptr);
     EXPECT_EQ(*value_count, static_cast<std::int64_t>(expected_values));
 
-    const auto estimated_bytes_field = metric("class_recovery.projection_release.estimated_vector_bytes");
-    ASSERT_NE(estimated_bytes_field, release_span->attributes.end());
+    const auto estimated_bytes_field = metric("class_recovery.graph_projection_release.estimated_vector_bytes");
+    ASSERT_NE(estimated_bytes_field, graph_release_span->attributes.end());
     const auto* estimated_bytes = std::get_if<std::int64_t>(&estimated_bytes_field->value);
     ASSERT_NE(estimated_bytes, nullptr);
     EXPECT_GT(*estimated_bytes, 0)
-        << "The release metric must account for the nonempty operation/value vector buffers.";
+        << "Graph projection release must account for the nonempty operation/value vector buffers.";
 
-    const auto remaining_count_field = metric("class_recovery.projection_release.remaining_function_count");
-    ASSERT_NE(remaining_count_field, release_span->attributes.end());
+    const auto remaining_count_field = metric("class_recovery.graph_projection_release.remaining_projection_count");
+    ASSERT_NE(remaining_count_field, graph_release_span->attributes.end());
     const auto* remaining_count = std::get_if<std::int64_t>(&remaining_count_field->value);
     ASSERT_NE(remaining_count, nullptr);
     EXPECT_EQ(*remaining_count, 0)
-        << "The detached FunctionWork collection must be empty before secondary model indexing begins.";
+        << "Every detached graph projection must be gone before guard normalization begins.";
+
+    const auto retained_work_field = metric("class_recovery.graph_projection_release.retained_function_work_count");
+    ASSERT_NE(retained_work_field, graph_release_span->attributes.end());
+    const auto* retained_work_count = std::get_if<std::int64_t>(&retained_work_field->value);
+    ASSERT_NE(retained_work_count, nullptr);
+    EXPECT_GT(*retained_work_count, 0)
+        << "Per-function alpha maps must survive graph reclamation until all guard strings are normalized.";
+
+    const auto normalized_projection_count = std::ranges::find_if(
+        guard_normalization_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_normalization.remaining_graph_projection_count";
+        });
+    ASSERT_NE(normalized_projection_count, guard_normalization_span->attributes.end());
+    const auto* projections_during_normalization = std::get_if<std::int64_t>(&normalized_projection_count->value);
+    ASSERT_NE(projections_during_normalization, nullptr);
+    EXPECT_EQ(*projections_during_normalization, 0);
+
+    const auto remaining_work_field = std::ranges::find_if(
+        function_work_release_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.function_work_release.remaining_function_count";
+        });
+    ASSERT_NE(remaining_work_field, function_work_release_span->attributes.end());
+    const auto* remaining_work_count = std::get_if<std::int64_t>(&remaining_work_field->value);
+    ASSERT_NE(remaining_work_count, nullptr);
+    EXPECT_EQ(*remaining_work_count, 0)
+        << "Function-local normalization maps are reclaimed after their last guard-text consumer.";
 }
 
 /// Verifies the temporary access-to-field join uses a compact sorted array without losing memory-field evidence.
