@@ -13328,8 +13328,9 @@ public:
         using PointerAdjustmentCandidate =
             std::tuple<std::size_t, AddressAdjustment, std::uint32_t, std::uint32_t, std::uint32_t>;
         std::vector<PointerAdjustmentCandidate> pointer_adjustments;
-        std::set<std::tuple<std::size_t, GlobalDfgId, GlobalDfgId, GlobalDfgId, std::int64_t>>
-            pointer_adjustment_candidates;
+        using PointerAdjustmentCandidateKey =
+            std::tuple<std::size_t, GlobalDfgId, GlobalDfgId, GlobalDfgId, std::int64_t>;
+        std::set<PointerAdjustmentCandidateKey> pointer_adjustment_candidates;
         for (std::size_t function_index = 0; function_index < work.size(); ++function_index) {
             const auto& owner = work[function_index];
             const DenseGraphRecordPointerIndex<GlobalDfgValue> values{owner.graph->values};
@@ -13363,6 +13364,53 @@ public:
                 }
             }
         }
+
+        // Candidate identities prevent duplicate arithmetic rows only while the scan is running; the compact
+        // candidate vector now owns the complete fixpoint input, so retaining the tree keys would duplicate it.
+        std::optional<telemetry::Span> pointer_adjustment_candidate_key_release_span;
+        pointer_adjustment_candidate_key_release_span.emplace(
+            "class_recovery.release_consumed_pointer_adjustment_candidate_keys",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_pointer_adjustment_candidate_key_count =
+            static_cast<std::uint64_t>(pointer_adjustment_candidates.size());
+        std::uint64_t estimated_pointer_adjustment_candidate_key_bytes{};
+        add_capacity_bytes(estimated_pointer_adjustment_candidate_key_bytes, pointer_adjustment_candidates.size(),
+                           sizeof(PointerAdjustmentCandidateKey));
+        std::set<PointerAdjustmentCandidateKey>{}.swap(pointer_adjustment_candidates);
+        const auto remaining_pointer_adjustment_candidate_key_count =
+            static_cast<std::uint64_t>(pointer_adjustment_candidates.size());
+        pointer_adjustment_candidate_key_release_span->attribute(
+            "class_recovery.pointer_adjustment_candidate_key_release.row_count",
+            bounded_telemetry_count(released_pointer_adjustment_candidate_key_count));
+        pointer_adjustment_candidate_key_release_span->attribute(
+            "class_recovery.pointer_adjustment_candidate_key_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_pointer_adjustment_candidate_key_bytes));
+        pointer_adjustment_candidate_key_release_span->attribute(
+            "class_recovery.pointer_adjustment_candidate_key_release.remaining_row_count",
+            bounded_telemetry_count(remaining_pointer_adjustment_candidate_key_count));
+        pointer_adjustment_candidate_key_release_span->attribute(
+            "class_recovery.pointer_adjustment_candidate_key_release.last_consumer",
+            "pointer_adjustment_candidate_scan");
+        pointer_adjustment_candidate_key_release_span->attribute(
+            "class_recovery.pointer_adjustment_candidate_key_release.estimate_scope",
+            "stored_key_payload_only_excluding_tree_nodes_and_allocator_metadata");
+        pointer_adjustment_candidate_key_release_span->result("released");
+        span.attribute("class_recovery.pointer_adjustment_candidate_key_release.row_count",
+                       bounded_telemetry_count(released_pointer_adjustment_candidate_key_count));
+        span.attribute("class_recovery.pointer_adjustment_candidate_key_release.estimated_capacity_bytes",
+                       bounded_telemetry_count(estimated_pointer_adjustment_candidate_key_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed pointer-adjustment candidate keys",
+            std::array{telemetry::Field{"row_count",
+                                        bounded_telemetry_count(released_pointer_adjustment_candidate_key_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_pointer_adjustment_candidate_key_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_telemetry_count(remaining_pointer_adjustment_candidate_key_count)},
+                       telemetry::Field{"last_consumer", "pointer_adjustment_candidate_scan"},
+                       telemetry::Field{"estimate_scope",
+                                        "stored_key_payload_only_excluding_tree_nodes_and_allocator_metadata"}});
+        pointer_adjustment_candidate_key_release_span.reset();
 
         // Every address-expression consumer has now copied its result into semantic relations, fields, call bindings,
         // or pointer-adjustment candidates. Reclaim the per-function lookup maps before the following projection
@@ -13663,6 +13711,166 @@ public:
                     break;
             }
         }
+
+        // The fixpoint has copied every accepted edge and reverse pointer requirement into durable model rows. The
+        // local state worklist and its dedup/context caches are no longer read by the following model propagators.
+        std::optional<telemetry::Span> pointer_adjustment_staging_release_span;
+        pointer_adjustment_staging_release_span.emplace(
+            "class_recovery.release_consumed_pointer_adjustment_fixpoint_staging",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t released_pointer_adjustment_state_occurrence_count{};
+        std::uint64_t released_pointer_adjustment_state_count{};
+        for (const auto& [occurrence, states] : pointer_states_by_occurrence) {
+            static_cast<void>(occurrence);
+            add_saturated(released_pointer_adjustment_state_occurrence_count, 1U);
+            add_saturated(released_pointer_adjustment_state_count, static_cast<std::uint64_t>(states.size()));
+        }
+        const auto released_pointer_adjustment_row_count =
+            static_cast<std::uint64_t>(pointer_adjustments.size());
+        const auto released_emitted_pointer_adjustment_key_count =
+            static_cast<std::uint64_t>(emitted_pointer_adjustments.size());
+        const auto released_local_adjustment_context_count =
+            static_cast<std::uint64_t>(local_adjustment_contexts.size());
+        const auto released_combined_adjustment_context_count =
+            static_cast<std::uint64_t>(combined_adjustment_contexts.size());
+        const auto released_reverse_seeded_adjustment_state_count =
+            static_cast<std::uint64_t>(reverse_seeded_adjustment_states.size());
+        std::uint64_t estimated_pointer_adjustment_staging_bytes{};
+        add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, pointer_states_by_occurrence.size(),
+                           sizeof(decltype(pointer_states_by_occurrence)::value_type));
+        add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, released_pointer_adjustment_state_count,
+                           sizeof(PointerContextState));
+        add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, pointer_adjustments.capacity(),
+                           sizeof(PointerAdjustmentCandidate));
+        add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, emitted_pointer_adjustments.size(),
+                           sizeof(AddressRelationKey));
+        for (const auto& relation_key : emitted_pointer_adjustments)
+            add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, std::get<5>(relation_key).capacity(),
+                               sizeof(char));
+        add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, local_adjustment_contexts.size(),
+                           sizeof(decltype(local_adjustment_contexts)::value_type));
+        add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, combined_adjustment_contexts.size(),
+                           sizeof(decltype(combined_adjustment_contexts)::value_type));
+        add_capacity_bytes(estimated_pointer_adjustment_staging_bytes, reverse_seeded_adjustment_states.size(),
+                           sizeof(decltype(reverse_seeded_adjustment_states)::value_type));
+        std::map<std::uint32_t, std::set<PointerContextState>>{}.swap(pointer_states_by_occurrence);
+        std::vector<PointerAdjustmentCandidate>{}.swap(pointer_adjustments);
+        std::set<AddressRelationKey>{}.swap(emitted_pointer_adjustments);
+        std::map<std::pair<std::size_t, GlobalDfgId>, std::uint32_t>{}.swap(local_adjustment_contexts);
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t>{}.swap(combined_adjustment_contexts);
+        std::set<std::tuple<std::size_t, std::uint32_t, std::uint32_t, SemanticEvidenceStrength>>{}
+            .swap(reverse_seeded_adjustment_states);
+        std::uint64_t remaining_pointer_adjustment_state_count{};
+        for (const auto& [occurrence, states] : pointer_states_by_occurrence) {
+            static_cast<void>(occurrence);
+            add_saturated(remaining_pointer_adjustment_state_count, static_cast<std::uint64_t>(states.size()));
+        }
+        const auto remaining_pointer_adjustment_state_occurrence_count =
+            static_cast<std::uint64_t>(pointer_states_by_occurrence.size());
+        const auto remaining_pointer_adjustment_row_count =
+            static_cast<std::uint64_t>(pointer_adjustments.size());
+        const auto remaining_emitted_pointer_adjustment_key_count =
+            static_cast<std::uint64_t>(emitted_pointer_adjustments.size());
+        const auto remaining_local_adjustment_context_count =
+            static_cast<std::uint64_t>(local_adjustment_contexts.size());
+        const auto remaining_combined_adjustment_context_count =
+            static_cast<std::uint64_t>(combined_adjustment_contexts.size());
+        const auto remaining_reverse_seeded_adjustment_state_count =
+            static_cast<std::uint64_t>(reverse_seeded_adjustment_states.size());
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.state_occurrence_count",
+            bounded_telemetry_count(released_pointer_adjustment_state_occurrence_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.state_count",
+            bounded_telemetry_count(released_pointer_adjustment_state_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.adjustment_row_count",
+            bounded_telemetry_count(released_pointer_adjustment_row_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.emitted_relation_key_count",
+            bounded_telemetry_count(released_emitted_pointer_adjustment_key_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.local_context_cache_count",
+            bounded_telemetry_count(released_local_adjustment_context_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.combined_context_cache_count",
+            bounded_telemetry_count(released_combined_adjustment_context_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.reverse_seed_count",
+            bounded_telemetry_count(released_reverse_seeded_adjustment_state_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_pointer_adjustment_staging_bytes));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.remaining_state_count",
+            bounded_telemetry_count(remaining_pointer_adjustment_state_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.remaining_state_occurrence_count",
+            bounded_telemetry_count(remaining_pointer_adjustment_state_occurrence_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.remaining_adjustment_row_count",
+            bounded_telemetry_count(remaining_pointer_adjustment_row_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.remaining_emitted_relation_key_count",
+            bounded_telemetry_count(remaining_emitted_pointer_adjustment_key_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.remaining_local_context_cache_count",
+            bounded_telemetry_count(remaining_local_adjustment_context_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.remaining_combined_context_cache_count",
+            bounded_telemetry_count(remaining_combined_adjustment_context_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.remaining_reverse_seed_count",
+            bounded_telemetry_count(remaining_reverse_seeded_adjustment_state_count));
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.last_consumer", "pointer_adjustment_fixpoint");
+        pointer_adjustment_staging_release_span->attribute(
+            "class_recovery.pointer_adjustment_fixpoint_release.estimate_scope",
+            "container_value_payloads_vector_capacity_and_guard_string_capacity_excluding_tree_nodes_and_allocator_metadata");
+        pointer_adjustment_staging_release_span->result("released");
+        span.attribute("class_recovery.pointer_adjustment_fixpoint_release.state_count",
+                       bounded_telemetry_count(released_pointer_adjustment_state_count));
+        span.attribute("class_recovery.pointer_adjustment_fixpoint_release.adjustment_row_count",
+                       bounded_telemetry_count(released_pointer_adjustment_row_count));
+        span.attribute("class_recovery.pointer_adjustment_fixpoint_release.estimated_capacity_bytes",
+                       bounded_telemetry_count(estimated_pointer_adjustment_staging_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed pointer-adjustment fixpoint staging",
+            std::array{
+                telemetry::Field{"state_occurrence_count",
+                                 bounded_telemetry_count(released_pointer_adjustment_state_occurrence_count)},
+                telemetry::Field{"state_count", bounded_telemetry_count(released_pointer_adjustment_state_count)},
+                telemetry::Field{"adjustment_row_count",
+                                 bounded_telemetry_count(released_pointer_adjustment_row_count)},
+                telemetry::Field{"emitted_relation_key_count",
+                                 bounded_telemetry_count(released_emitted_pointer_adjustment_key_count)},
+                telemetry::Field{"local_context_cache_count",
+                                 bounded_telemetry_count(released_local_adjustment_context_count)},
+                telemetry::Field{"combined_context_cache_count",
+                                 bounded_telemetry_count(released_combined_adjustment_context_count)},
+                telemetry::Field{"reverse_seed_count",
+                                 bounded_telemetry_count(released_reverse_seeded_adjustment_state_count)},
+                telemetry::Field{"estimated_capacity_bytes",
+                                 bounded_telemetry_count(estimated_pointer_adjustment_staging_bytes)},
+                telemetry::Field{"remaining_state_count",
+                                 bounded_telemetry_count(remaining_pointer_adjustment_state_count)},
+                telemetry::Field{"remaining_state_occurrence_count",
+                                 bounded_telemetry_count(remaining_pointer_adjustment_state_occurrence_count)},
+                telemetry::Field{"remaining_adjustment_row_count",
+                                 bounded_telemetry_count(remaining_pointer_adjustment_row_count)},
+                telemetry::Field{"remaining_emitted_relation_key_count",
+                                 bounded_telemetry_count(remaining_emitted_pointer_adjustment_key_count)},
+                telemetry::Field{"remaining_local_context_cache_count",
+                                 bounded_telemetry_count(remaining_local_adjustment_context_count)},
+                telemetry::Field{"remaining_combined_context_cache_count",
+                                 bounded_telemetry_count(remaining_combined_adjustment_context_count)},
+                telemetry::Field{"remaining_reverse_seed_count",
+                                 bounded_telemetry_count(remaining_reverse_seeded_adjustment_state_count)},
+                telemetry::Field{"last_consumer", "pointer_adjustment_fixpoint"},
+                telemetry::Field{"estimate_scope",
+                                 "container_value_payloads_vector_capacity_and_guard_string_capacity_excluding_tree_nodes_and_allocator_metadata"}});
+        pointer_adjustment_staging_release_span.reset();
+
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
         // Address-adjustment discovery can add new exact pointer relations, so rerun the bounded type pass to make
         // sure its newly completed transfer paths are reflected before the immutable generation is published.

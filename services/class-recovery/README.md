@@ -131,6 +131,13 @@ lookup, before later pointer-relation and memory-state projections. The release 
 function count, exact row count, zero remaining rows, last-consumer stage, and an explicitly scoped estimate of bucket
 pointers plus key/value payload (excluding implementation-specific hash-node and allocator overhead). The exact-bit
 semantic relation, boundary, and resolver certainty are already materialized before release.
+Pointer-adjustment discovery now drops its deduplication-key set immediately after candidate scanning; the compact
+candidate vector remains available to the propagation fixpoint. After the fixpoint, the pointer-context states,
+candidate vector, emitted-relation deduplication keys, context caches, and reverse-seed set are released before the
+second type/object-view propagation passes. Separate lifecycle spans and logs report populated counts, zero residual
+rows, last-consumer stage, and scoped payload estimates (excluding tree-node and allocator overhead). Durable address
+relations, pointer type evidence, contexts, and frontiers are already stored in the model and remain available to later
+stages.
 The pointer-formal prepass also caches resolver results for the later ABI call-argument scan. That scan borrows cached
 alternatives instead of copying their provenance payload; immediately after its final lookup, the cache is swapped out
 before callback and memory-state projection. The

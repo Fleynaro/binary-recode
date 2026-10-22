@@ -102,6 +102,11 @@ documentation-only oracles and are never passed to the analyzer.
   retains its exact 64-bit relation and MAY certainty after the resolver-only predecessor map is released. It checks
   the map's nonempty row count, estimate, zero-row remainder, release-before-memory-stage ordering, and lifecycle-log
   parity. The
+  `ClassRecoveryAddressExpressionIntegration.ComposesAdjustorDeltaAcrossCallAndRebuildsFieldRoute` case also verifies
+  that pointer-adjustment deduplication keys end at candidate-scan completion and that fixpoint states, relations,
+  candidates, and context caches end after durable relation/type materialization. Both boundaries report populated
+  rows, scoped estimates, zero residuals, structured-log parity, and release order while the caller's +0x10 field
+  route remains unchanged. The
   `ClassRecoveryStress.RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate` case also verifies that a computed
   relative target keeps its `address_calculation` dependency and pointer role after its dense address-value directory
   has been released; span order, address/function rows, avoided map rows, zero remainder, and lifecycle-log parity

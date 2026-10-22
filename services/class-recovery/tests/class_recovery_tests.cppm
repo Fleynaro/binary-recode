@@ -8882,8 +8882,17 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
     const auto call_input_cache_release = std::ranges::find(
         captured_before_spans, "class_recovery.release_consumed_pointer_call_input_cache",
         &telemetry::CapturedSpanRecord::name);
+    const auto adjustment_candidate_release = std::ranges::find(
+        captured_before_spans, "class_recovery.release_consumed_pointer_adjustment_candidate_keys",
+        &telemetry::CapturedSpanRecord::name);
+    const auto adjustment_fixpoint_release = std::ranges::find(
+        captured_before_spans, "class_recovery.release_consumed_pointer_adjustment_fixpoint_staging",
+        &telemetry::CapturedSpanRecord::name);
     const auto memory_state_projection = std::ranges::find(
         captured_before_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    const auto preserved_call_effect_release = std::ranges::find(
+        captured_before_spans, "class_recovery.release_consumed_preserved_call_effect_inputs",
+        &telemetry::CapturedSpanRecord::name);
     const auto pointer_formal_release = std::ranges::find(
         captured_before_spans, "class_recovery.release_consumed_pointer_register_formals",
         &telemetry::CapturedSpanRecord::name);
@@ -8894,6 +8903,9 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
         captured_before_spans, "class_recovery.release_consumed_address_value_directory",
         &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(call_input_cache_release, captured_before_spans.end());
+    ASSERT_NE(adjustment_candidate_release, captured_before_spans.end());
+    ASSERT_NE(adjustment_fixpoint_release, captured_before_spans.end());
+    ASSERT_NE(preserved_call_effect_release, captured_before_spans.end());
     ASSERT_NE(memory_state_projection, captured_before_spans.end());
     ASSERT_NE(pointer_formal_release, captured_before_spans.end());
     ASSERT_NE(address_root_release, captured_before_spans.end());
@@ -8907,6 +8919,15 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
     EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), call_input_cache_release),
               std::ranges::distance(captured_before_spans.begin(), memory_state_projection))
         << "Call-input alternatives must be reclaimed after ABI binding and before memory-state projection.";
+    EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), adjustment_candidate_release),
+              std::ranges::distance(captured_before_spans.begin(), preserved_call_effect_release))
+        << "Duplicate candidate keys end at the scan boundary, while the copied adjustment rows remain for the fixpoint.";
+    EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), preserved_call_effect_release),
+              std::ranges::distance(captured_before_spans.begin(), adjustment_fixpoint_release))
+        << "The fixpoint still consumes preserved-call inputs during candidate discovery before releasing its own state.";
+    EXPECT_LT(std::ranges::distance(captured_before_spans.begin(), adjustment_fixpoint_release),
+              std::ranges::distance(captured_before_spans.begin(), memory_state_projection))
+        << "Durable pointer relations and types must be materialized before the larger memory-state stage begins.";
     // Resolve integer attributes against any captured stage so the lifecycle checks are not tied to field order.
     const auto span_metric = [](const telemetry::CapturedSpanRecord& record,
                                 std::string_view key) -> std::optional<std::int64_t> {
@@ -8916,6 +8937,89 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
         const auto* value = std::get_if<std::int64_t>(&field->value);
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
     };
+    // The fixture's interprocedural adjustor arithmetic populates both the deduplication key set and fixpoint caches.
+    ASSERT_TRUE(span_metric(*adjustment_candidate_release,
+                            "class_recovery.pointer_adjustment_candidate_key_release.row_count"));
+    EXPECT_GT(*span_metric(*adjustment_candidate_release,
+                           "class_recovery.pointer_adjustment_candidate_key_release.row_count"), 0);
+    ASSERT_TRUE(span_metric(*adjustment_candidate_release,
+                            "class_recovery.pointer_adjustment_candidate_key_release.estimated_capacity_bytes"));
+    EXPECT_GT(*span_metric(*adjustment_candidate_release,
+                           "class_recovery.pointer_adjustment_candidate_key_release.estimated_capacity_bytes"), 0);
+    ASSERT_TRUE(span_metric(*adjustment_candidate_release,
+                            "class_recovery.pointer_adjustment_candidate_key_release.remaining_row_count"));
+    EXPECT_EQ(*span_metric(*adjustment_candidate_release,
+                           "class_recovery.pointer_adjustment_candidate_key_release.remaining_row_count"), 0);
+    ASSERT_TRUE(span_metric(*adjustment_fixpoint_release,
+                            "class_recovery.pointer_adjustment_fixpoint_release.state_count"));
+    EXPECT_GT(*span_metric(*adjustment_fixpoint_release,
+                           "class_recovery.pointer_adjustment_fixpoint_release.state_count"), 0);
+    ASSERT_TRUE(span_metric(*adjustment_fixpoint_release,
+                            "class_recovery.pointer_adjustment_fixpoint_release.adjustment_row_count"));
+    EXPECT_GT(*span_metric(*adjustment_fixpoint_release,
+                           "class_recovery.pointer_adjustment_fixpoint_release.adjustment_row_count"), 0);
+    ASSERT_TRUE(span_metric(*adjustment_fixpoint_release,
+                            "class_recovery.pointer_adjustment_fixpoint_release.emitted_relation_key_count"));
+    EXPECT_GT(*span_metric(*adjustment_fixpoint_release,
+                           "class_recovery.pointer_adjustment_fixpoint_release.emitted_relation_key_count"), 0);
+    ASSERT_TRUE(span_metric(*adjustment_fixpoint_release,
+                            "class_recovery.pointer_adjustment_fixpoint_release.estimated_capacity_bytes"));
+    EXPECT_GT(*span_metric(*adjustment_fixpoint_release,
+                           "class_recovery.pointer_adjustment_fixpoint_release.estimated_capacity_bytes"), 0);
+    for (const auto key : {
+             "class_recovery.pointer_adjustment_fixpoint_release.remaining_state_count",
+             "class_recovery.pointer_adjustment_fixpoint_release.remaining_state_occurrence_count",
+             "class_recovery.pointer_adjustment_fixpoint_release.remaining_adjustment_row_count",
+             "class_recovery.pointer_adjustment_fixpoint_release.remaining_emitted_relation_key_count",
+             "class_recovery.pointer_adjustment_fixpoint_release.remaining_local_context_cache_count",
+             "class_recovery.pointer_adjustment_fixpoint_release.remaining_combined_context_cache_count",
+             "class_recovery.pointer_adjustment_fixpoint_release.remaining_reverse_seed_count"}) {
+        ASSERT_TRUE(span_metric(*adjustment_fixpoint_release, key)) << key;
+        EXPECT_EQ(*span_metric(*adjustment_fixpoint_release, key), 0) << key;
+    }
+    const auto adjustment_candidate_release_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed pointer-adjustment candidate keys";
+        });
+    ASSERT_NE(adjustment_candidate_release_log, logs.logs().end());
+    const auto candidate_log_remaining = std::ranges::find(
+        adjustment_candidate_release_log->fields, "remaining_row_count", &telemetry::Field::key);
+    ASSERT_NE(candidate_log_remaining, adjustment_candidate_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&candidate_log_remaining->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&candidate_log_remaining->value), 0);
+    const auto candidate_log_rows = std::ranges::find(
+        adjustment_candidate_release_log->fields, "row_count", &telemetry::Field::key);
+    ASSERT_NE(candidate_log_rows, adjustment_candidate_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&candidate_log_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&candidate_log_rows->value),
+              *span_metric(*adjustment_candidate_release,
+                           "class_recovery.pointer_adjustment_candidate_key_release.row_count"));
+    const auto adjustment_fixpoint_release_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed pointer-adjustment fixpoint staging";
+        });
+    ASSERT_NE(adjustment_fixpoint_release_log, logs.logs().end());
+    const auto fixpoint_log_remaining = std::ranges::find(
+        adjustment_fixpoint_release_log->fields, "remaining_state_count", &telemetry::Field::key);
+    ASSERT_NE(fixpoint_log_remaining, adjustment_fixpoint_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&fixpoint_log_remaining->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&fixpoint_log_remaining->value), 0);
+    const auto fixpoint_log_states = std::ranges::find(
+        adjustment_fixpoint_release_log->fields, "state_count", &telemetry::Field::key);
+    ASSERT_NE(fixpoint_log_states, adjustment_fixpoint_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&fixpoint_log_states->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&fixpoint_log_states->value),
+              *span_metric(*adjustment_fixpoint_release,
+                           "class_recovery.pointer_adjustment_fixpoint_release.state_count"));
+    const auto fixpoint_log_adjustments = std::ranges::find(
+        adjustment_fixpoint_release_log->fields, "adjustment_row_count", &telemetry::Field::key);
+    ASSERT_NE(fixpoint_log_adjustments, adjustment_fixpoint_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&fixpoint_log_adjustments->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&fixpoint_log_adjustments->value),
+              *span_metric(*adjustment_fixpoint_release,
+                           "class_recovery.pointer_adjustment_fixpoint_release.adjustment_row_count"));
     ASSERT_TRUE(span_metric(*pointer_formal_release,
                             "class_recovery.pointer_register_formal_release.storage_row_count"));
     EXPECT_GT(*span_metric(*pointer_formal_release,
