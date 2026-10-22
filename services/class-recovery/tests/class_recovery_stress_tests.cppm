@@ -4550,6 +4550,7 @@ TEST(ClassRecoveryStress, GlobalPointerSlotTransfersObjectProvenanceAcrossFuncti
 /// A shared read can may-alias either source, but the unknown write order must not collapse the source allocations.
 TEST(ClassRecoveryStress, GlobalSlotWriterAlternativesRemainMayAndSeparate) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t global_slot_address = 0xA10000U;
     constexpr std::uint64_t first_writer_entry = 0x950000U;
     constexpr std::uint64_t second_writer_entry = 0x951000U;
@@ -4635,6 +4636,56 @@ TEST(ClassRecoveryStress, GlobalSlotWriterAlternativesRemainMayAndSeparate) {
     const auto model_result = semantic_service->build(*global_dfg, "stress-global-slot-alternatives-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    const auto captured_spans = spans.spans();
+    const auto flow_key_release = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_flow_relation_keys",
+        &telemetry::CapturedSpanRecord::name);
+    const auto memory_projection = std::ranges::find(
+        captured_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(flow_key_release, captured_spans.end());
+    ASSERT_NE(memory_projection, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), flow_key_release),
+              std::ranges::distance(captured_spans.begin(), memory_projection))
+        << "Flow-relation deduplication keys end after packed/global transfer construction and before later memory analysis.";
+    const auto release_metric = [&](std::string_view key) {
+        return std::ranges::find(flow_key_release->attributes, key, &telemetry::Field::key);
+    };
+    const auto released_key_rows = release_metric("class_recovery.flow_relation_key_release.row_count");
+    ASSERT_NE(released_key_rows, flow_key_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_key_rows->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&released_key_rows->value), 0)
+        << "The shared global-slot transfers must exercise the relation-key deduplication index.";
+    const auto remaining_key_rows = release_metric(
+        "class_recovery.flow_relation_key_release.remaining_row_count");
+    ASSERT_NE(remaining_key_rows, flow_key_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_key_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_key_rows->value), 0);
+    const auto estimated_key_bytes = release_metric(
+        "class_recovery.flow_relation_key_release.estimated_capacity_bytes");
+    ASSERT_NE(estimated_key_bytes, flow_key_release->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&estimated_key_bytes->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&estimated_key_bytes->value), 0);
+    const auto last_key_consumer = release_metric("class_recovery.flow_relation_key_release.last_consumer");
+    ASSERT_NE(last_key_consumer, flow_key_release->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&last_key_consumer->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&last_key_consumer->value), "global_memory_transfer_indexing");
+    const auto flow_key_release_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released consumed flow-relation deduplication keys";
+        });
+    ASSERT_NE(flow_key_release_log, logs.logs().end());
+    const auto logged_key_rows = std::ranges::find(
+        flow_key_release_log->fields, "row_count", &telemetry::Field::key);
+    ASSERT_NE(logged_key_rows, flow_key_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_key_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_key_rows->value),
+              *std::get_if<std::int64_t>(&released_key_rows->value));
+    const auto logged_remaining_key_rows = std::ranges::find(
+        flow_key_release_log->fields, "remaining_row_count", &telemetry::Field::key);
+    ASSERT_NE(logged_remaining_key_rows, flow_key_release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_remaining_key_rows->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_remaining_key_rows->value), 0);
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.global_memory_transfers" && span.outcome == "partial" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {

@@ -107,6 +107,10 @@ documentation-only oracles and are never passed to the analyzer.
   candidates, and context caches end after durable relation/type materialization. Both boundaries report populated
   rows, scoped estimates, zero residuals, structured-log parity, and release order while the caller's +0x10 field
   route remains unchanged. The
+  `ClassRecoveryStress.GlobalSlotWriterAlternativesRemainMayAndSeparate` case verifies packed/global flow dedup keys
+  are released after both transfer passes; both writer-to-reader `memory_load` relations remain durable at MAY
+  certainty, and the release span/log agree on populated rows, estimated payload, last consumer, and zero remainder.
+  The
   `ClassRecoveryStress.RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate` case also verifies that a computed
   relative target keeps its `address_calculation` dependency and pointer role after its dense address-value directory
   has been released; span order, address/function rows, avoided map rows, zero remainder, and lifecycle-log parity

@@ -138,6 +138,11 @@ second type/object-view propagation passes. Separate lifecycle spans and logs re
 rows, last-consumer stage, and scoped payload estimates (excluding tree-node and allocator overhead). Durable address
 relations, pointer type evidence, contexts, and frontiers are already stored in the model and remain available to later
 stages.
+The shared `flow_relation_keys` set now ends after both packed-value projection and cross-function absolute-memory
+transfer indexing have appended their semantic relations. It is released before local operation-relation projection;
+the relation rows remain in the model, and later local relations intentionally retain their own append behavior.
+`class_recovery.release_consumed_flow_relation_keys` reports the dedup-key count, key/guard-string payload estimate,
+last consumer, and zero remainder, with tree-node and allocator overhead excluded.
 The pointer-formal prepass also caches resolver results for the later ABI call-argument scan. That scan borrows cached
 alternatives instead of copying their provenance payload; immediately after its final lookup, the cache is swapped out
 before callback and memory-state projection. The

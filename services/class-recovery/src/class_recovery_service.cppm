@@ -11631,6 +11631,50 @@ public:
                 telemetry::Field{"frontier_count", static_cast<std::int64_t>(global_memory_frontiers)}});
         }
 
+        // Packed-flow and global-memory transfers share this set only to deduplicate emitted keys. Both passes have
+        // now materialized their relations, and later local-operation projection deliberately appends its own facts.
+        std::optional<telemetry::Span> flow_relation_key_release_span;
+        flow_relation_key_release_span.emplace(
+            "class_recovery.release_consumed_flow_relation_keys",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_flow_relation_key_count = static_cast<std::uint64_t>(flow_relation_keys.size());
+        std::uint64_t estimated_flow_relation_key_bytes{};
+        add_capacity_bytes(estimated_flow_relation_key_bytes, flow_relation_keys.size(), sizeof(FlowRelationKey));
+        for (const auto& key : flow_relation_keys)
+            add_capacity_bytes(estimated_flow_relation_key_bytes, std::get<9>(key).capacity(), sizeof(char));
+        std::set<FlowRelationKey>{}.swap(flow_relation_keys);
+        const auto remaining_flow_relation_key_count = static_cast<std::uint64_t>(flow_relation_keys.size());
+        flow_relation_key_release_span->attribute(
+            "class_recovery.flow_relation_key_release.row_count",
+            bounded_telemetry_count(released_flow_relation_key_count));
+        flow_relation_key_release_span->attribute(
+            "class_recovery.flow_relation_key_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_flow_relation_key_bytes));
+        flow_relation_key_release_span->attribute(
+            "class_recovery.flow_relation_key_release.remaining_row_count",
+            bounded_telemetry_count(remaining_flow_relation_key_count));
+        flow_relation_key_release_span->attribute(
+            "class_recovery.flow_relation_key_release.last_consumer", "global_memory_transfer_indexing");
+        flow_relation_key_release_span->attribute(
+            "class_recovery.flow_relation_key_release.estimate_scope",
+            "stored_key_and_guard_string_capacity_excluding_tree_nodes_and_allocator_metadata");
+        flow_relation_key_release_span->result("released");
+        span.attribute("class_recovery.flow_relation_key_release.row_count",
+                       bounded_telemetry_count(released_flow_relation_key_count));
+        span.attribute("class_recovery.flow_relation_key_release.estimated_capacity_bytes",
+                       bounded_telemetry_count(estimated_flow_relation_key_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed flow-relation deduplication keys",
+            std::array{telemetry::Field{"row_count", bounded_telemetry_count(released_flow_relation_key_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_flow_relation_key_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_telemetry_count(remaining_flow_relation_key_count)},
+                       telemetry::Field{"last_consumer", "global_memory_transfer_indexing"},
+                       telemetry::Field{"estimate_scope",
+                                        "stored_key_and_guard_string_capacity_excluding_tree_nodes_and_allocator_metadata"}});
+        flow_relation_key_release_span.reset();
+
         // Local operation relations keep computed influence and PHI alternatives visible without unioning them into
         // the exact-bit components above. The edge context is retained per incoming PHI slot.
         for (auto& item : work) {
