@@ -1586,6 +1586,22 @@ TEST(ClassRecoveryStress, UsesCompactGraphHandoffWithZeroBodyCacheBudget) {
     ASSERT_NE(grouping_strategy, value_grouping->attributes.end());
     ASSERT_TRUE(std::holds_alternative<std::string>(grouping_strategy->value));
     EXPECT_EQ(std::get<std::string>(grouping_strategy->value), "nested_dense_function_value_ranges");
+    ASSERT_EQ(model.functions.size(), 1U);
+    const auto dense_value_rows = std::ranges::find(
+        value_grouping->attributes, "class_recovery.value_grouping.dense_value_lookup_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(dense_value_rows, value_grouping->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(dense_value_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(dense_value_rows->value),
+              static_cast<std::int64_t>(model.functions.front().value_count * 2U))
+        << "The ABI-backed fixture takes one pointer-formal scan and one quantity scan without retained hash maps.";
+    const auto dense_operation_rows = std::ranges::find(
+        value_grouping->attributes, "class_recovery.value_grouping.dense_operation_lookup_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(dense_operation_rows, value_grouping->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(dense_operation_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(dense_operation_rows->value),
+              static_cast<std::int64_t>(model.functions.front().operation_count * 2U));
     const auto reloads = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& candidate) {
         return candidate.name == "global_dfg.service.graph_body_reload" &&
                std::ranges::any_of(candidate.attributes, [](const telemetry::Field& attribute) {

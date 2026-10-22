@@ -191,6 +191,98 @@ private:
     std::uint32_t count_{};
 };
 
+/// Provides allocation-free map-style lookup for graph records whose one-based IDs normally follow vector order.
+/// The exact ID check protects prepasses that also inspect graphs beyond the configured durable-occurrence budget.
+/// @tparam Record Global DFG graph row with a one-based `id` member.
+/// @invariants The view borrows an immutable vector for its full lifetime; sparse/malformed IDs are reported absent.
+template <typename Record>
+class DenseGraphRecordPointerIndex final {
+public:
+    /// Describes one matching record without copying or owning the graph row.
+    struct EntryView final {
+        /// Exact local Global DFG identifier carried by the matched row.
+        GlobalDfgId first{};
+        /// Borrowed pointer to the immutable graph row matched by `first`.
+        const Record* second{};
+    };
+
+    /// Makes an EntryView available through iterator-style `position->second` access.
+    struct ArrowProxy final {
+        /// Stable member used by the proxy's pointer-like access operator.
+        EntryView entry;
+
+        /// Returns the borrowed row view for the current full member-access expression.
+        /// @return Pointer to the proxy-owned EntryView.
+        [[nodiscard]] const EntryView* operator->() const noexcept { return &entry; }
+    };
+
+    /// Represents either one matching vector position or its one-past-end sentinel.
+    class const_iterator final {
+    public:
+        /// Creates an invalid iterator that compares equal only to another default iterator.
+        const_iterator() = default;
+
+        /// Returns the exact identifier and borrowed record at this position.
+        /// @return View of the graph row selected by this iterator.
+        /// @pre The iterator is not equal to its owner's end iterator.
+        [[nodiscard]] EntryView operator*() const {
+            const auto& record = owner_->records_[position_];
+            return EntryView{record.id, &record};
+        }
+
+        /// Supports map-like `iterator->second` use without allocating a proxy table.
+        /// @return Proxy containing the current record view.
+        /// @pre The iterator is not equal to its owner's end iterator.
+        [[nodiscard]] ArrowProxy operator->() const { return ArrowProxy{operator*()}; }
+
+        /// Compares both borrowed owner and vector position.
+        /// @param other Iterator to compare against.
+        /// @return True when both iterators designate the same position in the same view.
+        [[nodiscard]] bool operator==(const const_iterator& other) const noexcept {
+            return owner_ == other.owner_ && position_ == other.position_;
+        }
+
+    private:
+        friend class DenseGraphRecordPointerIndex;
+
+        /// Binds one position to the index view that owns the borrowed record vector.
+        /// @param owner Index view whose immutable vector outlives this iterator.
+        /// @param position Zero-based row or the one-past-end position.
+        const_iterator(const DenseGraphRecordPointerIndex* owner, std::size_t position)
+            : owner_{owner}, position_{position} {}
+
+        /// Index view that owns the row lifetime observed by this iterator.
+        const DenseGraphRecordPointerIndex* owner_{};
+        /// Row position or the one-past-end sentinel position.
+        std::size_t position_{};
+    };
+
+    /// Creates a non-owning lookup view over an immutable graph-record vector.
+    /// @param records Graph rows whose IDs are expected to be one-based and position-aligned.
+    /// @sideeffects Retains only a span; the source vector must outlive this view and its iterators.
+    explicit DenseGraphRecordPointerIndex(std::span<const Record> records) noexcept : records_{records} {}
+
+    /// Finds an exact one-based ID in O(1) without building hash buckets or per-row nodes.
+    /// @param key Local Global DFG ID requested by the caller.
+    /// @return Iterator to the exact matching row, or end when the ID is absent, sparse, or malformed.
+    [[nodiscard]] const_iterator find(GlobalDfgId key) const noexcept {
+        if (key == 0U || key > records_.size())
+            return end();
+        const auto position = static_cast<std::size_t>(key - 1U);
+        if (records_[position].id != key)
+            return end();
+        return const_iterator{this, position};
+    }
+
+    /// Returns the sentinel after the last borrowed graph row.
+    /// @return One-past-end iterator associated with this index view.
+    [[nodiscard]] const_iterator end() const noexcept { return const_iterator{this, records_.size()}; }
+
+private:
+    /// Immutable borrowed graph rows; ownership remains with FunctionWork's detached projection.
+    std::span<const Record> records_;
+};
+
 /// Stores one sorted association from a Global DFG memory-access ID to its semantic field observation row.
 using FieldIndexEntry = std::pair<GlobalDfgId, std::uint32_t>;
 
@@ -5806,9 +5898,12 @@ struct VirtualTableMetadataReadCapture final {
 /// @param values Indexed local values for this function.
 /// @param operations Indexed local operations for this function.
 /// @return Original scalar index source and signed byte stride when every bit-vector step is exact; otherwise no term.
+/// @tparam ValueIndex Map-like lookup view whose `find` iterator exposes a `const GlobalDfgValue*` in `second`.
+/// @tparam OperationIndex Map-like lookup view whose `find` iterator exposes a `const GlobalDfgOperation*` in
+/// `second`.
+template <typename ValueIndex, typename OperationIndex>
 [[nodiscard]] std::optional<std::pair<GlobalDfgId, std::int64_t>> scaled_index(
-    GlobalDfgId value_id, const std::unordered_map<GlobalDfgId, const GlobalDfgValue*>& values,
-    const std::unordered_map<GlobalDfgId, const GlobalDfgOperation*>& operations) {
+    GlobalDfgId value_id, const ValueIndex& values, const OperationIndex& operations) {
     using AffineTerm = std::pair<GlobalDfgId, std::int64_t>;
 
     /// Proves the largest unsigned source-index product fits the producing P-code value width.
@@ -5980,11 +6075,13 @@ struct VirtualTableMetadataReadCapture final {
 /// @param remaining_depth Number of nested address definitions still allowed.
 /// @param active_values Current recursion path used to stop PHI and malformed-definition cycles.
 /// @return Conservative address expression; complete is false when an operation could not be normalized.
+/// @tparam ValueIndex Map-like lookup view whose `find` iterator exposes a `const GlobalDfgValue*` in `second`.
+/// @tparam OperationIndex Map-like lookup view whose `find` iterator exposes a `const GlobalDfgOperation*` in
+/// `second`.
+template <typename ValueIndex, typename OperationIndex>
 [[nodiscard]] AddressExpression resolve_address_expression(
-    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id,
-    const std::unordered_map<GlobalDfgId, const GlobalDfgValue*>& values,
-    const std::unordered_map<GlobalDfgId, const GlobalDfgOperation*>& operations,
-    std::uint32_t remaining_depth, std::set<GlobalDfgId>& active_values,
+    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id, const ValueIndex& values,
+    const OperationIndex& operations, std::uint32_t remaining_depth, std::set<GlobalDfgId>& active_values,
     const std::unordered_map<GlobalDfgId, PreservedCallEffectInput>* preserved_call_effect_inputs = nullptr) {
     const auto found_value = values.find(value_id);
     if (found_value == values.end())
@@ -7865,6 +7962,8 @@ public:
         std::uint64_t vector_return_binding_count{};
         std::uint64_t interprocedural_field_projection_count{};
         std::uint64_t preserved_call_effect_rebase_count{};
+        std::uint64_t dense_value_lookup_rows_avoided{};
+        std::uint64_t dense_operation_lookup_rows_avoided{};
 
         // Discover callee register formals used as memory addresses before quantity grouping. This avoids
         // interpreting a thunk's `this + constant` as an integer quantity merely because the dereference happens
@@ -7873,14 +7972,11 @@ public:
         for (const auto& callee : work) {
             if (!callee.graph->calling_convention_profile)
                 continue;
-            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> callee_values;
-            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> callee_operations;
-            callee_values.reserve(callee.graph->values.size());
-            callee_operations.reserve(callee.graph->operations.size());
-            for (const auto& value : callee.graph->values)
-                callee_values.emplace(value.id, &value);
-            for (const auto& operation : callee.graph->operations)
-                callee_operations.emplace(operation.id, &operation);
+            // The graph builder assigns dense IDs, while the view still checks each row ID before returning it.
+            const DenseGraphRecordPointerIndex<GlobalDfgValue> callee_values{callee.graph->values};
+            const DenseGraphRecordPointerIndex<GlobalDfgOperation> callee_operations{callee.graph->operations};
+            accumulate_handoff_count(dense_value_lookup_rows_avoided, callee.graph->values.size());
+            accumulate_handoff_count(dense_operation_lookup_rows_avoided, callee.graph->operations.size());
             auto& formals = pointer_register_formals[callee.function_index];
             for (const auto& access : callee.graph->memory_accesses) {
                 if (!access.address_value)
@@ -7987,14 +8083,11 @@ public:
 
         for (auto& item : work) {
             const auto& graph = *item.graph;
-            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
-            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
-            values.reserve(graph.values.size());
-            operations.reserve(graph.operations.size());
-            for (const auto& value : graph.values)
-                values.emplace(value.id, &value);
-            for (const auto& operation : graph.operations)
-                operations.emplace(operation.id, &operation);
+            // These per-function views replace temporary whole-graph hash tables during quantity and address scans.
+            const DenseGraphRecordPointerIndex<GlobalDfgValue> values{graph.values};
+            const DenseGraphRecordPointerIndex<GlobalDfgOperation> operations{graph.operations};
+            accumulate_handoff_count(dense_value_lookup_rows_avoided, graph.values.size());
+            accumulate_handoff_count(dense_operation_lookup_rows_avoided, graph.operations.size());
 
             std::set<GlobalDfgId> address_values;
             std::vector<GlobalDfgId> address_pending;
@@ -8223,6 +8316,10 @@ public:
                                       bounded_handoff_count(model->exact_value_groups.size()));
         value_grouping_span.attribute("class_recovery.value_grouping.semantic_domain_count",
                                       bounded_handoff_count(model->semantic_domains.size()));
+        value_grouping_span.attribute("class_recovery.value_grouping.dense_value_lookup_rows_avoided",
+                                      bounded_handoff_count(dense_value_lookup_rows_avoided));
+        value_grouping_span.attribute("class_recovery.value_grouping.dense_operation_lookup_rows_avoided",
+                                      bounded_handoff_count(dense_operation_lookup_rows_avoided));
         value_grouping_span.attribute("class_recovery.value_grouping.iteration_strategy",
                                       "nested_dense_function_value_ranges");
         value_grouping_span.result("complete");
@@ -8236,6 +8333,10 @@ public:
                                         bounded_handoff_count(model->exact_value_groups.size())},
                        telemetry::Field{"semantic_domain_count",
                                         bounded_handoff_count(model->semantic_domains.size())},
+                       telemetry::Field{"dense_value_lookup_rows_avoided",
+                                        bounded_handoff_count(dense_value_lookup_rows_avoided)},
+                       telemetry::Field{"dense_operation_lookup_rows_avoided",
+                                        bounded_handoff_count(dense_operation_lookup_rows_avoided)},
                        telemetry::Field{"iteration_strategy", "nested_dense_function_value_ranges"}});
 
         std::map<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>, std::uint32_t> object_groups_by_root;

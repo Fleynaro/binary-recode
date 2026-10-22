@@ -798,3 +798,39 @@ The prior checkpoint is `c9cdc802`. This continuation took about eight minutes w
 ### Final Outcome
 
 The duplicate whole-program 32-bit occurrence vector is removed; dense descriptors now provide the same deterministic grouping order directly, and focused telemetry coverage plus complete Class Recovery VERIFY pass. This checkpoint reduces transient memory by at least four payload bytes per SSA value during grouping, without changing durable semantic facts or reports. P2 whole-build residency, the complete PSM objective, and P10 durable spill/persistence remain active and incomplete. Save the validated change and continue the active PSM implementation.
+
+## Continuation Addendum (2026-10-22 01:05 UTC - in progress)
+
+### Task Statement
+
+Continue the active PSM implementation from checkpoint `33e58621`. Audit function-local graph indexes used during whole-program staging and replace a high-cardinality temporary hash lookup with direct dense-ID addressing only if the Global DFG ordering contract proves this safe. Preserve malformed-input diagnostics, deterministic semantic output, cancellation/error behavior, and all query semantics. Add targeted validation and bounded telemetry when the change materially affects build work; update documentation and the design checklist. This is a scoped P2 reduction, not a claim that P2 or P10 is complete.
+
+### Execution Timeline
+
+- 2026-10-22 01:05 UTC - Confirmed the value-grouping checkpoint is committed as `33e58621` and the prior worktree is clean. Began reviewing per-function `unordered_map<GlobalDfgId, pointer>` tables created repeatedly during semantic prepasses.
+- 2026-10-22 01:06 UTC - Confirmed the candidate pointer tables are temporary indexes built only over immutable one-based operation/value vectors; the semantic indexer independently rejects sparse, reordered, or duplicate durable IDs.
+- 2026-10-22 01:07-01:09 UTC - Added `DenseGraphRecordPointerIndex`, generalized affine/address resolvers to accept its map-like view, and replaced the two per-function pointer-table pairs. Extended the zero-cache stress case to assert the number of value and operation rows scanned through direct lookup, and updated the service/test documentation plus design continuation.
+- 2026-10-22 01:09-01:11 UTC - Focused VERIFY and complete Class Recovery VERIFY passed; Mermaid validation passed in both runs.
+
+### Implementation Details
+
+Added the non-owning `DenseGraphRecordPointerIndex<Record>` view in [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm). It preserves the resolver helpers' map-like `find`/`end` contract, performs O(1) one-based vector selection, and verifies the selected record actually has the requested ID before exposing its pointer. `scaled_index` and `resolve_address_expression` now accept generic map-like views, so existing unordered-map callsites keep their behavior while the pointer-formal scan and address/quantity pass use borrowed dense views. Removed two value-pointer and two operation-pointer hash maps per applicable graph scan. The `class_recovery.group_value_occurrences` span/log now count the value and operation rows that these scans process without allocating hash tables. The zero-body-cache stress test compares those counters to twice the function's operation/value counts (one ABI formal scan plus one quantity scan) and still checks the exact `+0x20` field observation. Service docs, test docs, and the design ledger were updated.
+
+### Problems and Resolutions
+
+No compile, test, snapshot, or report failures occurred. Full Class Recovery VERIFY confirms the generic resolver instantiations preserve every existing semantic snapshot. Other map-based static-dispatch and memory prepasses remain intentionally unchanged; they need a separate use/lifetime audit before replacing their indexes.
+
+### Validation
+
+- `git diff --check` - passed before build and after documentation review; only expected LF-to-CRLF working-copy notices appeared.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` - passed the selected stress test (0.09 seconds) and Mermaid validation (18.23 seconds), total CTest time 18.53 seconds. The cold wrapper rebuilt 54 dependent targets and took approximately 3 minutes 11 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: the test executable took 11.82 seconds, Mermaid validation took 17.49 seconds, and total CTest time was 29.34 seconds; wrapper elapsed approximately 30 seconds. All checked-in reports/snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about six minutes wall-clock from audit through final review. Roughly one minute went to checking the dense-ID invariant and resolver consumers, about two minutes to the view and test changes, and roughly three minutes to the focused cold build/test; the complete incremental VERIFY took about 30 seconds. The focused wrapper and complete Class Recovery wrapper each ran once and passed, with no retries. No environment, toolchain, agent, or worktree conflicts occurred. The focused module build still recompiles most dependent test modules, so its 54-target fan-out dominates this narrowly scoped optimization. Full Class Recovery validation was appropriate because affine address normalization is shared by many memory fixtures; full-project validation and tooling outside the service boundary were intentionally skipped.
+
+### Final Outcome
+
+Two per-function operation/value pointer hash-table pairs have been removed from the pointer-formal and address/quantity prepasses. Exact ID checks protect direct lookups, OTel reports row counts, the focused stress regression preserves field evidence and validates the counters, and complete Class Recovery VERIFY plus Mermaid validation pass. This is a local active-working-set reduction; remaining static-dispatch and other temporary indexes, retained graph projections/facts, whole-build P2 bounded residency, the overall PSM objective, and P10 spill/persistence remain incomplete. Save this checkpoint and continue the active goal.

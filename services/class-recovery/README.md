@@ -111,6 +111,11 @@ second whole-program vector containing one 32-bit occurrence index per SSA value
 `class_recovery.group_value_occurrences` span and its aggregate log report the scanned rows, avoided index payload,
 emitted group counts, and iteration strategy. The avoided-byte counter measures row payload only and does not pretend
 to estimate allocator slack from the vector that is no longer allocated.
+The pointer-formal and address-quantity prepasses also use a borrowed `DenseGraphRecordPointerIndex` over each graph's
+one-based operation/value vectors rather than constructing temporary `unordered_map<GlobalDfgId, pointer>` tables.
+Every lookup verifies that the row at `id - 1` carries the exact requested ID, including graphs scanned after a durable
+occurrence budget has stopped identity publication. The same stage telemetry reports the number of value and operation
+hash-map rows avoided across both prepasses; these are row counts, not estimated bytes.
 Operation identities are materialized once into the model's append-order node index; values that name a defining
 operation resolve its stable anchor and stability directly through the occurrence descriptor. The
 `class_recovery.build_durable_identity_index` span reports
