@@ -520,6 +520,59 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "estimated_payload_bytes"), index_payload_bytes);
     EXPECT_EQ(integer_attribute(propagation_indexes_log->fields, "remaining_container_row_count"),
               remaining_index_rows);
+    // A budget-truncated pass must publish every deque row before freeing the private queue's backing blocks.
+    const auto pending_deque_span = std::ranges::find_if(
+        spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.release_published_dependency_resume_deque" &&
+                   integer_attribute(span.attributes,
+                                     "class_recovery.dependency_resume_deque_release.deque_row_count")
+                       .value_or(0) > 0;
+        });
+    ASSERT_NE(pending_deque_span, spans.spans().end());
+    const auto released_deque_rows = integer_attribute(
+        pending_deque_span->attributes, "class_recovery.dependency_resume_deque_release.deque_row_count");
+    const auto published_frontier_rows = integer_attribute(
+        pending_deque_span->attributes,
+        "class_recovery.dependency_resume_deque_release.published_frontier_row_count");
+    const auto deque_payload_bytes = integer_attribute(
+        pending_deque_span->attributes,
+        "class_recovery.dependency_resume_deque_release.estimated_row_payload_bytes");
+    const auto remaining_deque_rows = integer_attribute(
+        pending_deque_span->attributes,
+        "class_recovery.dependency_resume_deque_release.remaining_deque_row_count");
+    ASSERT_TRUE(released_deque_rows);
+    ASSERT_TRUE(published_frontier_rows);
+    ASSERT_TRUE(deque_payload_bytes);
+    ASSERT_TRUE(remaining_deque_rows);
+    EXPECT_GT(*released_deque_rows, 0);
+    EXPECT_EQ(*released_deque_rows, *published_frontier_rows);
+    EXPECT_GT(*deque_payload_bytes, 0);
+    EXPECT_EQ(*remaining_deque_rows, 0);
+    const auto deque_frontier_parity = std::ranges::find(
+        pending_deque_span->attributes,
+        "class_recovery.dependency_resume_deque_release.row_count_matches_published_frontier",
+        &telemetry::Field::key);
+    ASSERT_NE(deque_frontier_parity, pending_deque_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(deque_frontier_parity->value));
+    EXPECT_TRUE(std::get<bool>(deque_frontier_parity->value));
+    const auto deque_budget_published = std::ranges::find(
+        pending_deque_span->attributes,
+        "class_recovery.dependency_resume_deque_release.budget_frontier_published",
+        &telemetry::Field::key);
+    ASSERT_NE(deque_budget_published, pending_deque_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(deque_budget_published->value));
+    EXPECT_TRUE(std::get<bool>(deque_budget_published->value));
+    const auto pending_deque_log = std::ranges::find_if(
+        logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+            return log.component == "class_recovery" &&
+                   log.message == "Released published dependency-resume deque";
+        });
+    ASSERT_NE(pending_deque_log, logs.logs().end());
+    EXPECT_EQ(integer_attribute(pending_deque_log->fields, "deque_row_count"), released_deque_rows);
+    EXPECT_EQ(integer_attribute(pending_deque_log->fields, "published_frontier_row_count"),
+              published_frontier_rows);
+    EXPECT_EQ(integer_attribute(pending_deque_log->fields, "estimated_row_payload_bytes"), deque_payload_bytes);
+    EXPECT_EQ(integer_attribute(pending_deque_log->fields, "remaining_deque_row_count"), remaining_deque_rows);
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.resume_pending_dependencies" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {

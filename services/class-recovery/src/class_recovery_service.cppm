@@ -18173,6 +18173,64 @@ public:
                 resumed->complete = false;
             }
         }
+        // The deque's remaining rows have either been copied into the new immutable frontier or were fully drained.
+        // Release its private blocks before canonical sorting and query-index rebuilding overlap with final model data.
+        std::optional<telemetry::Span> pending_deque_release_span;
+        pending_deque_release_span.emplace(
+            "class_recovery.release_published_dependency_resume_deque",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        const auto released_pending_deque_row_count = static_cast<std::uint64_t>(pending.size());
+        const auto published_pending_vector_row_count =
+            static_cast<std::uint64_t>(resumed->pending_dependencies.size());
+        const auto estimated_pending_deque_row_payload_bytes =
+            pending.size() * sizeof(SemanticPendingDependency);
+        const bool pending_deque_matches_published_frontier =
+            released_pending_deque_row_count == published_pending_vector_row_count;
+        std::deque<SemanticPendingDependency>{}.swap(pending);
+        const auto remaining_pending_deque_row_count = static_cast<std::uint64_t>(pending.size());
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.deque_row_count",
+            telemetry_count(released_pending_deque_row_count));
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.published_frontier_row_count",
+            telemetry_count(published_pending_vector_row_count));
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.estimated_row_payload_bytes",
+            telemetry_count(static_cast<std::uint64_t>(estimated_pending_deque_row_payload_bytes)));
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.row_count_matches_published_frontier",
+            pending_deque_matches_published_frontier);
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.remaining_deque_row_count",
+            telemetry_count(remaining_pending_deque_row_count));
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.budget_frontier_published",
+            has_unprocessed_pointer_work);
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.last_consumer",
+            "pending_frontier_publication");
+        pending_deque_release_span->attribute(
+            "class_recovery.dependency_resume_deque_release.estimate_scope",
+            "deque_live_row_payload_only_block_and_map_slack_unavailable");
+        pending_deque_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released published dependency-resume deque",
+            std::array{telemetry::Field{"deque_row_count", telemetry_count(released_pending_deque_row_count)},
+                       telemetry::Field{"published_frontier_row_count",
+                                        telemetry_count(published_pending_vector_row_count)},
+                       telemetry::Field{"estimated_row_payload_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(
+                                            estimated_pending_deque_row_payload_bytes))},
+                       telemetry::Field{"row_count_matches_published_frontier",
+                                        pending_deque_matches_published_frontier},
+                       telemetry::Field{"remaining_deque_row_count",
+                                        telemetry_count(remaining_pending_deque_row_count)},
+                       telemetry::Field{"budget_frontier_published", has_unprocessed_pointer_work},
+                       telemetry::Field{"last_consumer", "pending_frontier_publication"},
+                       telemetry::Field{"estimate_scope",
+                                        "deque_live_row_payload_only_block_and_map_slack_unavailable"}});
+        pending_deque_release_span.reset();
+
         std::ranges::sort(resumed->points_to_facts, [](const SemanticPointsToFact& left,
                                                        const SemanticPointsToFact& right) {
             return std::tie(left.pointer_occurrence, left.region_id, left.target_object_group, left.context_id,

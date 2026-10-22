@@ -36,7 +36,8 @@ documentation-only oracles and are never passed to the analyzer.
   Its pointer-delta resume case also checks that the duplicate pending-cursor vector is released after deque handoff,
   the immutable caller snapshot retains its original queue, and release span/log row counts agree. It also exercises
   cursor-validation membership release before propagation, populated propagation indexes, and lifecycle telemetry for
-  transfer edges, point indexes, visited states, estimated inline payload, and zero residual staging rows.
+  transfer edges, point indexes, visited states, estimated inline payload, and zero residual staging rows. It also
+  verifies a nonempty budget remainder is fully published before the private resume deque is released.
 - [class_recovery_memory_state_route_tests.cppm](class_recovery_memory_state_route_tests.cppm) keeps the shared-writer
   route regression out of the main test module. Two mutually exclusive callsites reach one static STORE through a
   relay and converge on one field read; the test checks that both caller guards, exact substitutions, and distinct
