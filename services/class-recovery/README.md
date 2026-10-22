@@ -113,8 +113,10 @@ The temporary per-function join from Global DFG memory-access IDs to initial fie
 sorted flat vector of ID/row pairs. Binary search serves packed-flow and caller-context joins without one ordered-tree
 allocation per observed field. `class_recovery.compact_field_index` records row count, vector-capacity bytes, and
 duplicate access-ID diagnostics; duplicates mark the model incomplete while retaining the lowest creation-order row,
-matching the former map insertion behavior. The flat index remains temporary build state and is released with
-`FunctionWork` after its final consumer.
+matching the former map insertion behavior. After the discriminator pass performs the last contextual lookup, the
+per-function flat indexes are swapped out before memory-state projection; the release span and lifecycle log report
+row counts, a vector-capacity-only byte estimate, and a zero-row remainder. `FunctionWork` remains for other later
+consumers, but no longer pins this completed join directory through those stages.
 Function-local unique-space alpha-renaming ranges are also retained as a sorted flat vector, keeping the first-use
 ordinal required for relocation-stable operation/value identities while avoiding one map node per temporary range.
 The short per-function map used to assign first-use ordinals is discarded before the function projection is retained;

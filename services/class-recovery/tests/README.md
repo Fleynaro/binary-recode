@@ -95,7 +95,9 @@ documentation-only oracles and are never passed to the analyzer.
   the former one-pointer-per-function directory in both stage and build telemetry.
   `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies three exact-address
   memory observations remain visible after the temporary per-function access-to-field join switches to a sorted flat
-  pair vector; it also checks the compact-row and duplicate-ID telemetry. The
+  pair vector; it also checks the compact-row and duplicate-ID telemetry. The same case verifies that all three join
+  rows and their capacity estimate are reported and released after discriminator analysis, before the memory-state
+  span starts, with structured-log parity and unchanged output observations. The
   `ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` case additionally verifies that value-group
   construction walks the dense per-function occurrence ranges directly, reports the corresponding avoided
   32-bit-row payload, and preserves the field evidence after the Global DFG body has been evicted. Its ABI-backed

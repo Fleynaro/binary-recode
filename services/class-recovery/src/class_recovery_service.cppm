@@ -12896,6 +12896,61 @@ public:
             }
         }
 
+        // All access-ID-to-field lookups finish with discriminator projection; later memory-state and interprocedural
+        // passes consume durable field occurrences directly and must not retain this per-access staging directory.
+        std::optional<telemetry::Span> field_index_release_span;
+        field_index_release_span.emplace("class_recovery.release_consumed_field_indexes",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "class_recovery");
+        std::uint64_t released_field_index_function_count{};
+        std::uint64_t released_field_index_row_count{};
+        std::uint64_t estimated_released_field_index_capacity_bytes{};
+        for (auto& item : work) {
+            if (!item.field_indexes.empty())
+                add_saturated(released_field_index_function_count, 1U);
+            add_saturated(released_field_index_row_count,
+                          static_cast<std::uint64_t>(item.field_indexes.size()));
+            add_capacity_bytes(estimated_released_field_index_capacity_bytes, item.field_indexes.capacity(),
+                               sizeof(FieldIndexEntry));
+            std::vector<FieldIndexEntry>{}.swap(item.field_indexes);
+        }
+        std::uint64_t remaining_field_index_row_count{};
+        for (const auto& item : work)
+            add_saturated(remaining_field_index_row_count,
+                          static_cast<std::uint64_t>(item.field_indexes.size()));
+        field_index_release_span->attribute(
+            "class_recovery.field_index_release.function_count",
+            bounded_telemetry_count(released_field_index_function_count));
+        field_index_release_span->attribute(
+            "class_recovery.field_index_release.row_count",
+            bounded_telemetry_count(released_field_index_row_count));
+        field_index_release_span->attribute(
+            "class_recovery.field_index_release.estimated_capacity_bytes",
+            bounded_telemetry_count(estimated_released_field_index_capacity_bytes));
+        field_index_release_span->attribute(
+            "class_recovery.field_index_release.remaining_row_count",
+            bounded_telemetry_count(remaining_field_index_row_count));
+        field_index_release_span->attribute(
+            "class_recovery.field_index_release.strategy", "swap_after_discriminator_projection");
+        field_index_release_span->attribute(
+            "class_recovery.field_index_release.estimate_scope", "field_index_vector_capacity_only");
+        field_index_release_span->result("released");
+        span.attribute("class_recovery.field_index_release.row_count",
+                       bounded_telemetry_count(released_field_index_row_count));
+        span.attribute("class_recovery.field_index_release.estimated_capacity_bytes",
+                       bounded_telemetry_count(estimated_released_field_index_capacity_bytes));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed access-to-field indexes",
+            std::array{telemetry::Field{"function_count",
+                                        bounded_telemetry_count(released_field_index_function_count)},
+                       telemetry::Field{"row_count", bounded_telemetry_count(released_field_index_row_count)},
+                       telemetry::Field{"estimated_capacity_bytes",
+                                        bounded_telemetry_count(estimated_released_field_index_capacity_bytes)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_telemetry_count(remaining_field_index_row_count)},
+                       telemetry::Field{"strategy", "swap_after_discriminator_projection"}});
+        field_index_release_span.reset();
+
         // Resolve memory immediately before field LOADs when local STOREs or a bounded call-effect summary shows
         // that an installed callee may write the accessed state. Packed fields need the complete byte container;
         // ordinary fields retain their exact source operands without manufacturing COPY nodes.

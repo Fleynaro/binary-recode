@@ -77,6 +77,10 @@ semantic model.
   canonical `cfg_edges` rebuilds both lifetime-pass adjacency directions. Handoff span/log telemetry reports the exact
   omitted address, operation, and adjacency rows and their row-payload estimates; the remaining block projection is
   released after the final lifetime consumer.
+- The temporary per-function access-to-field directory remains live through packed LOAD/STORE projection and the
+  contextual discriminator pass, its final lookup site. It is then swapped out before current-memory analysis begins;
+  `class_recovery.release_consumed_field_indexes` and its lifecycle log report released functions/rows, vector-capacity
+  bytes, strategy, and a measured zero-row remainder. Durable field occurrences and group postings carry later work.
 - [semantic_packed_value_flow.cppm](semantic_packed_value_flow.cppm) discovers the reverse demand closure from packed,
   sliced, masked, and shifted consumers through width-safe COPY/CAST and source-preserving zero/sign-extension edges.
   It gives the builder one shared demanded-value set for all consumers in a function, avoiding false negatives when a

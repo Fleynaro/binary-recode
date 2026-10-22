@@ -6731,11 +6731,12 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
         << "Function-local normalization maps are reclaimed after their last guard-text consumer.";
 }
 
-/// Verifies the temporary access-to-field join uses a compact sorted array without losing memory-field evidence.
-/// Three statically addressed LOADs exercise the exact lookup path used later by packed-flow and contextual joins;
-/// the telemetry assertions detect accidental reintroduction of a per-row tree or duplicate access mappings.
+/// Verifies the temporary access-to-field join uses a compact sorted array, is released after its final discriminator
+/// consumer, and does not lose memory-field evidence. Three statically addressed LOADs exercise packed-flow,
+/// contextual, and discriminator lookup paths; lifecycle assertions ensure the release precedes memory-state work.
 TEST(ClassRecoveryResidencyTest, FieldAccessIndexUsesCompactRowsAndPreservesObservations) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto graph = global_dfg->build_function(absolute_memory_alias_fixture(0x80fcb0U));
@@ -6789,6 +6790,58 @@ TEST(ClassRecoveryResidencyTest, FieldAccessIndexUsesCompactRowsAndPreservesObse
     ASSERT_NE(duplicate_count, nullptr);
     EXPECT_EQ(*duplicate_count, 0)
         << "One canonical Global DFG access must not map to multiple initial field rows.";
+
+    const auto field_index_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_field_indexes", &telemetry::CapturedSpanRecord::name);
+    const auto memory_state_span = std::ranges::find(
+        captured_spans, "class_recovery.memory_state_projection", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(field_index_release_span, captured_spans.end());
+    ASSERT_NE(memory_state_span, captured_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), field_index_release_span),
+              std::ranges::distance(captured_spans.begin(), memory_state_span))
+        << "The access-to-field directory must be reclaimed before memory-state projection starts.";
+    const auto release_metric = [&](std::string_view key) {
+        return std::ranges::find_if(field_index_release_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto released_rows_field = release_metric("class_recovery.field_index_release.row_count");
+    ASSERT_NE(released_rows_field, field_index_release_span->attributes.end());
+    const auto* released_rows = std::get_if<std::int64_t>(&released_rows_field->value);
+    ASSERT_NE(released_rows, nullptr);
+    EXPECT_EQ(*released_rows, *row_count)
+        << "Every compact access-to-field association must be counted exactly once at release.";
+
+    const auto release_capacity_field = release_metric(
+        "class_recovery.field_index_release.estimated_capacity_bytes");
+    ASSERT_NE(release_capacity_field, field_index_release_span->attributes.end());
+    const auto* release_capacity_bytes = std::get_if<std::int64_t>(&release_capacity_field->value);
+    ASSERT_NE(release_capacity_bytes, nullptr);
+    EXPECT_GE(*release_capacity_bytes,
+              *released_rows * static_cast<std::int64_t>(sizeof(std::pair<GlobalDfgId, std::uint32_t>)));
+
+    const auto remaining_rows_field = release_metric("class_recovery.field_index_release.remaining_row_count");
+    ASSERT_NE(remaining_rows_field, field_index_release_span->attributes.end());
+    const auto* remaining_rows = std::get_if<std::int64_t>(&remaining_rows_field->value);
+    ASSERT_NE(remaining_rows, nullptr);
+    EXPECT_EQ(*remaining_rows, 0);
+    const auto release_strategy_field = release_metric("class_recovery.field_index_release.strategy");
+    ASSERT_NE(release_strategy_field, field_index_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&release_strategy_field->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::string>(&release_strategy_field->value),
+              "swap_after_discriminator_projection");
+
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" || log.message != "Released consumed access-to-field indexes")
+            return false;
+        const auto rows = std::ranges::find(log.fields, "row_count", &telemetry::Field::key);
+        const auto remaining = std::ranges::find(log.fields, "remaining_row_count", &telemetry::Field::key);
+        return rows != log.fields.end() && remaining != log.fields.end() &&
+               std::get_if<std::int64_t>(&rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&rows->value) == *released_rows &&
+               std::get_if<std::int64_t>(&remaining->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining->value) == 0;
+    })) << "The lifecycle log must agree with the exact released and remaining row counts.";
 }
 
 /// Verifies ABI metadata participates in durable function provenance even when the Low P-code bytes stay identical.
