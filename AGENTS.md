@@ -178,6 +178,13 @@ The project uses environment variables. Keep this table up to date.
 - Before finalizing a change, explicitly inspect every new or modified module, function, method, parameter, class, struct, enum, field, enumerator, test fixture, test case, helper, and non-obvious branch for a corresponding meaningful comment. Missing or superficial required comments are a validation failure.
 - Source-code comments and descriptions must be written in English and explain purpose, constraints, invariants, and non-obvious decisions rather than merely restating the implementation.
 
+## Testing
+
+- Write tests for every new feature and bug fix; do not skip testing as an optional follow-up. Start with fast, focused unit tests and maximize unit-level coverage for behavior that can be exercised in isolation.
+- Unit tests have priority during development because they give fast feedback on a narrow behavior. Do not rely only on integration tests when the same behavior can be covered by unit tests.
+- Add focused integration tests as complementary coverage for interactions across components, storage, RPC, or other real boundaries that unit tests cannot verify. Use the narrowest integration test that exercises the relevant contract.
+- When behavior cannot be tested meaningfully at unit level, state why and cover it at the appropriate integration level. Run the focused tests relevant to the change and report any that could not be run.
+
 ## Validation
 
 - Select validation based on the files and behavior changed in the current task. Build only affected targets and run only the tests that cover the changed behavior, including directly dependent integration tests when needed. Do not run the complete project test suite or other unrelated tests unless the user explicitly requests it. If the relevant tests cannot be identified or run, report that limitation and the checks that were completed.
