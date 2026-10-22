@@ -5010,7 +5010,8 @@ TEST(ClassRecoveryIdentityTest, EquivalentModelsIgnoreUnrelatedMachineDataRevisi
 
 /// Verifies explicit module mappings make the complete local identity hierarchy independent of an ASLR load base.
 /// The fixture exercises branch targets, unique-space temporaries, CFG edges, SSA values, snapshot reload, and stale
-/// body rejection so no graph-local allocation detail can leak into a relocated semantic identity.
+/// body rejection so no graph-local allocation detail can leak into a relocated semantic identity. It also proves
+/// inventory compaction preserves the exact function/revision validation guard and releases both rich metadata rows.
 TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -5088,6 +5089,106 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     const auto* anchor_lookup = std::get_if<std::string>(&anchor_lookup_field->value);
     ASSERT_NE(anchor_lookup, nullptr);
     EXPECT_EQ(*anchor_lookup, "sorted_function_work_binary_search");
+    const auto inventory_guard_span = std::ranges::find(
+        captured_handoff_spans, "class_recovery.compact_inventory_revision_guard",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(inventory_guard_span, captured_handoff_spans.end());
+    /// Finds one compaction metric by its stable key so the test does not depend on telemetry attribute order.
+    /// @param key Exact metric key emitted for the compact inventory revision guard.
+    /// @return Iterator to the metric or the span's end iterator when the service omitted it.
+    const auto inventory_guard_metric = [&](std::string_view key) {
+        return std::ranges::find(inventory_guard_span->attributes, key, &telemetry::Field::key);
+    };
+    const auto source_inventory_rows =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.source_row_count");
+    const auto retained_inventory_rows =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.retained_row_count");
+    const auto source_inventory_capacity =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.source_capacity_bytes");
+    const auto retained_guard_capacity =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.retained_capacity_bytes");
+    const auto reclaimed_inventory_capacity =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.reclaimed_row_capacity_bytes");
+    const auto remaining_inventory_metadata =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.remaining_metadata_count");
+    const auto inventory_rows_preserved =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.rows_preserved");
+    const auto nonempty_continuation_keys =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.nonempty_continuation_key_count");
+    ASSERT_NE(source_inventory_rows, inventory_guard_span->attributes.end());
+    ASSERT_NE(retained_inventory_rows, inventory_guard_span->attributes.end());
+    ASSERT_NE(source_inventory_capacity, inventory_guard_span->attributes.end());
+    ASSERT_NE(retained_guard_capacity, inventory_guard_span->attributes.end());
+    ASSERT_NE(reclaimed_inventory_capacity, inventory_guard_span->attributes.end());
+    ASSERT_NE(remaining_inventory_metadata, inventory_guard_span->attributes.end());
+    ASSERT_NE(inventory_rows_preserved, inventory_guard_span->attributes.end());
+    ASSERT_NE(nonempty_continuation_keys, inventory_guard_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&source_inventory_rows->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&retained_inventory_rows->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&source_inventory_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&retained_guard_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&reclaimed_inventory_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_inventory_metadata->value), nullptr);
+    ASSERT_NE(std::get_if<bool>(&inventory_rows_preserved->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&nonempty_continuation_keys->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&source_inventory_rows->value), 1);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&retained_inventory_rows->value), 1);
+    EXPECT_GT(*std::get_if<std::int64_t>(&source_inventory_capacity->value),
+              *std::get_if<std::int64_t>(&retained_guard_capacity->value));
+    EXPECT_GT(*std::get_if<std::int64_t>(&reclaimed_inventory_capacity->value), 0);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_inventory_metadata->value), 0);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&nonempty_continuation_keys->value), 1);
+    EXPECT_TRUE(*std::get_if<bool>(&inventory_rows_preserved->value));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Compacted source inventory to exact revision guards")
+            return false;
+        const auto reclaimed_capacity = std::ranges::find(
+            log.fields, "reclaimed_row_capacity_bytes", &telemetry::Field::key);
+        const auto row_parity = std::ranges::find(log.fields, "rows_preserved", &telemetry::Field::key);
+        return reclaimed_capacity != log.fields.end() &&
+               std::get_if<std::int64_t>(&reclaimed_capacity->value) != nullptr &&
+               *std::get_if<std::int64_t>(&reclaimed_capacity->value) > 0 && row_parity != log.fields.end() &&
+               std::get_if<bool>(&row_parity->value) != nullptr && *std::get_if<bool>(&row_parity->value);
+    })) << "The lifecycle log must report positive released capacity without dropping source revision rows.";
+    const auto validated_inventory_release_span = std::ranges::find(
+        captured_handoff_spans, "class_recovery.release_validated_source_inventory",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(validated_inventory_release_span, captured_handoff_spans.end());
+    /// Finds a source-inventory release metric without depending on its insertion order in the lifecycle span.
+    /// @param key Exact metric key emitted after whole-build revision validation.
+    /// @return Iterator to the metric or the span's end iterator when it is absent.
+    const auto validated_inventory_metric = [&](std::string_view key) {
+        return std::ranges::find(validated_inventory_release_span->attributes, key, &telemetry::Field::key);
+    };
+    const auto validated_inventory_row_count =
+        validated_inventory_metric("class_recovery.validated_inventory_release.row_count");
+    const auto validated_inventory_capacity =
+        validated_inventory_metric("class_recovery.validated_inventory_release.capacity_bytes");
+    const auto validated_inventory_remaining =
+        validated_inventory_metric("class_recovery.validated_inventory_release.remaining_row_count");
+    const auto validated_inventory_keys = validated_inventory_metric(
+        "class_recovery.validated_inventory_release.nonempty_continuation_key_count");
+    ASSERT_NE(validated_inventory_row_count, validated_inventory_release_span->attributes.end());
+    ASSERT_NE(validated_inventory_capacity, validated_inventory_release_span->attributes.end());
+    ASSERT_NE(validated_inventory_remaining, validated_inventory_release_span->attributes.end());
+    ASSERT_NE(validated_inventory_keys, validated_inventory_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_row_count->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_remaining->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_keys->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&validated_inventory_row_count->value), 1);
+    EXPECT_GT(*std::get_if<std::int64_t>(&validated_inventory_capacity->value), 0);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&validated_inventory_remaining->value), 0);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&validated_inventory_keys->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released validated source inventory descriptors")
+            return false;
+        const auto remaining_rows = std::ranges::find(log.fields, "remaining_row_count", &telemetry::Field::key);
+        return remaining_rows != log.fields.end() && std::get_if<std::int64_t>(&remaining_rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_rows->value) == 0;
+    })) << "The final validation snapshot must be released after its comparison completes.";
 
     const auto& first_function = (*first_model)->functions.front();
     const auto& second_function = (*second_model)->functions.front();

@@ -83,6 +83,10 @@ documentation-only oracles and are never passed to the analyzer.
   identities remain stable across two image bases; it also asserts that function-owner lookups use binary search over
   the sorted staged-function vector. Its telemetry assertions verify that the canonical two-module manifest is moved
   into the durable model with its sorted order intact and no module rows left in build staging.
+  The same regression checks that the paged inventory is reduced to one exact function/revision guard, that its row
+  count is preserved with zero rich metadata rows remaining, and that telemetry reports positive descriptor capacity
+  reclaimed alongside the released continuation key. It also checks that the final inventory reread is released after
+  the ordered revision comparison and leaves zero descriptor rows in its staging snapshot.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryIdentityTest.MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage`

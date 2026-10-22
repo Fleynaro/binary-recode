@@ -7010,10 +7010,19 @@ public:
             return std::unexpected(error);
         }
 
+        /// Retains exactly the source identity needed to detect graph changes after initial analysis.
+        struct FunctionInventoryRevisionGuardRow final {
+            /// Stable function identity compared against the final revision-pinned inventory page.
+            FunctionKey function;
+            /// Exact graph revision compared against the final page to reject body replacement during analysis.
+            std::uint64_t graph_version{};
+        };
         /// Keeps one revision-pinned metadata prefix without retaining the inventory's graph-body handles.
         struct InventoryMetadataSnapshot final {
             /// Bounded source descriptors acquired from the paged Global DFG contract.
             std::vector<GlobalDfgFunctionInventoryEntry> functions;
+            /// Compact exact identity rows retained after descriptors have been consumed by graph projection.
+            std::vector<FunctionInventoryRevisionGuardRow> revision_guard;
             /// Full installed-function count reported by every page in this revision.
             std::uint64_t total_function_count{};
             /// Target/call revision pinned by the first page.
@@ -7454,6 +7463,100 @@ public:
             accumulate_handoff_count(graph_handoff_value_count, graph.values.size());
             work.push_back(std::move(item));
         }
+        // Whole-program stability is checked at publication, but the inventory continuation key and capacity
+        // planning counters have no consumer after graph leases have been projected into FunctionWork.
+        std::optional<telemetry::Span> inventory_revision_guard_compaction_span;
+        inventory_revision_guard_compaction_span.emplace(
+            "class_recovery.compact_inventory_revision_guard", telemetry::current_operation_id(),
+            telemetry::SpanKind::internal, "class_recovery");
+        const auto source_inventory_row_count = inventory.functions.size();
+        const auto source_inventory_capacity = inventory.functions.capacity();
+        inventory.revision_guard.reserve(source_inventory_row_count);
+        std::uint64_t nonempty_continuation_key_count{};
+        for (auto& function : inventory.functions) {
+            if (!function.continuation_key.empty())
+                accumulate_handoff_count(nonempty_continuation_key_count, 1U);
+            inventory.revision_guard.push_back(
+                FunctionInventoryRevisionGuardRow{std::move(function.function), function.graph_version});
+        }
+        const auto source_inventory_capacity_bytes =
+            source_inventory_capacity > std::numeric_limits<std::size_t>::max() /
+                                            sizeof(GlobalDfgFunctionInventoryEntry)
+                ? std::numeric_limits<std::size_t>::max()
+                : source_inventory_capacity * sizeof(GlobalDfgFunctionInventoryEntry);
+        const auto retained_revision_guard_capacity = inventory.revision_guard.capacity();
+        const auto retained_revision_guard_capacity_bytes =
+            retained_revision_guard_capacity > std::numeric_limits<std::size_t>::max() /
+                                                   sizeof(FunctionInventoryRevisionGuardRow)
+                ? std::numeric_limits<std::size_t>::max()
+                : retained_revision_guard_capacity * sizeof(FunctionInventoryRevisionGuardRow);
+        std::vector<GlobalDfgFunctionInventoryEntry>{}.swap(inventory.functions);
+        const auto remaining_inventory_metadata_count = inventory.functions.size();
+        const auto retained_revision_guard_count = inventory.revision_guard.size();
+        const bool inventory_rows_preserved = retained_revision_guard_count == source_inventory_row_count;
+        const auto reclaimed_inventory_row_capacity_bytes =
+            source_inventory_capacity_bytes > retained_revision_guard_capacity_bytes
+                ? source_inventory_capacity_bytes - retained_revision_guard_capacity_bytes
+                : 0U;
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.source_row_count",
+            bounded_handoff_count(static_cast<std::uint64_t>(source_inventory_row_count)));
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.retained_row_count",
+            bounded_handoff_count(static_cast<std::uint64_t>(retained_revision_guard_count)));
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.source_capacity_bytes",
+            bounded_handoff_count(static_cast<std::uint64_t>(source_inventory_capacity_bytes)));
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.retained_capacity_bytes",
+            bounded_handoff_count(static_cast<std::uint64_t>(retained_revision_guard_capacity_bytes)));
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.reclaimed_row_capacity_bytes",
+            bounded_handoff_count(static_cast<std::uint64_t>(reclaimed_inventory_row_capacity_bytes)));
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.nonempty_continuation_key_count",
+            bounded_handoff_count(nonempty_continuation_key_count));
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.remaining_metadata_count",
+            bounded_handoff_count(static_cast<std::uint64_t>(remaining_inventory_metadata_count)));
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.rows_preserved", inventory_rows_preserved);
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.comparison_fields", "function_identity_and_graph_version");
+        inventory_revision_guard_compaction_span->attribute(
+            "class_recovery.inventory_revision_guard.estimate_scope",
+            "source_minus_retained_vector_capacity; nested_string_allocations_excluded");
+        // Every descriptor must have an exact identity/revision replacement before the rich source rows disappear.
+        if (inventory_rows_preserved) {
+            inventory_revision_guard_compaction_span->result("compacted");
+        } else {
+            const auto error = Error::make(
+                DiagnosticCode::resource_unavailable,
+                "Function inventory compaction did not preserve every source revision guard row");
+            inventory_revision_guard_compaction_span->fail(error, "revision_guard_row_count_mismatch");
+            span.fail(error, "inventory_revision_guard_compaction");
+            telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                      "compact_inventory_revision_guard", error);
+        }
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Compacted source inventory to exact revision guards",
+            std::array{telemetry::Field{"source_row_count",
+                                        bounded_handoff_count(static_cast<std::uint64_t>(source_inventory_row_count))},
+                       telemetry::Field{"retained_row_count",
+                                        bounded_handoff_count(static_cast<std::uint64_t>(retained_revision_guard_count))},
+                       telemetry::Field{"reclaimed_row_capacity_bytes",
+                                        bounded_handoff_count(static_cast<std::uint64_t>(
+                                            reclaimed_inventory_row_capacity_bytes))},
+                       telemetry::Field{"nonempty_continuation_key_count",
+                                        bounded_handoff_count(nonempty_continuation_key_count)},
+                       telemetry::Field{"rows_preserved", inventory_rows_preserved},
+                       telemetry::Field{"comparison_fields", "function_identity_and_graph_version"}});
+        inventory_revision_guard_compaction_span.reset();
+        // Without one guard row per inventory row, the final whole-program mutation check would be incomplete.
+        if (!inventory_rows_preserved)
+            return std::unexpected(Error::make(
+                DiagnosticCode::resource_unavailable,
+                "Function inventory compaction did not preserve every source revision guard row"));
         graph_handoff_span.attribute("class_recovery.graph_handoff.function_count",
                                      bounded_handoff_count(graph_handoff_count));
         graph_handoff_span.attribute("class_recovery.graph_handoff.operation_count",
@@ -17156,32 +17259,81 @@ public:
             span.fail(error, "cancelled_before_publication");
             return std::unexpected(error);
         }
-        auto current_inventory_result = read_inventory_metadata(inventory.functions.size());
+        auto current_inventory_result = read_inventory_metadata(inventory.revision_guard.size());
         if (!current_inventory_result) {
             const auto error = current_inventory_result.error();
             if (error.code != DiagnosticCode::cancelled)
                 span.fail(error, "source_inventory_validation");
             return std::unexpected(error);
         }
-        const auto current_inventory = std::move(*current_inventory_result);
+        auto current_inventory = std::move(*current_inventory_result);
         if (current_inventory.target_snapshot_version != inventory.target_snapshot_version ||
             current_inventory.machine_data_snapshot_version != inventory.machine_data_snapshot_version ||
             current_inventory.total_function_count != inventory.total_function_count ||
-            current_inventory.functions.size() != inventory.functions.size()) {
+            current_inventory.functions.size() != inventory.revision_guard.size()) {
             const auto error = Error::make(DiagnosticCode::conflict,
                                            "Global DFG changed during semantic model construction");
             span.fail(error, "source_revision_changed");
             return std::unexpected(error);
         }
-        for (std::size_t index = 0; index < inventory.functions.size(); ++index) {
-            if (inventory.functions[index].graph_version != current_inventory.functions[index].graph_version ||
-                inventory.functions[index].function != current_inventory.functions[index].function) {
+        for (std::size_t index = 0; index < inventory.revision_guard.size(); ++index) {
+            if (inventory.revision_guard[index].graph_version != current_inventory.functions[index].graph_version ||
+                inventory.revision_guard[index].function != current_inventory.functions[index].function) {
                 const auto error = Error::make(DiagnosticCode::conflict,
                                                "A Global DFG body changed during semantic model construction");
                 span.fail(error, "source_body_changed");
                 return std::unexpected(error);
             }
         }
+        // The re-read inventory has served its sole purpose once every ordered function/revision pair matches.
+        telemetry::Span validated_inventory_release_span{
+            "class_recovery.release_validated_source_inventory", telemetry::current_operation_id(),
+            telemetry::SpanKind::internal, "class_recovery"};
+        const auto validated_inventory_row_count = current_inventory.functions.size();
+        const auto validated_inventory_capacity = current_inventory.functions.capacity();
+        std::uint64_t nonempty_validated_continuation_key_count{};
+        for (const auto& function : current_inventory.functions)
+            if (!function.continuation_key.empty())
+                accumulate_handoff_count(nonempty_validated_continuation_key_count, 1U);
+        const auto validated_inventory_capacity_bytes =
+            validated_inventory_capacity > std::numeric_limits<std::size_t>::max() /
+                                               sizeof(GlobalDfgFunctionInventoryEntry)
+                ? std::numeric_limits<std::size_t>::max()
+                : validated_inventory_capacity * sizeof(GlobalDfgFunctionInventoryEntry);
+        std::vector<GlobalDfgFunctionInventoryEntry>{}.swap(current_inventory.functions);
+        const auto remaining_validated_inventory_rows = current_inventory.functions.size();
+        validated_inventory_release_span.attribute(
+            "class_recovery.validated_inventory_release.row_count",
+            bounded_handoff_count(static_cast<std::uint64_t>(validated_inventory_row_count)));
+        validated_inventory_release_span.attribute(
+            "class_recovery.validated_inventory_release.capacity_bytes",
+            bounded_handoff_count(static_cast<std::uint64_t>(validated_inventory_capacity_bytes)));
+        validated_inventory_release_span.attribute(
+            "class_recovery.validated_inventory_release.nonempty_continuation_key_count",
+            bounded_handoff_count(nonempty_validated_continuation_key_count));
+        validated_inventory_release_span.attribute(
+            "class_recovery.validated_inventory_release.remaining_row_count",
+            bounded_handoff_count(static_cast<std::uint64_t>(remaining_validated_inventory_rows)));
+        validated_inventory_release_span.attribute(
+            "class_recovery.validated_inventory_release.released_after",
+            "ordered_function_and_graph_revision_comparison");
+        validated_inventory_release_span.attribute(
+            "class_recovery.validated_inventory_release.estimate_scope",
+            "descriptor_vector_capacity; nested_string_allocations_excluded");
+        validated_inventory_release_span.result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released validated source inventory descriptors",
+            std::array{telemetry::Field{"row_count",
+                                        bounded_handoff_count(static_cast<std::uint64_t>(validated_inventory_row_count))},
+                       telemetry::Field{"capacity_bytes",
+                                        bounded_handoff_count(static_cast<std::uint64_t>(
+                                            validated_inventory_capacity_bytes))},
+                       telemetry::Field{"nonempty_continuation_key_count",
+                                        bounded_handoff_count(nonempty_validated_continuation_key_count)},
+                       telemetry::Field{"remaining_row_count",
+                                        bounded_handoff_count(static_cast<std::uint64_t>(
+                                            remaining_validated_inventory_rows))},
+                       telemetry::Field{"released_after", "ordered_function_and_graph_revision_comparison"}});
         // Frontiers are created at many independent analysis boundaries. Resolve their coordinates only after all
         // field, relation, type, and context tables exist so cross-stage evidence can qualify them conservatively.
         enrich_frontier_coordinates(*model);

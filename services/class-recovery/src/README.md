@@ -275,6 +275,13 @@ semantic model.
   resolver continue using the durable manifest without keeping a second module vector and module-string payload alive.
   Its handoff span/log report row parity, vector capacity, and zero staging modules. Unmanifested work rows in
   occurrence-budget cutoff cases retain their staged anchor for conservative downstream handling.
+- After graph leases are projected, the rich paged inventory is compacted to exact `{FunctionKey, graph_version}`
+  revision guards. Final source-revision validation still compares every function and body revision in deterministic
+  order, while unused operation/value/memory/call counts, continuation-key strings, and excess descriptor-vector
+  capacity are released. The compaction span/log report source and retained row counts, vector-capacity delta,
+  nonempty cursor-key count, and row parity. The final re-read inventory is released immediately after exact comparison;
+  its separate span/log reports descriptor count, capacity, and zero remaining rows. The module-relative relocation test
+  checks both lifecycle boundaries.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   current schema-v36 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.

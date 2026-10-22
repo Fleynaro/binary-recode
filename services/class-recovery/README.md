@@ -211,6 +211,12 @@ The short per-function map used to assign first-use ordinals is discarded before
 `class_recovery.compact_graph_handoff` reports the resulting row count and vector-capacity bytes. Identity construction
 uses exact binary-search lookup, guard normalization scans the deterministic flat index, and the vector is included in
 detached-projection release accounting.
+After all paged inventory rows have supplied their graph leases, the builder retains only the exact function identity
+and graph revision needed for the final source-stability check. This drops unused capacity-planning counts,
+continuation-key strings, and excess inventory-vector capacity while preserving an ordered per-function comparison;
+the `class_recovery.compact_inventory_revision_guard` span and lifecycle log report row parity and retained/reclaimed
+vector capacity. The separately fetched validation page is also released immediately after the ordered comparison,
+with `class_recovery.release_validated_source_inventory` reporting the validated rows and released descriptor capacity.
 The staged function inventory is already sorted by durable function anchor and content ID, so cross-function owner
 lookups binary-search that vector directly instead of retaining a second `std::map` with one copied anchor string and
 tree node per function. Equal anchors select the first content-sorted row, matching the former map's insertion result.
