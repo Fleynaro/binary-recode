@@ -8987,7 +8987,9 @@ public:
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
             pending_resolved_subobject_keys;
         std::uint64_t resolved_table_subobject_relation_count{};
-        std::map<std::tuple<std::uint32_t, Address, std::uint32_t>, std::uint32_t> read_fact_indexes;
+        // This key interns image reads by durable operation, address, and width only until CALLIND feedback is built.
+        using MachineReadFactIndexKey = std::tuple<std::uint32_t, Address, std::uint32_t>;
+        std::map<MachineReadFactIndexKey, std::uint32_t> read_fact_indexes;
         std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> lifetime_epoch_by_operation;
         std::set<std::pair<std::uint32_t, GlobalDfgId>> lifetime_history_ambiguous_operations;
         std::set<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>> emitted_lifetime_frontiers;
@@ -11780,6 +11782,53 @@ public:
                 "static_dispatch_inventory_partial", std::nullopt, std::nullopt,
                 "Automatic target feedback was skipped because the model did not include every installed function body."});
         }
+        // Static-dispatch target rows now carry durable read IDs and the model owns every read fact; no later metadata
+        // probe uses the interning map, so drop its address keys before the relocation lookup directory is populated.
+        std::optional<telemetry::Span> machine_read_index_release_span;
+        machine_read_index_release_span.emplace(
+            "class_recovery.release_consumed_machine_read_fact_index",
+            telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
+        std::uint64_t estimated_machine_read_index_payload_bytes{};
+        for (const auto& [key, read_index] : read_fact_indexes) {
+            static_cast<void>(read_index);
+            add_capacity_bytes(estimated_machine_read_index_payload_bytes, 1U,
+                               sizeof(decltype(read_fact_indexes)::value_type));
+            add_capacity_bytes(estimated_machine_read_index_payload_bytes,
+                               std::get<1>(key).space.name().capacity(), sizeof(char));
+        }
+        const auto released_machine_read_index_entry_count =
+            static_cast<std::uint64_t>(read_fact_indexes.size());
+        std::map<MachineReadFactIndexKey, std::uint32_t>{}.swap(read_fact_indexes);
+        const auto remaining_machine_read_index_entry_count =
+            static_cast<std::uint64_t>(read_fact_indexes.size());
+        machine_read_index_release_span->attribute(
+            "class_recovery.machine_read_fact_index_release.entry_count",
+            bounded_telemetry_count(released_machine_read_index_entry_count));
+        machine_read_index_release_span->attribute(
+            "class_recovery.machine_read_fact_index_release.estimated_payload_bytes",
+            bounded_telemetry_count(estimated_machine_read_index_payload_bytes));
+        machine_read_index_release_span->attribute(
+            "class_recovery.machine_read_fact_index_release.remaining_entry_count",
+            bounded_telemetry_count(remaining_machine_read_index_entry_count));
+        machine_read_index_release_span->attribute(
+            "class_recovery.machine_read_fact_index_release.last_consumer", "static_dispatch_image_read_interning");
+        machine_read_index_release_span->attribute(
+            "class_recovery.machine_read_fact_index_release.strategy", "swap_after_static_dispatch_feedback");
+        machine_read_index_release_span->attribute(
+            "class_recovery.machine_read_fact_index_release.estimate_scope",
+            "map_value_objects_and_address_space_string_capacity_excludes_tree_nodes_allocator");
+        machine_read_index_release_span->result("released");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Released consumed machine-read fact index",
+            std::array{telemetry::Field{"entry_count", bounded_telemetry_count(released_machine_read_index_entry_count)},
+                       telemetry::Field{"estimated_payload_bytes",
+                                        bounded_telemetry_count(estimated_machine_read_index_payload_bytes)},
+                       telemetry::Field{"remaining_entry_count",
+                                        bounded_telemetry_count(remaining_machine_read_index_entry_count)},
+                       telemetry::Field{"last_consumer", "static_dispatch_image_read_interning"},
+                       telemetry::Field{"strategy", "swap_after_static_dispatch_feedback"}});
+        machine_read_index_release_span.reset();
+
         telemetry::Span metadata_probe_span{"class_recovery.probe_virtual_table_metadata",
                                               telemetry::current_operation_id(),
                                               telemetry::SpanKind::internal, "class_recovery"};

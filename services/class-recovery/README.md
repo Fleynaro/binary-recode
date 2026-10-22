@@ -200,7 +200,11 @@ durable occurrence budget has stopped identity publication. The grouping span re
 passes. The static-dispatch evaluator also uses the checked views for value, operation, and memory-access rows, both
 for caller expressions and recursively leased callee-return dependencies. Its build span and completion log report
 the separately aggregated rows that no longer need per-evaluation pointer maps. These are exact row counts, not
-estimated bytes. Memoization, active-cycle detection, entry substitutions, and call-target maps remain separate
+estimated bytes. Machine-data image-read facts are interned through static-dispatch feedback; after call-target facts
+retain their durable read-row IDs, `class_recovery.release_consumed_machine_read_fact_index` drops the temporary
+address-key directory before metadata probing. Its span/log expose the interned row count, scoped key-payload estimate,
+and zero remaining entries; the machine-read facts themselves remain in the model. Memoization, active-cycle detection,
+entry substitutions, and call-target maps remain separate
 because they hold recursive state or multi-key relationships rather than immutable graph-row directories.
 Local use-observation extraction resolves operation memory-access IDs through the checked dense view and joins
 ordered operation/call-boundary rows with a streaming cursor. Its stage span and aggregate build span/log report both

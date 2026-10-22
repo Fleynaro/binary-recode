@@ -102,6 +102,11 @@ semantic model.
   `class_recovery.release_consumed_value_group_parents` and
   `class_recovery.release_consumed_value_group_partitions` report element/member rows, transferred vector capacity,
   scoped temporary-capacity estimates, and zero remainders; map tree-node allocator overhead is excluded.
+- Static-dispatch image reads are interned by operation occurrence, exact address, and width only while target feedback
+  is being constructed. Once each CALLIND fact stores its durable machine-read row IDs, the
+  `class_recovery.release_consumed_machine_read_fact_index` span/log releases that keyed map before metadata probing
+  and reports its entry count, scoped address-key payload estimate, and zero remainder. The referenced machine-read
+  facts stay in the durable model.
 - Address-expression value membership is stored in one dense function-indexed vector of sets instead of a tree map,
   with each discovery pass writing directly into its final set owner. This removes one map node per function and the
   duplicate set copy formerly made at handoff. The ID directory is released after inferred type evidence and local

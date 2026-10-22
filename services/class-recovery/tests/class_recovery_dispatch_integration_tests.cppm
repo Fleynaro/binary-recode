@@ -4225,6 +4225,7 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
 /// This scenario requires more than one immutable query-overlay epoch and forbids manual target publication.
 TEST(ClassRecoveryDispatchIntegration, VtableDiscoveryUnlocksMoreDiscovery) {
     recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto profile_result = microsoft_x64_test_profile();
@@ -4491,9 +4492,60 @@ TEST(ClassRecoveryDispatchIntegration, VtableDiscoveryUnlocksMoreDiscovery) {
     EXPECT_TRUE(second_shared_snapshot->targets.functions.empty())
         << "Feedback targets belong to this build's immutable overlay and must not leak into shared Global DFG state.";
 
-    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+    // The relocation and feedback reads remain durable after their temporary interning directory is released.
+    ASSERT_FALSE(model.machine_data_reads.empty());
+    const auto captured_dispatch_spans = spans.spans();
+    const auto machine_read_index_release = std::ranges::find(
+        captured_dispatch_spans, "class_recovery.release_consumed_machine_read_fact_index",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    const auto metadata_probe = std::ranges::find(
+        captured_dispatch_spans, "class_recovery.probe_virtual_table_metadata",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(machine_read_index_release, captured_dispatch_spans.end());
+    ASSERT_NE(metadata_probe, captured_dispatch_spans.end());
+    EXPECT_LT(std::ranges::distance(captured_dispatch_spans.begin(), machine_read_index_release),
+              std::ranges::distance(captured_dispatch_spans.begin(), metadata_probe));
+    const auto read_index_entries = std::ranges::find(
+        machine_read_index_release->attributes,
+        "class_recovery.machine_read_fact_index_release.entry_count", &recode::runtime::telemetry::Field::key);
+    const auto read_index_bytes = std::ranges::find(
+        machine_read_index_release->attributes,
+        "class_recovery.machine_read_fact_index_release.estimated_payload_bytes",
+        &recode::runtime::telemetry::Field::key);
+    const auto read_index_remaining = std::ranges::find(
+        machine_read_index_release->attributes,
+        "class_recovery.machine_read_fact_index_release.remaining_entry_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(read_index_entries, machine_read_index_release->attributes.end());
+    ASSERT_NE(read_index_bytes, machine_read_index_release->attributes.end());
+    ASSERT_NE(read_index_remaining, machine_read_index_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(read_index_entries->value));
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(read_index_bytes->value));
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(read_index_remaining->value));
+    EXPECT_EQ(std::get<std::int64_t>(read_index_entries->value),
+              static_cast<std::int64_t>(model.machine_data_reads.size()));
+    EXPECT_GT(std::get<std::int64_t>(read_index_bytes->value), 0);
+    EXPECT_EQ(std::get<std::int64_t>(read_index_remaining->value), 0);
+    const auto captured_dispatch_logs = logs.logs();
+    const auto read_index_release_log = std::ranges::find_if(
+        captured_dispatch_logs, [](const auto& record) {
+            return record.component == "class_recovery" &&
+                   record.message == "Released consumed machine-read fact index";
+        });
+    ASSERT_NE(read_index_release_log, captured_dispatch_logs.end());
+    EXPECT_TRUE(std::ranges::any_of(read_index_release_log->fields, [&](const auto& field) {
+        return field.key == "entry_count" && std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) ==
+                   static_cast<std::int64_t>(model.machine_data_reads.size());
+    }));
+    EXPECT_TRUE(std::ranges::any_of(read_index_release_log->fields, [](const auto& field) {
+        return field.key == "remaining_entry_count" && std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 0;
+    }));
+
+    const auto build_span = std::ranges::find(captured_dispatch_spans, "class_recovery.build",
                                                &recode::runtime::telemetry::CapturedSpanRecord::name);
-    ASSERT_NE(build_span, spans.spans().end());
+    ASSERT_NE(build_span, captured_dispatch_spans.end());
     /// Looks up one named attribute on the captured semantic-build span.
     /// @param name Bounded OpenTelemetry attribute key emitted by the Class Recovery build stage.
     /// @return Matching captured attribute, or the end iterator if instrumentation omitted it.

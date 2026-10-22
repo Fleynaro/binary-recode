@@ -481,7 +481,9 @@ documentation-only oracles and are never passed to the analyzer.
   `VtableDiscoveryUnlocksMoreDiscovery` first resolves an image-relocated CALLIND to a writer callee, then uses the
   callee's interprocedural global STORE to discover a second CALLIND target in a later immutable overlay epoch. It
   verifies that the second callee's +0x20 field is included, that residual unknown remains open, and that no derived
-  target is published to shared Global DFG state; it emits paired semantic-model and raw graph reports.
+  target is published to shared Global DFG state; it emits paired semantic-model and raw graph reports. The test also
+  proves all durable machine-read facts remain after the static-dispatch interning map is released before metadata
+  probing, with matching span/log row counts and a zero remaining entry count.
 - ClassRecoveryDispatchIntegration.NewMayTargetInvalidatesGuarantee uses one loop-carried CALLIND whose canonical
   RAX PHI joins a read-only image relocation with a backedge reload. The initially discovered preserving target writes
   a mutator address into the shared slot; feedback then adds the mutator as a MAY candidate at the same static callsite.
