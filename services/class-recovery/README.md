@@ -90,8 +90,9 @@ reach one shared callee under different tag guards retain separate alternatives,
 keeps its own CFG guard. Regular type-graph queries attach guarded type-use facts only to a matching helper-local
 route.
 Field-projection SCC classification now releases its temporary forward/reverse call adjacency, DFS visitation/order,
-and self-edge detector as soon as the component labels and recursion counts are materialized. The component membership
-and component-size arrays remain available to cap projected routes inside recursive components. The
+and self-edge detector as soon as the component labels and recursion counts are materialized. Component membership
+and sizes stay available only while the projection worklist applies recursive-route bounds, then are released with the
+per-field hop/origin vectors immediately after their last lookup. The
 `class_recovery.release_consumed_field_projection_call_scc_scratch` span and lifecycle log report edge/function rows,
 the retained SCC summary dimensions, a scoped capacity estimate, and zero remaining traversal scratch.
 The call-binding map that carries normalized affine receiver roots and index terms is released immediately after the
@@ -106,8 +107,10 @@ remaining entries. A budget-truncated loop has already recorded the model's part
 unprocessed staging rows are reclaimed.
 Three parallel per-field vectors track projection depth, hops within a recursive call component, and the original field
 row only while that loop is active. After projection, each durable field record carries its source-field provenance,
-so the vectors are released before incoming-relation-index cleanup. Their lifecycle span/log compare all three row
-counts with the durable field count, report vector-capacity bytes, and confirm zero residual rows.
+so the vectors are released before incoming-relation-index cleanup. The same boundary releases the per-function SCC
+labels and component sizes after their final cycle-bound lookup. Its lifecycle span/log compare per-field rows with the
+durable field count, SCC-label rows with the function manifest, report the combined five-vector capacity estimate,
+and confirm zero residual rows for both groups.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is

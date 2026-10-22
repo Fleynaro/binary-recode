@@ -1663,6 +1663,70 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecu
     ASSERT_TRUE(std::holds_alternative<std::string>(call_scc_release_strategy->value));
     EXPECT_EQ(std::get<std::string>(call_scc_release_strategy->value),
               "swap_after_component_membership_and_recursion_flags_materialize");
+    const auto component_index_release_span = std::ranges::find(
+        spans.spans(), "class_recovery.release_consumed_field_projection_bookkeeping",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(component_index_release_span, spans.spans().end());
+    /// Reads a signed count from the post-worklist release span and rejects missing or mistyped lifecycle metrics.
+    /// @param key Exact component-index release attribute to inspect.
+    /// @return The recorded count, or no value when telemetry omitted or mistyped the attribute.
+    const auto component_index_release_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find_if(component_index_release_span->attributes,
+            [&](const telemetry::Field& candidate) { return candidate.key == key; });
+        if (attribute == component_index_release_span->attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto released_component_functions = component_index_release_count(
+        "class_recovery.field_projection_bookkeeping_release.call_component_function_count");
+    const auto released_component_count = component_index_release_count(
+        "class_recovery.field_projection_bookkeeping_release.call_component_count");
+    const auto component_index_bytes = component_index_release_count(
+        "class_recovery.field_projection_bookkeeping_release.estimated_capacity_bytes");
+    ASSERT_TRUE(released_component_functions);
+    ASSERT_TRUE(released_component_count);
+    ASSERT_TRUE(component_index_bytes);
+    EXPECT_EQ(*released_component_functions, 3)
+        << "All recursive call-component labels stay available until the bounded projection walk is complete.";
+    EXPECT_EQ(*released_component_count, 1)
+        << "The single recursive component size is consumed by the cycle cutoff before release.";
+    EXPECT_GT(*component_index_bytes, 0);
+    for (const auto key : {
+             "class_recovery.field_projection_bookkeeping_release.remaining_call_component_function_count",
+             "class_recovery.field_projection_bookkeeping_release.remaining_call_component_count"}) {
+        const auto remaining_rows = component_index_release_count(key);
+        ASSERT_TRUE(remaining_rows) << key;
+        EXPECT_EQ(*remaining_rows, 0) << key;
+    }
+    const auto membership_matches_manifest = std::ranges::find(
+        component_index_release_span->attributes,
+        "class_recovery.field_projection_bookkeeping_release.component_membership_matches_function_manifest",
+        &telemetry::Field::key);
+    ASSERT_NE(membership_matches_manifest, component_index_release_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(membership_matches_manifest->value));
+    EXPECT_TRUE(std::get<bool>(membership_matches_manifest->value));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            log.message != "Released consumed field-projection bookkeeping")
+            return false;
+        const auto functions = std::ranges::find(log.fields, "call_component_function_count", &telemetry::Field::key);
+        const auto components = std::ranges::find(log.fields, "call_component_count", &telemetry::Field::key);
+        const auto remaining_functions = std::ranges::find(
+            log.fields, "remaining_call_component_function_count", &telemetry::Field::key);
+        const auto remaining_components = std::ranges::find(
+            log.fields, "remaining_call_component_count", &telemetry::Field::key);
+        return functions != log.fields.end() && std::get_if<std::int64_t>(&functions->value) != nullptr &&
+               *std::get_if<std::int64_t>(&functions->value) == *released_component_functions &&
+               components != log.fields.end() && std::get_if<std::int64_t>(&components->value) != nullptr &&
+               *std::get_if<std::int64_t>(&components->value) == *released_component_count &&
+               remaining_functions != log.fields.end() &&
+               std::get_if<std::int64_t>(&remaining_functions->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_functions->value) == 0 &&
+               remaining_components != log.fields.end() &&
+               std::get_if<std::int64_t>(&remaining_components->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_components->value) == 0;
+    })) << "The release log must confirm the component summaries survive through the walk and are then reclaimed.";
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
             log.message != "Released field-projection call-SCC traversal scratch")

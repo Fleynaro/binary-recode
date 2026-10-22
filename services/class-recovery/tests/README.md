@@ -341,8 +341,9 @@ documentation-only oracles and are never passed to the analyzer.
   three-function A -> B -> C -> A fixture then verifies that a field view crosses two callsites, keeps one ordered
   provenance link per hop, survives snapshot reload, and stops when a projected row re-enters its recursive call SCC;
   its telemetry also verifies that the three call edges, DFS finish order, and visitation rows release only after SCC
-  membership has been retained for the bounded field walk. Span/log counts prove zero traversal scratch remains while
-  all three function labels and the single recursive component survive. Its paired reports are
+  membership has been retained for the bounded field walk. The post-worklist release span/log then verifies that all
+  three function labels and the single recursive component were used through the cycle cutoff and reclaimed with zero
+  remaining rows. Its paired reports are
   [semantic](reports/semantic_model/RegularTypeGraphTransitiveCycleSafeFieldProjection.md) and
   [raw Global DFG](reports/global_dfg/interprocedural/RegularTypeGraphTransitiveCycleSafeFieldProjection.md). A
   computed `base + index * 0x20` receiver then proves a callee's `+0x08` field projects with the caller's exact RDX
