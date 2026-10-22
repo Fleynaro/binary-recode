@@ -91,7 +91,8 @@ documentation-only oracles and are never passed to the analyzer.
   construction walks the dense per-function occurrence ranges directly, reports the corresponding avoided
   32-bit-row payload, and preserves the field evidence after the Global DFG body has been evicted. Its ABI-backed
   graph also checks exact value/operation row totals for all converted dense-ID passes instead of materializing
-  per-value/per-operation pointer hash tables.
+  per-value/per-operation pointer hash tables. Its use-observation span, aggregate build span, and completion log also
+  agree that its single LOAD's memory-access row was handled without a temporary ID-to-pointer map.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v45 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not

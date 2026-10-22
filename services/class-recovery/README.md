@@ -125,6 +125,9 @@ for caller expressions and recursively leased callee-return dependencies. Its bu
 the separately aggregated rows that no longer need per-evaluation pointer maps. These are exact row counts, not
 estimated bytes. Memoization, active-cycle detection, entry substitutions, and call-target maps remain separate
 because they hold recursive state or multi-key relationships rather than immutable graph-row directories.
+Local use-observation extraction likewise resolves operation memory-access IDs through the checked dense view,
+reporting avoided access rows on its stage span and aggregate build span/log. The one-access zero-cache regression
+checks the exact row count while preserving the field-use role derived from that access.
 Operation identities are materialized once into the model's append-order node index; values that name a defining
 operation resolve its stable anchor and stability directly through the occurrence descriptor. The
 `class_recovery.build_durable_identity_index` span reports

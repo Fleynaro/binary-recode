@@ -943,3 +943,40 @@ The continuation lasted about 9 minutes 47 seconds by comparing its recorded 01:
 ### Final Outcome
 
 The static-dispatch evaluator's graph-row pointer directories have been replaced by checked dense views, with recursive aggregation and telemetry regression coverage. Focused and complete Class Recovery VERIFY both pass, including Mermaid validation and semantic snapshots. This checkpoint is ready to commit. The remaining use-observation directory, retained model projections and semantic facts, complete P2/P10 acceptance, and the full PSM design matrix remain open; this continuation does not complete the active PSM objective.
+
+## Continuation Addendum (2026-10-22 01:50 UTC - complete)
+
+### Task Statement
+
+Continue the Program Semantic Model implementation after checkpoint `8c8f0e97`. Audit the last known per-function Global DFG memory-access-ID-to-row map in use-observation collection. Replace it with a checked borrowed dense index only if its scope and key semantics are a pure immutable graph-row lookup, add a focused invariant/telemetry test as appropriate, update module documentation and the PSM ledger, and validate Class Recovery. Preserve any map that represents semantic accumulation rather than graph lookup. This is another bounded P2 memory reduction; it does not complete the PSM objective.
+
+### Execution Timeline
+
+- 2026-10-22 01:50:41 UTC - Committed and verified checkpoint `8c8f0e97`; began reviewing the remaining memory-access row directory at `memory_access_by_id`.
+- 2026-10-22 01:53 UTC (approx.) - Confirmed Global DFG memory-access IDs are assigned as `vector.size() + 1`, replaced the use-observation hash directory with the checked dense view, and added exact span/build/log assertions to the one-LOAD zero-cache stress fixture.
+- 2026-10-22 01:57-01:58 UTC - Focused stress VERIFY and complete Class Recovery VERIFY passed; reviewed the change and updated module/test documentation and the PSM ledger.
+
+### Implementation Details
+
+The use-observation pass now borrows `DenseGraphRecordPointerIndex<GlobalDfgMemoryAccess>` instead of building `memory_access_by_id`. The view preserves exact `id == vector position + 1` checks and does not own or extend graph row lifetimes. The pass saturating-counts avoided rows; the use-observation span, aggregate build span, and completion log expose that exact count. The existing single-LOAD, zero-body-cache stress fixture asserts the count is exactly one at each telemetry boundary and still verifies the `+0x20` field evidence. Updated [service documentation](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and the [PSM design ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md). The remaining `call_boundary_by_operation` lookup is a sparse operation-to-boundary relation, not a dense record-ID directory; it remains a separate candidate for an ordered streaming join.
+
+### Problems and Resolutions
+
+An initial search referenced a nonexistent `services/global-dfg/core` path; the actual contract is in `core/contracts/global_dfg.cppm`, and the subsequent source audit confirmed the append-order invariant. One test patch and one documentation patch did not match their assumed surrounding lines; rereading the exact contexts resolved both without partial edits. The first source patch briefly left the old map-end comparison in place, which was caught during review and corrected before compilation. No compiler, assertion, semantic snapshot, or Mermaid validation failed. Git emitted only its expected line-ending notices.
+
+### Validation
+
+- `git diff --check` - passed; only expected LF-to-CRLF notices appeared.
+- `rg -n "memory_access_by_id|dense_memory_access_lookup_rows_avoided|memory_access_pointer_rows_avoided" ...` - confirmed the old ID-to-pointer map is absent and all new counter surfaces/tests are present.
+- `rg -n "unordered_map<[^\\n>]+\\*" services/class-recovery/src/class_recovery_service.cppm` - the only remaining pointer-valued directory is `call_boundary_by_operation`; it is a sparse operation-to-call relation and remains unchanged in this bounded pass.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` - passed the selected stress case (0.08 seconds) and Mermaid validation (41.71 seconds), 42.00 seconds total CTest time. The focused wrapper reconfigured CMake and rebuilt 54 dependent targets; its elapsed wall time was approximately 4 minutes 3 seconds, summed from the command and wait-call durations.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both entries: class-recovery tests 19.46 seconds, Mermaid validation 29.67 seconds, 49.36 seconds total CTest time; wrapper wall time was about 49 seconds with no targets to rebuild. Snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about 7 minutes 20 seconds from 01:50:41 through final review at 01:58 UTC. Approximately 2 minutes went to the source/Global DFG invariant audit, edits, test assertions, and documentation; the focused cold wrapper took about 4 minutes 3 seconds; complete VERIFY took about 49 seconds; the remainder went to diff/report review. The focused and complete wrapper commands each ran once; the test executable and Mermaid validator each ran twice and all passed. CMake reconfiguration and the 54-target dependency rebuild dominated the focused run. One wrong-path search and three context-adjustment attempts cost under 30 seconds and made no failed source changes. No environment, compiler, worktree, or agent conflicts occurred. Focused validation was followed by the complete feature suite because both the borrowed access lookup and use-role semantics changed. Full-project validation and formatter/static-analysis tools were intentionally skipped.
+
+### Final Outcome
+
+The temporary memory-access ID-to-pointer directory in use-observation extraction is removed, checked dense lookup and exact avoided-row telemetry are covered by the zero-cache regression, and both focused and complete Class Recovery VERIFY pass. This is a bounded P2 memory improvement. The sparse call-boundary join, retained model facts and graph projections, whole-build P2/P10 gates, and much of the PSM design matrix remain open, so this continuation does not complete the Program Semantic Model objective.

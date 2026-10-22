@@ -1526,6 +1526,7 @@ TEST(ClassRecoveryFixtureCoverageCatalog, RejectsPlanBoundManifestWithoutRequire
 /// builder handle has left scope; the expected field and reload telemetry ensure the projection preserves evidence.
 TEST(ClassRecoveryStress, UsesCompactGraphHandoffWithZeroBodyCacheBudget) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t entry = 0x924f00U;
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
     ASSERT_TRUE(profile_result) << profile_result.error().message;
@@ -1620,6 +1621,32 @@ TEST(ClassRecoveryStress, UsesCompactGraphHandoffWithZeroBodyCacheBudget) {
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(all_dense_operation_rows->value));
     EXPECT_EQ(std::get<std::int64_t>(all_dense_operation_rows->value),
               static_cast<std::int64_t>(model.functions.front().operation_count * 6U));
+    // The fixture has exactly one LOAD access, so this exact count proves role extraction borrowed its row instead
+    // of allocating a separate pointer-map entry for that machine-memory fact.
+    const auto use_observation = std::ranges::find(
+        captured, "class_recovery.derive_use_observations", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(use_observation, captured.end());
+    const auto avoided_memory_rows = std::ranges::find(
+        use_observation->attributes, "class_recovery.use_observation.dense_memory_access_lookup_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(avoided_memory_rows, use_observation->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(avoided_memory_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(avoided_memory_rows->value), 1);
+    const auto all_dense_memory_rows = std::ranges::find(
+        build_span->attributes, "class_recovery.dense_graph_lookup.memory_access_pointer_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(all_dense_memory_rows, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(all_dense_memory_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(all_dense_memory_rows->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        if (log.component != "class_recovery" ||
+            !log.message.starts_with("Program Semantic Model build") || log.fields.size() < 3U)
+            return false;
+        const auto field = std::ranges::find(
+            log.fields, "dense_graph_lookup_memory_access_pointer_rows_avoided", &telemetry::Field::key);
+        return field != log.fields.end() && std::holds_alternative<std::int64_t>(field->value) &&
+               std::get<std::int64_t>(field->value) == 1;
+    })) << "The completion log must publish the same aggregate avoided memory-access row count.";
     const auto reloads = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& candidate) {
         return candidate.name == "global_dfg.service.graph_body_reload" &&
                std::ranges::any_of(candidate.attributes, [](const telemetry::Field& attribute) {
