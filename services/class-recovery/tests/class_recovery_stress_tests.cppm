@@ -1602,6 +1602,24 @@ TEST(ClassRecoveryStress, UsesCompactGraphHandoffWithZeroBodyCacheBudget) {
     ASSERT_TRUE(std::holds_alternative<std::int64_t>(dense_operation_rows->value));
     EXPECT_EQ(std::get<std::int64_t>(dense_operation_rows->value),
               static_cast<std::int64_t>(model.functions.front().operation_count * 2U));
+    const auto build_span = std::ranges::find(captured, "class_recovery.build",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, captured.end());
+    const auto all_dense_value_rows = std::ranges::find(
+        build_span->attributes, "class_recovery.dense_graph_lookup.value_pointer_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(all_dense_value_rows, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(all_dense_value_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(all_dense_value_rows->value),
+              static_cast<std::int64_t>(model.functions.front().value_count * 7U))
+        << "The build aggregate includes every converted per-function value-pointer pass.";
+    const auto all_dense_operation_rows = std::ranges::find(
+        build_span->attributes, "class_recovery.dense_graph_lookup.operation_pointer_rows_avoided",
+        &telemetry::Field::key);
+    ASSERT_NE(all_dense_operation_rows, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(all_dense_operation_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(all_dense_operation_rows->value),
+              static_cast<std::int64_t>(model.functions.front().operation_count * 6U));
     const auto reloads = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& candidate) {
         return candidate.name == "global_dfg.service.graph_body_reload" &&
                std::ranges::any_of(candidate.attributes, [](const telemetry::Field& attribute) {

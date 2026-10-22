@@ -834,3 +834,40 @@ This continuation took about six minutes wall-clock from audit through final rev
 ### Final Outcome
 
 Two per-function operation/value pointer hash-table pairs have been removed from the pointer-formal and address/quantity prepasses. Exact ID checks protect direct lookups, OTel reports row counts, the focused stress regression preserves field evidence and validates the counters, and complete Class Recovery VERIFY plus Mermaid validation pass. This is a local active-working-set reduction; remaining static-dispatch and other temporary indexes, retained graph projections/facts, whole-build P2 bounded residency, the overall PSM objective, and P10 spill/persistence remain incomplete. Save this checkpoint and continue the active goal.
+
+## Continuation Addendum (2026-10-22 01:12 UTC - in progress)
+
+### Task Statement
+
+Continue the active Program Semantic Model work after checkpoint `9ca427de`. Audit the remaining per-function `unordered_map<GlobalDfgId, pointer>` tables in memory, packed-flow, call, and semantic-evidence passes. Replace each table with the checked non-owning dense graph-record lookup only where the map is used solely to retrieve an immutable graph row by its canonical ID. Preserve maps that encode dynamic/multi-key relationships or algorithm state. Retain explicit safety for malformed IDs, add targeted telemetry/assertions as needed, update documentation, and run focused plus complete Class Recovery VERIFY. This is another bounded temporary-index reduction; P2/P10 remain incomplete.
+
+### Execution Timeline
+
+- 2026-10-22 01:12 UTC - Verified checkpoint `9ca427de` is present and the worktree is clean. Began a bounded audit of remaining pointer-valued maps in `class_recovery_service.cppm`; candidate line locations include per-function memory and packed-flow passes.
+- 2026-10-22 01:13 UTC - Completed insertion/lookup/lifetime review for the local memory-address, packed-flow, operation-relation, call-binding, and pointer-adjustment tables. Converted only pure graph-ID-to-row maps; kept memory adjacency, static-dispatch memoization, and composite-key state unchanged.
+- 2026-10-22 01:14 UTC - Added whole-build row counters to the main build span/log and extended the zero-cache residency regression to check the exact aggregate totals. Code, test, README, design-ledger, and execution-report updates are in place; validation is starting.
+- 2026-10-22 01:14-01:18 UTC - Focused VERIFY passed after a cold 54-target dependency rebuild; the selected stress test checked exact converted-pass row counts, and Mermaid validation passed. Complete Class Recovery VERIFY then passed all snapshots and Mermaid reports.
+
+### Implementation Details
+
+In addition to the earlier pointer-formal and address/quantity scans, the local memory-address projection, packed-flow scan, operation-relation pass, caller-binding loop, and pointer-adjustment scan now create borrowed `DenseGraphRecordPointerIndex` views instead of value/operation pointer hash maps. Their exact row totals accumulate in `dense_value_lookup_rows_avoided` and `dense_operation_lookup_rows_avoided` and are emitted through the main `class_recovery.build` span and aggregate completion log. The existing `class_recovery.group_value_occurrences` span contains the first two passes only. During review I found its RAII span had remained alive until the entire build returned despite having already recorded a result; changed it to an optional stage handle and explicitly reset it immediately after logging, so the measured duration now ends at the grouping boundary. Updated [service documentation](../services/class-recovery/README.md), [test inventory](../services/class-recovery/tests/README.md), and the [PSM design ledger](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+### Problems and Resolutions
+
+Three patch attempts were rejected without modifying files: one used the wrong path/name for the hyphenated `class-recovery` directory, one assumed telemetry fields appeared in a different order, and one report update matched wording from the preceding addendum instead of the current one. Each was resolved by reading the exact path or tail context and applying a narrower patch. No compiler, assertion, snapshot, or Mermaid failure occurred. Full Class Recovery VERIFY confirms the converted resolver instantiations preserve every checked semantic snapshot. Query-local static-dispatch maps and algorithm-state indexes remain unchanged because they are not plain per-function row directories.
+
+### Validation
+
+- `git diff --check` - passed before validation and after final diff review; only expected LF-to-CRLF working-copy notices appeared.
+- `rg -n "unordered_map<GlobalDfgId, const GlobalDfg(Value|Operation)\\*>" services/class-recovery/src/class_recovery_service.cppm` - only local static-dispatch evaluator pointer maps remain; converted build-time pointer-only maps no longer appear.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY --gtest_filter=ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` - passed the selected stress test (0.11 seconds) and Mermaid validation (36.79 seconds), total CTest time 37.19 seconds. The cold wrapper rebuilt 54 dependent targets and took approximately 3 minutes 49 seconds.
+- `.\services\class-recovery\build.bat --test --snapshot-mode=VERIFY` - passed both CTest entries: test executable 21.11 seconds, Mermaid validation 31.14 seconds, total CTest time 52.29 seconds; wrapper elapsed approximately 54 seconds. All checked-in reports/snapshots matched.
+- No full-project suite, formatter, or static-analysis tool was run.
+
+### Performance and Process Reflection
+
+This continuation took about eight minutes wall-clock from audit through review. Approximately 1.5 minutes went to map/lifetime audit, about two minutes to code, telemetry, regression assertions, and docs, 3 minutes 49 seconds to the focused cold build/test, 54 seconds to full VERIFY, and the remainder to review/report updates. The focused wrapper and complete Class Recovery wrapper each ran once and passed; no build or test retry was needed. Three rejected patch attempts cost under a second each. No environment, toolchain, agent, or worktree conflicts occurred. The 54-target rebuild dominates this bounded change; the final full VERIFY reused it. Full service validation was appropriate because the lookup views feed memory, packed, relation, and interprocedural projections. Full-project validation and formatter/static-analysis tools were intentionally skipped.
+
+### Final Outcome
+
+Five further per-function operation/value pointer-map pairs and one value-only relation map now use O(1), ID-checked graph-row views; combined with the first two passes, seven scans are covered by aggregate row counters in the build span/log. The zero-cache stress regression verifies exact per-function totals, retained `+0x20` field evidence, and body reload behavior. The value-grouping span now ends at its actual stage boundary. Focused and full Class Recovery VERIFY pass with Mermaid validation and snapshots unchanged. Static-dispatch evaluator maps, retained graph projections and semantic facts, bounded active-state storage, whole-build P2 acceptance, the complete PSM matrix, and P10 spill/persistence remain open. Save this checkpoint and continue the active goal.

@@ -90,7 +90,7 @@ documentation-only oracles and are never passed to the analyzer.
   `ClassRecoveryStress.UsesCompactGraphHandoffWithZeroBodyCacheBudget` case additionally verifies that value-group
   construction walks the dense per-function occurrence ranges directly, reports the corresponding avoided
   32-bit-row payload, and preserves the field evidence after the Global DFG body has been evicted. Its ABI-backed
-  graph also checks that the pointer-formal and quantity prepasses use dense ID lookup views instead of materializing
+  graph also checks exact value/operation row totals for all converted dense-ID passes instead of materializing
   per-value/per-operation pointer hash tables.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,

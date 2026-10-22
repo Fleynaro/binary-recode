@@ -7931,9 +7931,9 @@ public:
                 "Initial graph indexing exceeded the configured work-item budget."});
         }
 
-        telemetry::Span value_grouping_span{"class_recovery.group_value_occurrences",
-                                            telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                            "class_recovery"};
+        std::optional<telemetry::Span> value_grouping_span;
+        value_grouping_span.emplace("class_recovery.group_value_occurrences", telemetry::current_operation_id(),
+                                    telemetry::SpanKind::internal, "class_recovery");
         std::vector<std::size_t> exact_parent(model->occurrences.size());
         std::vector<std::size_t> domain_parent(model->occurrences.size());
         std::iota(exact_parent.begin(), exact_parent.end(), 0U);
@@ -8308,21 +8308,21 @@ public:
         constexpr std::uint64_t occurrence_row_payload_bytes = sizeof(std::uint32_t);
         const auto grouping_payload_bytes_avoided =
             grouped_value_occurrence_count * occurrence_row_payload_bytes;
-        value_grouping_span.attribute("class_recovery.value_grouping.value_occurrence_count",
-                                      bounded_handoff_count(grouped_value_occurrence_count));
-        value_grouping_span.attribute("class_recovery.value_grouping.temporary_row_payload_bytes_avoided",
-                                      bounded_handoff_count(grouping_payload_bytes_avoided));
-        value_grouping_span.attribute("class_recovery.value_grouping.exact_group_count",
-                                      bounded_handoff_count(model->exact_value_groups.size()));
-        value_grouping_span.attribute("class_recovery.value_grouping.semantic_domain_count",
-                                      bounded_handoff_count(model->semantic_domains.size()));
-        value_grouping_span.attribute("class_recovery.value_grouping.dense_value_lookup_rows_avoided",
-                                      bounded_handoff_count(dense_value_lookup_rows_avoided));
-        value_grouping_span.attribute("class_recovery.value_grouping.dense_operation_lookup_rows_avoided",
-                                      bounded_handoff_count(dense_operation_lookup_rows_avoided));
-        value_grouping_span.attribute("class_recovery.value_grouping.iteration_strategy",
-                                      "nested_dense_function_value_ranges");
-        value_grouping_span.result("complete");
+        value_grouping_span->attribute("class_recovery.value_grouping.value_occurrence_count",
+                                       bounded_handoff_count(grouped_value_occurrence_count));
+        value_grouping_span->attribute("class_recovery.value_grouping.temporary_row_payload_bytes_avoided",
+                                       bounded_handoff_count(grouping_payload_bytes_avoided));
+        value_grouping_span->attribute("class_recovery.value_grouping.exact_group_count",
+                                       bounded_handoff_count(model->exact_value_groups.size()));
+        value_grouping_span->attribute("class_recovery.value_grouping.semantic_domain_count",
+                                       bounded_handoff_count(model->semantic_domains.size()));
+        value_grouping_span->attribute("class_recovery.value_grouping.dense_value_lookup_rows_avoided",
+                                       bounded_handoff_count(dense_value_lookup_rows_avoided));
+        value_grouping_span->attribute("class_recovery.value_grouping.dense_operation_lookup_rows_avoided",
+                                       bounded_handoff_count(dense_operation_lookup_rows_avoided));
+        value_grouping_span->attribute("class_recovery.value_grouping.iteration_strategy",
+                                       "nested_dense_function_value_ranges");
+        value_grouping_span->result("complete");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Grouped semantic value occurrences from dense ranges",
             std::array{telemetry::Field{"value_occurrence_count",
@@ -8338,6 +8338,8 @@ public:
                        telemetry::Field{"dense_operation_lookup_rows_avoided",
                                         bounded_handoff_count(dense_operation_lookup_rows_avoided)},
                        telemetry::Field{"iteration_strategy", "nested_dense_function_value_ranges"}});
+        // Close the stage span here so its duration excludes all later program-model passes.
+        value_grouping_span.reset();
 
         std::map<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>, std::uint32_t> object_groups_by_root;
         std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> absolute_storage_groups_by_root;
@@ -9123,14 +9125,10 @@ public:
         };
         for (auto& item : work) {
             const auto& graph = *item.graph;
-            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
-            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
-            values.reserve(graph.values.size());
-            operations.reserve(graph.operations.size());
-            for (const auto& value : graph.values)
-                values.emplace(value.id, &value);
-            for (const auto& operation : graph.operations)
-                operations.emplace(operation.id, &operation);
+            const DenseGraphRecordPointerIndex<GlobalDfgValue> values{graph.values};
+            const DenseGraphRecordPointerIndex<GlobalDfgOperation> operations{graph.operations};
+            accumulate_handoff_count(dense_value_lookup_rows_avoided, graph.values.size());
+            accumulate_handoff_count(dense_operation_lookup_rows_avoided, graph.operations.size());
             // Mark values downstream of a memory LOAD once per function. Runtime-adjusted subobject pointers
             // sometimes get their displacement from a read-only ABI table; limiting static evaluation to these
             // address cones avoids repeatedly interpreting ordinary register and constant roots.
@@ -9956,14 +9954,10 @@ public:
 
         for (auto& item : work) {
             const auto& graph = *item.graph;
-            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
-            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
-            values.reserve(graph.values.size());
-            operations.reserve(graph.operations.size());
-            for (const auto& value : graph.values)
-                values.emplace(value.id, &value);
-            for (const auto& operation : graph.operations)
-                operations.emplace(operation.id, &operation);
+            const DenseGraphRecordPointerIndex<GlobalDfgValue> values{graph.values};
+            const DenseGraphRecordPointerIndex<GlobalDfgOperation> operations{graph.operations};
+            accumulate_handoff_count(dense_value_lookup_rows_avoided, graph.values.size());
+            accumulate_handoff_count(dense_operation_lookup_rows_avoided, graph.operations.size());
 
             // Demand is discovered across the whole graph before querying any LOAD so multiple lanes share one
             // bounded reverse closure. Only range-sensitive consumers and exact-width/pass-through extensions are
@@ -10499,10 +10493,8 @@ public:
         // the exact-bit components above. The edge context is retained per incoming PHI slot.
         for (auto& item : work) {
             const auto& graph = *item.graph;
-            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
-            values.reserve(graph.values.size());
-            for (const auto& value : graph.values)
-                values.emplace(value.id, &value);
+            const DenseGraphRecordPointerIndex<GlobalDfgValue> values{graph.values};
+            accumulate_handoff_count(dense_value_lookup_rows_avoided, graph.values.size());
             for (const auto& operation : graph.operations) {
                 const auto operation_occurrence = item.operation_occurrences.find(operation.id);
                 if (operation.output &&
@@ -11177,16 +11169,11 @@ public:
         std::uint64_t affine_receiver_expression_count{};
         std::uint64_t unresolved_affine_receiver_expression_count{};
         for (auto& caller : work) {
-            // One scratch index serves every callsite in this function. Building it once keeps address rebasing
-            // linear in the caller body even when many ABI formals refer to adjusted receiver values.
-            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> caller_values;
-            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> caller_operations;
-            caller_values.reserve(caller.graph->values.size());
-            caller_operations.reserve(caller.graph->operations.size());
-            for (const auto& value : caller.graph->values)
-                caller_values.emplace(value.id, &value);
-            for (const auto& operation : caller.graph->operations)
-                caller_operations.emplace(operation.id, &operation);
+            // One borrowed index pair serves every callsite without allocating one map entry per graph row.
+            const DenseGraphRecordPointerIndex<GlobalDfgValue> caller_values{caller.graph->values};
+            const DenseGraphRecordPointerIndex<GlobalDfgOperation> caller_operations{caller.graph->operations};
+            accumulate_handoff_count(dense_value_lookup_rows_avoided, caller.graph->values.size());
+            accumulate_handoff_count(dense_operation_lookup_rows_avoided, caller.graph->operations.size());
             for (const auto& call : caller.graph->call_boundaries) {
                 if (call_work_exhausted)
                     break;
@@ -11993,14 +11980,10 @@ public:
             pointer_adjustment_candidates;
         for (std::size_t function_index = 0; function_index < work.size(); ++function_index) {
             const auto& owner = work[function_index];
-            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
-            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
-            values.reserve(owner.graph->values.size());
-            operations.reserve(owner.graph->operations.size());
-            for (const auto& value : owner.graph->values)
-                values.emplace(value.id, &value);
-            for (const auto& operation : owner.graph->operations)
-                operations.emplace(operation.id, &operation);
+            const DenseGraphRecordPointerIndex<GlobalDfgValue> values{owner.graph->values};
+            const DenseGraphRecordPointerIndex<GlobalDfgOperation> operations{owner.graph->operations};
+            accumulate_handoff_count(dense_value_lookup_rows_avoided, owner.graph->values.size());
+            accumulate_handoff_count(dense_operation_lookup_rows_avoided, owner.graph->operations.size());
             for (const auto& operation : owner.graph->operations) {
                 if (!operation.output || (operation.low_pcode.opcode != PcodeOpcode::int_add &&
                                           operation.low_pcode.opcode != PcodeOpcode::ptradd &&
@@ -14269,6 +14252,10 @@ public:
                        static_cast<std::int64_t>(model->global_storage_identities.size()));
         span.attribute("class_recovery.operation_count", static_cast<std::int64_t>(model->statistics.operations_scanned));
         span.attribute("class_recovery.value_count", static_cast<std::int64_t>(model->statistics.values_scanned));
+        span.attribute("class_recovery.dense_graph_lookup.value_pointer_rows_avoided",
+                       bounded_handoff_count(dense_value_lookup_rows_avoided));
+        span.attribute("class_recovery.dense_graph_lookup.operation_pointer_rows_avoided",
+                       bounded_handoff_count(dense_operation_lookup_rows_avoided));
         span.attribute("class_recovery.machine_data_snapshot_version",
                        static_cast<std::int64_t>(model->machine_data_snapshot_version));
         span.attribute("class_recovery.field_count", static_cast<std::int64_t>(model->fields.size()));
@@ -14409,7 +14396,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 63>{
+            std::array<telemetry::Field, 65>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -14432,6 +14419,10 @@ public:
                                  static_cast<std::int64_t>(model->cfg_edge_identities.size())},
                 telemetry::Field{"global_storage_identity_count",
                                  static_cast<std::int64_t>(model->global_storage_identities.size())},
+                telemetry::Field{"dense_graph_lookup_value_pointer_rows_avoided",
+                                 bounded_handoff_count(dense_value_lookup_rows_avoided)},
+                telemetry::Field{"dense_graph_lookup_operation_pointer_rows_avoided",
+                                 bounded_handoff_count(dense_operation_lookup_rows_avoided)},
                 telemetry::Field{"use_observation_count",
                                  static_cast<std::int64_t>(model->use_observations.size())},
                 telemetry::Field{"use_observation_budget_exhausted", use_observation_budget_exhausted},
