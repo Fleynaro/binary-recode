@@ -677,6 +677,10 @@ documentation-only oracles and are never passed to the analyzer.
   are omitted. It then passes the exported global STORE coordinate into Global DFG with a synthetic query storage and
   resolves the stored `0x2a` value, exercising the producer and consumer contracts end to end. The Global DFG's own
   regressions verify composition across distinct pointer SSA bases and preservation of Unknown for open points-to sets.
+  It also proves the static absolute-address index has entries at its release boundary, while
+  `ReleasesAbsoluteStorageLifetimeIndexAfterProjection` uses an unknown call followed by an absolute RAM LOAD to cover
+  a populated lifetime-qualified index. Both check zero released rows, structured-log parity, and retained model
+  origins; the vbtable reverse-order dispatch regression covers the resolved-runtime-address directory.
 - [reports/README.md](reports/README.md) describes generated semantic-model report snapshots. Field tables now show
   type-use candidates for the exact logical contents occurrence after composing packed read and write ranges, while
   leaving untyped or ambiguous accesses explicit. Client hypothesis reports mark each proposal as hypothesis-strength

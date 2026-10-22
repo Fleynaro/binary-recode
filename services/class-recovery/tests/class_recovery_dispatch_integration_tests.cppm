@@ -2123,11 +2123,11 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
     };
     // This two-route fixture materializes an exact SameObject proof supported by both independent vbtable loads.
-    // At least one release span must therefore show consumed address-support rows while the returned relation above
-    // remains durable in the model.
-    /// Selects a release record that actually carried address-support provenance, not an empty staging instance.
+    // At least one release span must therefore show consumed address-support rows and a populated runtime-address
+    // lookup while the returned relation above remains durable in the model.
+    /// Selects a release record that carried both runtime-address grouping and its support provenance.
     /// @param span Completed captured span candidate from either immutable-image build in this fixture.
-    /// @return True only when the object-view release stage consumed at least one support occurrence.
+    /// @return True only when object-view release consumed support occurrences and runtime-address keys.
     /// @pre `captured_spans` contains owned copies of this test's stage records.
     /// @post Neither telemetry data nor the durable semantic model is modified.
     const auto support_release = std::ranges::find_if(captured_spans, [&](
@@ -2135,6 +2135,9 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
         return span.name == "class_recovery.release_consumed_object_view_staging" &&
                integer_stage_attribute(
                    span, "class_recovery.object_view_staging_release.resolved_address_support_occurrence_count")
+                       .value_or(0) > 0 &&
+               integer_stage_attribute(
+                   span, "class_recovery.object_view_staging_release.resolved_runtime_address_group_entry_count")
                        .value_or(0) > 0;
     });
     ASSERT_NE(support_release, captured_spans.end());
@@ -2151,15 +2154,25 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
     ASSERT_NE(compact_field_index_span, captured_spans.end());
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), support_release),
               std::ranges::distance(captured_spans.begin(), compact_field_index_span));
-    EXPECT_TRUE(std::ranges::any_of(captured_logs, [](const auto& record) {
+    const auto runtime_index_log = std::ranges::find_if(captured_logs, [](const auto& record) {
         return record.component == "class_recovery" &&
                record.message == "Released consumed object-view staging" &&
                std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
-                   return field.key == "resolved_address_support_occurrence_count" &&
+                   return field.key == "resolved_runtime_address_group_entry_count" &&
                           std::holds_alternative<std::int64_t>(field.value) &&
                           std::get<std::int64_t>(field.value) > 0;
                });
-    })) << "The lifecycle log must record consumed support rows that now live in the durable SameObject fact.";
+    });
+    ASSERT_NE(runtime_index_log, captured_logs.end());
+    const auto logged_runtime_group_count = std::ranges::find(
+        runtime_index_log->fields, "resolved_runtime_address_group_entry_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(logged_runtime_group_count, runtime_index_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(logged_runtime_group_count->value));
+    EXPECT_EQ(integer_stage_attribute(
+                  *support_release,
+                  "class_recovery.object_view_staging_release.resolved_runtime_address_group_entry_count"),
+              std::optional<std::int64_t>{std::get<std::int64_t>(logged_runtime_group_count->value)});
 }
 
 /// Verifies indirect calls through left, right, and shared-virtual-base views preserve their distinct receiver values.

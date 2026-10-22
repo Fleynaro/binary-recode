@@ -4739,6 +4739,7 @@ TEST(ClassRecoveryStress, GlobalSlotWriterAlternativesRemainMayAndSeparate) {
 /// than source labels, control each positive identity and negative merge assertion.
 TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
     constexpr std::uint64_t global_base = 0xB00000U;
     constexpr std::uint64_t tls_base = 0xB00000U;
     constexpr std::uint64_t global_reader_entry = 0xA20000U;
@@ -5227,6 +5228,137 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
                           std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
                });
     })) << "Both services must record the semantic-region memory query at their existing aggregate boundaries.";
+
+    // Static RAM/TLS keys only help build durable object groups; they are not
+    // needed by later model passes, which must retain the storage origins and region bindings asserted above.
+    const auto captured_staging_spans = spans.spans();
+    const auto object_view_release = std::ranges::find_if(
+        captured_staging_spans, [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.release_consumed_object_view_staging";
+        });
+    ASSERT_NE(object_view_release, captured_staging_spans.end());
+    /// Finds one named attribute on the release span without changing captured telemetry.
+    /// @param key Fully qualified attribute name emitted by the object-view lifecycle stage.
+    /// @return Iterator to the attribute, or the span's end iterator if it was not emitted.
+    /// @pre `object_view_release` refers to this fixture's completed release span.
+    /// @post The captured span and its attributes remain unchanged.
+    const auto staging_attribute = [&](std::string_view key) {
+        return std::ranges::find(object_view_release->attributes, key, &telemetry::Field::key);
+    };
+    const auto static_root_entries = staging_attribute(
+        "class_recovery.object_view_staging_release.absolute_storage_root_entry_count");
+    ASSERT_NE(static_root_entries, object_view_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(static_root_entries->value));
+    EXPECT_GT(std::get<std::int64_t>(static_root_entries->value), 0);
+    const auto remaining_staging_rows = staging_attribute(
+        "class_recovery.object_view_staging_release.remaining_row_count");
+    ASSERT_NE(remaining_staging_rows, object_view_release->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(remaining_staging_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(remaining_staging_rows->value), 0);
+    const auto captured_lifecycle_logs = logs.logs();
+    const auto static_index_log = std::ranges::find_if(
+        captured_lifecycle_logs, [](const telemetry::CapturedDiagnosticLog& record) {
+            return record.component == "class_recovery" &&
+                   record.message == "Released consumed object-view staging" &&
+                   std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                       return field.key == "absolute_storage_root_entry_count" &&
+                              std::holds_alternative<std::int64_t>(field.value) &&
+                              std::get<std::int64_t>(field.value) > 0;
+                   });
+        });
+    ASSERT_NE(static_index_log, captured_lifecycle_logs.end());
+    const auto logged_static_root_entries = std::ranges::find(
+        static_index_log->fields, "absolute_storage_root_entry_count", &telemetry::Field::key);
+    ASSERT_NE(logged_static_root_entries, static_index_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(logged_static_root_entries->value));
+    EXPECT_EQ(std::get<std::int64_t>(static_root_entries->value),
+              std::get<std::int64_t>(logged_static_root_entries->value));
+}
+
+/// Verifies an unknown call creates an absolute-storage lifetime key that is released after its field view is durable.
+/// The static absolute LOAD occurs after the possible lifetime boundary, so this exercises the epoch-qualified map
+/// rather than the process-wide absolute-address map used by ordinary RAM/TLS accesses.
+TEST(ClassRecoveryStress, ReleasesAbsoluteStorageLifetimeIndexAfterProjection) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t entry = 0xA20800U;
+    constexpr std::uint64_t unknown_target = 0xDEAD8000U;
+    constexpr std::uint64_t absolute_address = 0xB10000U;
+    const std::string function_name{"absolute_storage_after_unknown_lifetime_call"};
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    auto input = function_input(function_name, "ram", entry, {
+        one_operation_instruction(function_name, "ram", entry,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", unknown_target, 8U)}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, unknown_target}, std::nullopt, true, false}),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, storage("unique", entry + 0x100U, 4U),
+                      {storage("const", 1U, 8U), storage("const", absolute_address, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(function_name, "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_EQ((*graph)->call_boundaries.size(), 1U);
+    ASSERT_EQ((*graph)->memory_accesses.size(), 1U);
+    const auto model_result = service->build(*global_dfg, "stress-absolute-storage-lifetime-index-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.fields.size(), 1U);
+    EXPECT_EQ(model.fields.front().byte_offset, 0);
+    EXPECT_EQ(model.fields.front().access_width_bytes, 4U);
+    ASSERT_LT(model.fields.front().owner_group, model.object_groups.size());
+    const auto& owner = model.object_groups[model.fields.front().owner_group];
+    EXPECT_GT(owner.lifetime_epoch, 0U);
+    ASSERT_TRUE(owner.origin);
+    EXPECT_EQ(owner.origin->kind, SemanticObjectOriginKind::absolute_storage);
+    const std::optional<Address> expected_origin_address{
+        Address{AddressSpaceId{"ram"}, absolute_address}};
+    EXPECT_EQ(owner.origin->address, expected_origin_address);
+
+    // The nonzero epoch-key count proves the release metric covers a populated lookup map, not just its empty state.
+    const auto captured_spans = spans.spans();
+    const auto release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_object_view_staging",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(release_span, captured_spans.end());
+    const auto lifetime_entries = std::ranges::find(
+        release_span->attributes,
+        "class_recovery.object_view_staging_release.absolute_storage_lifetime_entry_count",
+        &telemetry::Field::key);
+    ASSERT_NE(lifetime_entries, release_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(lifetime_entries->value));
+    EXPECT_GT(std::get<std::int64_t>(lifetime_entries->value), 0);
+    const auto remaining_rows = std::ranges::find(
+        release_span->attributes, "class_recovery.object_view_staging_release.remaining_row_count",
+        &telemetry::Field::key);
+    ASSERT_NE(remaining_rows, release_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(remaining_rows->value));
+    EXPECT_EQ(std::get<std::int64_t>(remaining_rows->value), 0);
+    const auto captured_lifecycle_logs = logs.logs();
+    const auto lifetime_index_log = std::ranges::find_if(
+        captured_lifecycle_logs, [](const telemetry::CapturedDiagnosticLog& record) {
+            return record.component == "class_recovery" &&
+                   record.message == "Released consumed object-view staging" &&
+                   std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                       return field.key == "absolute_storage_lifetime_entry_count" &&
+                              std::holds_alternative<std::int64_t>(field.value) &&
+                              std::get<std::int64_t>(field.value) > 0;
+                   });
+        });
+    ASSERT_NE(lifetime_index_log, captured_lifecycle_logs.end());
+    const auto logged_lifetime_entries = std::ranges::find(
+        lifetime_index_log->fields, "absolute_storage_lifetime_entry_count", &telemetry::Field::key);
+    ASSERT_NE(logged_lifetime_entries, lifetime_index_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(logged_lifetime_entries->value));
+    EXPECT_EQ(std::get<std::int64_t>(lifetime_entries->value),
+              std::get<std::int64_t>(logged_lifetime_entries->value));
 }
 
 /// Verifies branch-history and current-state predicates name separate memory-read occurrences around a STORE.
