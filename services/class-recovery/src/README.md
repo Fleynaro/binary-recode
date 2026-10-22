@@ -241,6 +241,11 @@ semantic model.
   a digest-only machine-data inventory with exact and relocation-normalized identities, per-module coverage, stable
   whole-image-set identities only when exhaustive coverage is attested, and mapped relocation targets; operation-level dispatch routes; the service rebuilds
   transient query postings after reload.
+- [semantic_snapshot_store.cppm](semantic_snapshot_store.cppm) implements the injected
+  `ISemanticSnapshotStore` capability as an immutable file-backed artifact repository. It derives stable SHA-256
+  locators from exact encoded bytes, bounds per-generation and aggregate disk use, verifies content on reload, and
+  exposes complete snapshot directories only after an atomic same-filesystem rename. The codec remains responsible
+  for semantic schema validation; repository paths and graph-body residency are not inferred or retained.
 - The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,

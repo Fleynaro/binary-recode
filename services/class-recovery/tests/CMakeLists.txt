@@ -28,6 +28,7 @@ target_sources(class_recovery_tests
             class_recovery_regular_type_graph_tests.cppm
             class_recovery_dependency_resume_tests.cppm
             class_recovery_packed_demand_integration_tests.cppm
+            class_recovery_snapshot_store_tests.cppm
             ../../global_dfg/tests/global_dfg_test_support.cppm
             ../../global_dfg/tests/global_dfg_report_generator.cppm
 )

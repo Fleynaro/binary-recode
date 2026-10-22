@@ -13,6 +13,7 @@ target_sources(recode_class_recovery
             src/semantic_type_constraints.cppm
             src/semantic_regular_type_graph.cppm
             src/semantic_snapshot_codec.cppm
+            src/semantic_snapshot_store.cppm
 )
 target_compile_features(recode_class_recovery PUBLIC cxx_std_23)
 if(MSVC)

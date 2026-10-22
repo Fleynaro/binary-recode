@@ -30,6 +30,13 @@ queried LOAD, and a constant is reconstructed only when every mapped source frag
 cover the complete query. Rule set v28 adds this multi-source projection while retaining the earlier byte-slice,
 endianness, and packed-field behavior. General alias-driven strong/weak updates, activation-qualified stack memory,
 and complete byte/bit epoch modeling remain open.
+
+The value-only codec can be paired with the injected [`ISemanticSnapshotStore`](../../core/contracts/class_recovery.cppm)
+capability to publish immutable content-addressed generations independently of Global DFG body residency. The
+file-backed implementation in [`semantic_snapshot_store.cppm`](src/semantic_snapshot_store.cppm) bounds both one
+snapshot and aggregate repository bytes, makes a completed generation visible atomically, and checks its SHA-256
+locator before handing bytes back to the codec. Semantic schema and cross-table validation still happens in the
+codec; clients select generations by the locator returned from publication.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting

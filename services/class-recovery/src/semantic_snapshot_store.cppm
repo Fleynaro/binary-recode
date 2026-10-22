@@ -1,0 +1,494 @@
+// Module purpose: This module stores encoded Program Semantic Model generations independently of resident Global DFG
+// graph bodies. It gives each exact byte sequence a stable SHA-256 locator, bounds record and repository growth, and
+// publishes complete immutable generation directories through one same-filesystem rename boundary.
+export module recode.service.class_recovery.snapshot_store;
+
+import std;
+import recode.core.contracts.class_recovery;
+import recode.core.diagnostics;
+import recode.core.hypothesis;
+import recode.runtime.telemetry;
+
+export namespace recode::services::class_recovery {
+
+namespace telemetry = recode::runtime::telemetry;
+
+/// Persists immutable encoded PSM snapshots under content-addressed generation directories.
+/// The codec remains authoritative for semantic schema validation; this class enforces byte limits, stable artifact
+/// identity, atomic visibility, bounded disk usage, and corruption detection without retaining graph bodies.
+class FileSemanticSnapshotStore final : public recode::core::contracts::ISemanticSnapshotStore {
+public:
+    /// Creates a filesystem-backed snapshot repository rooted at the caller-selected directory.
+    /// @param root_directory Dedicated repository directory that the caller owns and may retain independently of PSMs.
+    /// @param limits Maximum encoded record and aggregate committed/staging bytes; both limits must be nonzero.
+    /// @pre The root must be writable for publication and must not be changed by another process during an operation.
+    /// @post No directory is created until the first successful publication attempt.
+    explicit FileSemanticSnapshotStore(std::filesystem::path root_directory,
+                                       recode::core::contracts::SemanticSnapshotStoreLimits limits = {})
+        : root_directory_(std::move(root_directory)), limits_(limits) {}
+
+    /// Writes a bounded snapshot into a staging directory and atomically publishes its immutable locator directory.
+    /// @param encoded_snapshot Versioned bytes previously returned by IClassRecoveryService::encode_snapshot.
+    /// @return Stable `psm-snapshot-sha256-v1-...` locator for this exact encoded byte sequence.
+    /// @errors Returns invalid_argument for empty bytes or invalid limits, resource_unavailable for size, disk-budget,
+    ///         or I/O failures, and conflict if a SHA-256 locator already contains different bytes.
+    /// @sideeffects Creates at most one immutable generation directory; failed publication removes its staging tree.
+    [[nodiscard]] recode::core::Result<std::string> publish_snapshot(std::string_view encoded_snapshot) override {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        telemetry::Span span{"class_recovery.snapshot_store.publish", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        span.attribute("class_recovery.snapshot_store.snapshot_bytes", byte_attribute(encoded_snapshot.size()));
+        span.attribute("class_recovery.snapshot_store.limits_valid", limits_are_valid());
+        if (!limits_are_valid()) {
+            auto error = Error::make(DiagnosticCode::invalid_argument,
+                                     "Semantic snapshot-store limits are invalid",
+                                     "Choose a nonzero per-snapshot limit no larger than the codec limit and a nonzero repository limit.");
+            span.fail(error, "invalid_limits");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      error);
+            return std::unexpected(std::move(error));
+        }
+        if (encoded_snapshot.empty()) {
+            auto error = Error::make(DiagnosticCode::invalid_argument,
+                                     "An empty semantic snapshot cannot be published");
+            span.fail(error, "empty_snapshot");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      error);
+            return std::unexpected(std::move(error));
+        }
+        if (encoded_snapshot.size() > limits_.maximum_snapshot_bytes) {
+            auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                     "Semantic snapshot exceeds the configured per-generation byte limit",
+                                     "Raise the store's per-snapshot limit or rebuild a smaller semantic generation.");
+            span.fail(error, "snapshot_budget_exceeded");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      error);
+            return std::unexpected(std::move(error));
+        }
+
+        const auto locator = make_snapshot_locator(encoded_snapshot);
+        span.attribute("class_recovery.snapshot_store.locator_valid", is_valid_locator(locator));
+        std::lock_guard lock{repository_mutex_};
+
+        std::error_code filesystem_error;
+        std::filesystem::create_directories(root_directory_, filesystem_error);
+        if (filesystem_error) {
+            auto error = storage_error("Semantic snapshot repository directory could not be created");
+            span.fail(error, "create_repository");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      error);
+            return std::unexpected(std::move(error));
+        }
+
+        const auto destination = generation_directory(locator);
+        const bool destination_exists = std::filesystem::exists(destination, filesystem_error);
+        if (filesystem_error) {
+            auto error = storage_error("Semantic snapshot generation could not be inspected");
+            span.fail(error, "inspect_generation");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      error);
+            return std::unexpected(std::move(error));
+        }
+        if (destination_exists) {
+            auto existing = read_snapshot_file(destination / snapshot_file_name, limits_.maximum_snapshot_bytes);
+            if (!existing) {
+                span.fail(existing.error(), "read_existing_generation");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                          existing.error());
+                return std::unexpected(existing.error());
+            }
+            if (*existing != encoded_snapshot) {
+                auto error = Error::make(DiagnosticCode::conflict,
+                                         "A semantic snapshot locator already names different bytes",
+                                         "Retain the returned content locator and investigate a SHA-256 collision before retrying.");
+                span.fail(error, "content_locator_conflict");
+                telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_publish",
+                                          error);
+                return std::unexpected(std::move(error));
+            }
+            span.attribute("class_recovery.snapshot_store.generation_reused", true);
+            span.result("ok");
+            return locator;
+        }
+
+        auto repository_bytes = measure_repository_bytes();
+        if (!repository_bytes) {
+            span.fail(repository_bytes.error(), "measure_repository");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      repository_bytes.error());
+            return std::unexpected(repository_bytes.error());
+        }
+        span.attribute("class_recovery.snapshot_store.repository_bytes_before", byte_attribute(*repository_bytes));
+        span.attribute("class_recovery.snapshot_store.repository_byte_limit",
+                       byte_attribute(limits_.maximum_store_bytes));
+        if (*repository_bytes > limits_.maximum_store_bytes ||
+            encoded_snapshot.size() > limits_.maximum_store_bytes - *repository_bytes) {
+            auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                     "Semantic snapshot repository exceeds its configured disk budget",
+                                     "Increase the repository limit or erase obsolete immutable snapshot generations.");
+            span.fail(error, "repository_budget_exceeded");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      error);
+            return std::unexpected(std::move(error));
+        }
+
+        auto staging = create_staging_directory(locator);
+        if (!staging) {
+            span.fail(staging.error(), "create_staging_generation");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      staging.error());
+            return std::unexpected(staging.error());
+        }
+        const auto staging_file = *staging / snapshot_file_name;
+        {
+            std::ofstream output{staging_file, std::ios::binary | std::ios::out | std::ios::trunc};
+            if (!output) {
+                discard_staging_directory(*staging);
+                auto error = storage_error("Semantic snapshot staging file could not be opened");
+                span.fail(error, "open_staging_snapshot");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                          error);
+                return std::unexpected(std::move(error));
+            }
+            output.write(encoded_snapshot.data(), static_cast<std::streamsize>(encoded_snapshot.size()));
+            output.flush();
+            if (!output) {
+                output.close();
+                discard_staging_directory(*staging);
+                auto error = storage_error("Semantic snapshot staging file could not be flushed");
+                span.fail(error, "flush_staging_snapshot");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                          error);
+                return std::unexpected(std::move(error));
+            }
+            output.close();
+            if (!output) {
+                discard_staging_directory(*staging);
+                auto error = storage_error("Semantic snapshot staging file could not be closed cleanly");
+                span.fail(error, "close_staging_snapshot");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                          error);
+                return std::unexpected(std::move(error));
+            }
+        }
+
+        // The generation directory appears only after its complete snapshot file has been closed successfully.
+        std::filesystem::rename(*staging, destination, filesystem_error);
+        if (filesystem_error) {
+            const bool raced_generation_exists = std::filesystem::exists(destination, filesystem_error);
+            if (raced_generation_exists && !filesystem_error) {
+                auto existing = read_snapshot_file(destination / snapshot_file_name,
+                                                   limits_.maximum_snapshot_bytes);
+                discard_staging_directory(*staging);
+                if (existing && *existing == encoded_snapshot) {
+                    span.attribute("class_recovery.snapshot_store.generation_reused", true);
+                    span.result("ok");
+                    return locator;
+                }
+                if (existing) {
+                    auto error = Error::make(DiagnosticCode::conflict,
+                                             "A semantic snapshot locator already names different bytes",
+                                             "Retain the returned content locator and investigate a SHA-256 collision before retrying.");
+                    span.fail(error, "concurrent_locator_conflict");
+                    telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                              "snapshot_store_publish", error);
+                    return std::unexpected(std::move(error));
+                }
+                span.fail(existing.error(), "read_concurrent_generation");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                          existing.error());
+                return std::unexpected(existing.error());
+            }
+            discard_staging_directory(*staging);
+            auto error = storage_error("Semantic snapshot generation could not be published atomically");
+            span.fail(error, "publish_generation");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      error);
+            return std::unexpected(std::move(error));
+        }
+        span.attribute("class_recovery.snapshot_store.generation_reused", false);
+        span.result("ok");
+        telemetry::log(telemetry::Severity::info, "class_recovery",
+                       "Published immutable semantic snapshot generation",
+                       std::array{telemetry::Field{"snapshot_bytes", byte_attribute(encoded_snapshot.size())},
+                                  telemetry::Field{"locator_scheme", std::string{"sha256-v1"}}});
+        return locator;
+    }
+
+    /// Reads one bounded artifact and recomputes its content address before returning bytes to the codec.
+    /// @param locator Content-addressed generation locator returned by publish_snapshot.
+    /// @return Encoded snapshot bytes after a complete read and SHA-256 integrity check.
+    /// @errors Returns invalid_argument for malformed locators or invalid limits, resource_unavailable when missing or
+    ///         unreadable, and parse_failure when the stored bytes do not match their stable locator.
+    [[nodiscard]] recode::core::Result<std::string> load_snapshot(std::string_view locator) const override {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        telemetry::Span span{"class_recovery.snapshot_store.load", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        const bool locator_valid = is_valid_locator(locator);
+        span.attribute("class_recovery.snapshot_store.locator_valid", locator_valid);
+        if (!limits_are_valid() || !locator_valid) {
+            auto error = Error::make(DiagnosticCode::invalid_argument,
+                                     "Semantic snapshot locator or store limits are invalid",
+                                     "Use a content-addressed locator returned by a valid snapshot store.");
+            span.fail(error, "invalid_locator_or_limits");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load", error);
+            return std::unexpected(std::move(error));
+        }
+
+        std::lock_guard lock{repository_mutex_};
+        auto encoded = read_snapshot_file(generation_directory(locator) / snapshot_file_name,
+                                          limits_.maximum_snapshot_bytes);
+        if (!encoded) {
+            span.fail(encoded.error(), "read_snapshot");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
+                                      encoded.error());
+            return std::unexpected(encoded.error());
+        }
+        if (make_snapshot_locator(*encoded) != locator) {
+            auto error = Error::make(DiagnosticCode::parse_failure,
+                                     "Stored semantic snapshot bytes do not match their content locator",
+                                     "Restore the immutable artifact from a verified snapshot backup.");
+            span.fail(error, "snapshot_digest_mismatch");
+            telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_load", error);
+            return std::unexpected(std::move(error));
+        }
+        span.attribute("class_recovery.snapshot_store.snapshot_bytes", byte_attribute(encoded->size()));
+        span.result("ok");
+        telemetry::log(telemetry::Severity::debug, "class_recovery", "Loaded semantic snapshot generation",
+                       std::array{telemetry::Field{"snapshot_bytes", byte_attribute(encoded->size())},
+                                  telemetry::Field{"integrity_verified", true}});
+        return encoded;
+    }
+
+    /// Deletes one complete immutable generation and thereby releases its repository byte budget.
+    /// @param locator Content-addressed generation locator returned by publish_snapshot.
+    /// @return Success when the generation no longer exists; an absent generation is already retired.
+    /// @errors Returns invalid_argument for malformed locators or invalid limits and resource_unavailable on I/O error.
+    /// @sideeffects Removes the addressed generation directory and its snapshot payload, never a neighboring artifact.
+    [[nodiscard]] recode::core::Result<void> erase_snapshot(std::string_view locator) override {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        telemetry::Span span{"class_recovery.snapshot_store.erase", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        const bool locator_valid = is_valid_locator(locator);
+        span.attribute("class_recovery.snapshot_store.locator_valid", locator_valid);
+        if (!limits_are_valid() || !locator_valid) {
+            auto error = Error::make(DiagnosticCode::invalid_argument,
+                                     "Semantic snapshot locator or store limits are invalid",
+                                     "Use a content-addressed locator returned by a valid snapshot store.");
+            span.fail(error, "invalid_locator_or_limits");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase", error);
+            return std::unexpected(std::move(error));
+        }
+
+        std::lock_guard lock{repository_mutex_};
+        std::error_code filesystem_error;
+        std::filesystem::remove_all(generation_directory(locator), filesystem_error);
+        if (filesystem_error) {
+            auto error = storage_error("Semantic snapshot generation could not be removed");
+            span.fail(error, "erase_generation");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase", error);
+            return std::unexpected(std::move(error));
+        }
+        span.result("ok");
+        telemetry::log(telemetry::Severity::info, "class_recovery", "Removed immutable semantic snapshot generation",
+                       std::array{telemetry::Field{"locator_scheme", std::string{"sha256-v1"}}});
+        return {};
+    }
+
+private:
+    /// Names the canonical payload file that is visible only inside a committed generation directory.
+    static constexpr std::string_view snapshot_file_name{"snapshot.psm"};
+    /// Keeps the configured artifact limit no larger than the codec's current portable JSON bound.
+    static constexpr std::size_t maximum_supported_snapshot_bytes{256U * 1024U * 1024U};
+
+    /// Checks that configured limits preserve the codec's bounded snapshot contract.
+    /// @return True when the per-generation limit is within the codec maximum and both configured budgets are nonzero.
+    [[nodiscard]] bool limits_are_valid() const noexcept {
+        return limits_.maximum_snapshot_bytes > 0U &&
+               limits_.maximum_snapshot_bytes <= maximum_supported_snapshot_bytes &&
+               limits_.maximum_store_bytes > 0U;
+    }
+
+    /// Validates the fixed locator grammar before using caller data in any filesystem path.
+    /// @param locator Untrusted artifact identifier supplied to load or erase.
+    /// @return True only for the versioned prefix followed by exactly 64 lowercase hexadecimal digits.
+    [[nodiscard]] static bool is_valid_locator(std::string_view locator) noexcept {
+        constexpr std::string_view prefix{"psm-snapshot-sha256-v1-"};
+        if (!locator.starts_with(prefix) || locator.size() != prefix.size() + 64U)
+            return false;
+        return std::ranges::all_of(locator.substr(prefix.size()), [](char character) {
+            return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+        });
+    }
+
+    /// Derives a process-independent locator from the complete encoded bytes rather than semantic model ID alone.
+    /// @param encoded_snapshot Exact portable bytes being published or just read.
+    /// @return Versioned lower-case SHA-256 identity for this immutable byte sequence.
+    [[nodiscard]] static std::string make_snapshot_locator(std::string_view encoded_snapshot) {
+        return "psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(encoded_snapshot);
+    }
+
+    /// Resolves one already validated locator beneath the repository root.
+    /// @param locator Locator checked by is_valid_locator before this helper is called.
+    /// @return The generation directory whose existence is the atomic publication marker.
+    [[nodiscard]] std::filesystem::path generation_directory(std::string_view locator) const {
+        return root_directory_ / std::string{locator};
+    }
+
+    /// Creates a unique staging directory beside its final generation so rename stays on one filesystem.
+    /// @param locator Valid locator that distinguishes simultaneous staging attempts for different contents.
+    /// @return A created staging directory, or a typed storage error after bounded collision retries.
+    /// @errors Returns resource_unavailable when the repository cannot create a staging directory.
+    [[nodiscard]] recode::core::Result<std::filesystem::path> create_staging_directory(
+        std::string_view locator) const {
+        using recode::core::Error;
+        constexpr std::size_t maximum_attempts = 8U;
+        for (std::size_t attempt = 0U; attempt < maximum_attempts; ++attempt) {
+            const auto sequence = next_temporary_file_.fetch_add(1U, std::memory_order_relaxed);
+            const auto ticks = static_cast<std::uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            const auto name = ".pending-" + std::string{locator} + "-" + std::to_string(process_nonce()) + "-" +
+                              std::to_string(ticks) + "-" + std::to_string(sequence);
+            const auto staging = root_directory_ / name;
+            std::error_code filesystem_error;
+            if (std::filesystem::create_directory(staging, filesystem_error))
+                return staging;
+            if (filesystem_error)
+                return std::unexpected(storage_error("Semantic snapshot staging directory could not be created"));
+        }
+        return std::unexpected(Error::make(recode::core::DiagnosticCode::resource_unavailable,
+                                           "Semantic snapshot staging directory names repeatedly collided"));
+    }
+
+    /// Removes a failed staging tree without replacing the primary publication diagnostic.
+    /// @param staging_directory Temporary directory owned by the current publish operation.
+    /// @return None; cleanup failure is left on disk and will be counted against the repository budget next time.
+    void discard_staging_directory(const std::filesystem::path& staging_directory) const noexcept {
+        std::error_code ignored_error;
+        std::filesystem::remove_all(staging_directory, ignored_error);
+    }
+
+    /// Reads a regular snapshot file only after rejecting links, empty artifacts, and oversized content.
+    /// @param path Snapshot path beneath a previously validated generation directory.
+    /// @param maximum_bytes Per-generation cap selected by the caller.
+    /// @return Complete encoded bytes or a sanitized storage/size diagnostic.
+    /// @errors Returns resource_unavailable for a missing or unreadable artifact and invalid_argument for invalid
+    ///         stored size or file type.
+    [[nodiscard]] static recode::core::Result<std::string> read_snapshot_file(
+        const std::filesystem::path& path, std::size_t maximum_bytes) {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        std::error_code filesystem_error;
+        const auto status = std::filesystem::symlink_status(path, filesystem_error);
+        if (filesystem_error || !std::filesystem::exists(status))
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Semantic snapshot generation is unavailable",
+                                               "Restore the selected immutable snapshot artifact or rebuild its generation."));
+        if (!std::filesystem::is_regular_file(status))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic snapshot artifact is not a regular file"));
+        const auto size = std::filesystem::file_size(path, filesystem_error);
+        if (filesystem_error)
+            return std::unexpected(storage_error("Semantic snapshot artifact size could not be read"));
+        if (size == 0U || size > maximum_bytes)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic snapshot artifact has an invalid byte length"));
+
+        std::ifstream input{path, std::ios::binary | std::ios::in};
+        if (!input)
+            return std::unexpected(storage_error("Semantic snapshot artifact could not be opened"));
+        std::string encoded(static_cast<std::size_t>(size), '\0');
+        input.read(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+        if (!input || static_cast<std::size_t>(input.gcount()) != encoded.size() ||
+            input.peek() != std::char_traits<char>::eof())
+            return std::unexpected(storage_error("Semantic snapshot artifact could not be read completely"));
+        return encoded;
+    }
+
+    /// Measures all regular bytes in the dedicated repository, including leftover staging data after interruption.
+    /// @return Checked aggregate file size used to enforce maximum_store_bytes before staging another generation.
+    /// @errors Returns resource_unavailable when enumeration fails or the byte total overflows.
+    [[nodiscard]] recode::core::Result<std::uint64_t> measure_repository_bytes() const {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        std::error_code filesystem_error;
+        if (!std::filesystem::exists(root_directory_, filesystem_error)) {
+            if (filesystem_error)
+                return std::unexpected(storage_error("Semantic snapshot repository could not be inspected"));
+            return 0U;
+        }
+
+        std::uint64_t total{};
+        std::filesystem::recursive_directory_iterator entry{
+            root_directory_, std::filesystem::directory_options::none, filesystem_error};
+        const std::filesystem::recursive_directory_iterator end;
+        if (filesystem_error)
+            return std::unexpected(storage_error("Semantic snapshot repository could not be enumerated"));
+        while (entry != end) {
+            const auto status = entry->symlink_status(filesystem_error);
+            if (filesystem_error)
+                return std::unexpected(storage_error("Semantic snapshot repository entry could not be inspected"));
+            if (std::filesystem::is_symlink(status))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic snapshot repository cannot contain symbolic links"));
+            if (std::filesystem::is_regular_file(status)) {
+                const auto size = entry->file_size(filesystem_error);
+                if (filesystem_error || size > std::numeric_limits<std::uint64_t>::max() - total)
+                    return std::unexpected(storage_error("Semantic snapshot repository byte total is unavailable"));
+                total += static_cast<std::uint64_t>(size);
+            }
+            entry.increment(filesystem_error);
+            if (filesystem_error)
+                return std::unexpected(storage_error("Semantic snapshot repository enumeration was interrupted"));
+        }
+        return total;
+    }
+
+    /// Provides a process nonce for staging names without putting machine paths or snapshot bytes into telemetry.
+    /// @return Stable random nonce for this process; a monotonic fallback keeps storage available if entropy fails.
+    [[nodiscard]] static std::uint64_t process_nonce() noexcept {
+        static const std::uint64_t nonce = [] {
+            try {
+                std::random_device entropy;
+                return (static_cast<std::uint64_t>(entropy()) << 32U) ^
+                       static_cast<std::uint64_t>(entropy());
+            } catch (const std::exception&) {
+                const auto ticks = static_cast<std::uint64_t>(
+                    std::chrono::steady_clock::now().time_since_epoch().count());
+                return ticks ^ 0x9e3779b97f4a7c15ULL;
+            }
+        }();
+        return nonce;
+    }
+
+    /// Bounds unsigned byte counts before attaching them to OpenTelemetry's signed integer attributes.
+    /// @param bytes Exact byte count from a capped file, configured budget, or request.
+    /// @return The same count when representable as int64, otherwise the largest nonnegative int64 value.
+    [[nodiscard]] static std::int64_t byte_attribute(std::uint64_t bytes) noexcept {
+        return static_cast<std::int64_t>(std::min<std::uint64_t>(
+            bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+    }
+
+    /// Creates a sanitized storage failure that avoids exposing local filesystem paths in API or telemetry output.
+    /// @param message Bounded operation-level description safe for callers and diagnostic logs.
+    /// @return Resource-unavailable diagnostic with remediation guidance.
+    [[nodiscard]] static recode::core::Error storage_error(std::string message) {
+        return recode::core::Error::make(recode::core::DiagnosticCode::resource_unavailable,
+                                         std::move(message),
+                                         "Check that the configured semantic snapshot directory is writable and has sufficient free space.");
+    }
+
+    /// Caller-selected storage location; it is never inferred from environment variables or the process directory.
+    std::filesystem::path root_directory_;
+    /// Immutable byte bounds enforced on every repository operation.
+    recode::core::contracts::SemanticSnapshotStoreLimits limits_;
+    /// Serializes this store's filesystem and quota operations so readers cannot observe an in-process partial update.
+    inline static std::mutex repository_mutex_;
+    /// Supplies unique staging sequence components when concurrent publications target one repository.
+    inline static std::atomic_uint64_t next_temporary_file_{1U};
+};
+
+} // namespace recode::services::class_recovery

@@ -2814,4 +2814,41 @@ public:
         std::string_view encoded_snapshot) const = 0;
 };
 
+/// Bounds one durable artifact repository without coupling the contract to a filesystem implementation.
+struct SemanticSnapshotStoreLimits final {
+    /// Maximum encoded snapshot size accepted by one publication or load operation.
+    std::size_t maximum_snapshot_bytes{256U * 1024U * 1024U};
+    /// Maximum aggregate bytes retained by committed and in-progress snapshot generations.
+    std::uint64_t maximum_store_bytes{4ULL * 1024ULL * 1024ULL * 1024ULL};
+};
+
+/// Stores immutable encoded PSM generations independently of Global DFG graph-body residency.
+/// Implementations return content-addressed locators, validate bytes against the locator on reload, and make each
+/// complete generation visible atomically. Semantic schema validation remains the responsibility of the codec.
+class ISemanticSnapshotStore {
+public:
+    /// Destroys the capability through the owning storage implementation.
+    virtual ~ISemanticSnapshotStore() = default;
+
+    /// Publishes one bounded encoded snapshot as an immutable generation.
+    /// @param encoded_snapshot Versioned bytes returned by IClassRecoveryService::encode_snapshot.
+    /// @return Stable content-addressed locator that can be used in a later load or erase operation.
+    /// @errors Returns invalid_argument for an empty payload or invalid limits, resource_unavailable for a byte
+    ///         budget or I/O failure, and conflict only if a content-address collision is detected.
+    [[nodiscard]] virtual Result<std::string> publish_snapshot(std::string_view encoded_snapshot) = 0;
+
+    /// Loads and verifies one previously published immutable generation.
+    /// @param locator Stable content-addressed locator previously returned by publish_snapshot.
+    /// @return Encoded bytes whose SHA-256 digest matches the locator; callers decode the semantic schema separately.
+    /// @errors Returns invalid_argument for a malformed locator or oversized stored bytes, resource_unavailable for a
+    ///         missing artifact or I/O failure, and parse_failure when stored bytes no longer match their locator.
+    [[nodiscard]] virtual Result<std::string> load_snapshot(std::string_view locator) const = 0;
+
+    /// Removes one immutable generation so its occupied bytes become available to later publications.
+    /// @param locator Stable content-addressed locator previously returned by publish_snapshot.
+    /// @return Success when the generation has been removed; removing a missing generation is idempotent.
+    /// @errors Returns invalid_argument for a malformed locator and resource_unavailable for an I/O failure.
+    [[nodiscard]] virtual Result<void> erase_snapshot(std::string_view locator) = 0;
+};
+
 } // namespace recode::core::contracts
