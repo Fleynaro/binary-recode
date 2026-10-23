@@ -1,6 +1,7 @@
 // Module purpose: This module serializes the compact Program Semantic Model independently of resident Global DFG
 // graph bodies. Its versioned deterministic representation preserves dense relation handles and stable provenance,
-// validates every cross-table index on reload, and rejects malformed snapshots before clients can query them.
+// validates every cross-table index, and provides bounded cooperative cancellation during model traversal, JSON
+// parsing, and output without changing canonical bytes or exposing partial snapshots.
 module;
 
 #include <nlohmann/json.hpp>
@@ -17,6 +18,7 @@ import recode.core.function;
 import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.storage_location;
+import recode.runtime.telemetry;
 
 export namespace recode::services::class_recovery::detail {
 
@@ -24,10 +26,250 @@ using recode::core::DiagnosticCode;
 using recode::core::Error;
 using recode::core::Result;
 using namespace recode::core::contracts;
+namespace telemetry = recode::runtime::telemetry;
 
 namespace snapshot_detail {
 
 using Json = nlohmann::json;
+
+/// Marks a cooperative snapshot-codec exit without confusing cancellation with malformed JSON or model data.
+struct SnapshotCodecAbort final {};
+
+/// Polls a caller-owned cancellation probe at table, row, parser-event, and output-byte boundaries.
+/// Checkpoints protect large persistence operations from retaining CPU and temporary storage after their owner has
+/// abandoned them; callbacks are deliberately invoked only at bounded stage boundaries, never from inner algorithms.
+class SnapshotCodecCancellation final {
+public:
+    /// Creates a polling state for one encode or decode operation.
+    /// @param probe Optional caller-owned nonblocking callback; an empty callback disables polling overhead.
+    /// @post The callback is borrowed only for this codec operation and is never retained by a snapshot.
+    explicit SnapshotCodecCancellation(const std::function<bool()>& probe) : probe_(probe) {}
+
+    /// Selects the bounded stage label attached to the next cancellation diagnostic and codec span.
+    /// @param stage Static stage name that identifies the currently active serialization boundary.
+    /// @post The view must refer to stable storage for the duration of the codec call.
+    void set_stage(std::string_view stage) noexcept { stage_ = stage; }
+
+    /// Checks cancellation at an explicit phase or table boundary.
+    /// @return No value; throws SnapshotCodecAbort after recording cancellation or a callback failure.
+    /// @errors The caller catches SnapshotCodecAbort and maps the recorded state to a typed diagnostic.
+    void checkpoint() {
+        if (!probe_)
+            return;
+        if (probe_calls_ != std::numeric_limits<std::uint64_t>::max())
+            ++probe_calls_;
+        try {
+            if (probe_()) {
+                cancelled_ = true;
+                throw SnapshotCodecAbort{};
+            }
+        } catch (const SnapshotCodecAbort&) {
+            throw;
+        } catch (...) {
+            callback_failed_ = true;
+            throw SnapshotCodecAbort{};
+        }
+    }
+
+    /// Polls once per bounded number of visited rows, regardless of table nesting depth.
+    /// @return No value; cancellation is propagated through SnapshotCodecAbort to the public codec boundary.
+    void observe_row() {
+        if (!probe_)
+            return;
+        if (row_count_ != std::numeric_limits<std::uint64_t>::max())
+            ++row_count_;
+        if (row_count_ % row_poll_stride == 0U)
+            checkpoint();
+    }
+
+    /// Polls parser events at a bounded cadence so a large JSON document can stop before semantic row decoding.
+    /// @return No value; cancellation is propagated through SnapshotCodecAbort to the public codec boundary.
+    void observe_parser_event() {
+        if (!probe_)
+            return;
+        if (parser_event_count_ != std::numeric_limits<std::uint64_t>::max())
+            ++parser_event_count_;
+        if (parser_event_count_ % parser_poll_stride == 0U)
+            checkpoint();
+    }
+
+    /// Checks output progress without throwing through the iostream boundary.
+    /// @param byte_count Newly emitted JSON bytes presented by the serializer.
+    /// @return True when serialization may continue; false after cancellation or a throwing probe.
+    bool observe_output(std::size_t byte_count) noexcept {
+        if (!probe_)
+            return true;
+        output_bytes_since_poll_ = byte_count > std::numeric_limits<std::size_t>::max() - output_bytes_since_poll_
+                                       ? output_poll_stride
+                                       : output_bytes_since_poll_ + byte_count;
+        if (output_bytes_since_poll_ < output_poll_stride)
+            return true;
+        output_bytes_since_poll_ = 0U;
+        try {
+            checkpoint();
+            return true;
+        } catch (const SnapshotCodecAbort&) {
+            return false;
+        }
+    }
+
+    /// Wraps any immutable range so table starts and bounded row counts become cancellation boundaries.
+    /// @tparam Range Input range whose elements are retained by reference for the current loop.
+    /// @param range Existing model vector or parsed JSON array; the view never takes ownership of its elements.
+    /// @return Lazy range view that preserves element references while polling before and during iteration.
+    template <std::ranges::viewable_range Range>
+    [[nodiscard]] auto poll_rows(Range&& range) {
+        checkpoint();
+        return std::views::all(std::forward<Range>(range)) |
+               std::views::transform([this](auto&& row) -> decltype(auto) {
+                   observe_row();
+                   if constexpr (std::is_lvalue_reference_v<decltype(row)>)
+                       return std::forward<decltype(row)>(row);
+                   else
+                       // Generated index views produce values; return them by value rather than a dangling reference
+                       // to the transform callback's local parameter.
+                       return std::remove_cvref_t<decltype(row)>{std::forward<decltype(row)>(row)};
+               });
+    }
+
+    /// Returns a sanitized typed error corresponding to the recorded abort reason.
+    /// @return cancelled for a requested stop or invalid_argument for a callback that threw.
+    [[nodiscard]] Error abort_error() const {
+        if (callback_failed_)
+            return Error::make(DiagnosticCode::invalid_argument,
+                               "Semantic snapshot cancellation callback failed",
+                               "Use a nonthrowing, nonblocking cancellation probe and retry the codec operation.");
+        return Error::make(DiagnosticCode::cancelled,
+                           "Semantic snapshot codec was cancelled during " + std::string{stage_},
+                           "Retry the operation with a fresh cancellation state.");
+    }
+
+    /// Reports how often the borrowed cancellation probe was invoked.
+    /// @return Saturating probe-call count for one codec operation.
+    [[nodiscard]] std::uint64_t probe_calls() const noexcept { return probe_calls_; }
+
+    /// Reports how many model or JSON-array rows were observed by wrapped loops.
+    /// @return Saturating row count for aggregate codec telemetry.
+    [[nodiscard]] std::uint64_t row_count() const noexcept { return row_count_; }
+
+    /// Reports how many parser events were observed by the streaming JSON parser callback.
+    /// @return Saturating parse-event count for aggregate codec telemetry.
+    [[nodiscard]] std::uint64_t parser_event_count() const noexcept { return parser_event_count_; }
+
+    /// Reports whether a cancellation callback stopped the active operation.
+    /// @return True when a cooperative checkpoint observed a requested stop or callback failure.
+    [[nodiscard]] bool aborted() const noexcept { return cancelled_ || callback_failed_; }
+
+    /// Returns the active stable stage label for failure diagnostics and spans.
+    /// @return Static stage name selected by the caller.
+    [[nodiscard]] std::string_view stage() const noexcept { return stage_; }
+
+private:
+    /// Maximum row count between cooperative checks while validating or traversing one semantic table.
+    static constexpr std::uint64_t row_poll_stride{256U};
+    /// Maximum parser callback events between cooperative checks while building the JSON DOM.
+    static constexpr std::uint64_t parser_poll_stride{256U};
+    /// Maximum JSON output bytes accumulated between cooperative serialization checks.
+    static constexpr std::size_t output_poll_stride{64U * 1024U};
+
+    /// Borrowed cancellation callback supplied by the service caller.
+    const std::function<bool()>& probe_;
+    /// Count of callback invocations, saturating to preserve telemetry arithmetic.
+    std::uint64_t probe_calls_{};
+    /// Count of model and parsed-array rows visited across nested tables.
+    std::uint64_t row_count_{};
+    /// Count of JSON parser callback events seen by this operation.
+    std::uint64_t parser_event_count_{};
+    /// JSON bytes written since the most recent output cancellation check.
+    std::size_t output_bytes_since_poll_{};
+    /// Whether the caller requested operation cancellation.
+    bool cancelled_{};
+    /// Whether the callback threw; details are intentionally not copied into diagnostics.
+    bool callback_failed_{};
+    /// Stable stage name for the latest cooperative boundary.
+    std::string_view stage_{"not_started"};
+};
+
+/// Polls one range at its table boundary and bounded row intervals without changing element ownership.
+/// @tparam Range Lvalue table or temporary view that can be traversed as an input range.
+/// @param range Existing semantic vector, parsed JSON array, or generated index view.
+/// @param cancellation Operation-local cancellation state shared across nested tables.
+/// @return Lazy view over the same rows that invokes the shared bounded polling policy.
+template <std::ranges::viewable_range Range>
+[[nodiscard]] auto cancellable_rows(Range&& range, SnapshotCodecCancellation& cancellation) {
+    return cancellation.poll_rows(std::forward<Range>(range));
+}
+
+/// Accumulates compact JSON directly into its final string while checking output limits and cancellation.
+/// The stream buffer avoids the additional full-size temporary string produced by `json::dump()` and lets the codec
+/// stop the serializer after the current small output chunk instead of materializing an abandoned generation.
+class CancellableJsonOutputBuffer final : public std::streambuf {
+public:
+    /// Binds one output buffer to the final encoded string and its operation limits.
+    /// @param destination String that receives the compact JSON bytes.
+    /// @param cancellation Poller that records user cancellation during output emission.
+    /// @param maximum_bytes Hard output bound matching the public snapshot codec contract.
+    CancellableJsonOutputBuffer(std::string& destination, SnapshotCodecCancellation& cancellation,
+                                std::size_t maximum_bytes)
+        : destination_(destination), cancellation_(cancellation), maximum_bytes_(maximum_bytes) {}
+
+    /// Reports whether the bounded destination rejected a serializer write.
+    /// @return True when the serialized form would exceed the configured maximum.
+    [[nodiscard]] bool exceeded_limit() const noexcept { return exceeded_limit_; }
+
+protected:
+    /// Appends a contiguous serializer chunk after bounded cancellation and size checks.
+    /// @param source Pointer to bytes supplied by nlohmann's compact serializer.
+    /// @param count Number of bytes in the source chunk; nonpositive writes append nothing.
+    /// @return Number of accepted bytes, or zero to stop iostream serialization.
+    std::streamsize xsputn(const char* source, std::streamsize count) override {
+        if (count <= 0)
+            return 0;
+        const auto byte_count = static_cast<std::size_t>(count);
+        if (!cancellation_.observe_output(byte_count))
+            return 0;
+        if (destination_.size() > maximum_bytes_ || byte_count > maximum_bytes_ - destination_.size()) {
+            exceeded_limit_ = true;
+            return 0;
+        }
+        destination_.append(source, byte_count);
+        return count;
+    }
+
+    /// Appends one serializer character when its output adapter cannot batch a byte sequence.
+    /// @param character Character or EOF marker emitted by the iostream output adapter.
+    /// @return Accepted character or EOF to stop serialization.
+    int_type overflow(int_type character) override {
+        if (traits_type::eq_int_type(character, traits_type::eof()))
+            return traits_type::not_eof(character);
+        if (!cancellation_.observe_output(1U))
+            return traits_type::eof();
+        if (destination_.size() >= maximum_bytes_) {
+            exceeded_limit_ = true;
+            return traits_type::eof();
+        }
+        destination_.push_back(traits_type::to_char_type(character));
+        return character;
+    }
+
+private:
+    /// Final compact JSON bytes owned by the caller's encode operation.
+    std::string& destination_;
+    /// Operation-scoped cancellation poller shared with model traversal.
+    SnapshotCodecCancellation& cancellation_;
+    /// Hard serialized byte limit checked before each append.
+    std::size_t maximum_bytes_;
+    /// True after an append would have exceeded the serialized-size contract.
+    bool exceeded_limit_{};
+};
+
+/// Iterates a bounded sequence of zero-based table indexes through the same shared row-polling cadence.
+/// @param count Number of valid zero-based indexes in the table.
+/// @param cancellation Operation-scoped cancellation state that observes index rows.
+/// @return Lazy index view covering `[0, count)` and polling before iteration and every bounded row interval.
+[[nodiscard]] auto cancellable_indexes(std::size_t count, SnapshotCodecCancellation& cancellation) {
+    return cancellation.poll_rows(std::views::iota(std::size_t{0U}, count));
+}
 
 /// Checks the bounded textual envelope used for machine-data content digests.
 /// @param value Persisted digest identifier copied from a read fact.
@@ -529,8 +771,11 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 
 /// Encodes one semantic model into a versioned JSON value with deterministic field names.
 /// @param model Immutable semantic relations and their dense source references.
+/// @param cancellation Operation-scoped poller that bounds visits to large semantic tables.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
-[[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
+[[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model,
+                                     SnapshotCodecCancellation& cancellation) {
+    cancellation.set_stage("model_materialization");
     Json data_manifest{{"manifest_version", model.data_manifest.manifest_version},
                        {"snapshot_version", model.data_manifest.snapshot_version},
                        {"global_dfg_content_id", model.data_manifest.global_dfg_content_id},
@@ -542,7 +787,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                        {"mapped_byte_count", model.data_manifest.mapped_byte_count},
                        {"all_modules_fully_covered", model.data_manifest.all_modules_fully_covered},
                        {"regions", Json::array()}, {"relocations", Json::array()}, {"modules", Json::array()}};
-    for (const auto& region : model.data_manifest.regions)
+    for (const auto& region : cancellable_rows(model.data_manifest.regions, cancellation))
         data_manifest["regions"].push_back(
             Json{{"space", region.absolute_start.space.name()},
                  {"absolute_start", region.absolute_start.offset},
@@ -554,7 +799,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                  {"read_only", region.read_only}, {"executable", region.executable},
                  {"memory_big_endian", region.memory_big_endian ? Json(*region.memory_big_endian) : Json(nullptr)},
                  {"stability", std::to_underlying(region.stability)}});
-    for (const auto& relocation : model.data_manifest.relocations) {
+    for (const auto& relocation : cancellable_rows(model.data_manifest.relocations, cancellation)) {
         const auto encode_address = [](const recode::core::Address& address) {
             return Json{{"space", address.space.name()}, {"offset", address.offset}};
         };
@@ -572,7 +817,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                  ? Json(*relocation.target_module_relative) : Json(nullptr)},
                  {"addend", relocation.addend}, {"kind", std::to_underlying(relocation.kind)}});
     }
-    for (const auto& module : model.data_manifest.modules)
+    for (const auto& module : cancellable_rows(model.data_manifest.modules, cancellation))
         data_manifest["modules"].push_back(
             Json{{"module_identity", module.module_identity}, {"image_size", module.image_size},
                  {"covered_byte_count", module.covered_byte_count}, {"region_count", module.region_count},
@@ -611,28 +856,28 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                             ? encode_build_policy_manifest(*model.build_policy_manifest)
                                             : Json(nullptr)}};
     auto& source_modules = root["source_manifest"]["modules"];
-    for (const auto& module : model.source_manifest.modules)
+    for (const auto& module : cancellable_rows(model.source_manifest.modules, cancellation))
         source_modules.push_back(Json{{"identity", module.module_identity},
                                       {"image_content_id", module.image_content_id},
                                       {"space", module.load_base.space.name()},
                                       {"load_base", module.load_base.offset},
                                       {"image_size", module.image_size}});
     auto& lifetime_contracts = root["external_lifetime_effect_contracts"] = Json::array();
-    for (const auto& contract : model.external_lifetime_effect_contracts)
+    for (const auto& contract : cancellable_rows(model.external_lifetime_effect_contracts, cancellation))
         lifetime_contracts.push_back(Json{{"id", contract.contract_id},
                                           {"space", contract.target_entry.space.name()},
                                           {"entry", contract.target_entry.offset},
                                           {"may_end_any_object_lifetime",
                                            contract.may_end_any_object_lifetime}});
     auto& memory_no_write_contracts = root["external_memory_no_write_contracts"] = Json::array();
-    for (const auto& contract : model.external_memory_no_write_contracts)
+    for (const auto& contract : cancellable_rows(model.external_memory_no_write_contracts, cancellation))
         memory_no_write_contracts.push_back(Json{{"id", contract.contract_id},
                                                   {"space", contract.target_entry.space.name()},
                                                   {"entry", contract.target_entry.offset}});
     auto& functions = root["functions"] = Json::array();
-    for (const auto& function : model.functions) {
+    for (const auto& function : cancellable_rows(model.functions, cancellation)) {
         Json source_body_ranges = Json::array();
-        for (const auto& range : function.source_body_ranges)
+        for (const auto& range : cancellable_rows(function.source_body_ranges, cancellation))
             source_body_ranges.push_back(Json{{"space", range.absolute_start.space.name()},
                                               {"absolute_start", range.absolute_start.offset},
                                               {"module_identity", range.module_identity
@@ -671,7 +916,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& occurrences = root["occurrences"] = Json::array();
-    for (const auto& occurrence : model.occurrences)
+    for (const auto& occurrence : cancellable_rows(model.occurrences, cancellation))
         occurrences.push_back(Json{{"function", occurrence.function_index},
                                    {"kind", std::to_underlying(occurrence.kind)},
                                    {"local_id", occurrence.local_id},
@@ -679,7 +924,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                    {"semantic_domain", occurrence.semantic_domain}});
 
     auto& node_index = root["node_index"] = Json::array();
-    for (const auto& entry : model.node_index)
+    for (const auto& entry : cancellable_rows(model.node_index, cancellation))
         node_index.push_back(Json{{"function", entry.function_index},
                                   {"kind", std::to_underlying(entry.kind)},
                                   {"local_id", entry.local_id},
@@ -689,14 +934,14 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   {"stability", std::to_underlying(entry.stability)}});
 
     auto& cfg_edge_identities = root["cfg_edge_identities"] = Json::array();
-    for (const auto& edge : model.cfg_edge_identities)
+    for (const auto& edge : cancellable_rows(model.cfg_edge_identities, cancellation))
         cfg_edge_identities.push_back(Json{{"function", edge.function_index}, {"local_id", edge.local_id},
                                            {"stable_anchor", edge.stable_anchor},
                                            {"canonical_identity", edge.canonical_identity},
                                            {"stability", std::to_underlying(edge.stability)}});
 
     auto& global_storage_identities = root["global_storage_identities"] = Json::array();
-    for (const auto& storage : model.global_storage_identities)
+    for (const auto& storage : cancellable_rows(model.global_storage_identities, cancellation))
         global_storage_identities.push_back(Json{{"stable_anchor", storage.stable_anchor},
                                                  {"canonical_identity", storage.canonical_identity},
                                                  {"memory_space", storage.memory_space},
@@ -711,21 +956,21 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                   storage.access_operation_occurrences}});
 
     auto& exact_groups = root["exact_value_groups"] = Json::array();
-    for (const auto& group : model.exact_value_groups)
+    for (const auto& group : cancellable_rows(model.exact_value_groups, cancellation))
         exact_groups.push_back(Json{{"id", group.id}, {"members", group.members}});
 
     auto& domains = root["semantic_domains"] = Json::array();
-    for (const auto& domain : model.semantic_domains)
+    for (const auto& domain : cancellable_rows(model.semantic_domains, cancellation))
         domains.push_back(Json{{"id", domain.id}, {"members", domain.members},
                                {"rules", domain.propagation_rules}});
 
     auto& tags = root["tag_assignments"] = Json::array();
-    for (const auto& tag : model.tag_assignments)
+    for (const auto& tag : cancellable_rows(model.tag_assignments, cancellation))
         tags.push_back(Json{{"tag", tag.tag}, {"domain", tag.semantic_domain},
                             {"context", tag.context_id}, {"strength", std::to_underlying(tag.strength)}});
 
     auto& objects = root["object_groups"] = Json::array();
-    for (const auto& object : model.object_groups) {
+    for (const auto& object : cancellable_rows(model.object_groups, cancellation)) {
         Json encoded{{"id", object.id}, {"roots", object.root_occurrences},
                      {"fields", object.field_indexes}, {"related", object.related_object_groups},
                      {"memory_state_facts", object.memory_state_fact_indexes},
@@ -751,7 +996,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& abstract_regions = root["abstract_regions"] = Json::array();
-    for (const auto& region : model.abstract_regions)
+    for (const auto& region : cancellable_rows(model.abstract_regions, cancellation))
         abstract_regions.push_back(Json{{"id", region.id},
                                         {"kind", std::to_underlying(region.kind)},
                                         {"stable_identity", region.stable_identity},
@@ -765,9 +1010,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                         {"open_world", region.open_world}});
 
     auto& layout_shapes = root["observed_layout_shapes"] = Json::array();
-    for (const auto& shape : model.observed_layout_shapes) {
+    for (const auto& shape : cancellable_rows(model.observed_layout_shapes, cancellation)) {
         Json fields = Json::array();
-        for (const auto& field : shape.fields)
+        for (const auto& field : cancellable_rows(shape.fields, cancellation))
             fields.push_back(Json{{"offset", field.byte_offset},
                                   {"width", field.access_width_bytes},
                                   {"bits", encode_bit_range(field.logical_bits)},
@@ -776,7 +1021,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   {"value_kinds", [&] {
                                        std::vector<std::uint8_t> kinds;
                                        kinds.reserve(field.value_kinds.size());
-                                       for (const auto kind : field.value_kinds)
+                                       for (const auto kind : cancellable_rows(field.value_kinds, cancellation))
                                            kinds.push_back(std::to_underlying(kind));
                                        return kinds;
                                    }()},
@@ -790,9 +1035,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& fields = root["fields"] = Json::array();
-    for (const auto& field : model.fields) {
+    for (const auto& field : cancellable_rows(model.fields, cancellation)) {
         Json terms = Json::array();
-        for (const auto& term : field.address_terms)
+        for (const auto& term : cancellable_rows(field.address_terms, cancellation))
             terms.push_back(Json{{"index", term.index_occurrence}, {"stride", term.stride_bytes}});
         fields.push_back(Json{{"owner", field.owner_group}, {"offset", field.byte_offset},
                               {"width", field.access_width_bytes}, {"bits", encode_bit_range(field.logical_bits)},
@@ -815,13 +1060,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& memory_state_facts = root["memory_state_facts"] = Json::array();
-    for (const auto& fact : model.memory_state_facts) {
+    for (const auto& fact : cancellable_rows(model.memory_state_facts, cancellation)) {
         Json alternatives = Json::array();
-        for (const auto& alternative : fact.alternatives) {
+        for (const auto& alternative : cancellable_rows(fact.alternatives, cancellation)) {
             Json sources = Json::array();
-            for (const auto& source : alternative.sources) {
+            for (const auto& source : cancellable_rows(alternative.sources, cancellation)) {
                 Json contexts = Json::array();
-                for (const auto context_id : source.context_ids)
+                for (const auto context_id : cancellable_rows(source.context_ids, cancellation))
                     contexts.push_back(context_id);
                 sources.push_back(Json{{"operation", source.source_operation_occurrence},
                                        {"value", source.value_occurrence},
@@ -830,7 +1075,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                         encode_memory_bit_mappings(source.source_bit_mappings)}});
             }
             Json invocation_routes = Json::array();
-            for (const auto& route : alternative.invocation_routes)
+            for (const auto& route : cancellable_rows(alternative.invocation_routes, cancellation))
                 invocation_routes.push_back(Json{{"call", route.call_occurrence
                                                        ? Json(*route.call_occurrence) : Json(nullptr)},
                                                   {"guard", route.guard},
@@ -847,7 +1092,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                   {"bindings", route.argument_relation_indexes},
                                                   {"guard_field_bindings", [&] {
                                                       Json bindings = Json::array();
-                                                      for (const auto& binding : route.caller_guard_field_bindings)
+                                                      for (const auto& binding : cancellable_rows(route.caller_guard_field_bindings, cancellation))
                                                           bindings.push_back(Json{
                                                               {"alternative", binding.guard_alternative_index},
                                                               {"predicate", binding.predicate_index},
@@ -881,7 +1126,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& points_to_facts = root["points_to_facts"] = Json::array();
-    for (const auto& fact : model.points_to_facts)
+    for (const auto& fact : cancellable_rows(model.points_to_facts, cancellation))
         points_to_facts.push_back(Json{{"pointer", fact.pointer_occurrence},
                                        {"region", fact.region_id},
                                        {"target_group", fact.target_object_group
@@ -894,7 +1139,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                             ? Json(*fact.byte_displacement) : Json(nullptr)}});
 
     auto& pending_dependencies = root["pending_dependencies"] = Json::array();
-    for (const auto& dependency : model.pending_dependencies)
+    for (const auto& dependency : cancellable_rows(model.pending_dependencies, cancellation))
         pending_dependencies.push_back(Json{{"source_pointer", dependency.source_pointer_occurrence},
                                             {"source_region", dependency.source_region_id},
                                             {"source_target_group", dependency.source_target_object_group
@@ -915,7 +1160,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                  ? Json(*dependency.transfer_ordinal) : Json(nullptr)}});
 
     auto& escape_facts = root["escape_facts"] = Json::array();
-    for (const auto& fact : model.escape_facts)
+    for (const auto& fact : cancellable_rows(model.escape_facts, cancellation))
         escape_facts.push_back(Json{{"region", fact.region_id},
                                     {"pointer", fact.pointer_occurrence},
                                     {"sink", std::to_underlying(fact.sink)},
@@ -928,7 +1173,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                          ? Json(*fact.byte_displacement) : Json(nullptr)}});
 
     auto& relations = root["relations"] = Json::array();
-    for (const auto& relation : model.relations) {
+    for (const auto& relation : cancellable_rows(model.relations, cancellation)) {
         relations.push_back(Json{{"kind", std::to_underlying(relation.kind)},
                                  {"source", relation.source_occurrence},
                                  {"destination", relation.destination_occurrence},
@@ -950,7 +1195,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& machine_data_reads = root["machine_data_reads"] = Json::array();
-    for (const auto& read : model.machine_data_reads)
+    for (const auto& read : cancellable_rows(model.machine_data_reads, cancellation))
         machine_data_reads.push_back(Json{
             {"load_occurrence", read.load_occurrence},
             {"space", read.address.space.name()},
@@ -966,12 +1211,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             {"image_content_id", read.image_content_id ? Json(*read.image_content_id) : Json(nullptr)}});
 
     auto& indirect_targets = root["indirect_call_targets"] = Json::array();
-    for (const auto& target : model.indirect_call_targets) {
+    for (const auto& target : cancellable_rows(model.indirect_call_targets, cancellation)) {
         Json entries = Json::array();
-        for (const auto& entry : target.candidate_entries)
+        for (const auto& entry : cancellable_rows(target.candidate_entries, cancellation))
             entries.push_back(Json{{"space", entry.space.name()}, {"offset", entry.offset}});
         Json value_flow_edges = Json::array();
-        for (const auto& edge : target.value_flow_edges)
+        for (const auto& edge : cancellable_rows(target.value_flow_edges, cancellation))
             value_flow_edges.push_back(Json{{"source", edge.source_occurrence},
                                             {"destination", edge.destination_occurrence},
                                             {"kind", std::to_underlying(edge.kind)},
@@ -986,9 +1231,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& virtual_table_metadata = root["virtual_table_metadata"] = Json::array();
-    for (const auto& fact : model.virtual_table_metadata) {
+    for (const auto& fact : cancellable_rows(model.virtual_table_metadata, cancellation)) {
         Json reads = Json::array();
-        for (const auto& read : fact.reads)
+        for (const auto& read : cancellable_rows(fact.reads, cancellation))
             reads.push_back(Json{{"space", read.address.space.name()}, {"address", read.address.offset},
                                  {"width", read.width_bytes}, {"mapped_bytes", read.mapped_byte_count},
                                  {"read_only", read.read_only}, {"executable", read.executable},
@@ -1017,7 +1262,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& types = root["type_evidence"] = Json::array();
-    for (const auto& evidence : model.type_evidence)
+    for (const auto& evidence : cancellable_rows(model.type_evidence, cancellation))
         types.push_back(Json{{"subject", evidence.subject_occurrence},
                              {"kind", std::to_underlying(evidence.kind)},
                              {"width", evidence.bit_width},
@@ -1028,7 +1273,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                              {"pointer_capability", std::to_underlying(evidence.pointer_capability)}});
 
     auto& uses = root["use_observations"] = Json::array();
-    for (const auto& use : model.use_observations)
+    for (const auto& use : cancellable_rows(model.use_observations, cancellation))
         uses.push_back(Json{{"subject", use.subject_occurrence},
                             {"provenance", use.provenance_occurrence},
                             {"role", std::to_underlying(use.role)},
@@ -1047,7 +1292,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                             {"strength", std::to_underlying(use.strength)}});
 
     auto& contexts = root["contexts"] = Json::array();
-    for (const auto& context : model.contexts) {
+    for (const auto& context : cancellable_rows(model.contexts, cancellation)) {
         const auto encode_predicate = [](const SemanticGuardPredicate& predicate) {
             return Json{{"left", predicate.left_occurrence},
                         {"right", predicate.right_occurrence ? Json(*predicate.right_occurrence) : Json(nullptr)},
@@ -1066,12 +1311,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                      ? Json(*predicate.right_operand_mask) : Json(nullptr)}};
         };
         Json typed_predicates = Json::array();
-        for (const auto& predicate : context.typed_predicates)
+        for (const auto& predicate : cancellable_rows(context.typed_predicates, cancellation))
             typed_predicates.push_back(encode_predicate(predicate));
         Json guard_alternatives = Json::array();
-        for (const auto& alternative : context.guard_alternatives) {
+        for (const auto& alternative : cancellable_rows(context.guard_alternatives, cancellation)) {
             Json predicates = Json::array();
-            for (const auto& predicate : alternative.predicates)
+            for (const auto& predicate : cancellable_rows(alternative.predicates, cancellation))
                 predicates.push_back(encode_predicate(predicate));
             guard_alternatives.push_back(Json{{"complete", alternative.complete},
                                               {"predicates", std::move(predicates)}});
@@ -1089,7 +1334,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
 
     auto& frontiers = root["frontiers"] = Json::array();
-    for (const auto& frontier : model.frontiers)
+    for (const auto& frontier : cancellable_rows(model.frontiers, cancellation))
         frontiers.push_back(Json{{"reason", frontier.reason},
                                  {"occurrence", frontier.occurrence ? Json(*frontier.occurrence) : Json(nullptr)},
                                  {"object", frontier.object_group ? Json(*frontier.object_group) : Json(nullptr)},
@@ -1169,8 +1414,11 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 
 /// Validates all dense handles after decoding so a corrupt model cannot redirect a query to an unrelated row.
 /// @param model Parsed model whose cross-table references must be checked.
+/// @param cancellation Operation-scoped poller that bounds validation across large semantic tables.
 /// @return Success when every generation-local handle resolves inside this model.
-[[nodiscard]] Result<void> validate_model_handles(const ProgramSemanticModel& model) {
+[[nodiscard]] Result<void> validate_model_handles(const ProgramSemanticModel& model,
+                                                   SnapshotCodecCancellation& cancellation) {
+    cancellation.set_stage("model_validation");
     if (!semantic_program_source_manifest_is_valid(model.source_manifest))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot source manifest is invalid or non-canonical"));
@@ -1184,7 +1432,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot exceeds the external lifetime contract limit"));
     std::map<std::string, std::string, std::less<>> function_material_by_anchor;
-    for (const auto& function : model.functions) {
+    for (const auto& function : cancellable_rows(model.functions, cancellation)) {
         if (function.function_anchor.empty() || function.function_content_id.empty())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic function manifest has an empty stable identity"));
@@ -1236,7 +1484,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             std::uint64_t covered_instruction_count{};
             std::uint64_t covered_byte_count{};
             std::optional<std::tuple<std::string, std::uint64_t>> previous_range_key;
-            for (const auto& range : function.source_body_ranges) {
+            for (const auto& range : cancellable_rows(function.source_body_ranges, cancellation)) {
                 const auto range_space = range.absolute_start.space.name();
                 const auto range_key = std::tuple{range_space, range.absolute_start.offset};
                 if (range_space.empty() || range.size_bytes == 0U || range.instruction_count == 0U ||
@@ -1291,7 +1539,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_lifetime_contract;
     std::set<std::string, std::less<>> lifetime_contract_ids;
     std::set<std::pair<std::string, std::uint64_t>> lifetime_contract_targets;
-    for (const auto& contract : model.external_lifetime_effect_contracts) {
+    for (const auto& contract : cancellable_rows(model.external_lifetime_effect_contracts, cancellation)) {
         const auto current = std::tuple{contract.target_entry.space.name(), contract.target_entry.offset,
                                         contract.contract_id};
         if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
@@ -1313,7 +1561,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_memory_no_write_contract;
     std::set<std::string, std::less<>> memory_no_write_contract_ids;
     std::set<std::pair<std::string, std::uint64_t>> memory_no_write_contract_targets;
-    for (const auto& contract : model.external_memory_no_write_contracts) {
+    for (const auto& contract : cancellable_rows(model.external_memory_no_write_contracts, cancellation)) {
         const auto current = std::tuple{contract.target_entry.space.name(), contract.target_entry.offset,
                                         contract.contract_id};
         if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
@@ -1327,7 +1575,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 "Semantic snapshot contains duplicate, invalid, or non-canonical memory no-write contracts"));
         previous_memory_no_write_contract = current;
     }
-    for (const auto& occurrence : model.occurrences) {
+    for (const auto& occurrence : cancellable_rows(model.occurrences, cancellation)) {
         if (occurrence.function_index >= model.functions.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic occurrence references a missing function"));
@@ -1341,7 +1589,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                "Semantic occurrence references a missing semantic domain"));
     }
     std::map<std::string, std::string, std::less<>> node_material_by_anchor;
-    for (std::size_t index = 0; index < model.node_index.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.node_index.size(), cancellation)) {
         const auto& entry = model.node_index[index];
         if (entry.function_index >= model.functions.size() || entry.occurrence_index >= model.occurrences.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1389,7 +1637,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
     std::set<std::pair<std::uint32_t, GlobalDfgId>> cfg_edge_keys;
     std::map<std::string, std::string, std::less<>> cfg_edge_material_by_anchor;
-    for (const auto& edge : model.cfg_edge_identities) {
+    for (const auto& edge : cancellable_rows(model.cfg_edge_identities, cancellation)) {
         if (edge.function_index >= model.functions.size() || edge.local_id == 0U ||
             edge.stable_anchor.empty() || edge.canonical_identity.empty() ||
             std::to_underlying(edge.stability) > std::to_underlying(SemanticIdentityStability::absolute_fallback) ||
@@ -1415,7 +1663,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }
     std::map<std::string, std::string, std::less<>> global_storage_material_by_anchor;
     std::set<std::string, std::less<>> global_storage_canonical_materials;
-    for (const auto& storage : model.global_storage_identities) {
+    for (const auto& storage : cancellable_rows(model.global_storage_identities, cancellation)) {
         if (storage.memory_space.empty() || storage.size_bytes == 0U ||
             storage.absolute_start > std::numeric_limits<std::uint64_t>::max() - storage.size_bytes ||
             storage.module_identity.has_value() != storage.module_relative_start.has_value() ||
@@ -1463,8 +1711,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         if (storage.canonical_identity != expected_storage_material)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic global-storage preimage disagrees with its range fields"));
-        for (std::size_t access_index = 0;
-             access_index < storage.access_operation_occurrences.size(); ++access_index) {
+        for (const auto access_index : cancellable_indexes(storage.access_operation_occurrences.size(), cancellation)) {
             const auto occurrence_index = storage.access_operation_occurrences[access_index];
             if (occurrence_index >= model.occurrences.size() ||
                 model.occurrences[occurrence_index].kind != SemanticNodeKind::operation ||
@@ -1481,31 +1728,31 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     ? "Semantic global-storage directory contains a duplicate canonical anchor"
                     : "Semantic global-storage directory contains a digest collision"));
     }
-    for (std::size_t index = 0; index < model.exact_value_groups.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.exact_value_groups.size(), cancellation)) {
         const auto& group = model.exact_value_groups[index];
         if (group.id != index)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Exact-value group IDs are not dense"));
-        for (const auto member : group.members) {
+        for (const auto member : cancellable_rows(group.members, cancellation)) {
             if (member >= model.occurrences.size() ||
                 model.occurrences[member].exact_value_group != group.id)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Exact-value group contains an invalid member"));
         }
     }
-    for (std::size_t index = 0; index < model.semantic_domains.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.semantic_domains.size(), cancellation)) {
         const auto& domain = model.semantic_domains[index];
         if (domain.id != index)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic-domain IDs are not dense"));
-        for (const auto member : domain.members) {
+        for (const auto member : cancellable_rows(domain.members, cancellation)) {
             if (member >= model.occurrences.size() || model.occurrences[member].semantic_domain != domain.id)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic domain contains an invalid member"));
         }
     }
     std::set<std::string, std::less<>> abstract_region_identities;
-    for (std::size_t index = 0; index < model.abstract_regions.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.abstract_regions.size(), cancellation)) {
         const auto& region = model.abstract_regions[index];
         const bool addressed = region.kind == SemanticAbstractRegionKind::absolute_storage ||
                                region.kind == SemanticAbstractRegionKind::thread_local_template;
@@ -1524,28 +1771,28 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Abstract-region identity or origin coordinates are invalid"));
     }
-    for (std::size_t index = 0; index < model.object_groups.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.object_groups.size(), cancellation)) {
         const auto& object = model.object_groups[index];
         if (object.id != index)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Object-group IDs are not dense"));
-        for (const auto root : object.root_occurrences) {
+        for (const auto root : cancellable_rows(object.root_occurrences, cancellation)) {
             if (root >= model.occurrences.size())
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Object group contains an invalid root"));
         }
-        for (const auto field : object.field_indexes) {
+        for (const auto field : cancellable_rows(object.field_indexes, cancellation)) {
             if (field >= model.fields.size() || model.fields[field].owner_group != object.id)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Object group contains an invalid field reference"));
         }
-        for (const auto state_fact : object.memory_state_fact_indexes) {
+        for (const auto state_fact : cancellable_rows(object.memory_state_fact_indexes, cancellation)) {
             if (state_fact >= model.memory_state_facts.size() ||
                 model.memory_state_facts[state_fact].owner_group != object.id)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Object group contains an invalid memory-state fact reference"));
         }
-        for (const auto related : object.related_object_groups) {
+        for (const auto related : cancellable_rows(object.related_object_groups, cancellation)) {
             if (related >= model.object_groups.size())
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Object group contains an invalid related group"));
@@ -1577,7 +1824,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 DiagnosticCode::invalid_argument,
                 "Recursive activation ambiguity is valid only for a stack-frame object view"));
     }
-    for (const auto& fact : model.points_to_facts) {
+    for (const auto& fact : cancellable_rows(model.points_to_facts, cancellation)) {
         if (fact.pointer_occurrence >= model.occurrences.size() ||
             model.occurrences[fact.pointer_occurrence].kind != SemanticNodeKind::value ||
             fact.region_id >= model.abstract_regions.size() ||
@@ -1624,7 +1871,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             DiagnosticCode::invalid_argument,
             "Relation-use continuation metadata is present without a pending cursor"));
     }
-    for (const auto& dependency : model.pending_dependencies) {
+    for (const auto& dependency : cancellable_rows(model.pending_dependencies, cancellation)) {
         if (dependency.source_pointer_occurrence >= model.occurrences.size() ||
             model.occurrences[dependency.source_pointer_occurrence].kind != SemanticNodeKind::value ||
             dependency.source_region_id >= model.abstract_regions.size() ||
@@ -1695,7 +1942,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     "Pending dependency memory epoch does not match its memory-value relation"));
         }
     }
-    for (const auto& fact : model.escape_facts) {
+    for (const auto& fact : cancellable_rows(model.escape_facts, cancellation)) {
         if (fact.region_id >= model.abstract_regions.size() ||
             fact.pointer_occurrence >= model.occurrences.size() ||
             model.occurrences[fact.pointer_occurrence].kind != SemanticNodeKind::value ||
@@ -1724,7 +1971,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                           field.logical_bits ? field.logical_bits->end_bit : 0U,
                           field.bit_mappings, field.index_strides};
     };
-    for (std::size_t index = 0U; index < model.observed_layout_shapes.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.observed_layout_shapes.size(), cancellation)) {
         const auto& shape = model.observed_layout_shapes[index];
         if (shape.id != index || shape.fields.empty() || shape.object_groups.empty() ||
             !std::ranges::is_sorted(shape.object_groups) ||
@@ -1733,7 +1980,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             std::ranges::adjacent_find(shape.support_field_indexes) != shape.support_field_indexes.end())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Observed-layout shape identity or membership is not canonical"));
-        for (const auto object_group : shape.object_groups) {
+        for (const auto object_group : cancellable_rows(shape.object_groups, cancellation)) {
             if (object_group >= model.object_groups.size() ||
                 model.object_groups[object_group].observed_layout_shape != shape.id)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1745,17 +1992,17 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         std::vector<std::uint32_t> expected_support_fields;
         bool expected_complete = true;
         // Rebuild the compact signature from source field rows so a snapshot cannot invent unsupported slots.
-        for (const auto object_group : shape.object_groups) {
+        for (const auto object_group : cancellable_rows(shape.object_groups, cancellation)) {
             const auto& object = model.object_groups[object_group];
             expected_complete = expected_complete && !object.incomplete;
-            for (const auto field_index : object.field_indexes) {
+            for (const auto field_index : cancellable_rows(object.field_indexes, cancellation)) {
                 if (field_index >= model.fields.size())
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "Observed-layout member references a missing field row"));
                 const auto& source = model.fields[field_index];
                 std::vector<std::int64_t> strides;
                 strides.reserve(source.address_terms.size());
-                for (const auto& term : source.address_terms)
+                for (const auto& term : cancellable_rows(source.address_terms, cancellation))
                     strides.push_back(term.stride_bytes);
                 std::ranges::sort(strides);
                 const bool has_bits = source.logical_bits.has_value();
@@ -1775,7 +2022,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 descriptor.read_observed = descriptor.read_observed || !source.is_write;
                 descriptor.write_observed = descriptor.write_observed || source.is_write;
                 if (source.content_occurrence) {
-                    for (const auto& evidence : model.type_evidence)
+                    for (const auto& evidence : cancellable_rows(model.type_evidence, cancellation))
                         if (evidence.subject_occurrence == *source.content_occurrence)
                             descriptor.value_kinds.push_back(evidence.kind);
                 }
@@ -1787,7 +2034,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                       expected_support_fields.end());
         std::vector<SemanticObservedLayoutField> expected_descriptors;
         expected_descriptors.reserve(expected_slots.size());
-        for (auto& [key, descriptor] : expected_slots) {
+        for (auto& [key, descriptor] : cancellable_rows(expected_slots, cancellation)) {
             static_cast<void>(key);
             std::ranges::sort(descriptor.value_kinds);
             descriptor.value_kinds.erase(std::unique(descriptor.value_kinds.begin(), descriptor.value_kinds.end()),
@@ -1798,13 +2045,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             expected_complete != shape.all_member_groups_complete)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Observed-layout shape does not match its field provenance rows"));
-        for (const auto field_index : shape.support_field_indexes) {
+        for (const auto field_index : cancellable_rows(shape.support_field_indexes, cancellation)) {
             if (field_index >= model.fields.size() ||
                 !std::ranges::binary_search(shape.object_groups, model.fields[field_index].owner_group))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Observed-layout shape has unsupported field provenance"));
         }
-        for (std::size_t field_index = 0U; field_index < shape.fields.size(); ++field_index) {
+        for (const auto field_index : cancellable_indexes(shape.fields.size(), cancellation)) {
             const auto& field = shape.fields[field_index];
             if (field.access_width_bytes == 0U ||
                 (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
@@ -1825,7 +2072,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                    "Observed-layout shape fields are duplicated or not canonically ordered"));
         }
     }
-    for (std::size_t index = 0U; index < model.fields.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.fields.size(), cancellation)) {
         const auto& field = model.fields[index];
         if (field.owner_group >= model.object_groups.size() ||
             field.operation_occurrence >= model.occurrences.size() ||
@@ -1839,7 +2086,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
              field.context_id >= model.contexts.size()))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic field contains an invalid relation handle or range"));
-        for (const auto& term : field.address_terms) {
+        for (const auto& term : cancellable_rows(field.address_terms, cancellation)) {
             if (term.index_occurrence >= model.occurrences.size())
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic field contains an invalid address index"));
@@ -1895,7 +2142,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                    "Projected field does not match its source observation and call route"));
         }
     }
-    for (std::size_t index = 0U; index < model.memory_state_facts.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.memory_state_facts.size(), cancellation)) {
         const auto& fact = model.memory_state_facts[index];
         const bool packed_field_state = fact.logical_bits.has_value() || !fact.bit_mappings.empty();
         const bool valid_context = fact.context_id == std::numeric_limits<std::uint32_t>::max() ||
@@ -1937,12 +2184,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         bool all_byte_source_routes_mapped = true;
         std::vector<SemanticBitRange> selected_memory_ranges;
         if (!fact.bit_mappings.empty()) {
-            for (const auto& mapping : fact.bit_mappings)
+            for (const auto& mapping : cancellable_rows(fact.bit_mappings, cancellation))
                 selected_memory_ranges.push_back(mapping.memory_bits);
         } else if (fact.logical_bits) {
             selected_memory_ranges.push_back(*fact.logical_bits);
         }
-        for (const auto& alternative : fact.alternatives) {
+        for (const auto& alternative : cancellable_rows(fact.alternatives, cancellation)) {
             const auto access_function = fact.access_operation_occurrence < model.occurrences.size()
                                              ? model.occurrences[fact.access_operation_occurrence].function_index
                                              : std::numeric_limits<std::uint32_t>::max();
@@ -1967,7 +2214,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 });
             // A memory alternative can combine caller and callee STOREs. Each source stays in its own function and
             // must independently connect to the access through a durable call relation or the shared exact route.
-            for (const auto& source : alternative.sources) {
+            for (const auto& source : cancellable_rows(alternative.sources, cancellation)) {
                 const auto source_function = source.source_operation_occurrence < model.occurrences.size()
                     ? model.occurrences[source.source_operation_occurrence].function_index
                     : std::numeric_limits<std::uint32_t>::max();
@@ -2019,12 +2266,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             // A linear invocation route may contain STORE origins in intermediate functions and one terminal writer.
             // Reconstruct that endpoint from route-call owners so valid multi-function compositions survive reload.
             std::set<std::uint32_t> route_caller_functions;
-            for (const auto& route : alternative.invocation_routes)
+            for (const auto& route : cancellable_rows(alternative.invocation_routes, cancellation))
                 if (route.call_occurrence && *route.call_occurrence < model.occurrences.size())
                     route_caller_functions.insert(
                         model.occurrences[*route.call_occurrence].function_index);
             std::set<std::uint32_t> terminal_source_candidates;
-            for (const auto source_function : remote_source_functions)
+            for (const auto source_function : cancellable_rows(remote_source_functions, cancellation))
                 if (!route_caller_functions.contains(source_function))
                     terminal_source_candidates.insert(source_function);
             const auto terminal_source_function = terminal_source_candidates.size() == 1U
@@ -2046,8 +2293,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 ? *remote_source_functions.begin()
                 : remote_source_functions.empty() ? access_function : terminal_source_function;
             bool invocation_bindings_valid = true;
-            for (std::size_t route_index = 0U;
-                 route_index < alternative.invocation_routes.size(); ++route_index) {
+            for (const auto route_index : cancellable_indexes(alternative.invocation_routes.size(), cancellation)) {
                 const auto& route = alternative.invocation_routes[route_index];
                 const bool has_caller_memory_base = route.caller_memory_base.has_value();
                 const bool has_callee_memory_base = route.callee_memory_base.has_value();
@@ -2086,7 +2332,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     }
                     continue;
                 }
-                for (const auto relation_index : route.argument_relation_indexes) {
+                for (const auto relation_index : cancellable_rows(route.argument_relation_indexes, cancellation)) {
                     if (relation_index >= model.relations.size()) {
                         invocation_bindings_valid = false;
                         break;
@@ -2138,7 +2384,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     if (!context_is_bound_to_this_call)
                         invocation_bindings_valid = false;
                 }
-                for (const auto& binding : route.caller_guard_field_bindings) {
+                for (const auto& binding : cancellable_rows(route.caller_guard_field_bindings, cancellation)) {
                     const bool has_scoped_context = route.caller_context_id &&
                         *route.caller_context_id < model.contexts.size();
                     if (!has_scoped_context || binding.field_observation_index >= model.fields.size() ||
@@ -2210,8 +2456,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic memory-state invocation route is invalid"));
             std::vector<SemanticBitRange> supplied_memory_ranges;
-            for (const auto& source : alternative.sources)
-                for (const auto& mapping : source.source_bit_mappings)
+            for (const auto& source : cancellable_rows(alternative.sources, cancellation))
+                for (const auto& mapping : cancellable_rows(source.source_bit_mappings, cancellation))
                     supplied_memory_ranges.push_back(mapping.memory_bits);
             std::ranges::sort(supplied_memory_ranges, [](const SemanticBitRange& left,
                                                          const SemanticBitRange& right) {
@@ -2219,7 +2465,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             });
             auto covered_through = 0U;
             bool non_overlapping_ranges = true;
-            for (const auto& supplied : supplied_memory_ranges) {
+            for (const auto& supplied : cancellable_rows(supplied_memory_ranges, cancellation)) {
                 if (supplied.begin_bit < covered_through) {
                     non_overlapping_ranges = false;
                     break;
@@ -2244,9 +2490,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 // A selected field interval can cross several STORE fragments (for example, a big-endian word
                 // assembled from byte stores). Prove coverage over their union so schema validation accepts complete
                 // fragmented routes without requiring one mapping to span the entire field.
-                for (const auto& selected : selected_memory_ranges) {
+                for (const auto& selected : cancellable_rows(selected_memory_ranges, cancellation)) {
                     auto covered_through = selected.begin_bit;
-                    for (const auto& supplied : supplied_memory_ranges) {
+                    for (const auto& supplied : cancellable_rows(supplied_memory_ranges, cancellation)) {
                         if (supplied.end_bit <= covered_through)
                             continue;
                         if (supplied.begin_bit > covered_through)
@@ -2288,7 +2534,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic memory-state fact is not indexed exactly once by its owner"));
     }
-    for (const auto& relation : model.relations) {
+    for (const auto& relation : cancellable_rows(model.relations, cancellation)) {
         if (relation.source_occurrence >= model.occurrences.size() ||
             relation.destination_occurrence >= model.occurrences.size() ||
             (relation.boundary_occurrence && *relation.boundary_occurrence >= model.occurrences.size()) ||
@@ -2321,13 +2567,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
               relation.transformation != SemanticTransformationKind::address_calculation)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic relation has an invalid endpoint, context, range, or enum"));
-        for (const auto support : relation.support_occurrences) {
+        for (const auto support : cancellable_rows(relation.support_occurrences, cancellation)) {
             if (support >= model.occurrences.size())
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic relation contains an invalid support occurrence"));
         }
     }
-    for (const auto& read : model.machine_data_reads) {
+    for (const auto& read : cancellable_rows(model.machine_data_reads, cancellation)) {
         if (read.load_occurrence >= model.occurrences.size() ||
             model.occurrences[read.load_occurrence].kind != SemanticNodeKind::operation ||
             read.address.space.empty() || read.width_bytes == 0U || read.width_bytes > 8U ||
@@ -2356,19 +2602,19 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Relative image evidence has no exact place-relative relocation"));
     }
-    for (const auto& target : model.indirect_call_targets) {
+    for (const auto& target : cancellable_rows(model.indirect_call_targets, cancellation)) {
         if (target.call_occurrence >= model.occurrences.size() ||
             model.occurrences[target.call_occurrence].kind != SemanticNodeKind::operation)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Indirect-call fact has no valid call-operation occurrence"));
-        for (const auto read_index : target.image_read_indexes) {
+        for (const auto read_index : cancellable_rows(target.image_read_indexes, cancellation)) {
             if (read_index >= model.machine_data_reads.size() ||
                 model.occurrences[model.machine_data_reads[read_index].load_occurrence].function_index !=
                     model.occurrences[target.call_occurrence].function_index)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Indirect-call fact references an invalid or foreign image read"));
         }
-        for (const auto& edge : target.value_flow_edges) {
+        for (const auto& edge : cancellable_rows(target.value_flow_edges, cancellation)) {
             if (edge.source_occurrence >= model.occurrences.size() ||
                 edge.destination_occurrence >= model.occurrences.size() ||
                 model.occurrences[edge.source_occurrence].kind != SemanticNodeKind::operation ||
@@ -2384,7 +2630,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Indirect-call value-flow edge contains an invalid local occurrence"));
         }
-        for (const auto function_index : target.candidate_function_indexes) {
+        for (const auto function_index : cancellable_rows(target.candidate_function_indexes, cancellation)) {
             if (function_index >= model.functions.size())
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Indirect-call fact references a missing candidate function"));
@@ -2396,7 +2642,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                    "Candidate function is absent from the target address alternatives"));
         }
     }
-    for (const auto& fact : model.virtual_table_metadata) {
+    for (const auto& fact : cancellable_rows(model.virtual_table_metadata, cancellation)) {
         if (fact.call_occurrences.empty() || fact.table_address_point.space.empty() ||
             fact.metadata_slot.space != fact.table_address_point.space || fact.table_address_point.offset < 8U ||
             fact.metadata_slot.offset != fact.table_address_point.offset - 8U || fact.reads.empty() ||
@@ -2412,7 +2658,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             std::ranges::adjacent_find(fact.call_occurrences) != fact.call_occurrences.end())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Virtual-table metadata call occurrences are not canonical"));
-        for (const auto call_occurrence : fact.call_occurrences) {
+        for (const auto call_occurrence : cancellable_rows(fact.call_occurrences, cancellation)) {
             if (call_occurrence >= model.occurrences.size() ||
                 model.occurrences[call_occurrence].kind != SemanticNodeKind::operation)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2441,7 +2687,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 DiagnosticCode::invalid_argument,
                 "Unresolved virtual-table metadata must not publish an ABI schema or type name"));
         }
-        for (const auto& read : fact.reads) {
+        for (const auto& read : cancellable_rows(fact.reads, cancellation)) {
             if (read.address.space.empty() || read.width_bytes == 0U || read.width_bytes > 4096U ||
                 read.mapped_byte_count > read.width_bytes ||
                 (read.relocation_kind &&
@@ -2471,7 +2717,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     "Schema-validated metadata read is missing its content digest"));
         }
     }
-    for (const auto& evidence : model.type_evidence) {
+    for (const auto& evidence : cancellable_rows(model.type_evidence, cancellation)) {
         if (evidence.subject_occurrence >= model.occurrences.size() ||
             evidence.provenance_occurrence >= model.occurrences.size() ||
             std::to_underlying(evidence.bound_kind) >
@@ -2486,7 +2732,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic type evidence contains an invalid handle or constraint"));
     }
-    for (const auto& use : model.use_observations) {
+    for (const auto& use : cancellable_rows(model.use_observations, cancellation)) {
         const auto valid_context = use.context_id == std::numeric_limits<std::uint32_t>::max() ||
                                    use.context_id < model.contexts.size();
         const auto valid_relation = !use.relation_index || *use.relation_index < model.relations.size();
@@ -2535,7 +2781,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     "Semantic use observation disagrees with its supporting relation endpoints or context"));
         }
     }
-    for (std::size_t index = 0; index < model.contexts.size(); ++index) {
+    for (const auto index : cancellable_indexes(model.contexts.size(), cancellation)) {
         if (model.contexts[index].id != index)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Context IDs are not dense"));
@@ -2568,33 +2814,33 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return false;
             return true;
         };
-        for (const auto& predicate : context.typed_predicates) {
+        for (const auto& predicate : cancellable_rows(context.typed_predicates, cancellation)) {
             if (!valid_guard_atom(predicate))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Context contains an invalid or mis-scoped typed guard atom"));
         }
-        for (const auto& alternative : context.guard_alternatives) {
-            for (const auto& predicate : alternative.predicates) {
+        for (const auto& alternative : cancellable_rows(context.guard_alternatives, cancellation)) {
+            for (const auto& predicate : cancellable_rows(alternative.predicates, cancellation)) {
                 if (!valid_guard_atom(predicate))
                     return std::unexpected(Error::make(
                         DiagnosticCode::invalid_argument,
                         "Context contains an invalid or mis-scoped predicate alternative"));
             }
         }
-        for (const auto alternative : context.alternative_contexts) {
+        for (const auto alternative : cancellable_rows(context.alternative_contexts, cancellation)) {
             if (alternative >= model.contexts.size())
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Context references a missing alternative"));
         }
     }
-    for (const auto& tag : model.tag_assignments) {
+    for (const auto& tag : cancellable_rows(model.tag_assignments, cancellation)) {
         if (tag.tag.empty() || tag.semantic_domain >= model.semantic_domains.size() ||
             (tag.context_id != std::numeric_limits<std::uint32_t>::max() &&
              tag.context_id >= model.contexts.size()))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic tag assignment contains an invalid handle"));
     }
-    for (const auto& frontier : model.frontiers) {
+    for (const auto& frontier : cancellable_rows(model.frontiers, cancellation)) {
         if ((frontier.occurrence && *frontier.occurrence >= model.occurrences.size()) ||
             (frontier.object_group && *frontier.object_group >= model.object_groups.size()) ||
             (frontier.context_id != std::numeric_limits<std::uint32_t>::max() &&
@@ -2608,8 +2854,11 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 
 /// Decodes the versioned JSON value and reconstructs every value-only table.
 /// @param root Parsed JSON object from the deterministic encoder.
+/// @param cancellation Operation-scoped poller that bounds row reconstruction and validation.
 /// @return Model whose vectors retain their serialized order and dense identities.
-[[nodiscard]] Result<ProgramSemanticModel> decode_model_value(const Json& root) {
+[[nodiscard]] Result<ProgramSemanticModel> decode_model_value(const Json& root,
+                                                               SnapshotCodecCancellation& cancellation) {
+    cancellation.set_stage("model_reconstruction");
         if (!root.is_object() || (root.value("schema", 0U) != 2U && root.value("schema", 0U) != 3U &&
                                   root.value("schema", 0U) != 4U && root.value("schema", 0U) != 5U &&
                                   root.value("schema", 0U) != 6U && root.value("schema", 0U) != 7U &&
@@ -2687,7 +2936,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             if (schema >= 26U)
                 model.source_manifest.module_mapping_is_complete =
                     source.at("module_mapping_is_complete").get<bool>();
-            for (const auto& row : source.at("modules"))
+            for (const auto& row : cancellable_rows(source.at("modules"), cancellation))
                 model.source_manifest.modules.push_back(SemanticModuleImageMapping{
                     row.at("identity").get<std::string>(), row.at("image_content_id").get<std::string>(),
                     recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
@@ -2725,7 +2974,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             }
             model.data_manifest.mapped_byte_count = data.at("mapped_byte_count").get<std::uint64_t>();
             model.data_manifest.all_modules_fully_covered = data.at("all_modules_fully_covered").get<bool>();
-            for (const auto& row : data.at("regions")) {
+            for (const auto& row : cancellable_rows(data.at("regions"), cancellation)) {
                 SemanticMachineDataRegionIdentity region;
                 region.absolute_start = recode::core::Address{
                     recode::core::AddressSpaceId{row.at("space").get<std::string>()},
@@ -2749,7 +2998,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
                                              row.at("offset").get<std::uint64_t>()};
             };
-            for (const auto& row : data.at("relocations")) {
+            for (const auto& row : cancellable_rows(data.at("relocations"), cancellation)) {
                 SemanticMachineDataRelocationIdentity relocation;
                 relocation.absolute_place = decode_address(row.at("place"));
                 if (!row.at("place_module_identity").is_null())
@@ -2767,7 +3016,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 relocation.kind = static_cast<GlobalDfgRelocationKind>(row.at("kind").get<std::uint8_t>());
                 model.data_manifest.relocations.push_back(std::move(relocation));
             }
-            for (const auto& row : data.at("modules")) {
+            for (const auto& row : cancellable_rows(data.at("modules"), cancellation)) {
                 SemanticModuleDataIdentity module;
                 module.module_identity = row.at("module_identity").get<std::string>();
                 module.image_size = row.at("image_size").get<std::uint64_t>();
@@ -2788,7 +3037,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                "Semantic snapshot identities must not be empty"));
         if (schema >= 15U) {
             // Earlier generations had no trusted external lifetime input table and therefore migrate it as empty.
-            for (const auto& row : root.at("external_lifetime_effect_contracts")) {
+            for (const auto& row : cancellable_rows(root.at("external_lifetime_effect_contracts"), cancellation)) {
                 model.external_lifetime_effect_contracts.push_back(SemanticExternalLifetimeEffectContract{
                     row.at("id").get<std::string>(),
                     recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
@@ -2802,7 +3051,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(
                     DiagnosticCode::invalid_argument,
                     "Schema-v45 semantic snapshots require the external memory no-write contract table"));
-            for (const auto& row : root.at("external_memory_no_write_contracts")) {
+            for (const auto& row : cancellable_rows(root.at("external_memory_no_write_contracts"), cancellation)) {
                 model.external_memory_no_write_contracts.push_back(SemanticExternalMemoryNoWriteContract{
                     row.at("id").get<std::string>(),
                     recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
@@ -2828,7 +3077,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(
                     DiagnosticCode::invalid_argument,
                     "Schema-v28 semantic snapshots require explicit regions, points-to, and escape tables"));
-            for (const auto& row : root.at("abstract_regions")) {
+            for (const auto& row : cancellable_rows(root.at("abstract_regions"), cancellation)) {
                 const auto kind = row.at("kind").get<std::uint8_t>();
                 if (kind > std::to_underlying(SemanticAbstractRegionKind::stack_frame))
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2851,7 +3100,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             }
         }
 
-        for (const auto& row : root.at("functions")) {
+        for (const auto& row : cancellable_rows(root.at("functions"), cancellation)) {
             const auto& key = row.at("key");
             recode::core::FunctionKey function{
                 recode::core::EntityId{key.at("entity").get<std::string>()},
@@ -2897,7 +3146,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 function_manifest.source_observed_byte_count =
                     row.at("source_observed_byte_count").get<std::uint64_t>();
                 function_manifest.source_body_bytes_complete = row.at("source_body_bytes_complete").get<bool>();
-                for (const auto& range_row : row.at("source_body_ranges")) {
+                for (const auto& range_row : cancellable_rows(row.at("source_body_ranges"), cancellation)) {
                     const auto stability = range_row.at("stability").get<std::uint8_t>();
                     if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
                         return std::unexpected(Error::make(
@@ -2943,7 +3192,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             }
             model.functions.push_back(std::move(function_manifest));
         }
-        for (const auto& row : root.at("occurrences")) {
+        for (const auto& row : cancellable_rows(root.at("occurrences"), cancellation)) {
             const auto kind = row.at("kind").get<std::uint8_t>();
             if (kind > std::to_underlying(SemanticNodeKind::global_memory))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2953,7 +3202,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 row.at("local_id").get<GlobalDfgId>(), row.at("exact_group").get<std::uint32_t>(),
                 row.at("semantic_domain").get<std::uint32_t>()});
         }
-        for (const auto& row : root.at("node_index")) {
+        for (const auto& row : cancellable_rows(root.at("node_index"), cancellation)) {
             const auto kind = row.at("kind").get<std::uint8_t>();
             if (kind > std::to_underlying(SemanticNodeKind::global_memory))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2983,7 +3232,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(
                     DiagnosticCode::invalid_argument,
                     "Schema-v20 snapshots require CFG edge and global-storage identity directories"));
-            for (const auto& row : root.at("cfg_edge_identities")) {
+            for (const auto& row : cancellable_rows(root.at("cfg_edge_identities"), cancellation)) {
                 const auto stability = row.at("stability").get<std::uint8_t>();
                 if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -2993,7 +3242,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     row.at("stable_anchor").get<std::string>(), row.at("canonical_identity").get<std::string>(),
                     static_cast<SemanticIdentityStability>(stability)});
             }
-            for (const auto& row : root.at("global_storage_identities")) {
+            for (const auto& row : cancellable_rows(root.at("global_storage_identities"), cancellation)) {
                 SemanticGlobalStorageIdentity storage;
                 storage.stable_anchor = row.at("stable_anchor").get<std::string>();
                 storage.canonical_identity = row.at("canonical_identity").get<std::string>();
@@ -3014,15 +3263,15 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 model.global_storage_identities.push_back(std::move(storage));
             }
         }
-        for (const auto& row : root.at("exact_value_groups"))
+        for (const auto& row : cancellable_rows(root.at("exact_value_groups"), cancellation))
             model.exact_value_groups.push_back(
                 SemanticExactValueGroup{row.at("id").get<std::uint32_t>(),
                                         row.at("members").get<std::vector<std::uint32_t>>()});
-        for (const auto& row : root.at("semantic_domains"))
+        for (const auto& row : cancellable_rows(root.at("semantic_domains"), cancellation))
             model.semantic_domains.push_back(SemanticDomain{row.at("id").get<std::uint32_t>(),
                                                             row.at("members").get<std::vector<std::uint32_t>>(),
                                                             row.at("rules").get<std::vector<std::string>>()});
-        for (const auto& row : root.at("tag_assignments")) {
+        for (const auto& row : cancellable_rows(root.at("tag_assignments"), cancellation)) {
             const auto strength = row.at("strength").get<std::uint8_t>();
             if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -3031,7 +3280,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 row.at("tag").get<std::string>(), row.at("domain").get<std::uint32_t>(),
                 row.at("context").get<std::uint32_t>(), static_cast<SemanticEvidenceStrength>(strength)});
         }
-        for (const auto& row : root.at("object_groups")) {
+        for (const auto& row : cancellable_rows(root.at("object_groups"), cancellation)) {
             SemanticObjectGroup object{row.at("id").get<std::uint32_t>(),
                                        row.at("roots").get<std::vector<std::uint32_t>>(),
                                        row.at("fields").get<std::vector<std::uint32_t>>(),
@@ -3087,7 +3336,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 object.stack_activation_ambiguous = row.at("stack_activation_ambiguous").get<bool>();
             model.object_groups.push_back(std::move(object));
         }
-        for (const auto& row : root.at("fields")) {
+        for (const auto& row : cancellable_rows(root.at("fields"), cancellation)) {
             std::optional<SemanticBitRange> bits;
             if (!row.at("bits").is_null()) {
                 const auto begin = row.at("bits").at("begin").get<std::uint32_t>();
@@ -3105,7 +3354,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 bit_mappings = std::move(*decoded_mappings);
             }
             std::vector<SemanticAddressIndexTerm> terms;
-            for (const auto& term : row.at("address_terms"))
+            for (const auto& term : cancellable_rows(row.at("address_terms"), cancellation))
                 terms.push_back(SemanticAddressIndexTerm{term.at("index").get<std::uint32_t>(),
                                                          term.at("stride").get<std::int64_t>()});
             const auto strength = row.at("strength").get<std::uint8_t>();
@@ -3148,7 +3397,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 *projection_source, *projection_call, *projection_actual, *projection_displacement});
         }
         if (schema >= 14U) {
-            for (const auto& row : root.at("memory_state_facts")) {
+            for (const auto& row : cancellable_rows(root.at("memory_state_facts"), cancellation)) {
                 SemanticMemoryStateFact fact;
                 fact.owner_group = row.at("owner").get<std::uint32_t>();
                 fact.byte_offset = row.at("offset").get<std::int64_t>();
@@ -3178,7 +3427,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "Semantic memory-state fact has an unknown strength"));
                 fact.strength = static_cast<SemanticEvidenceStrength>(strength);
-                for (const auto& alternative_row : row.at("alternatives")) {
+                for (const auto& alternative_row : cancellable_rows(row.at("alternatives"), cancellation)) {
                     const auto alternative_strength = alternative_row.at("strength").get<std::uint8_t>();
                     if (alternative_strength > std::to_underlying(SemanticEvidenceStrength::unknown))
                         return std::unexpected(Error::make(
@@ -3192,7 +3441,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     alternative.guard = alternative_row.at("guard").get<std::string>();
                     alternative.strength = static_cast<SemanticEvidenceStrength>(alternative_strength);
                     if (schema >= 40U) {
-                        for (const auto& source_row : alternative_row.at("sources")) {
+                        for (const auto& source_row : cancellable_rows(alternative_row.at("sources"), cancellation)) {
                             SemanticMemoryStateSourceFragment source;
                             source.source_operation_occurrence = source_row.at("operation").get<std::uint32_t>();
                             source.value_occurrence = source_row.at("value").get<std::uint32_t>();
@@ -3226,7 +3475,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         alternative.sources.push_back(std::move(source));
                     }
                     if (schema >= 34U) {
-                        for (const auto& route_row : alternative_row.at("invocation_routes")) {
+                        for (const auto& route_row : cancellable_rows(alternative_row.at("invocation_routes"), cancellation)) {
                             const auto call_occurrence = optional_handle(
                                 route_row.at("call"), "memory-state invocation call occurrence");
                             if (!call_occurrence)
@@ -3272,7 +3521,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                             route.callee_memory_offset = callee_memory_offset;
                             route.argument_relation_indexes = relation_indexes;
                             if (schema >= 39U) {
-                                for (const auto& binding_row : route_row.at("guard_field_bindings")) {
+                                for (const auto& binding_row : cancellable_rows(route_row.at("guard_field_bindings"), cancellation)) {
                                     route.caller_guard_field_bindings.push_back(SemanticMemoryGuardFieldBinding{
                                         binding_row.at("alternative").get<std::uint32_t>(),
                                         binding_row.at("predicate").get<std::uint32_t>(),
@@ -3297,7 +3546,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             }
         }
         if (schema >= 28U) {
-            for (const auto& row : root.at("points_to_facts")) {
+            for (const auto& row : cancellable_rows(root.at("points_to_facts"), cancellation)) {
                 const auto target_group = optional_handle(row.at("target_group"), "points-to target object group");
                 if (!target_group)
                     return std::unexpected(target_group.error());
@@ -3326,7 +3575,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     root.at("pending_dependency_session_identity").get<std::string>();
                 model.pending_dependency_drain_restores_completeness =
                     root.at("pending_dependency_drain_restores_completeness").get<bool>();
-                for (const auto& row : root.at("pending_dependencies")) {
+                for (const auto& row : cancellable_rows(root.at("pending_dependencies"), cancellation)) {
                     const auto target_group = optional_handle(row.at("source_target_group"),
                                                              "pending dependency source object group");
                     std::optional<SemanticBitRange> bit_demand;
@@ -3372,7 +3621,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                         *memory_epoch, transfer_ordinal});
                 }
             }
-            for (const auto& row : root.at("escape_facts")) {
+            for (const auto& row : cancellable_rows(root.at("escape_facts"), cancellation)) {
                 const auto sink = row.at("sink").get<std::uint8_t>();
                 const auto strength = row.at("strength").get<std::uint8_t>();
                 if (sink > std::to_underlying(SemanticEscapeSink::callback_capture) ||
@@ -3392,17 +3641,17 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             }
         }
         if (schema >= 12U) {
-            for (const auto& row : root.at("observed_layout_shapes")) {
+            for (const auto& row : cancellable_rows(root.at("observed_layout_shapes"), cancellation)) {
                 SemanticObservedLayoutShape shape;
                 shape.id = row.at("id").get<std::uint32_t>();
                 shape.object_groups = row.at("object_groups").get<std::vector<std::uint32_t>>();
                 shape.support_field_indexes = row.at("support_fields").get<std::vector<std::uint32_t>>();
                 shape.all_member_groups_complete = row.at("all_member_groups_complete").get<bool>();
-                for (const auto& field_row : row.at("fields")) {
+                for (const auto& field_row : cancellable_rows(row.at("fields"), cancellation)) {
                     const auto kind_values = field_row.at("value_kinds").get<std::vector<std::uint8_t>>();
                     std::vector<SemanticTypeKind> kinds;
                     kinds.reserve(kind_values.size());
-                    for (const auto kind : kind_values) {
+                    for (const auto kind : cancellable_rows(kind_values, cancellation)) {
                         if (kind > std::to_underlying(SemanticTypeKind::boolean_value))
                             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                                "Observed-layout field has an unknown type-use kind"));
@@ -3446,7 +3695,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                    "Semantic " + std::string{field} + " range is empty or reversed"));
             return std::optional<SemanticBitRange>{SemanticBitRange{begin, end}};
         };
-        for (const auto& row : root.at("relations")) {
+        for (const auto& row : cancellable_rows(root.at("relations"), cancellation)) {
             const auto kind = row.at("kind").get<std::uint8_t>();
             const auto strength = row.at("strength").get<std::uint8_t>();
             const auto transformation = row.at("transformation").get<std::uint8_t>();
@@ -3481,7 +3730,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 schema >= 25U ? row.value("environment_contract_id", std::string{}) : std::string{}});
         }
         if (schema >= 3U) {
-            for (const auto& row : root.at("machine_data_reads")) {
+            for (const auto& row : cancellable_rows(root.at("machine_data_reads"), cancellation)) {
                 const auto resolution = row.at("resolution").get<std::uint8_t>();
                 if (resolution >
                     std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation))
@@ -3522,12 +3771,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     static_cast<SemanticMachineDataReadResolution>(resolution),
                     std::move(image_content_id)});
             }
-            for (const auto& row : root.at("indirect_call_targets")) {
+            for (const auto& row : cancellable_rows(root.at("indirect_call_targets"), cancellation)) {
                 SemanticIndirectCallTargetFact target;
                 target.call_occurrence = row.at("call_occurrence").get<std::uint32_t>();
                 target.image_read_indexes = row.at("image_reads").get<std::vector<std::uint32_t>>();
                 if (row.contains("value_flow_edges")) {
-                    for (const auto& edge_row : row.at("value_flow_edges")) {
+                    for (const auto& edge_row : cancellable_rows(row.at("value_flow_edges"), cancellation)) {
                         const auto kind = edge_row.at("kind").get<std::uint8_t>();
                         const auto strength = edge_row.at("strength").get<std::uint8_t>();
                         if (kind > std::to_underlying(SemanticIndirectCallFlowKind::target_to_call) ||
@@ -3543,7 +3792,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 }
                 target.candidate_function_indexes =
                     row.at("candidate_functions").get<std::vector<std::uint32_t>>();
-                for (const auto& entry : row.at("candidate_entries"))
+                for (const auto& entry : cancellable_rows(row.at("candidate_entries"), cancellation))
                     target.candidate_entries.emplace_back(
                         recode::core::AddressSpaceId{entry.at("space").get<std::string>()},
                         entry.at("offset").get<std::uint64_t>());
@@ -3557,7 +3806,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 return std::unexpected(Error::make(
                     DiagnosticCode::invalid_argument,
                     "Schema-v24 semantic snapshots require the virtual-table metadata evidence array"));
-            for (const auto& row : root.at("virtual_table_metadata")) {
+            for (const auto& row : cancellable_rows(root.at("virtual_table_metadata"), cancellation)) {
                 const auto schema_kind = row.at("schema").get<std::uint8_t>();
                 const auto resolution = row.at("resolution").get<std::uint8_t>();
                 if (schema_kind > std::to_underlying(SemanticVirtualTableMetadataSchema::msvc_complete_object_locator) ||
@@ -3588,7 +3837,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 if (!row.at("base_class_count").is_null())
                     fact.base_class_count = row.at("base_class_count").get<std::uint32_t>();
                 fact.unresolved_reason = row.at("unresolved_reason").get<std::string>();
-                for (const auto& read_row : row.at("reads")) {
+                for (const auto& read_row : cancellable_rows(row.at("reads"), cancellation)) {
                     const auto read_resolution = read_row.at("resolution").get<std::uint8_t>();
                     if (read_resolution >
                         std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation))
@@ -3621,7 +3870,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 model.virtual_table_metadata.push_back(std::move(fact));
             }
         }
-        for (const auto& row : root.at("type_evidence")) {
+        for (const auto& row : cancellable_rows(root.at("type_evidence"), cancellation)) {
             const auto kind = row.at("kind").get<std::uint8_t>();
             const auto strength = row.at("strength").get<std::uint8_t>();
             const auto bound = schema >= 30U
@@ -3647,7 +3896,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 static_cast<SemanticPointerAccessCapability>(pointer_capability)});
         }
         if (schema >= 27U) {
-            for (const auto& row : root.at("use_observations")) {
+            for (const auto& row : cancellable_rows(root.at("use_observations"), cancellation)) {
                 const auto role = row.at("role").get<std::uint8_t>();
                 const auto strength = row.at("strength").get<std::uint8_t>();
                 if (role > std::to_underlying(SemanticUseRole::callback_event) ||
@@ -3671,7 +3920,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     row.at("context").get<std::uint32_t>(), static_cast<SemanticEvidenceStrength>(strength)});
             }
         }
-        for (const auto& row : root.at("contexts")) {
+        for (const auto& row : cancellable_rows(root.at("contexts"), cancellation)) {
             const auto strength = row.at("strength").get<std::uint8_t>();
             if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -3688,7 +3937,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             if (row.contains("function_index"))
                 context.function_index = row.at("function_index").get<std::uint32_t>();
             if (row.contains("typed_predicates")) {
-                for (const auto& atom : row.at("typed_predicates")) {
+                for (const auto& atom : cancellable_rows(row.at("typed_predicates"), cancellation)) {
                     const auto predicate = atom.at("operator").get<std::uint8_t>();
                     const auto predicate_strength = atom.at("strength").get<std::uint8_t>();
                     if (predicate > std::to_underlying(GlobalDfgPredicateOperator::zero) ||
@@ -3725,10 +3974,10 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 }
             }
             if (schema >= 8U && row.contains("guard_alternatives")) {
-                for (const auto& route : row.at("guard_alternatives")) {
+                for (const auto& route : cancellable_rows(row.at("guard_alternatives"), cancellation)) {
                     SemanticGuardAlternative alternative;
                     alternative.complete = route.at("complete").get<bool>();
-                    for (const auto& atom : route.at("predicates")) {
+                    for (const auto& atom : cancellable_rows(route.at("predicates"), cancellation)) {
                         const auto predicate = atom.at("operator").get<std::uint8_t>();
                         const auto predicate_strength = atom.at("strength").get<std::uint8_t>();
                         if (predicate > std::to_underlying(GlobalDfgPredicateOperator::zero) ||
@@ -3774,7 +4023,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             }
             model.contexts.push_back(std::move(context));
         }
-        for (const auto& row : root.at("frontiers")) {
+        for (const auto& row : cancellable_rows(root.at("frontiers"), cancellation)) {
             const auto occurrence = optional_handle(row.at("occurrence"), "frontier occurrence");
             const auto object = optional_handle(row.at("object"), "frontier object");
             if (!occurrence)
@@ -3811,10 +4060,10 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             stats.at("value_flow_queries").get<std::uint64_t>(),
             stats.at("call_input_queries").get<std::uint64_t>(),
             stats.at("call_output_queries").get<std::uint64_t>(), pointer_depth};
-        auto valid = validate_model_handles(model);
+        auto valid = validate_model_handles(model, cancellation);
         if (!valid)
             return std::unexpected(valid.error());
-        rebuild_semantic_query_index(model);
+        // The public service rebuilds derived postings once, after it has migrated and refreshed model identity.
         return model;
     } catch (const std::exception&) {
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -3826,51 +4075,155 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 
 /// Serializes and validates a whole-program semantic model without including binary or graph payloads.
 /// @param model Model whose dense tables and source provenance are being persisted.
-/// @return Deterministic schema-versioned JSON string, or a typed error for invalid handles or size limits.
-[[nodiscard]] Result<std::string> encode_semantic_snapshot(const ProgramSemanticModel& model) {
-    if (model.program_identity.empty() || model.model_id.empty() || model.rule_set_version.empty())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot requires stable model, program, and rule-set identities"));
-    if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
-        return std::unexpected(Error::make(
-            DiagnosticCode::invalid_argument,
-            "Semantic snapshot memory-state epoch must identify the exact immutable model generation"));
-    auto valid = snapshot_detail::validate_model_handles(model);
-    if (!valid)
-        return std::unexpected(valid.error());
+/// @param is_cancelled Optional nonblocking cancellation probe polled at bounded validation, table, and output steps.
+/// @return Deterministic schema-versioned JSON string, or a typed error for cancellation, invalid handles, or limits.
+[[nodiscard]] Result<std::string> encode_semantic_snapshot(
+    const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) {
+    telemetry::Span span{"class_recovery.snapshot_codec.encode", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
+    constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
+    span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
+    snapshot_detail::SnapshotCodecCancellation cancellation{is_cancelled};
+    const auto record_progress = [&] {
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
+                       static_cast<std::int64_t>(cancellation.probe_calls()));
+        span.attribute("class_recovery.snapshot_codec.rows_visited",
+                       static_cast<std::int64_t>(cancellation.row_count()));
+        span.attribute("class_recovery.snapshot_codec.last_stage", cancellation.stage());
+    };
+    const auto fail = [&](const Error& error, std::string_view stage) -> Result<std::string> {
+        record_progress();
+        span.fail(error, stage);
+        telemetry::log_diagnostic(error.code == DiagnosticCode::cancelled ? telemetry::Severity::info
+                                                                          : telemetry::Severity::warning,
+                                  "class_recovery", "snapshot_codec_encode", error);
+        return std::unexpected(error);
+    };
     try {
-        auto encoded = snapshot_detail::encode_model_value(model).dump(-1, ' ', false,
-                                                                       nlohmann::json::error_handler_t::strict);
-        constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
-        if (encoded.size() > maximum_snapshot_bytes)
-            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
-                                               "Semantic snapshot exceeds the configured serialization limit"));
+        cancellation.set_stage("preflight");
+        cancellation.checkpoint();
+        if (model.program_identity.empty() || model.model_id.empty() || model.rule_set_version.empty())
+            return fail(Error::make(DiagnosticCode::invalid_argument,
+                                    "Semantic snapshot requires stable model, program, and rule-set identities"),
+                        "invalid_identity");
+        if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
+            return fail(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic snapshot memory-state epoch must identify the exact immutable model generation"),
+                        "invalid_memory_epoch");
+        auto valid = snapshot_detail::validate_model_handles(model, cancellation);
+        if (!valid)
+            return fail(valid.error(), "model_validation");
+
+        auto value = snapshot_detail::encode_model_value(model, cancellation);
+        cancellation.set_stage("json_output");
+        cancellation.checkpoint();
+        std::string encoded;
+        snapshot_detail::CancellableJsonOutputBuffer buffer{encoded, cancellation, maximum_snapshot_bytes};
+        std::ostream output{&buffer};
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        try {
+            // The JSON stream operator uses the same compact UTF-8, strict-error serializer settings as dump().
+            output << value;
+            output.flush();
+        } catch (const std::ios_base::failure&) {
+            if (buffer.exceeded_limit())
+                return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                        "Semantic snapshot exceeds the configured serialization limit"),
+                            "snapshot_size_limit");
+            if (cancellation.aborted())
+                throw snapshot_detail::SnapshotCodecAbort{};
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Semantic snapshot JSON output could not be completed"),
+                        "json_output_failure");
+        }
+        cancellation.set_stage("serialization_complete");
+        cancellation.checkpoint();
+        span.attribute("class_recovery.snapshot_codec.snapshot_bytes", static_cast<std::int64_t>(encoded.size()));
+        record_progress();
+        span.result("ok");
         return encoded;
+    } catch (const snapshot_detail::SnapshotCodecAbort&) {
+        return fail(cancellation.abort_error(), cancellation.stage());
     } catch (const std::exception&) {
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic model cannot be serialized as strict UTF-8 JSON"));
+        return fail(Error::make(DiagnosticCode::invalid_argument,
+                                "Semantic model cannot be serialized as strict UTF-8 JSON"),
+                    "json_serialization_failure");
     }
 }
 
 /// Deserializes one supported semantic-model schema and validates every dense query handle.
 /// @param encoded_snapshot Versioned JSON bytes emitted by encode_semantic_snapshot.
+/// @param is_cancelled Optional nonblocking callback polled before parsing and at bounded parser and model rows.
 /// @return Immutable-by-convention model value with all table references checked.
-/// @errors Returns invalid_argument for malformed, unsupported, or internally inconsistent snapshot content.
+/// @errors Returns cancelled for a requested stop, invalid_argument for malformed content or a throwing callback,
+///         and resource_unavailable when the input is empty or exceeds the configured decoding limit.
 [[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> decode_semantic_snapshot(
-    std::string_view encoded_snapshot) {
+    std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) {
+    telemetry::Span span{"class_recovery.snapshot_codec.decode", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
     constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
-    if (encoded_snapshot.empty() || encoded_snapshot.size() > maximum_snapshot_bytes)
-        return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
-                                           "Semantic snapshot is empty or exceeds the decoding size limit"));
+    span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
+    span.attribute("class_recovery.snapshot_codec.snapshot_bytes", static_cast<std::int64_t>(encoded_snapshot.size()));
+    snapshot_detail::SnapshotCodecCancellation cancellation{is_cancelled};
+    const auto record_progress = [&] {
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
+                       static_cast<std::int64_t>(cancellation.probe_calls()));
+        span.attribute("class_recovery.snapshot_codec.rows_visited",
+                       static_cast<std::int64_t>(cancellation.row_count()));
+        span.attribute("class_recovery.snapshot_codec.parser_events",
+                       static_cast<std::int64_t>(cancellation.parser_event_count()));
+        span.attribute("class_recovery.snapshot_codec.last_stage", cancellation.stage());
+    };
+    const auto fail = [&](const Error& error, std::string_view stage)
+        -> Result<std::shared_ptr<const ProgramSemanticModel>> {
+        record_progress();
+        span.fail(error, stage);
+        telemetry::log_diagnostic(error.code == DiagnosticCode::cancelled ? telemetry::Severity::info
+                                                                          : telemetry::Severity::warning,
+                                  "class_recovery", "snapshot_codec_decode", error);
+        return std::unexpected(error);
+    };
     try {
-        const auto root = nlohmann::json::parse(encoded_snapshot.begin(), encoded_snapshot.end(), nullptr, true, false);
-        auto model = snapshot_detail::decode_model_value(root);
+        cancellation.set_stage("preflight");
+        cancellation.checkpoint();
+        if (encoded_snapshot.empty() || encoded_snapshot.size() > maximum_snapshot_bytes)
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Semantic snapshot is empty or exceeds the decoding size limit"),
+                        "snapshot_size_limit");
+
+        cancellation.set_stage("json_parse");
+        cancellation.checkpoint();
+        snapshot_detail::Json::parser_callback_t parse_progress;
+        if (is_cancelled) {
+            parse_progress = [&cancellation](int, snapshot_detail::Json::parse_event_t,
+                                             snapshot_detail::Json&) {
+                cancellation.observe_parser_event();
+                return true;
+            };
+        }
+        const auto root = snapshot_detail::Json::parse(encoded_snapshot.begin(), encoded_snapshot.end(),
+                                                       parse_progress, true, false);
+        cancellation.set_stage("model_reconstruction");
+        auto model = snapshot_detail::decode_model_value(root, cancellation);
         if (!model)
-            return std::unexpected(model.error());
-        return std::make_shared<const ProgramSemanticModel>(std::move(*model));
+            return fail(model.error(), "model_reconstruction");
+        cancellation.set_stage("decode_complete");
+        cancellation.checkpoint();
+        auto result = std::make_shared<const ProgramSemanticModel>(std::move(*model));
+        span.attribute("class_recovery.snapshot_codec.function_count",
+                       static_cast<std::int64_t>(result->functions.size()));
+        span.attribute("class_recovery.snapshot_codec.field_count",
+                       static_cast<std::int64_t>(result->fields.size()));
+        record_progress();
+        span.result("ok");
+        return result;
+    } catch (const snapshot_detail::SnapshotCodecAbort&) {
+        return fail(cancellation.abort_error(), cancellation.stage());
     } catch (const std::exception&) {
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot JSON is malformed or exceeds safe parsing limits"));
+        return fail(Error::make(DiagnosticCode::invalid_argument,
+                                "Semantic snapshot JSON is malformed or exceeds safe parsing limits"),
+                    "json_parse_or_decode_failure");
     }
 }
 

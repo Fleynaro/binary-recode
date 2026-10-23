@@ -11,6 +11,9 @@ documentation-only oracles and are never passed to the analyzer.
   snapshot publication, atomic generation reuse, reload integrity, path-safe locators, concurrent same-byte writers,
   per-record and aggregate disk budgets, preflight/scan/precommit cancellation, staging cleanup, prior-generation
   preservation, erasure, and bounded telemetry without rebuilding DFGs.
+- [class_recovery_snapshot_codec_tests.cppm](class_recovery_snapshot_codec_tests.cppm) verifies deterministic
+  snapshot bytes, cancellation during large model validation and JSON parser events, typed callback failures,
+  bounded row/parser counters, and correlated service/codec span outcomes using a 640-operation Low P-code fixture.
 - [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
   exact Low P-code operations, ABI pointer width, direct/indirect call boundaries, field ranges, relations, and explicit
   unresolved frontiers. Its raw validation returns an assertion result that each fixture must check before semantic

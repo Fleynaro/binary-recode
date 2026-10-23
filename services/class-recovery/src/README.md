@@ -206,8 +206,12 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v40 value-only model
-  generations and reads schemas v2-v40 independently of source graph residency. Schema v40 persists multiple
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v45 value-only model
+  generations and reads schemas v2-v45 independently of source graph residency. Encode/decode operations accept an
+  optional cancellation probe, check it at table and parser intervals of 256 rows/events, and abort compact JSON
+  output at 64 KiB boundaries while enforcing the existing 256 MiB limit directly into the final output string.
+  Codec spans/logs report bounded stage, row/event, byte, cancellation and error-category counts; cancellation never
+  changes serialized bytes or publishes a partial result. Schema v45 persists multiple
   STORE source fragments on one current-memory alternative, including each source's value, context, bit mapping, and
   invocation-route provenance. Schema v39 persists caller guard-field proof links scoped to exact memory-base roots.
   Schema v38 persists recursive stack-frame activation ambiguity so alias queries cannot mistake one static function

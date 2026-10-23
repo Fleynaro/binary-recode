@@ -2802,16 +2802,23 @@ public:
 
     /// Encodes one model in a deterministic versioned representation for durable storage.
     /// @param model Complete or partial immutable semantic model to serialize.
+    /// @param is_cancelled Optional nonblocking probe checked before validation, at bounded table rows, and during JSON
+    ///                     output. It must not block or reenter the service.
     /// @return Canonical encoded bytes as a string, without source graph pointers or machine payloads.
-    /// @errors Returns invalid_argument for noncanonical handles or resource_unavailable for oversized data.
-    [[nodiscard]] virtual Result<std::string> encode_snapshot(const ProgramSemanticModel& model) const = 0;
+    /// @errors Returns cancelled when the probe requests a stop, invalid_argument for noncanonical handles or a
+    ///         throwing probe, and resource_unavailable for oversized data.
+    [[nodiscard]] virtual Result<std::string> encode_snapshot(
+        const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) const = 0;
 
     /// Decodes and validates one durable semantic model snapshot.
     /// @param encoded_snapshot Versioned bytes previously returned by encode_snapshot.
+    /// @param is_cancelled Optional nonblocking probe checked before parsing, during JSON parser events, and at
+    ///                     bounded reconstructed-table rows. It must not block or reenter the service.
     /// @return Immutable validated model generation.
-    /// @errors Returns invalid_argument for malformed, stale, or unsupported schema data.
+    /// @errors Returns cancelled when the probe requests a stop, invalid_argument for malformed, stale, unsupported
+    ///         schema data or a throwing probe, and resource_unavailable when the snapshot exceeds the byte limit.
     [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> decode_snapshot(
-        std::string_view encoded_snapshot) const = 0;
+        std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) const = 0;
 };
 
 /// Bounds one durable artifact repository without coupling the contract to a filesystem implementation.

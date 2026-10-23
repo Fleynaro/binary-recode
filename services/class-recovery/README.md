@@ -31,7 +31,8 @@ cover the complete query. Rule set v28 adds this multi-source projection while r
 endianness, and packed-field behavior. General alias-driven strong/weak updates, activation-qualified stack memory,
 and complete byte/bit epoch modeling remain open.
 
-The value-only codec can be paired with the injected [`ISemanticSnapshotStore`](../../core/contracts/class_recovery.cppm)
+The value-only codec provides cancellable deterministic encode/decode operations and can be paired with the injected
+[`ISemanticSnapshotStore`](../../core/contracts/class_recovery.cppm)
 capability to publish immutable content-addressed generations independently of Global DFG body residency. The
 file-backed implementation in [`semantic_snapshot_store.cppm`](src/semantic_snapshot_store.cppm) bounds both one
 snapshot and aggregate repository bytes, makes a completed generation visible atomically, and checks its SHA-256

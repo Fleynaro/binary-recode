@@ -21141,10 +21141,13 @@ public:
 
     /// Encodes a value-only semantic model through the checked deterministic snapshot codec.
     /// @param model Model whose stable identity and cross-table indexes are persisted.
+    /// @param is_cancelled Optional nonblocking probe forwarded to validation, table traversal, and JSON output.
     /// @return Versioned canonical JSON bytes or a typed validation error.
-    [[nodiscard]] Result<std::string> encode_snapshot(const ProgramSemanticModel& model) const override {
+    [[nodiscard]] Result<std::string> encode_snapshot(
+        const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) const override {
         telemetry::Span span{"class_recovery.encode_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "class_recovery"};
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
         span.attribute("class_recovery.build_policy_manifest_present",
                        model.build_policy_manifest.has_value());
         if (!valid_build_policy_manifest(model.build_policy_manifest)) {
@@ -21155,11 +21158,24 @@ public:
                                       "validate_build_policy_manifest", error);
             return std::unexpected(error);
         }
-        auto encoded = encode_semantic_snapshot(model);
+        std::uint64_t cancellation_probe_calls{};
+        std::function<bool()> tracked_probe;
+        if (is_cancelled) {
+            tracked_probe = [&] {
+                if (cancellation_probe_calls != std::numeric_limits<std::uint64_t>::max())
+                    ++cancellation_probe_calls;
+                return is_cancelled();
+            };
+        }
+        auto encoded = encode_semantic_snapshot(model, tracked_probe);
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
+                       static_cast<std::int64_t>(cancellation_probe_calls));
         if (!encoded) {
-            span.fail(encoded.error(), "encode_snapshot");
-            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "encode_snapshot",
-                                      encoded.error());
+            span.fail(encoded.error(), encoded.error().code == DiagnosticCode::cancelled
+                                           ? "cancelled" : "encode_snapshot");
+            telemetry::log_diagnostic(encoded.error().code == DiagnosticCode::cancelled
+                                          ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "encode_snapshot", encoded.error());
             return std::unexpected(encoded.error());
         }
         span.attribute("class_recovery.snapshot_bytes", static_cast<std::int64_t>(encoded->size()));
@@ -21169,16 +21185,45 @@ public:
 
     /// Decodes a checked immutable semantic model snapshot without requiring source graph bodies.
     /// @param encoded_snapshot Versioned JSON bytes previously produced by encode_snapshot.
+    /// @param is_cancelled Optional nonblocking probe forwarded to parsing and model reconstruction.
     /// @return Immutable model with validated handles, or a typed parse/validation failure.
     [[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> decode_snapshot(
-        std::string_view encoded_snapshot) const override {
+        std::string_view encoded_snapshot, const std::function<bool()>& is_cancelled = {}) const override {
         telemetry::Span span{"class_recovery.decode_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "class_recovery"};
-        auto decoded = decode_semantic_snapshot(encoded_snapshot);
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
+        std::uint64_t cancellation_probe_calls{};
+        std::function<bool()> tracked_probe;
+        if (is_cancelled) {
+            tracked_probe = [&] {
+                if (cancellation_probe_calls != std::numeric_limits<std::uint64_t>::max())
+                    ++cancellation_probe_calls;
+                return is_cancelled();
+            };
+        }
+        auto poll_after_decode = [&]() -> std::optional<Error> {
+            if (!tracked_probe)
+                return std::nullopt;
+            try {
+                if (!tracked_probe())
+                    return std::nullopt;
+                return Error::make(DiagnosticCode::cancelled,
+                                   "Semantic snapshot reload was cancelled before query-index publication");
+            } catch (...) {
+                return Error::make(DiagnosticCode::invalid_argument,
+                                   "Semantic snapshot cancellation callback failed",
+                                   "Use a nonthrowing, nonblocking cancellation probe and retry the reload.");
+            }
+        };
+        auto decoded = decode_semantic_snapshot(encoded_snapshot, tracked_probe);
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
+                       static_cast<std::int64_t>(cancellation_probe_calls));
         if (!decoded) {
-            span.fail(decoded.error(), "decode_snapshot");
-            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "decode_snapshot",
-                                      decoded.error());
+            span.fail(decoded.error(), decoded.error().code == DiagnosticCode::cancelled
+                                           ? "cancelled" : "decode_snapshot");
+            telemetry::log_diagnostic(decoded.error().code == DiagnosticCode::cancelled
+                                          ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "decode_snapshot", decoded.error());
             return std::unexpected(decoded.error());
         }
         if (!valid_build_policy_manifest((*decoded)->build_policy_manifest)) {
@@ -21188,6 +21233,14 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                       "validate_build_policy_manifest", error);
             return std::unexpected(error);
+        }
+        if (const auto cancelled = poll_after_decode()) {
+            span.fail(*cancelled, cancelled->code == DiagnosticCode::cancelled
+                                      ? "cancelled_before_query_index" : "cancellation_callback_failed");
+            telemetry::log_diagnostic(cancelled->code == DiagnosticCode::cancelled
+                                          ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "decode_snapshot", *cancelled);
+            return std::unexpected(*cancelled);
         }
         span.attribute("class_recovery.build_policy_manifest_present",
                        (*decoded)->build_policy_manifest.has_value());
@@ -21201,7 +21254,25 @@ public:
         refresh_semantic_model_identity(*indexed_model);
         const bool identity_recomputed = indexed_model->model_id != stored_model_id;
         span.attribute("class_recovery.identity_recomputed", identity_recomputed);
+        if (const auto cancelled = poll_after_decode()) {
+            span.fail(*cancelled, cancelled->code == DiagnosticCode::cancelled
+                                      ? "cancelled_before_query_index" : "cancellation_callback_failed");
+            telemetry::log_diagnostic(cancelled->code == DiagnosticCode::cancelled
+                                          ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "decode_snapshot", *cancelled);
+            return std::unexpected(*cancelled);
+        }
         rebuild_semantic_query_index(*indexed_model);
+        if (const auto cancelled = poll_after_decode()) {
+            span.fail(*cancelled, cancelled->code == DiagnosticCode::cancelled
+                                      ? "cancelled_after_query_index" : "cancellation_callback_failed");
+            telemetry::log_diagnostic(cancelled->code == DiagnosticCode::cancelled
+                                          ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "decode_snapshot", *cancelled);
+            return std::unexpected(*cancelled);
+        }
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
+                       static_cast<std::int64_t>(cancellation_probe_calls));
         span.result(identity_recomputed ? "reindexed" : "ok");
         return std::shared_ptr<const ProgramSemanticModel>{std::move(indexed_model)};
     }
