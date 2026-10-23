@@ -54,6 +54,21 @@ struct GzfDatabaseRecord final {
     std::string fields_json;
 };
 
+/// Reports the fixed worker and batch costs of one ordered parallel table traversal.
+///
+/// The record reader remains single-owner for B-tree and chained-buffer access. Only decoding of independent row
+/// fields moves to workers, and the caller still receives rows in the original key order.
+struct GzfParallelTableTraversalStats final {
+    /// Number of source records synchronously accepted by the caller.
+    std::uint64_t records_completed{};
+    /// Number of field-decoding workers that actually started, including one for the serial fallback.
+    std::size_t worker_count{1U};
+    /// Sum of ordered batch waits for worker field decoding, measured in milliseconds.
+    double decode_duration_ms{};
+    /// Peak accounted raw-plus-decoded memory retained by one batch, including an isolated oversized source row.
+    std::size_t peak_batch_accounted_bytes{};
+};
+
 /// Receives one decoded Ghidra record without retaining the table's completed rows; streaming traversal retains only
 /// bounded buffers on the active B-tree path and validates key ranges to reject cycles and repeated child subtrees.
 using GzfDatabaseRecordHandler = std::function<core::Result<void>(GzfDatabaseRecord)>;
@@ -170,6 +185,128 @@ public:
         return {};
     }
 
+    /// Decodes independent row fields concurrently while keeping the packed database scan and sink in key order.
+    /// @param path Expanded, validated LocalBufferFile database image.
+    /// @param table Primary table descriptor returned by read_table_catalog; secondary indexes are rejected.
+    /// @param requested_workers Bounded field-decoding concurrency selected by the consuming migration stage.
+    /// @param accept Owner-thread receiver for each decoded row in original B-tree order.
+    /// @return Completed row/worker/batch metrics or the first traversal, field, callback, or I/O diagnostic.
+    [[nodiscard]] static core::Result<GzfParallelTableTraversalStats> for_each_table_record_parallel(
+        const std::filesystem::path& path, const GzfTableDescriptor& table, std::size_t requested_workers,
+        const GzfDatabaseRecordHandler& accept) {
+        if (requested_workers < 2U) {
+            const auto streamed = for_each_table_record(path, table, accept);
+            if (!streamed)
+                return std::unexpected(streamed.error());
+            return GzfParallelTableTraversalStats{table.record_count, 1U, 0.0, 0U};
+        }
+        if (!accept)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A GZF parallel table traversal requires a record receiver",
+                "Provide a callback that consumes each decoded source row."));
+        if (table.indexed_column != -1)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Secondary Ghidra index tables are not source entities",
+                "Pass the primary table descriptor returned by GzfDatabaseReader."));
+        if (table.root_buffer_id < 0) {
+            if (table.record_count != 0U)
+                return std::unexpected(invalid_database("An empty GZF table declares a nonzero record count"));
+            return GzfParallelTableTraversalStats{};
+        }
+        if (table.key_type != 0U && table.key_type != 1U && table.key_type != 2U && table.key_type != 3U &&
+            table.key_type != 4U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "The GZF table '" + table.name + "' uses unsupported primary-key Field type " +
+                    std::to_string(table.key_type),
+                "Add the corresponding Ghidra B-tree key layout to the native record reader."));
+        const auto metadata = GzfPackedItemReader::inspect_buffer_file(path);
+        if (!metadata)
+            return std::unexpected(metadata.error());
+        std::ifstream input{path, std::ios::binary};
+        if (!input)
+            return std::unexpected(io_error("Unable to open the GZF database for table-record traversal"));
+        Traversal traversal{input, *metadata};
+        const auto transform = [&table](const RawRecord& record) -> core::Result<GzfDatabaseRecord> {
+            const auto fields = decode_record_fields(table, record.bytes);
+            if (!fields)
+                return std::unexpected(fields.error());
+            return GzfDatabaseRecord{
+                record.has_string_key ? record.string_key : std::to_string(record.key), std::move(*fields)};
+        };
+        TableRecordDecodeWorkers workers{requested_workers, transform};
+        GzfParallelTableTraversalStats stats;
+        stats.worker_count = workers.worker_count();
+        if (stats.worker_count < 2U) {
+            const auto streamed = for_each_table_record(path, table, accept);
+            if (!streamed)
+                return std::unexpected(streamed.error());
+            stats.records_completed = table.record_count;
+            return stats;
+        }
+
+        // Raw GZF fields expand to JSON text as they decode. The four-megabyte source cap keeps both the copied
+        // packed rows and their larger JSON counterparts inside a small working set; an outlier row runs alone.
+        constexpr std::size_t maximum_batch_rows{4'096U};
+        constexpr std::size_t maximum_batch_source_bytes{4U * 1024U * 1024U};
+        std::vector<RawRecord> batch;
+        batch.reserve(maximum_batch_rows);
+        std::size_t batch_source_bytes{};
+        const auto flush_batch = [&]() -> core::Result<void> {
+            if (batch.empty())
+                return {};
+            const auto started = std::chrono::steady_clock::now();
+            auto decoded_rows = workers.transform_batch(batch);
+            stats.decode_duration_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
+            if (!decoded_rows)
+                return std::unexpected(decoded_rows.error());
+            std::size_t decoded_payload_bytes{};
+            for (const auto& row : *decoded_rows)
+                decoded_payload_bytes += row.key.size() + row.fields_json.size();
+            const auto batch_overhead = batch.capacity() * sizeof(RawRecord) + decoded_rows->size() *
+                (sizeof(std::optional<core::Result<GzfDatabaseRecord>>) + sizeof(GzfDatabaseRecord));
+            stats.peak_batch_accounted_bytes = std::max(
+                stats.peak_batch_accounted_bytes, batch_source_bytes + decoded_payload_bytes + batch_overhead);
+            for (auto& row : *decoded_rows) {
+                const auto accepted = accept(std::move(row));
+                if (!accepted)
+                    return std::unexpected(accepted.error());
+                ++stats.records_completed;
+            }
+            batch.clear();
+            batch_source_bytes = 0U;
+            return {};
+        };
+        const auto streamed = traversal.stream_table(
+            table.root_buffer_id, table, [&](const RawRecord& record) -> core::Result<void> {
+                const auto row_bytes = sizeof(RawRecord) + record.bytes.size() + record.string_key.size();
+                if (!batch.empty() && (batch.size() >= maximum_batch_rows ||
+                                       row_bytes > maximum_batch_source_bytes -
+                                           std::min(batch_source_bytes, maximum_batch_source_bytes))) {
+                    const auto flushed = flush_batch();
+                    if (!flushed)
+                        return flushed;
+                }
+                batch.push_back(record);
+                batch_source_bytes += row_bytes;
+                return batch.size() >= maximum_batch_rows || batch_source_bytes >= maximum_batch_source_bytes
+                           ? flush_batch()
+                           : core::Result<void>{};
+            });
+        if (!streamed)
+            return std::unexpected(streamed.error());
+        const auto flushed = flush_batch();
+        if (!flushed)
+            return std::unexpected(flushed.error());
+        if (stats.records_completed != table.record_count)
+            return std::unexpected(invalid_database(
+                "The GZF table record count disagrees with its parallel traversal result"));
+        return stats;
+    }
+
 private:
     /// Holds the MasterTable long key and checked serialized fields copied from one leaf record.
     struct RawRecord final {
@@ -183,6 +320,151 @@ private:
         bool has_string_key{};
         /// Optional Ghidra ChainedBuffer ID for a DBRecord stored outside its B-tree leaf.
         std::optional<std::int32_t> chained_buffer_id;
+    };
+
+    /// Reuses a fixed group of threads to decode bounded record batches without changing source-table ordering.
+    ///
+    /// GZF table traversal owns the file stream and B-tree path, while independent schema-field decoding can use
+    /// multiple cores. One caller publishes a batch and waits for all worker slots before consuming results, so no
+    /// source rows or decoded payloads accumulate beyond the reader's explicit batch limits.
+    class TableRecordDecodeWorkers final {
+    public:
+        /// Creates a persistent worker set and binds the immutable table-specific row decoder.
+        /// @param requested_workers Maximum number of row decoders to start for this table.
+        /// @param transform Decoder that converts one copied source row into its typed JSON fields.
+        TableRecordDecodeWorkers(
+            std::size_t requested_workers,
+            std::function<core::Result<GzfDatabaseRecord>(const RawRecord&)> transform)
+            : transform_(std::move(transform)) {
+            const auto available = static_cast<std::size_t>(std::thread::hardware_concurrency());
+            const auto worker_count = std::clamp(requested_workers, std::size_t{2U},
+                                                 std::min(maximum_workers, std::max(available, std::size_t{2U})));
+            workers_.reserve(worker_count);
+            try {
+                for (std::size_t index = 0U; index < worker_count; ++index)
+                    workers_.emplace_back([this] { worker_loop(); });
+            } catch (...) {
+                {
+                    std::lock_guard lock{mutex_};
+                    stopping_ = true;
+                }
+                work_available_.notify_all();
+                throw;
+            }
+        }
+
+        /// Stops the worker group only after the owning traversal has finished its last batch.
+        ~TableRecordDecodeWorkers() {
+            {
+                std::lock_guard lock{mutex_};
+                stopping_ = true;
+            }
+            work_available_.notify_all();
+        }
+
+        /// Returns the fixed number of live decoder threads owned by this group.
+        /// @return Worker count, which is always at least two after successful construction.
+        [[nodiscard]] std::size_t worker_count() const noexcept {
+            return workers_.size();
+        }
+
+        /// Decodes all rows in parallel and returns them in their original B-tree order.
+        /// @param batch Stable source-row copies owned by the caller until this method returns.
+        /// @return Ordered decoded rows, or the earliest worker error in source-row order.
+        [[nodiscard]] core::Result<std::vector<GzfDatabaseRecord>> transform_batch(
+            const std::vector<RawRecord>& batch) {
+            if (batch.empty())
+                return std::vector<GzfDatabaseRecord>{};
+            std::unique_lock lock{mutex_};
+            batch_ = &batch;
+            results_.clear();
+            results_.resize(batch.size());
+            next_record_.store(0U, std::memory_order_relaxed);
+            finished_workers_ = 0U;
+            ++generation_;
+            work_available_.notify_all();
+            batch_finished_.wait(lock, [this] { return finished_workers_ == workers_.size(); });
+            batch_ = nullptr;
+
+            std::vector<GzfDatabaseRecord> decoded;
+            decoded.reserve(results_.size());
+            for (auto& result : results_) {
+                if (!result)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::unknown,
+                        "A GZF field-decoding worker did not return its assigned row",
+                        "Retry the migration; include the migration operation ID if the failure persists."));
+                if (!*result)
+                    return std::unexpected(result->error());
+                decoded.push_back(std::move(**result));
+            }
+            return decoded;
+        }
+
+    private:
+        /// Claims row indexes until the published batch is complete, preserving results by their source index.
+        void worker_loop() {
+            std::uint64_t observed_generation{};
+            while (true) {
+                std::unique_lock lock{mutex_};
+                work_available_.wait(lock, [this, observed_generation] {
+                    return stopping_ || generation_ != observed_generation;
+                });
+                if (stopping_)
+                    return;
+                observed_generation = generation_;
+                const auto* batch = batch_;
+                lock.unlock();
+
+                while (true) {
+                    const auto index = next_record_.fetch_add(1U, std::memory_order_relaxed);
+                    if (index >= batch->size())
+                        break;
+                    try {
+                        results_[index].emplace(transform_((*batch)[index]));
+                    } catch (const std::exception& error) {
+                        results_[index].emplace(std::unexpected(core::Error::make(
+                            core::DiagnosticCode::parse_failure,
+                            "Unexpected exception while decoding a GZF table row: " + std::string{error.what()},
+                            "Verify the source archive and retry the migration.")));
+                    } catch (...) {
+                        results_[index].emplace(std::unexpected(core::Error::make(
+                            core::DiagnosticCode::parse_failure,
+                            "A GZF table-row decoder raised a non-standard exception",
+                            "Verify the source archive and retry the migration.")));
+                    }
+                }
+
+                lock.lock();
+                if (++finished_workers_ == workers_.size())
+                    batch_finished_.notify_one();
+            }
+        }
+
+        /// Hard cap prevents a large machine from multiplying thread stacks across consecutive source tables.
+        static constexpr std::size_t maximum_workers{8U};
+        /// Immutable schema-specific conversion invoked independently for each row.
+        std::function<core::Result<GzfDatabaseRecord>(const RawRecord&)> transform_;
+        /// Persistent workers avoid per-batch thread creation across millions of source records.
+        std::vector<std::jthread> workers_;
+        /// Serializes batch publication and completion while workers fill disjoint result slots.
+        std::mutex mutex_;
+        /// Wakes workers when the owner publishes another batch or begins shutdown.
+        std::condition_variable work_available_;
+        /// Wakes the owner after every worker has drained the active batch.
+        std::condition_variable batch_finished_;
+        /// Batch storage is borrowed only while transform_batch is waiting for all workers to finish.
+        const std::vector<RawRecord>* batch_{};
+        /// One independently populated slot per input row preserves deterministic order and isolates errors.
+        std::vector<std::optional<core::Result<GzfDatabaseRecord>>> results_;
+        /// Workers claim unique slots without contending on the publication mutex.
+        std::atomic<std::size_t> next_record_{};
+        /// Monotonic signal generation prevents missed wakeups between adjacent batches.
+        std::uint64_t generation_{};
+        /// Number of workers that completed the currently published batch.
+        std::size_t finished_workers_{};
+        /// Requests worker shutdown after the owner stops publishing batches.
+        bool stopping_{};
     };
 
     /// Traverses B-tree nodes with bounded block reads and separate cycle protection for catalog and table walks.
@@ -212,7 +494,11 @@ private:
         /// Connects the reader to the file and validated fixed-block layout.
         /// @param input Open database image stream owned by the parent catalog operation.
         /// @param metadata Verified block size and buffer count.
-        Traversal(std::ifstream& input, const GzfBufferFileMetadata& metadata) : input_(input), metadata_(metadata) {}
+        Traversal(std::ifstream& input, const GzfBufferFileMetadata& metadata) : input_(input), metadata_(metadata) {
+            // A valid tree has only a handful of nodes on its active path; reserve once so the hot streamed walk
+            // avoids allocating and freeing a tree node for every visited B-tree page.
+            active_stream_nodes_.reserve(16U);
+        }
 
         /// Reads the MasterTable subtree from its DBHandle root.
         /// @param root_buffer_id Root buffer ID from parameter zero.
@@ -291,8 +577,9 @@ private:
         /// @return First/last subtree keys used by parents to verify persisted separator keys.
         [[nodiscard]] core::Result<StreamRange> visit_stream(
             std::int32_t buffer_id, const GzfTableDescriptor* table, const RawRecordHandler& accept) {
-            if (!active_stream_nodes_.insert(buffer_id).second)
+            if (std::ranges::find(active_stream_nodes_, buffer_id) != active_stream_nodes_.end())
                 return std::unexpected(invalid_database("The GZF B-tree contains a repeated node or cycle"));
+            active_stream_nodes_.push_back(buffer_id);
             // Completed sibling nodes do not need a retained global ID set: ordered child ranges reject aliases,
             // while this active-path set catches cycles using memory proportional only to B-tree height.
             const auto visit_node = [&]() -> core::Result<StreamRange> {
@@ -333,7 +620,7 @@ private:
                     "Add the corresponding Ghidra DB NodeMgr layout to the native record reader."));
             };
             auto result = visit_node();
-            active_stream_nodes_.erase(buffer_id);
+            active_stream_nodes_.pop_back();
             return result;
         }
 
@@ -927,8 +1214,8 @@ private:
         const GzfBufferFileMetadata& metadata_;
         /// IDs materialized by the small MasterTable catalog traversal, protecting it against cyclic or shared nodes.
         std::set<std::int32_t> visited_;
-        /// IDs on the current streaming recursion path; keeping this set path-local bounds it by B-tree height.
-        std::set<std::int32_t> active_stream_nodes_;
+        /// IDs on the current streaming recursion path; vector storage is reused and bounded by B-tree height.
+        std::vector<std::int32_t> active_stream_nodes_;
     };
 
     /// Returns the serialized key width for Ghidra's fixed-width primitive key Fields.

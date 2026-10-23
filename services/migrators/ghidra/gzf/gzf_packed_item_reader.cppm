@@ -46,9 +46,11 @@ public:
     /// Extracts and validates the packed `FOLDER_ITEM` database as a native `.gbf` image.
     /// @param source Ghidra `.gzf` file that has already passed the provider-neutral format selection path.
     /// @param destination New file path owned by the caller; an existing path is rejected and never overwritten.
+    /// @param report Optional bounded callback receiving expanded and expected byte totals during inflation.
     /// @return Verified buffer-file metadata or a malformed-container, unsupported-version, or I/O diagnostic.
     [[nodiscard]] static core::Result<GzfBufferFileMetadata>
-    extract_database_file(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    extract_database_file(const std::filesystem::path& source, const std::filesystem::path& destination,
+                          const std::function<void(std::uint64_t, std::uint64_t)>& report = {}) {
         const auto packed_item = GzfArchiveReader::inspect(source);
         if (!packed_item)
             return std::unexpected(packed_item.error());
@@ -69,7 +71,7 @@ public:
         std::ofstream output(destination, std::ios::binary | std::ios::out);
         if (!output)
             return std::unexpected(io_error("Unable to create the temporary GZF database output"));
-        const auto expanded = inflate_entry(input, output, *zip, packed_item->uncompressed_size_bytes);
+        const auto expanded = inflate_entry(input, output, *zip, packed_item->uncompressed_size_bytes, report);
         output.close();
         if (!expanded || !output) {
             std::error_code cleanup_error;
@@ -282,10 +284,13 @@ private:
     /// @param output New temporary `.gbf` stream to receive decompressed bytes.
     /// @param entry Checked local-header bounds and optional deferred data-descriptor metadata.
     /// @param expected_size ItemDeserializer-declared expansion size used as a hard output ceiling.
+    /// @param report Optional callback receiving expanded and expected byte totals at coarse intervals.
     /// @return Success after exact size, descriptor, and checksum agreement, or an I/O or integrity error.
     [[nodiscard]] static core::Result<void> inflate_entry(std::ifstream& input, std::ofstream& output,
-                                                          const ZipEntry& entry, std::uint64_t expected_size) {
+                                                          const ZipEntry& entry, std::uint64_t expected_size,
+                                                          const std::function<void(std::uint64_t, std::uint64_t)>& report) {
         constexpr std::size_t buffer_size{64U * 1024U};
+        constexpr std::uint64_t progress_step_bytes{16U * 1024U * 1024U};
         std::array<unsigned char, buffer_size> compressed{};
         std::array<unsigned char, buffer_size> expanded{};
         z_stream stream{};
@@ -300,8 +305,11 @@ private:
         std::uint64_t compressed_remaining = entry.compressed_limit;
         std::uint64_t compressed_read_total{};
         std::uint64_t expanded_total{};
+        std::uint64_t next_progress_bytes{progress_step_bytes};
         uLong checksum = crc32(0L, Z_NULL, 0);
         int inflate_result = Z_OK;
+        if (report)
+            report(0U, expected_size);
         do {
             if (stream.avail_in == 0U && compressed_remaining > 0U) {
                 const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(compressed.size(),
@@ -332,6 +340,13 @@ private:
                 }
                 checksum = crc32(checksum, expanded.data(), static_cast<uInt>(produced));
                 expanded_total += produced;
+                if (report && expanded_total >= next_progress_bytes) {
+                    report(expanded_total, expected_size);
+                    next_progress_bytes = expanded_total > std::numeric_limits<std::uint64_t>::max() -
+                                                          progress_step_bytes
+                                              ? std::numeric_limits<std::uint64_t>::max()
+                                              : expanded_total + progress_step_bytes;
+                }
             }
             if (inflate_result != Z_OK && inflate_result != Z_STREAM_END && inflate_result != Z_BUF_ERROR) {
                 finish(inflate_result);
@@ -342,6 +357,8 @@ private:
                 return std::unexpected(invalid_database("The GZF DEFLATE stream ended before its final block"));
             }
         } while (inflate_result != Z_STREAM_END);
+        if (report)
+            report(expanded_total, expected_size);
         const auto compressed_consumed = compressed_read_total - stream.avail_in;
         const auto remaining_input = static_cast<std::uint64_t>(stream.avail_in) + compressed_remaining;
         finish(inflate_result);

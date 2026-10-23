@@ -398,8 +398,15 @@ struct SqliteStatementStatistics final {
     std::uint64_t failure_count{};
 };
 
+/// References text owned by a synchronous caller so high-volume projection batches avoid temporary string copies.
+/// The referenced bytes must remain alive through the cached statement's bind and step calls.
+struct SqliteTextView final {
+    /// UTF-8 bytes copied by SQLite during the synchronous bind operation.
+    std::string_view value;
+};
+
 /// Represents one parameter whose SQLite storage class must remain explicit at bind time.
-using SqliteParameter = std::variant<std::string, std::int64_t, std::vector<std::byte>>;
+using SqliteParameter = std::variant<std::string, SqliteTextView, std::int64_t, std::vector<std::byte>>;
 
 /// Uses SQLite's integer storage class when a decimal value fits exactly without signed-range narrowing.
 /// @param value Decimal integer text whose existing affinity behavior must remain exact.
@@ -970,7 +977,7 @@ private:
     /// Binds one typed cache parameter without coercing integers or BLOBs through text.
     /// @param statement Prepared cached statement receiving the value.
     /// @param index One-based placeholder index.
-    /// @param value Explicit text, signed integer, or BLOB value.
+    /// @param value Owned or synchronously borrowed text, signed integer, or BLOB value.
     /// @return SQLite bind status for the selected storage class.
     [[nodiscard]] static core::Result<void> bind_cached_parameter(sqlite::SqliteStatement& statement,
                                                                   std::size_t index,
@@ -981,6 +988,8 @@ private:
                 using Value = std::remove_cvref_t<decltype(typed_value)>;
                 if constexpr (std::is_same_v<Value, std::string>)
                     return statement.bind_text(index, typed_value);
+                else if constexpr (std::is_same_v<Value, SqliteTextView>)
+                    return statement.bind_text(index, typed_value.value);
                 else if constexpr (std::is_same_v<Value, std::int64_t>)
                     return statement.bind_int64(index, typed_value);
                 else
@@ -1007,6 +1016,8 @@ private:
                 if constexpr (std::is_same_v<Value, std::string> ||
                               std::is_same_v<Value, std::vector<std::byte>>)
                     return static_cast<std::uint64_t>(typed_value.size());
+                else if constexpr (std::is_same_v<Value, SqliteTextView>)
+                    return static_cast<std::uint64_t>(typed_value.value.size());
                 else
                     return sizeof(typed_value);
             },

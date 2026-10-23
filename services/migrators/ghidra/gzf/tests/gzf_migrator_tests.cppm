@@ -12,12 +12,15 @@ import recode.services.migrators.ghidra.gzf.chained_buffer_reader;
 import recode.services.migrators.ghidra.gzf.database_reader;
 import recode.services.migrators.ghidra.gzf.entity_extractor;
 import recode.services.migrators.ghidra.gzf.packed_item_reader;
+import recode.services.migrators.ghidra.gzf.project_migrator;
 import recode.core.contracts.migration;
+import recode.observability.telemetry;
 import std;
 
 namespace recode::services::migrators::ghidra::gzf::tests {
 
 namespace gzf = recode::services::migrators::ghidra::gzf;
+namespace telemetry = recode::observability::telemetry;
 
 /// Extracts a single decoded schema field for test-side checks of Ghidra's stored-record joins.
 /// @param fields_json JSON array emitted by the native record reader for one source row.
@@ -244,16 +247,42 @@ TEST_F(GzfArchiveReaderTest, ExtractsAndValidatesNativeBufferFile) {
     ASSERT_NE(instruction_table, table_catalog->end());
     std::uint64_t streamed_instruction_count{};
     std::size_t largest_streamed_record{};
+    std::uint64_t serial_instruction_hash{14'695'981'039'346'656'037ULL};
+    const auto add_row_to_hash = [](std::uint64_t& hash, std::string_view value) {
+        for (const auto byte : value) {
+            hash ^= static_cast<unsigned char>(byte);
+            hash *= 1'099'511'628'211ULL;
+        }
+        hash ^= 0xffU;
+        hash *= 1'099'511'628'211ULL;
+    };
     const auto streamed_instructions = gzf::GzfDatabaseReader::for_each_table_record(
         output.path(), *instruction_table, [&](gzf::GzfDatabaseRecord record) {
             ++streamed_instruction_count;
             largest_streamed_record = std::max(largest_streamed_record, record.fields_json.size());
+            add_row_to_hash(serial_instruction_hash, record.key);
+            add_row_to_hash(serial_instruction_hash, record.fields_json);
             return recode::core::Result<void>{};
         });
     ASSERT_TRUE(streamed_instructions.has_value())
         << (streamed_instructions ? "" : streamed_instructions.error().message);
     EXPECT_EQ(streamed_instruction_count, 11178U);
     EXPECT_LT(largest_streamed_record, 1024U * 1024U);
+    std::uint64_t parallel_instruction_hash{14'695'981'039'346'656'037ULL};
+    const auto parallel_instructions = gzf::GzfDatabaseReader::for_each_table_record_parallel(
+        output.path(), *instruction_table, 8U, [&](gzf::GzfDatabaseRecord record) {
+            add_row_to_hash(parallel_instruction_hash, record.key);
+            add_row_to_hash(parallel_instruction_hash, record.fields_json);
+            return recode::core::Result<void>{};
+        });
+    ASSERT_TRUE(parallel_instructions.has_value())
+        << (parallel_instructions ? "" : parallel_instructions.error().message);
+    EXPECT_EQ(parallel_instructions->records_completed, streamed_instruction_count);
+    EXPECT_EQ(parallel_instruction_hash, serial_instruction_hash);
+    EXPECT_GE(parallel_instructions->worker_count, 2U);
+    EXPECT_LE(parallel_instructions->worker_count, 8U);
+    EXPECT_GE(parallel_instructions->decode_duration_ms, 0.0);
+    EXPECT_LE(parallel_instructions->peak_batch_accounted_bytes, 32U * 1024U * 1024U);
 
     // Resolve persisted symbol IDs to function records before comparing the saved count with Ghidra's public API.
     const auto read_primary_table = [&](std::string_view table_name) {
@@ -341,6 +370,93 @@ TEST_F(GzfArchiveReaderTest, ExtractsAndValidatesNativeBufferFile) {
     }));
 }
 
+/// Measures archive expansion and bounded GZF entity extraction without retaining the large-archive entity set.
+/// Set RECODE_GZF_DIAGNOSTIC_ARCHIVE to an archive path; an optional stop kind measures one expensive stage prefix.
+TEST_F(GzfArchiveReaderTest, LargeArchiveStreamingExtractionDiagnostic) {
+    const auto* archive_text = std::getenv("RECODE_GZF_DIAGNOSTIC_ARCHIVE");
+    if (archive_text == nullptr || *archive_text == '\0')
+        GTEST_SKIP() << "Set RECODE_GZF_DIAGNOSTIC_ARCHIVE to run the opt-in large GZF extraction benchmark";
+    const auto* stop_after_text = std::getenv("RECODE_GZF_DIAGNOSTIC_STOP_AFTER_KIND");
+    const std::string stop_after_kind = stop_after_text == nullptr ? std::string{} : std::string{stop_after_text};
+    if (!stop_after_kind.empty() && stop_after_kind != "instruction" && stop_after_kind != "function" &&
+        stop_after_kind != "reference")
+        FAIL() << "RECODE_GZF_DIAGNOSTIC_STOP_AFTER_KIND accepts instruction, function, or reference";
+
+    const std::filesystem::path archive_path{archive_text};
+    gzf::GzfProjectMigrator migrator;
+    const auto inspection = migrator.validate(recode::core::contracts::MigrationSource{archive_path});
+    ASSERT_TRUE(inspection.has_value()) << (inspection ? "" : inspection.error().message);
+
+    std::uint64_t emitted_entities{};
+    std::uint64_t progress_updates{};
+    std::uint64_t stop_family_total{};
+    std::map<std::string, std::uint64_t> emitted_by_kind;
+    bool stop_family_complete{};
+    bool stop_requested{};
+    const recode::core::contracts::MigrationEntityHandler discard_entity =
+        [&](recode::core::contracts::MigrationEntity entity) -> recode::core::Result<void> {
+            if (stop_family_complete) {
+                stop_requested = true;
+                return std::unexpected(recode::core::Error::make(
+                    recode::core::DiagnosticCode::cancelled,
+                    "The opt-in GZF diagnostic stopped after its requested entity family"));
+            }
+            // Release each moved payload immediately so this diagnostic also exercises the production streaming sink.
+            ++emitted_entities;
+            ++emitted_by_kind[entity.kind];
+            return {};
+        };
+    const recode::core::contracts::MigrationProgressHandler observe_progress =
+        [&](const recode::core::contracts::MigrationProgressSnapshot& snapshot) {
+            ++progress_updates;
+            if (stop_after_kind.empty())
+                return;
+            const auto family = std::ranges::find(snapshot.entities, stop_after_kind,
+                                                  &recode::core::contracts::MigrationEntityProgress::kind);
+            if (family != snapshot.entities.end() && family->complete) {
+                stop_family_total = family->total;
+                stop_family_complete = true;
+            }
+        };
+    const auto started = std::chrono::steady_clock::now();
+    const auto manifest = migrator.extract(*inspection, discard_entity, observe_progress);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    if (!stop_after_kind.empty()) {
+        ASSERT_TRUE(stop_requested) << (manifest ? "The requested family did not stop the diagnostic"
+                                                 : manifest.error().message);
+        ASSERT_FALSE(manifest.has_value());
+        EXPECT_EQ(manifest.error().code, recode::core::DiagnosticCode::cancelled);
+        EXPECT_GT(stop_family_total, 0U);
+        EXPECT_EQ(emitted_by_kind[stop_after_kind], stop_family_total);
+        EXPECT_GT(progress_updates, 0U);
+        std::cout << "Large GZF extraction prefix duration_ms=" << elapsed.count()
+                  << " stop_after=" << stop_after_kind << " family_entities=" << stop_family_total
+                  << " total_entities=" << emitted_entities << '\n';
+        return;
+    }
+
+    ASSERT_TRUE(manifest.has_value()) << (manifest ? "" : manifest.error().message);
+    ASSERT_EQ(manifest->format_id, "ghidra.gzf");
+    std::uint64_t manifest_entities{};
+    std::uint64_t function_count{};
+    std::uint64_t instruction_count{};
+    for (const auto& family : manifest->entities) {
+        manifest_entities += family.total;
+        if (family.kind == "function")
+            function_count = family.total;
+        else if (family.kind == "instruction")
+            instruction_count = family.total;
+    }
+    EXPECT_EQ(emitted_entities, manifest_entities);
+    EXPECT_GT(function_count, 150'000U);
+    EXPECT_GT(instruction_count, 6'000'000U);
+    EXPECT_GT(progress_updates, 0U);
+    std::cout << "Large GZF extraction-only duration_ms=" << elapsed.count()
+              << " entities=" << emitted_entities << " functions=" << function_count
+              << " instructions=" << instruction_count << '\n';
+}
+
 /// Verifies native ProgramDB extraction emits its complete common type catalog as individual category-preserving
 /// headers, along with saved function parameters, direct control-flow targets, and manager records.
 TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
@@ -349,6 +465,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     ASSERT_TRUE(unpacked.has_value()) << (unpacked ? "" : unpacked.error().message);
     const auto archive = gzf::GzfArchiveReader::inspect(GZF_TEST_FIXTURE_PATH);
     ASSERT_TRUE(archive.has_value()) << (archive ? "" : archive.error().message);
+    const auto source_catalog = gzf::GzfDatabaseReader::read_table_catalog(output.path());
+    ASSERT_TRUE(source_catalog.has_value()) << (source_catalog ? "" : source_catalog.error().message);
 
     recode::core::contracts::MigrationSourceInspection inspection;
     inspection.format = recode::core::contracts::MigrationFormat{
@@ -362,6 +480,7 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
 
     std::vector<recode::core::contracts::MigrationEntity> entities;
     std::vector<recode::core::contracts::MigrationProgressSnapshot> progress;
+    telemetry::DiagnosticCaptureScope migration_logs;
     // The callback retains each entity and returns a successful project-sink result for this extraction-only test.
     const recode::core::contracts::MigrationEntityHandler accept =
         [&](recode::core::contracts::MigrationEntity entity) -> recode::core::Result<void> {
@@ -373,6 +492,330 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     const auto manifest =
         gzf::GzfEntityExtractor::extract(output.path(), inspection, accept, report);
     ASSERT_TRUE(manifest.has_value()) << (manifest ? "" : manifest.error().message);
+
+    // The reference-count scan overlaps source indexing, while the later edge-transform pool reports its own bounded
+    // worker and batch metrics after the snapshot sink accepts every relationship in source order.
+    const auto reference_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.indexed_column == -1 && table.name == "FROM REFS";
+    });
+    const auto expects_reference_worker = reference_table != source_catalog->end() &&
+                                          reference_table->record_count >= 256U;
+    EXPECT_EQ(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        return log.message == "GZF reference counting overlapped with source indexing";
+    }), expects_reference_worker);
+    if (expects_reference_worker) {
+        EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+            if (log.message != "GZF migration source scan completed")
+                return false;
+            const auto phase = std::ranges::find(log.fields, "recode.migration.phase", &telemetry::Field::key);
+            const auto completed = std::ranges::find(
+                log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
+            const auto total = std::ranges::find(log.fields, "recode.migration.source_rows_total", &telemetry::Field::key);
+            return phase != log.fields.end() && completed != log.fields.end() && total != log.fields.end() &&
+                   std::get_if<std::string>(&phase->value) != nullptr &&
+                   *std::get_if<std::string>(&phase->value) == "reference_count" &&
+                   std::get_if<std::int64_t>(&completed->value) != nullptr &&
+                   std::get_if<std::int64_t>(&total->value) != nullptr &&
+                   *std::get_if<std::int64_t>(&completed->value) == *std::get_if<std::int64_t>(&total->value);
+        }));
+    }
+    const auto reference_family = std::ranges::find(
+        manifest->entities, "reference", &recode::core::contracts::MigrationEntityProgress::kind);
+    ASSERT_NE(reference_family, manifest->entities.end());
+    const bool expects_parallel_reference_transform = reference_family->total >= 4'096U &&
+        std::thread::hardware_concurrency() > 2U;
+    const auto reference_import = std::ranges::find_if(migration_logs.logs(), [](const auto& log) {
+        return log.message == "GZF reference import completed";
+    });
+    ASSERT_NE(reference_import, migration_logs.logs().end());
+    const auto reference_metric = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(reference_import->fields, key, &telemetry::Field::key);
+        if (field == reference_import->fields.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value == nullptr ? std::nullopt : std::optional<std::int64_t>{*value};
+    };
+    const auto reference_duration_metric = [&](std::string_view key) -> std::optional<double> {
+        const auto field = std::ranges::find(reference_import->fields, key, &telemetry::Field::key);
+        if (field == reference_import->fields.end())
+            return std::nullopt;
+        const auto* value = std::get_if<double>(&field->value);
+        return value == nullptr ? std::nullopt : std::optional<double>{*value};
+    };
+    EXPECT_EQ(reference_metric("recode.migration.reference_entities_completed"),
+              static_cast<std::int64_t>(reference_family->total));
+    EXPECT_EQ(reference_metric("recode.migration.reference_rows_completed"),
+              reference_table == source_catalog->end()
+                  ? std::optional<std::int64_t>{0}
+                  : std::optional<std::int64_t>{static_cast<std::int64_t>(reference_table->record_count)});
+    EXPECT_EQ(reference_metric("recode.migration.reference_worker_count").value_or(0) >= 2,
+              expects_parallel_reference_transform);
+    EXPECT_EQ(reference_metric("recode.migration.reference_record_decode_worker_count").value_or(0) >= 2,
+              expects_parallel_reference_transform);
+    if (expects_parallel_reference_transform) {
+        const auto workers = reference_metric("recode.migration.reference_worker_count");
+        const auto peak_batch_bytes = reference_metric("recode.migration.reference_peak_batch_accounted_bytes");
+        const auto decode_workers = reference_metric("recode.migration.reference_record_decode_worker_count");
+        const auto decode_peak_batch_bytes = reference_metric(
+            "recode.migration.reference_record_decode_peak_batch_accounted_bytes");
+        EXPECT_TRUE(workers.has_value());
+        EXPECT_LE(workers.value_or(0), 8);
+        EXPECT_TRUE(peak_batch_bytes.has_value());
+        EXPECT_LE(peak_batch_bytes.value_or(0), 8 * 1024 * 1024);
+        EXPECT_TRUE(decode_workers.has_value());
+        EXPECT_LE(decode_workers.value_or(0), 8);
+        EXPECT_TRUE(decode_peak_batch_bytes.has_value());
+        EXPECT_LE(decode_peak_batch_bytes.value_or(0), 32 * 1024 * 1024);
+        EXPECT_GE(reference_duration_metric("recode.migration.reference_transform_duration_ms").value_or(-1.0), 0.0);
+        EXPECT_GE(reference_duration_metric("recode.migration.reference_emit_duration_ms").value_or(-1.0), 0.0);
+        EXPECT_GE(reference_duration_metric("recode.migration.reference_record_decode_duration_ms").value_or(-1.0),
+                  0.0);
+    }
+
+    // Extraction telemetry must show where time is spent and reconcile planned family totals with emitted entities.
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF migration source scan completed")
+            return false;
+        const auto phase = std::ranges::find(log.fields, "recode.migration.phase", &telemetry::Field::key);
+        const auto table = std::ranges::find(log.fields, "recode.migration.source_table", &telemetry::Field::key);
+        const auto completed = std::ranges::find(
+            log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
+        const auto total = std::ranges::find(log.fields, "recode.migration.source_rows_total", &telemetry::Field::key);
+        return phase != log.fields.end() && table != log.fields.end() &&
+               completed != log.fields.end() && total != log.fields.end() &&
+               std::get_if<std::string>(&phase->value) != nullptr &&
+               *std::get_if<std::string>(&phase->value) == "entity_table" &&
+               std::get_if<std::string>(&table->value) != nullptr &&
+               *std::get_if<std::string>(&table->value) == "Instructions" &&
+               std::get_if<std::int64_t>(&completed->value) != nullptr &&
+               std::get_if<std::int64_t>(&total->value) != nullptr &&
+               *std::get_if<std::int64_t>(&completed->value) == *std::get_if<std::int64_t>(&total->value) &&
+               *std::get_if<std::int64_t>(&total->value) > 0;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF migration extraction progress")
+            return false;
+        const auto phase = std::ranges::find(log.fields, "recode.migration.phase", &telemetry::Field::key);
+        const auto completed = std::ranges::find(log.fields, "recode.migration.completed_work", &telemetry::Field::key);
+        const auto total = std::ranges::find(log.fields, "recode.migration.total_work", &telemetry::Field::key);
+        return phase != log.fields.end() && completed != log.fields.end() && total != log.fields.end() &&
+               std::get_if<std::string>(&phase->value) != nullptr &&
+               *std::get_if<std::string>(&phase->value) == "extraction" &&
+               std::get_if<std::int64_t>(&completed->value) != nullptr &&
+               std::get_if<std::int64_t>(&total->value) != nullptr &&
+               *std::get_if<std::int64_t>(&completed->value) > 0 &&
+               *std::get_if<std::int64_t>(&completed->value) == *std::get_if<std::int64_t>(&total->value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF migration entity family planned")
+            return false;
+        const auto kind = std::ranges::find(log.fields, "recode.migration.entity_kind", &telemetry::Field::key);
+        const auto total = std::ranges::find(log.fields, "recode.migration.family_total", &telemetry::Field::key);
+        return kind != log.fields.end() && total != log.fields.end() &&
+               std::get_if<std::string>(&kind->value) != nullptr &&
+               *std::get_if<std::string>(&kind->value) == "function" &&
+               std::get_if<std::int64_t>(&total->value) != nullptr &&
+               *std::get_if<std::int64_t>(&total->value) == 408;
+    }));
+    // The bounded immutable datatype lookup is built once so Data rows reuse exact IDs/names without per-row joins.
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF defined-data datatype lookup completed")
+            return false;
+        const auto entries = std::ranges::find(
+            log.fields, "recode.migration.data_type_lookup_entries", &telemetry::Field::key);
+        return entries != log.fields.end() && std::get_if<std::int64_t>(&entries->value) != nullptr &&
+               *std::get_if<std::int64_t>(&entries->value) >= 4'837;
+    }));
+    // Most saved Data rows are not strings; their repeated negative type answers must also avoid repeated SQL probes.
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF string-type resolver cache completed")
+            return false;
+        const auto negative_hits = std::ranges::find(
+            log.fields, "recode.migration.string_type_negative_cache_hits", &telemetry::Field::key);
+        const auto misses = std::ranges::find(
+            log.fields, "recode.migration.string_type_cache_misses", &telemetry::Field::key);
+        return negative_hits != log.fields.end() && misses != log.fields.end() &&
+               std::get_if<std::int64_t>(&negative_hits->value) != nullptr &&
+               std::get_if<std::int64_t>(&misses->value) != nullptr &&
+               *std::get_if<std::int64_t>(&negative_hits->value) > 0 &&
+               *std::get_if<std::int64_t>(&misses->value) > 0;
+    }));
+    // Repeated strings in one saved memory range share one immutable copy within the fixed 32 MiB cache budget.
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF memory-range cache completed")
+            return false;
+        const auto hits = std::ranges::find(
+            log.fields, "recode.migration.memory_range_cache_hits", &telemetry::Field::key);
+        const auto peak_bytes = std::ranges::find(
+            log.fields, "recode.migration.memory_range_cache_peak_bytes", &telemetry::Field::key);
+        const auto limit_bytes = std::ranges::find(
+            log.fields, "recode.migration.memory_range_cache_limit_bytes", &telemetry::Field::key);
+        return hits != log.fields.end() && peak_bytes != log.fields.end() && limit_bytes != log.fields.end() &&
+               std::get_if<std::int64_t>(&hits->value) != nullptr &&
+               std::get_if<std::int64_t>(&peak_bytes->value) != nullptr &&
+               std::get_if<std::int64_t>(&limit_bytes->value) != nullptr &&
+               *std::get_if<std::int64_t>(&hits->value) > 0 &&
+               *std::get_if<std::int64_t>(&peak_bytes->value) <= 32 * 1024 * 1024 &&
+               *std::get_if<std::int64_t>(&peak_bytes->value) <= *std::get_if<std::int64_t>(&limit_bytes->value);
+    }));
+    // The native integration fixture is large enough to exercise ordered parallel Data and Function Data imports.
+    std::string data_worker_fallback_reason;
+    std::string data_worker_plan_summary;
+    for (const auto& log : migration_logs.logs()) {
+        if (log.message == "GZF Data worker pool initialized") {
+            const auto requested = std::ranges::find(
+                log.fields, "recode.migration.data_worker_count_requested", &telemetry::Field::key);
+            const auto created = std::ranges::find(
+                log.fields, "recode.migration.data_worker_count_created", &telemetry::Field::key);
+            const auto total = std::ranges::find(
+                log.fields, "recode.migration.data_rows_total", &telemetry::Field::key);
+            if (requested != log.fields.end() && created != log.fields.end() && total != log.fields.end())
+                data_worker_plan_summary = std::to_string(std::get<std::int64_t>(requested->value)) + "/" +
+                                           std::to_string(std::get<std::int64_t>(created->value)) + " workers for " +
+                                           std::to_string(std::get<std::int64_t>(total->value)) + " rows";
+        }
+        if (log.message != "GZF parallel Data import unavailable; using serial source joins")
+            continue;
+        const auto failure = std::ranges::find(
+            log.fields, "recode.migration.worker_reader_failure", &telemetry::Field::key);
+        if (failure != log.fields.end())
+            if (const auto* message = std::get_if<std::string>(&failure->value))
+                data_worker_fallback_reason = *message;
+    }
+    const bool parallel_data_import_completed = std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF Data import completed")
+            return false;
+        const auto workers = std::ranges::find(
+            log.fields, "recode.migration.data_worker_count", &telemetry::Field::key);
+        const auto rows = std::ranges::find(
+            log.fields, "recode.migration.data_rows_completed", &telemetry::Field::key);
+        return workers != log.fields.end() && rows != log.fields.end() &&
+               std::get_if<std::int64_t>(&workers->value) != nullptr &&
+               std::get_if<std::int64_t>(&rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&workers->value) >= 2 &&
+               *std::get_if<std::int64_t>(&workers->value) <= 8 &&
+               *std::get_if<std::int64_t>(&rows->value) == 3'179;
+    });
+    EXPECT_TRUE(parallel_data_import_completed)
+        << "Data worker plan: " << data_worker_plan_summary << "; fallback: " << data_worker_fallback_reason;
+    // The native fixture has enough x86-64 instructions to exercise the isolated decoder pool and its worker cap.
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF instruction decoding completed")
+            return false;
+        const auto workers = std::ranges::find(
+            log.fields, "recode.migration.instruction_worker_count", &telemetry::Field::key);
+        const auto rows = std::ranges::find(
+            log.fields, "recode.migration.instruction_rows_completed", &telemetry::Field::key);
+        return workers != log.fields.end() && rows != log.fields.end() &&
+               std::get_if<std::int64_t>(&workers->value) != nullptr &&
+               std::get_if<std::int64_t>(&rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&workers->value) >= 2 &&
+               *std::get_if<std::int64_t>(&workers->value) <= 15 &&
+               *std::get_if<std::int64_t>(&rows->value) == 11'178;
+    }));
+    const bool parallel_function_import_completed = std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF function import completed")
+            return false;
+        const auto workers = std::ranges::find(
+            log.fields, "recode.migration.function_worker_count", &telemetry::Field::key);
+        const auto rows = std::ranges::find(
+            log.fields, "recode.migration.function_rows_completed", &telemetry::Field::key);
+        return workers != log.fields.end() && rows != log.fields.end() &&
+               std::get_if<std::int64_t>(&workers->value) != nullptr &&
+               std::get_if<std::int64_t>(&rows->value) != nullptr &&
+               *std::get_if<std::int64_t>(&workers->value) >= 2 &&
+               *std::get_if<std::int64_t>(&workers->value) <= 12 &&
+               *std::get_if<std::int64_t>(&rows->value) == 408;
+    });
+    EXPECT_TRUE(parallel_function_import_completed);
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF function import completed")
+            return false;
+        const auto transform = std::ranges::find(
+            log.fields, "recode.migration.function_transform_duration_ms", &telemetry::Field::key);
+        const auto emission = std::ranges::find(
+            log.fields, "recode.migration.function_emit_duration_ms", &telemetry::Field::key);
+        const auto* transform_ms = transform == log.fields.end() ? nullptr : std::get_if<double>(&transform->value);
+        const auto* emission_ms = emission == log.fields.end() ? nullptr : std::get_if<double>(&emission->value);
+        return transform_ms != nullptr && emission_ms != nullptr && *transform_ms >= 0.0 && *emission_ms >= 0.0;
+    }));
+    // The capped shared cache must eliminate both random function-symbol probes and per-function range queries.
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF function import completed")
+            return false;
+        const auto read_count = [&](std::string_view key) -> std::optional<std::int64_t> {
+            const auto field = std::ranges::find(log.fields, key, &telemetry::Field::key);
+            if (field == log.fields.end())
+                return std::nullopt;
+            const auto* value = std::get_if<std::int64_t>(&field->value);
+            return value == nullptr ? std::nullopt : std::optional<std::int64_t>{*value};
+        };
+        const auto read_boolean = [&](std::string_view key) -> std::optional<bool> {
+            const auto field = std::ranges::find(log.fields, key, &telemetry::Field::key);
+            if (field == log.fields.end())
+                return std::nullopt;
+            const auto* value = std::get_if<bool>(&field->value);
+            return value == nullptr ? std::nullopt : std::optional<bool>{*value};
+        };
+        return read_count("recode.migration.function_symbol_cache_hits") == 408 &&
+               read_count("recode.migration.function_symbol_cache_misses") == 0 &&
+               read_count("recode.migration.function_type_lookup_hits").value_or(0) > 0 &&
+               read_count("recode.migration.function_type_lookup_catalog_misses").value_or(-1) >= 0 &&
+               read_count("recode.migration.function_type_lookup_fallbacks") == 0 &&
+               read_count("recode.migration.function_convention_lookup_hits").value_or(0) > 0 &&
+               read_count("recode.migration.function_convention_lookup_catalog_misses").value_or(-1) >= 0 &&
+               read_count("recode.migration.function_convention_lookup_fallbacks") == 0 &&
+               read_boolean("recode.migration.function_type_lookup_complete") == true &&
+               read_boolean("recode.migration.function_convention_lookup_complete") == true &&
+               read_count("recode.migration.function_range_cache_complete") == 1 &&
+               read_count("recode.migration.function_range_cache_lookups") == 408 &&
+               read_count("recode.migration.function_parameter_owner_index_complete") == 1 &&
+               read_count("recode.migration.function_parameter_owner_index_entries").value_or(0) > 0 &&
+               read_count("recode.migration.function_parameter_owner_index_bytes").value_or(0) <=
+                   24 * 1024 * 1024 &&
+               read_count("recode.migration.function_parameter_empty_owner_skips").value_or(0) > 0;
+    }));
+    const bool parallel_auxiliary_record_import_completed = std::ranges::any_of(
+        migration_logs.logs(), [](const auto& log) {
+            if (log.message != "GZF auxiliary-record import completed")
+                return false;
+            const auto workers = std::ranges::find(
+                log.fields, "recode.migration.worker_count", &telemetry::Field::key);
+            const auto rows = std::ranges::find(
+                log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
+            return workers != log.fields.end() && rows != log.fields.end() &&
+                   std::get_if<std::int64_t>(&workers->value) != nullptr &&
+                   std::get_if<std::int64_t>(&rows->value) != nullptr &&
+                   *std::get_if<std::int64_t>(&workers->value) >= 2 &&
+                   *std::get_if<std::int64_t>(&workers->value) <= 8 &&
+                   *std::get_if<std::int64_t>(&rows->value) >= 256;
+        });
+    EXPECT_TRUE(parallel_auxiliary_record_import_completed);
+
+    // Compare embedded source provenance with the archive rows so direct JSON-byte reuse cannot omit or rewrite fields.
+    const auto function_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Function Data" && table.indexed_column == -1;
+    });
+    const auto symbols_table = std::ranges::find_if(*source_catalog, [](const auto& table) {
+        return table.name == "Symbols" && table.indexed_column == -1;
+    });
+    ASSERT_NE(function_table, source_catalog->end());
+    ASSERT_NE(symbols_table, source_catalog->end());
+    const auto source_function_rows =
+        gzf::GzfDatabaseReader::read_table_records(output.path(), *function_table);
+    const auto source_symbol_rows =
+        gzf::GzfDatabaseReader::read_table_records(output.path(), *symbols_table);
+    ASSERT_TRUE(source_function_rows.has_value());
+    ASSERT_TRUE(source_symbol_rows.has_value());
+    std::map<std::string, nlohmann::json> source_function_fields_by_id;
+    std::map<std::string, nlohmann::json> source_symbol_fields_by_id;
+    for (const auto& row : *source_function_rows)
+        source_function_fields_by_id.emplace(row.key, nlohmann::json::parse(row.fields_json));
+    for (const auto& row : *source_symbol_rows)
+        if (source_function_fields_by_id.contains(row.key) && field_value(row.fields_json, "Symbol Type") == 5)
+            source_symbol_fields_by_id.emplace(row.key, nlohmann::json::parse(row.fields_json));
+    ASSERT_EQ(source_function_fields_by_id.size(), 408U);
+    ASSERT_EQ(source_symbol_fields_by_id.size(), source_function_fields_by_id.size());
 
     std::map<std::string, std::size_t> counts;
     std::set<std::string> function_names;
@@ -410,6 +853,13 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
         if (entity.kind == "function") {
             const auto payload = nlohmann::json::parse(entity.payload_json);
             const auto name = payload.value("name", std::string{});
+            const auto source_id = payload.value("source_function_id", std::string{});
+            const auto source_function_fields = source_function_fields_by_id.find(source_id);
+            const auto source_symbol_fields = source_symbol_fields_by_id.find(source_id);
+            ASSERT_NE(source_function_fields, source_function_fields_by_id.end()) << entity.source_id;
+            ASSERT_NE(source_symbol_fields, source_symbol_fields_by_id.end()) << entity.source_id;
+            EXPECT_EQ(payload.at("function_fields"), source_function_fields->second) << entity.source_id;
+            EXPECT_EQ(payload.at("symbol_fields"), source_symbol_fields->second) << entity.source_id;
             EXPECT_FALSE(name.empty()) << entity.source_id;
             ASSERT_TRUE(payload.at("namespace").is_string()) << entity.source_id;
             ASSERT_TRUE(payload.at("body_ranges").is_array()) << entity.source_id;

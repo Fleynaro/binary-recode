@@ -2638,6 +2638,35 @@ private:
         }
     }
 
+    /// Appends a UTF-8 JSON string to a compact record buffer without constructing a generic JSON DOM.
+    /// @param destination Reusable snapshot line that receives one quoted and escaped string value.
+    /// @param value UTF-8 entity kind or source identity supplied by the validated migration provider.
+    /// @return Nothing; bytes outside JSON's required quote, backslash, and control escaping remain unchanged.
+    static void append_migration_json_string(std::string& destination, std::string_view value) {
+        static constexpr std::string_view hexadecimal_digits{"0123456789abcdef"};
+        destination.push_back('"');
+        for (const unsigned char character : value) {
+            switch (character) {
+            case '"': destination.append("\\\""); break;
+            case '\\': destination.append("\\\\"); break;
+            case '\b': destination.append("\\b"); break;
+            case '\f': destination.append("\\f"); break;
+            case '\n': destination.append("\\n"); break;
+            case '\r': destination.append("\\r"); break;
+            case '\t': destination.append("\\t"); break;
+            default:
+                if (character < 0x20U) {
+                    destination.append("\\u00");
+                    destination.push_back(hexadecimal_digits[character >> 4U]);
+                    destination.push_back(hexadecimal_digits[character & 0x0fU]);
+                } else {
+                    destination.push_back(static_cast<char>(character));
+                }
+            }
+        }
+        destination.push_back('"');
+    }
+
     /// Validates a source, extracts a common snapshot, and publishes one durable migrated project.
     /// @param params RPC object with formatId, sourcePath, destinationPath, and optional projectName.
     /// @param state_lock Backend-state lock protecting the current project transition and cleanup.
@@ -2777,7 +2806,13 @@ private:
         const auto temporary = MigrationSnapshotFile::create();
         if (!temporary)
             throw RpcError{-32001, temporary.error().message};
-        std::ofstream snapshot_output(temporary->path(), std::ios::binary | std::ios::trunc);
+        // One bounded reusable stream buffer and one line write per entity avoid formatted iostream/DOM work in the
+        // multi-million-record hot path. A previous unusually large payload cannot keep its capacity forever.
+        std::vector<char> snapshot_stream_buffer(1024U * 1024U);
+        std::ofstream snapshot_output;
+        static_cast<void>(snapshot_output.rdbuf()->pubsetbuf(
+            snapshot_stream_buffer.data(), static_cast<std::streamsize>(snapshot_stream_buffer.size())));
+        snapshot_output.open(temporary->path(), std::ios::binary | std::ios::trunc);
         if (!snapshot_output)
             throw RpcError{-32001, "Unable to create the normalized migration snapshot"};
         outcome.stage = "extract_source";
@@ -2785,19 +2820,21 @@ private:
         std::string source_program_name = inspection->source_name;
         std::string architecture = "unknown";
         std::string compiler = "unknown";
+        std::string snapshot_line;
+        snapshot_line.reserve(1024U);
         const core::contracts::MigrationEntityHandler accept = [&](core::contracts::MigrationEntity entity)
             -> core::Result<void> {
-            JsonValue payload;
-            try {
-                payload = JsonValue::parse(entity.payload_json);
-            } catch (const std::exception&) {
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::parse_failure, "A migration provider emitted invalid entity JSON"));
-            }
-            if (!payload.is_object())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::parse_failure, "A migration provider emitted a non-object entity payload"));
+            // MigrationEntity's contract requires one JSON object; registered providers build it with their typed
+            // serializers, and the durable snapshot reader validates every record during projection application.
+            // Avoid a second parse here because a six-million-instruction archive would repeat it for every row.
             if (entity.kind == "program") {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migration provider emitted invalid Program JSON"));
+                }
                 program_metadata = payload;
                 if (const auto* name = payload.find("name"); name != nullptr && name->is_string())
                     source_program_name = name->string();
@@ -2807,28 +2844,50 @@ private:
                     compiler_id != nullptr && compiler_id->is_string())
                     compiler = compiler_id->string();
             }
-            snapshot_output << object({{"record", "entity"},
-                                       {"schema_version", std::int64_t{1}},
-                                       {"kind", entity.kind},
-                                       {"source_id", entity.source_id},
-                                       {"payload", std::move(payload)}}).stringify()
-                           << '\n';
+            if (entity.payload_json.size() >
+                static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch, "A migration entity exceeds the snapshot write limit"));
+            snapshot_line.clear();
+            snapshot_line.append("{\"record\":\"entity\",\"schema_version\":1,\"kind\":");
+            append_migration_json_string(snapshot_line, entity.kind);
+            snapshot_line.append(",\"source_id\":");
+            append_migration_json_string(snapshot_line, entity.source_id);
+            snapshot_line.append(",\"payload\":");
+            snapshot_line.append(entity.payload_json);
+            snapshot_line.append("}\n");
+            snapshot_output.write(snapshot_line.data(), static_cast<std::streamsize>(snapshot_line.size()));
             if (!snapshot_output)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::io_failure, "Unable to write the normalized migration snapshot"));
+            if (snapshot_line.capacity() > 64U * 1024U * 1024U) {
+                std::string{}.swap(snapshot_line);
+                snapshot_line.reserve(1024U);
+            }
             return {};
         };
-        auto manifest = migrator.extract(core::contracts::MigrationSource{source_path}, accept, report);
-        if (!manifest) {
-            outcome.failure_category = "source_extraction_failed";
-            publish_failure(manifest.error().message);
-            span.fail(manifest.error(), "extract_source");
-            throw RpcError{-32001, manifest.error().message};
-        }
+        const auto manifest_result = [&]() -> core::Result<core::contracts::MigrationManifest> {
+            telemetry::Span snapshot_span{"rpc.project.migrate.extract_snapshot", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "project"};
+            snapshot_span.attribute("recode.migration.format_id", format.id);
+            auto result = migrator.extract(*inspection, accept, report);
+            if (!result) {
+                snapshot_span.fail(result.error(), "extract_source");
+                outcome.failure_category = "source_extraction_failed";
+                publish_failure(result.error().message);
+                span.fail(result.error(), "extract_source");
+                return std::unexpected(result.error());
+            }
+            snapshot_span.result("completed");
+            return result;
+        }();
+        if (!manifest_result)
+            throw RpcError{-32001, manifest_result.error().message};
+        const auto& manifest = *manifest_result;
         std::uint64_t entity_total{};
         JsonValue::Object entity_counts;
         JsonValue::Array entity_summaries;
-        for (const auto& entity : manifest->entities) {
+        for (const auto& entity : manifest.entities) {
             if (entity.total > std::numeric_limits<std::uint64_t>::max() - entity_total)
                 throw RpcError{-32001, "The migration entity total exceeds the supported project range"};
             entity_total += entity.total;
@@ -2847,6 +2906,18 @@ private:
         snapshot_output.close();
         if (!snapshot_output)
             throw RpcError{-32001, "Unable to finish the normalized migration snapshot"};
+        std::error_code snapshot_size_error;
+        const auto normalized_snapshot_bytes = std::filesystem::file_size(temporary->path(), snapshot_size_error);
+        if (snapshot_size_error)
+            throw RpcError{-32001, "Unable to measure the normalized migration snapshot"};
+        telemetry::log_required(
+            telemetry::Severity::info, "project", "Normalized migration snapshot extraction completed",
+            std::array{telemetry::Field{"recode.migration.format_id", format.id},
+                       telemetry::Field{"recode.migration.entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           entity_total, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.snapshot_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           normalized_snapshot_bytes,
+                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
         const auto entity_counts_json = JsonValue{entity_counts}.stringify();
 
         auto projected_progress = last_progress;
@@ -2856,7 +2927,7 @@ private:
         projected_progress.completed_work = projected_progress.total_work == 0U
                                                 ? 0U
                                                 : projected_progress.total_work / 2U;
-        projected_progress.entities = manifest->entities;
+        projected_progress.entities = manifest.entities;
         last_progress = projected_progress;
         publish_migration_progress(projected_progress, ++notification_sequence);
 
@@ -2886,7 +2957,7 @@ private:
             source_metadata.object().emplace("program", std::move(program_metadata));
             const auto persisted = project_state_.facade->import_migration_snapshot(
                 temporary->path(), format.id, source_program_name, inspection->path.generic_string(),
-                manifest->source_snapshot_id, entity_counts_json, source_metadata.stringify());
+                manifest.source_snapshot_id, entity_counts_json, source_metadata.stringify());
             if (!persisted) {
                 outcome.failure_category = "project_persistence_failed";
                 publish_failure(persisted.error().message);
@@ -2935,7 +3006,7 @@ private:
             completed_progress.message = "Project migration completed";
             completed_progress.active_kind.clear();
             completed_progress.completed_work = completed_progress.total_work;
-            completed_progress.entities = manifest->entities;
+            completed_progress.entities = manifest.entities;
             last_progress = completed_progress;
             publish_migration_progress(completed_progress, ++notification_sequence);
             span.attribute("recode.migration.entity_count", bounded_json_integer(entity_total).integer());
@@ -2966,9 +3037,9 @@ private:
                 .architecture = project_state_.descriptor.architecture,
                 .compiler = project_state_.descriptor.compiler});
             auto response = object({{"project", status.at("project")},
-                                    {"manifest", object({{"formatId", manifest->format_id},
+                                    {"manifest", object({{"formatId", manifest.format_id},
                                                          {"sourceName", source_program_name},
-                                                         {"sourceSnapshotId", manifest->source_snapshot_id},
+                                                         {"sourceSnapshotId", manifest.source_snapshot_id},
                                                          {"metadata", JsonValue::parse(source_metadata.stringify())},
                                                          {"entityCounts", JsonValue{std::move(entity_counts)}},
                                                          {"entities", JsonValue{std::move(entity_summaries)}}})},

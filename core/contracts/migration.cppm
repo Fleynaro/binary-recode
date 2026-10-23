@@ -149,6 +149,18 @@ public:
     [[nodiscard]] virtual Result<MigrationManifest>
     extract(const MigrationSource& source, const MigrationEntityHandler& accept,
             const MigrationProgressHandler& report = {}) const = 0;
+
+    /// Extracts a source whose format and filesystem identity were already validated by this provider.
+    /// @param inspection Canonical source metadata returned by validate for this provider's format.
+    /// @param accept Called once per normalized entity; returning an error stops extraction.
+    /// @param report Receives bounded stage and entity-family updates during extraction.
+    /// @return Snapshot identity and exact entity totals, or the first extraction or sink error. Providers may override
+    /// this overload to reuse expensive validation metadata; the default preserves compatibility by validating again.
+    [[nodiscard]] virtual Result<MigrationManifest>
+    extract(const MigrationSourceInspection& inspection, const MigrationEntityHandler& accept,
+            const MigrationProgressHandler& report = {}) const {
+        return extract(MigrationSource{inspection.path}, accept, report);
+    }
 };
 
 } // namespace recode::core::contracts

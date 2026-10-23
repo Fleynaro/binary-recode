@@ -32,3 +32,7 @@ SQLite FTS5 is a runtime requirement for project-wide event search. The vcpkg ma
 An abrupt process termination can also leave a flushed temporary file before rename or an unreferenced digest file after rename. Both remain harmless to committed history and are retained until a reference-aware cleanup policy is implemented.
 
 Event-history list pages contain bounded descriptions; complete payload bytes are fetched only when the inspector requests one selected event.
+
+### Migration snapshot projection batches
+
+`sqlite_projection_store.cppm` streams the immutable normalized snapshot in bounded chunks and applies `migration_entities` in batches of at most 512 rows and 4 MiB of compact payload JSON. A single record may use up to the snapshot record limit and is inserted alone when it exceeds the batch byte budget. `SqliteTextView` parameters borrow the row strings only until the synchronous cached statement step; `SQLITE_TRANSIENT` makes SQLite own its copy before the batch is released. Logical references still pass through the normal reference projection reducer, and manifest counts are validated against all streamed rows before the enclosing transaction can commit.

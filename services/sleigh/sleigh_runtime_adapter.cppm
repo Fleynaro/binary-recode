@@ -873,15 +873,23 @@ std::filesystem::path resolve_sla_path(std::filesystem::path sla_path) {
 /// Holds decoder-local input/context state and a reference to the shared legacy runtime.
 class Decoder::Implementation {
 public:
-    /// Constructs an implementation and loads the compiled specification once.
-    explicit Implementation(std::filesystem::path path)
+    /// Constructs an implementation and either reuses or isolates the compiled translator runtime.
+    /// @param path Compiled specification path resolved from the public decoder argument.
+    /// @param runtime_sharing Policy controlling whether another decoder may use the same mutable translator.
+    explicit Implementation(std::filesystem::path path, DecoderRuntimeSharing runtime_sharing)
         : sla_path_(resolve_sla_path(std::move(path))), image_(),
           context_(std::make_unique<sleigh_runtime::ghidra::ContextInternal>()), runtime_() {
         if (!std::filesystem::is_regular_file(sla_path_)) {
             throw std::runtime_error("SLA file does not exist: " + sla_path_.string());
         }
         try {
-            runtime_ = shared_sleigh_runtime(sla_path_);
+            if (runtime_sharing == DecoderRuntimeSharing::shared) {
+                runtime_ = shared_sleigh_runtime(sla_path_);
+            } else {
+                // Migration workers need independent mutable translators; the shared cache would serialize them.
+                runtime_ = std::make_shared<SharedSleighRuntime>(
+                    sla_path_, specification_content_fingerprint(sla_path_));
+            }
             std::scoped_lock lock(runtime_->mutex);
             runtime_->translator_->attach(&image_, context_.get());
         } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
@@ -998,9 +1006,11 @@ private:
     std::shared_ptr<SharedSleighRuntime> runtime_;
 };
 
-/// Loads a compiled binary SLA specification.
-Decoder::Decoder(std::filesystem::path sla_path)
-    : implementation_(std::make_unique<Implementation>(std::move(sla_path))) {}
+/// Loads a compiled binary SLA specification using the caller-selected runtime-sharing policy.
+/// @param sla_path Compiled language specification path or filename resolved by this module.
+/// @param runtime_sharing Shared mode minimizes duplicate tables; isolated mode gives this decoder an independent lock.
+Decoder::Decoder(std::filesystem::path sla_path, DecoderRuntimeSharing runtime_sharing)
+    : implementation_(std::make_unique<Implementation>(std::move(sla_path), runtime_sharing)) {}
 
 /// Releases the owning runtime implementation.
 Decoder::~Decoder() = default;

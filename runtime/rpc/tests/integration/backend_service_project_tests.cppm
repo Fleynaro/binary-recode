@@ -88,6 +88,58 @@ TEST_F(BackendServiceIntegrationTest, ProjectCreateRejectsUnknownFixtureProfile)
         -32602, "fixtureProfile");
 }
 
+/// Verifies a complete GZF snapshot is batch-projected and its committed SQLite row count matches the import manifest.
+/// This focused case covers multi-row inserts without running the expensive decompilation sweep for all local functions.
+TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesInBoundedBatches) {
+    const auto project_root = std::filesystem::temp_directory_path() /
+                              ("recode-runtime-rpc-gzf-projection-batch-" +
+                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService migration_service;
+    std::vector<recode::runtime::rpc::JsonValue> progress;
+    migration_service.set_migration_progress_publisher(
+        [&](recode::runtime::rpc::JsonValue snapshot) { progress.push_back(std::move(snapshot)); });
+
+    const auto imported = migration_service.handle(
+        "project/migrate", object({{"formatId", "ghidra.gzf"},
+                                   {"sourcePath", RECODE_RUNTIME_RPC_GZF_FIXTURE_PATH},
+                                   {"destinationPath", project_root.string()},
+                                   {"projectName", "GZF projection batch integration"}}));
+    ASSERT_EQ(imported.at("manifest").at("formatId").string(), "ghidra.gzf");
+    const auto& counts = imported.at("manifest").at("entityCounts");
+    EXPECT_EQ(counts.at("function").integer(), 408);
+    EXPECT_EQ(counts.at("data_type").integer(), 4'837);
+    EXPECT_EQ(counts.at("instruction").integer(), 11'178);
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.back().at("phase").string(), "complete");
+    EXPECT_EQ(progress.back().at("percent").integer(), 100);
+
+    const auto projection_path = project_root / ".recode" / "runtime" / "projection.sqlite";
+    ASSERT_TRUE(std::filesystem::is_regular_file(projection_path));
+    const auto database = storage::SqliteConnection::open_readonly(projection_path);
+    ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
+    const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
+    const auto projected_total =
+        (*database)->scalar_u64("SELECT COUNT(*) FROM migration_entities WHERE project_id=?;", project_id);
+    ASSERT_TRUE(projected_total.has_value()) << (projected_total ? "" : projected_total.error().message);
+    std::uint64_t expected_total{};
+    for (const auto& [kind, count] : counts.object()) {
+        static_cast<void>(kind);
+        expected_total += static_cast<std::uint64_t>(count.integer());
+    }
+    EXPECT_EQ(*projected_total, expected_total);
+
+    const auto functions = (*database)->scalar_u64(
+        "SELECT COUNT(*) FROM migration_entities WHERE project_id=? AND kind='function';", project_id);
+    ASSERT_TRUE(functions.has_value()) << (functions ? "" : functions.error().message);
+    EXPECT_EQ(*functions, 408U);
+    const auto integrity = (*database)->query_text_rows("PRAGMA integrity_check;");
+    ASSERT_TRUE(integrity.has_value()) << (integrity ? "" : integrity.error().message);
+    ASSERT_EQ(integrity->size(), 1U);
+    ASSERT_EQ(integrity->front().size(), 1U);
+    EXPECT_EQ(integrity->front().front(), "ok");
+}
+
 /// Imports the real Ghidra archive and proves its source families remain durable, compact, and searchable after commit.
 /// Exact counts and native type-file queries guard type visibility; source assertions compare saved parameter names and
 /// tail-call behavior with native reports, and every local report is checked for unresolved function flow.
@@ -156,7 +208,27 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
                                            {"destinationPath", project_root.string()},
                                            {"projectName", "GZF migration integration"}}));
         } catch (const std::exception& error) {
-            throw std::runtime_error(std::string{"GZF project import: "} + error.what());
+            // Preserve the final migration stage in the failure text so archive regressions are diagnosable from one
+            // focused test run without attaching a debugger to a multi-minute real-archive import.
+            auto diagnostic = std::string{"GZF project import: "} + error.what();
+            const auto& logs = migration_logs.logs();
+            const auto first_log = logs.size() > 12U ? logs.size() - 12U : 0U;
+            for (auto index = first_log; index < logs.size(); ++index) {
+                diagnostic += "\n" + logs[index].component + ": " + logs[index].message;
+                const auto stage = std::ranges::find(
+                    logs[index].fields, "recode.migration.stage", &telemetry::Field::key);
+                if (stage != logs[index].fields.end())
+                    if (const auto* value = std::get_if<std::string>(&stage->value); value != nullptr)
+                        diagnostic += " [stage=" + *value + "]";
+            }
+            if (!initial_progress.empty())
+                diagnostic += "\nLast migration phase: " + initial_progress.back().at("phase").string() +
+                              " (" + initial_progress.back().at("message").string() + ")";
+            const auto& spans = migration_spans.spans();
+            const auto first_span = spans.size() > 12U ? spans.size() - 12U : 0U;
+            for (auto index = first_span; index < spans.size(); ++index)
+                diagnostic += "\nSpan: " + spans[index].name + " [" + spans[index].outcome + "]";
+            throw std::runtime_error(std::move(diagnostic));
         }
     }();
     ASSERT_EQ(imported.at("project").at("name").string(), "GZF migration integration");
@@ -220,6 +292,10 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
               static_cast<std::uintmax_t>(imported.at("storage").at("eventsLogBytes").integer()));
     EXPECT_LT(imported.at("storage").at("eventsLogBytes").integer(), 16'384)
         << "One snapshot reference should keep the event log independent of the imported entity payloads";
+    EXPECT_GT(imported.at("storage").at("snapshotBytes").integer(), 0);
+    EXPECT_LT(imported.at("storage").at("snapshotStoredBytes").integer(),
+              imported.at("storage").at("snapshotBytes").integer())
+        << "Project migration snapshots must use the configured compressed, segmented object store";
     EXPECT_GT(imported.at("storage").at("projectionBytes").integer(), 0);
     EXPECT_GT(imported.at("storage").at("objectStoreBytes").integer(), 0);
     EXPECT_GT(imported.at("storage").at("projectBytes").integer(), 0);
@@ -893,6 +969,89 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     EXPECT_EQ(migration_service.handle("project/status", object({})).at("analysisStatus").string(), "ready");
     EXPECT_TRUE(std::ranges::any_of(migration_spans.spans(), [](const auto& span) {
         return span.name == "rpc.project.migrate" && span.outcome == "ok";
+    }));
+    // The successful fixture import must expose planned family totals and the durable projection's terminal result
+    // through the same structured telemetry path used by Grafana, rather than only returning counts to the UI.
+    const auto planned_function_family = std::ranges::find_if(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF migration entity family planned")
+            return false;
+        const auto kind = std::ranges::find(log.fields, "recode.migration.entity_kind", &telemetry::Field::key);
+        const auto total = std::ranges::find(log.fields, "recode.migration.family_total", &telemetry::Field::key);
+        return kind != log.fields.end() && total != log.fields.end() &&
+               std::get_if<std::string>(&kind->value) != nullptr &&
+               *std::get_if<std::string>(&kind->value) == "function" &&
+               std::get_if<std::int64_t>(&total->value) != nullptr &&
+               *std::get_if<std::int64_t>(&total->value) == 408;
+    });
+    EXPECT_NE(planned_function_family, migration_logs.logs().end());
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        return log.message == "GZF migration source scan completed" &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "recode.migration.phase" &&
+                          std::get_if<std::string>(&field.value) != nullptr &&
+                          *std::get_if<std::string>(&field.value) == "type_file_count";
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        return log.message == "GZF migration projection completed" &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "recode.migration.entity_count_completed" &&
+                          std::get_if<std::int64_t>(&field.value) != nullptr &&
+                          *std::get_if<std::int64_t>(&field.value) > 0;
+               }) &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "recode.migration.snapshot_bytes_completed" &&
+                          std::get_if<std::int64_t>(&field.value) != nullptr &&
+                          *std::get_if<std::int64_t>(&field.value) > 0;
+               }) &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "recode.migration.snapshot_bytes_total" &&
+                          std::get_if<std::int64_t>(&field.value) != nullptr &&
+                          *std::get_if<std::int64_t>(&field.value) > 0;
+               }) &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "recode.migration.entity_count_total" &&
+                          std::get_if<std::int64_t>(&field.value) != nullptr &&
+                          *std::get_if<std::int64_t>(&field.value) > 0;
+               }) &&
+               std::ranges::any_of(log.fields, [](const auto& field) {
+                   return field.key == "recode.migration.duration_ms" &&
+                          std::get_if<double>(&field.value) != nullptr &&
+                          *std::get_if<double>(&field.value) >= 0.0;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF source-table indexing completed")
+            return false;
+        const auto completed = std::ranges::find(
+            log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
+        const auto total = std::ranges::find(
+            log.fields, "recode.migration.source_rows_total", &telemetry::Field::key);
+        return completed != log.fields.end() && total != log.fields.end() &&
+               std::get_if<std::int64_t>(&completed->value) != nullptr &&
+               std::get_if<std::int64_t>(&total->value) != nullptr &&
+               *std::get_if<std::int64_t>(&completed->value) > 0 &&
+               *std::get_if<std::int64_t>(&completed->value) == *std::get_if<std::int64_t>(&total->value);
+    }));
+    // A high-volume source table must retain its exact scan denominator and final count for Grafana progress review.
+    EXPECT_TRUE(std::ranges::any_of(migration_logs.logs(), [](const auto& log) {
+        if (log.message != "GZF migration source scan completed")
+            return false;
+        const auto phase = std::ranges::find(log.fields, "recode.migration.phase", &telemetry::Field::key);
+        const auto table = std::ranges::find(log.fields, "recode.migration.source_table", &telemetry::Field::key);
+        const auto completed = std::ranges::find(
+            log.fields, "recode.migration.source_rows_completed", &telemetry::Field::key);
+        const auto total = std::ranges::find(log.fields, "recode.migration.source_rows_total", &telemetry::Field::key);
+        return phase != log.fields.end() && table != log.fields.end() &&
+               completed != log.fields.end() && total != log.fields.end() &&
+               std::get_if<std::string>(&phase->value) != nullptr &&
+               *std::get_if<std::string>(&phase->value) == "entity_table" &&
+               std::get_if<std::string>(&table->value) != nullptr &&
+               *std::get_if<std::string>(&table->value) == "Instructions" &&
+               std::get_if<std::int64_t>(&completed->value) != nullptr &&
+               std::get_if<std::int64_t>(&total->value) != nullptr &&
+               *std::get_if<std::int64_t>(&completed->value) > 0 &&
+               *std::get_if<std::int64_t>(&completed->value) == *std::get_if<std::int64_t>(&total->value);
     }));
 
     // A rejected format must produce a correlated terminal diagnostic while leaving the imported project intact.

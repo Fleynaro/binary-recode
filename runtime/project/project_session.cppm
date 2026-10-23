@@ -201,7 +201,14 @@ public:
                                                 "Verify the configured project path and available disk permissions.");
             return fail_open("create_directory", diagnostic);
         }
-        auto object_store = storage_objects::ObjectStore::open(config.directory / "objects");
+        // Whole-project migration snapshots can exceed four GiB even though the store retains only one bounded
+        // segment in memory at a time. Give project objects a finite 32 GiB ceiling and compress their independent
+        // segments so replayable history does not duplicate multi-gigabyte JSON snapshots on disk.
+        storage_objects::ObjectStoreOptions object_store_options;
+        object_store_options.codec = storage_objects::ObjectCodec::zstd_frame;
+        object_store_options.maximum_object_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+        auto object_store = storage_objects::ObjectStore::open(
+            config.directory / "objects", object_store_options);
         if (!object_store)
             return fail_open("object_store", object_store.error());
         telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),

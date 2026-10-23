@@ -23,14 +23,25 @@ using ContextValue = std::pair<std::string, std::uint64_t>;
 using Instruction = recode::core::DecodedInstruction;
 using DecodeError = recode::core::DecodeError;
 
+/// Selects whether a decoder shares immutable language tables with peers or owns its mutable translator state.
+enum class DecoderRuntimeSharing {
+    /// Uses the process-wide specification cache and mutex; this keeps normal single-request decoders memory efficient.
+    shared,
+    /// Loads an independent translator runtime so CPU-bound decodes can proceed without a global translator lock.
+    isolated,
+};
+
 /// Owns a compiled SLA runtime and decodes bounded instruction windows.
 class Decoder final {
 public:
-    /// Loads and validates the specified binary SLA file.
+    /// Loads and validates the specified binary SLA file with the requested translator-sharing policy.
     ///
     /// Throws `std::runtime_error` when the file cannot be opened or has an
     /// unsupported SLA format version.
-    explicit Decoder(std::filesystem::path sla_path);
+    /// @param sla_path Compiled language specification path or filename resolved by this module.
+    /// @param runtime_sharing Shared mode reuses cached tables; isolated mode owns an independent mutable translator.
+    explicit Decoder(std::filesystem::path sla_path,
+                     DecoderRuntimeSharing runtime_sharing = DecoderRuntimeSharing::shared);
 
     /// Releases all compiled SLA state and owned runtime resources.
     ~Decoder();

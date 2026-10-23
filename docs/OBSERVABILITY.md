@@ -202,6 +202,16 @@ The project [`.kilo/kilo.jsonc`](.kilo/kilo.jsonc) registers the official `mcp-g
 
 The read-only workflow supports datasource discovery, dashboard lookup, Loki LogQL queries and Tempo trace searches. Use a Loki query such as `{service_name="recode-backend"} | recode_operation_id = "op_<uuid>"` to find an operation, then open its trace ID or query Tempo with `{ resource.service.name = "recode-backend" } | span.recode.operation_id = "op_<uuid>"`. The provisioned dashboard exposes both query paths. [`observability/verify_grafana_mcp.mjs`](observability/verify_grafana_mcp.mjs) performs an actual MCP initialize/tools-list, validates provisioned datasources and dashboard, and executes bounded Loki/Tempo queries; optional operation and trace IDs narrow the lookup.
 
+### Live GZF Migration Progress
+
+The provisioned **GZF Migration Progress** dashboard refreshes every five seconds. Its first panel lists recent migration starts; copy the `trace_id` from the row and enter it in the dashboard's **Trace ID** textbox. The second panel then shows throttled progress for that import, formatting phase, table/family, counts, percentages, bytes, and elapsed time inline. The final migration row also shows `events.log`, snapshot, projection, and total project bytes. Expand any row to inspect every structured attribute. A focused LogQL query is:
+
+```logql
+{service_name="recode-backend"} | trace_id =~ "<trace-id>" |~ "GZF"
+```
+
+Expand a log row to inspect its structured metadata. `recode_migration_phase` distinguishes archive unpacking, preflight scans, source indexing, entity extraction, and projection. Source scans include the active `recode_migration_source_table`, completed/total rows, match counts, and percentage; entity extraction includes the active family, completed/total counts, and overall percentage; unpack and projection report completed/total bytes and entities. Indexing also reports the current table count, while final records retain exact totals and elapsed time. Lifecycle and progress records are emitted at phase transitions and at a bounded three-second cadence, not once per source row. The instrumentation avoids binary contents and full entity payloads.
+
 ## Configuration
 
 The implementation uses these environment variables (and will keep the repository's environment-variable table synchronized):

@@ -10,6 +10,7 @@ export module recode.services.migrators.ghidra.gzf.project_migrator;
 import std;
 import recode.core;
 import recode.core.contracts.migration;
+import recode.observability.telemetry;
 import recode.services.migrators.ghidra.gzf.archive_reader;
 import recode.services.migrators.ghidra.gzf.entity_extractor;
 import recode.services.migrators.ghidra.gzf.packed_item_reader;
@@ -18,6 +19,7 @@ export namespace recode::services::migrators::ghidra::gzf {
 
 namespace core = recode::core;
 namespace contracts = recode::core::contracts;
+namespace telemetry = recode::observability::telemetry;
 using contracts::MigrationEntityHandler;
 using contracts::MigrationFormat;
 using contracts::MigrationManifest;
@@ -91,16 +93,108 @@ public:
         const auto inspection = validate(source);
         if (!inspection)
             return std::unexpected(inspection.error());
+        return extract(*inspection, accept, report);
+    }
+
+    /// Expands a previously validated archive and extracts entities without repeating format inspection.
+    /// @param inspection Canonical GZF metadata previously returned by validate for this provider.
+    /// @param accept Callback that stages one normalized entity; its first error stops table traversal.
+    /// @param report Optional callback for aggregate stage and entity-family progress.
+    /// @return Exact source manifest and entity totals, or the first source, storage, extraction, or sink error.
+    [[nodiscard]] core::Result<MigrationManifest>
+    extract(const MigrationSourceInspection& inspection, const MigrationEntityHandler& accept,
+            const MigrationProgressHandler& report = {}) const override {
+        if (!accept)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A GZF migration requires an entity receiver",
+                "Provide a callback that accepts normalized entities before starting extraction."));
+        if (inspection.format.id != "ghidra.gzf" || inspection.source_kind != MigrationSourceKind::file ||
+            inspection.path.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The validated migration inspection does not belong to the Ghidra GZF provider",
+                "Validate the selected archive with the matching migration format before extracting it."));
         publish_stage(report, "validation", "Ghidra GZF Program archive validated", 0U, 1U, {});
 
         const auto database_path = create_database_path();
         if (!database_path)
             return std::unexpected(database_path.error());
         TemporaryDatabaseFile database_image{*database_path};
-        const auto database_metadata = GzfPackedItemReader::extract_database_file(
-            inspection->path, database_image.path());
-        if (!database_metadata)
-            return std::unexpected(database_metadata.error());
+        {
+            telemetry::Span unpack_span{"migration.ghidra.gzf.unpack", telemetry::current_operation_id(),
+                                        telemetry::SpanKind::internal, "project"};
+            unpack_span.attribute("recode.migration.format_id", inspection.format.id);
+            unpack_span.attribute("recode.migration.source_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                inspection.source_size_bytes,
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            const auto unpack_started = std::chrono::steady_clock::now();
+            auto last_unpack_progress = unpack_started;
+            telemetry::log_required(
+                telemetry::Severity::info, "project", "GZF archive expansion started",
+                std::array{telemetry::Field{"recode.migration.phase", std::string{"unpack"}},
+                           telemetry::Field{"recode.migration.source_bytes", static_cast<std::int64_t>(std::min<
+                               std::uint64_t>(inspection.source_size_bytes,
+                                              static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
+            const auto database_metadata = GzfPackedItemReader::extract_database_file(
+                inspection.path, database_image.path(), [&](std::uint64_t expanded_bytes, std::uint64_t expected_bytes) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (expanded_bytes == 0U || expanded_bytes >= expected_bytes ||
+                        now - last_unpack_progress < std::chrono::seconds{3})
+                        return;
+                    const auto percent = expected_bytes == 0U ? 0.0 : std::min(
+                        100.0, static_cast<double>(expanded_bytes) * 100.0 / static_cast<double>(expected_bytes));
+                    telemetry::log_required(
+                        telemetry::Severity::info, "project", "GZF archive expansion progress",
+                        std::array{telemetry::Field{"recode.migration.phase", std::string{"unpack"}},
+                                   telemetry::Field{"recode.migration.expanded_bytes_completed",
+                                                    static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                        expanded_bytes, static_cast<std::uint64_t>(
+                                                            std::numeric_limits<std::int64_t>::max())))},
+                                   telemetry::Field{"recode.migration.expanded_bytes_total",
+                                                    static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                        expected_bytes, static_cast<std::uint64_t>(
+                                                            std::numeric_limits<std::int64_t>::max())))},
+                                   telemetry::Field{"recode.migration.progress_percent", percent},
+                                   telemetry::Field{"recode.migration.elapsed_ms",
+                                                    std::chrono::duration<double, std::milli>(
+                                                        now - unpack_started).count()}});
+                    last_unpack_progress = now;
+                });
+            if (!database_metadata) {
+                unpack_span.fail(database_metadata.error(), "expand_gzf_database");
+                return std::unexpected(database_metadata.error());
+            }
+            std::error_code size_error;
+            const auto expanded_database_bytes = std::filesystem::file_size(database_image.path(), size_error);
+            if (size_error) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to measure the expanded GZF database image");
+                unpack_span.fail(error, "measure_expanded_database");
+                return std::unexpected(error);
+            }
+            unpack_span.attribute("recode.migration.expanded_database_bytes",
+                                  static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                      expanded_database_bytes,
+                                      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+            unpack_span.attribute("recode.migration.duration_ms", std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - unpack_started).count());
+            unpack_span.result("completed");
+            telemetry::log_required(
+                telemetry::Severity::info, "project", "GZF archive expanded to a disk-backed database image",
+                std::array{telemetry::Field{"recode.migration.phase", std::string{"unpack"}},
+                           telemetry::Field{"recode.migration.source_bytes",
+                                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                inspection.source_size_bytes,
+                                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                           telemetry::Field{"recode.migration.expanded_database_bytes",
+                                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                expanded_database_bytes,
+                                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                           telemetry::Field{"recode.migration.duration_ms",
+                                            std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - unpack_started).count()}});
+        }
         const auto database_parameters = GzfPackedItemReader::read_database_parameters(database_image.path());
         if (!database_parameters)
             return std::unexpected(database_parameters.error());
@@ -111,7 +205,7 @@ public:
                 "Open the archive in Ghidra and verify that it contains a saved Program."));
 
         publish_stage(report, "database", "Native Ghidra database ready", 1U, 1U, {});
-        auto manifest = GzfEntityExtractor::extract(database_image.path(), *inspection, accept, report);
+        auto manifest = GzfEntityExtractor::extract(database_image.path(), inspection, accept, report);
         if (!manifest) {
             publish_stage(report, "failed", manifest.error().message, 0U, 0U, {});
             return std::unexpected(manifest.error());

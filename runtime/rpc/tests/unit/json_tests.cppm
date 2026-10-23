@@ -26,5 +26,15 @@ TEST(JsonValueTests, MutableFindProvidesAnExistingMemberForNestedResponseRemappi
     EXPECT_EQ(response.find("missing"), nullptr);
 }
 
+/// Verifies migration payload validation accepts one complete object while avoiding construction of a result DOM.
+/// Valid nested JSON must remain valid, but arrays, scalars, malformed objects, and trailing documents are rejected.
+TEST(JsonValueTests, ValidatesObjectDocumentsWithoutAcceptingOtherRootsOrTrailingText) {
+    EXPECT_TRUE(JsonValue::is_valid_object(" {\"program\":{\"name\":\"sample\"},\"items\":[1,true,null]} \n"));
+    EXPECT_FALSE(JsonValue::is_valid_object("[]"));
+    EXPECT_FALSE(JsonValue::is_valid_object("42"));
+    EXPECT_FALSE(JsonValue::is_valid_object("{\"program\":}"));
+    EXPECT_FALSE(JsonValue::is_valid_object("{} {}"));
+}
+
 } // namespace
 } // namespace recode::runtime::rpc::tests

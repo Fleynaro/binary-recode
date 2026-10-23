@@ -169,6 +169,11 @@ public:
     /// @param source Source text to inspect or transform.
     [[nodiscard]] static JsonValue parse(std::string_view source);
 
+    /// Validates that text contains exactly one JSON object without building a DOM.
+    /// @param source Complete JSON text to validate; leading and trailing JSON whitespace is permitted.
+    /// @return True when the complete document is a valid object, false for any other JSON value or malformed text.
+    [[nodiscard]] static bool is_valid_object(std::string_view source);
+
     /// Serializes this value as compact UTF-8 JSON.
     [[nodiscard]] std::string stringify() const;
 
@@ -473,6 +478,16 @@ void append_value(std::string& output, const JsonValue& value) {
 /// @param source Source text to inspect or transform.
 JsonValue JsonValue::parse(std::string_view source) {
     return Parser{source}.document();
+}
+
+/// Validates one object snapshot without allocating the object and member DOM used by `parse`.
+/// @param source Complete JSON text to validate; leading and trailing JSON whitespace is permitted.
+/// @return True only when one complete JSON object occupies the input.
+bool JsonValue::is_valid_object(std::string_view source) {
+    const auto first = source.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos || source[first] != '{')
+        return false;
+    return nlohmann::json::accept(source.begin(), source.end());
 }
 
 /// Serializes one JSON value to a compact UTF-8 document.
