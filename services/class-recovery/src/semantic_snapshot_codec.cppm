@@ -1115,8 +1115,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("exact_value_groups");
-    for (const auto& group : cancellable_rows(model.exact_value_groups, cancellation))
-        writer.write_array_row(Json{{"id", group.id}, {"members", group.members}});
+    for (const auto& group : cancellable_rows(model.exact_value_groups, cancellation)) {
+        std::vector<std::uint32_t> members;
+        for (const auto member : cancellable_rows(semantic_exact_value_group_members(model, group), cancellation))
+            members.push_back(member);
+        writer.write_array_row(Json{{"id", group.id}, {"members", std::move(members)}});
+    }
     writer.end_array();
 
     writer.begin_array("semantic_domains");
@@ -1912,18 +1916,31 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     ? "Semantic global-storage directory contains a duplicate canonical anchor"
                     : "Semantic global-storage directory contains a digest collision"));
     }
+    const auto exact_group_member_count = static_cast<std::uint64_t>(model.exact_value_group_members.size());
+    std::uint64_t expected_exact_group_member_offset{};
     for (const auto index : cancellable_indexes(model.exact_value_groups.size(), cancellation)) {
         const auto& group = model.exact_value_groups[index];
-        if (group.id != index)
+        if (group.id != index || group.member_offset != expected_exact_group_member_offset ||
+            group.member_count < 2U ||
+            group.member_offset > exact_group_member_count ||
+            group.member_count > exact_group_member_count - group.member_offset)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Exact-value group IDs are not dense"));
-        for (const auto member : cancellable_rows(group.members, cancellation)) {
+                                               "Exact-value group IDs or member ranges are not canonical"));
+        const auto members = semantic_exact_value_group_members(model, group);
+        if (!std::ranges::is_sorted(members) || std::ranges::adjacent_find(members) != members.end())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Exact-value group members are not sorted and unique"));
+        for (const auto member : cancellable_rows(members, cancellation)) {
             if (member >= model.occurrences.size() ||
                 model.occurrences[member].exact_value_group != group.id)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Exact-value group contains an invalid member"));
         }
+        expected_exact_group_member_offset += group.member_count;
     }
+    if (expected_exact_group_member_offset != exact_group_member_count)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Exact-value member arena contains unreferenced rows"));
     for (const auto index : cancellable_indexes(model.semantic_domains.size(), cancellation)) {
         const auto& domain = model.semantic_domains[index];
         if (domain.id != index)
@@ -3205,7 +3222,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 4U: append(destination.node_index, source.node_index); break;
     case 5U: append(destination.cfg_edge_identities, source.cfg_edge_identities); break;
     case 6U: append(destination.global_storage_identities, source.global_storage_identities); break;
-    case 7U: append(destination.exact_value_groups, source.exact_value_groups); break;
+    case 7U: append_semantic_exact_value_groups(destination, source); break;
     case 8U: append(destination.semantic_domains, source.semantic_domains); break;
     case 9U: append(destination.tag_assignments, source.tag_assignments); break;
     case 10U: append(destination.object_groups, source.object_groups); break;
@@ -3646,9 +3663,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             }
         }
         for (const auto& row : cancellable_rows(root.at("exact_value_groups"), cancellation))
-            model.exact_value_groups.push_back(
-                SemanticExactValueGroup{row.at("id").get<std::uint32_t>(),
-                                        row.at("members").get<std::vector<std::uint32_t>>()});
+            append_semantic_exact_value_group(
+                model, SemanticExactValueGroup{row.at("id").get<std::uint32_t>(),
+                                               row.at("members").get<std::vector<std::uint32_t>>()});
         for (const auto& row : cancellable_rows(root.at("semantic_domains"), cancellation))
             model.semantic_domains.push_back(SemanticDomain{row.at("id").get<std::uint32_t>(),
                                                             row.at("members").get<std::vector<std::uint32_t>>(),

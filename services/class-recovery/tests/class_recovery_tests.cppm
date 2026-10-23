@@ -1369,13 +1369,14 @@ export [[nodiscard]] std::string render_semantic_model_report(
     for (const auto index : exact_group_indexes) {
         const auto& group = model.exact_value_groups[index];
         output << "| " << group.id << " | ";
-        for (std::size_t index = 0; index < group.members.size(); ++index) {
+        const auto members = semantic_exact_value_group_members(model, group);
+        for (std::size_t index = 0; index < members.size(); ++index) {
             if (index != 0U)
                 output << ", ";
-            output << "O" << group.members[index] << " (F"
-                   << model.occurrences[group.members[index]].function_index << "/"
-                   << (model.occurrences[group.members[index]].kind == SemanticNodeKind::operation ? "op" : "V")
-                   << model.occurrences[group.members[index]].local_id << ")";
+            output << "O" << members[index] << " (F"
+                   << model.occurrences[members[index]].function_index << "/"
+                   << (model.occurrences[members[index]].kind == SemanticNodeKind::operation ? "op" : "V")
+                   << model.occurrences[members[index]].local_id << ")";
         }
         output << " |\n";
     }
@@ -6733,6 +6734,56 @@ TEST(ProgramSemanticModelPointsToStorage, FlatSupportRangesRetainOrderWithGeomet
                                    semantic_points_to_supports(model, final_row)));
 }
 
+/// Verifies exact-value groups use one compact member arena without changing their ordered value identity.
+/// Snapshot batches may append thousands of groups, so both single and bulk append paths must rebase ranges safely.
+TEST(ProgramSemanticModelExactValueGroupStorage, FlatMemberRangesRetainOrderWithGeometricGrowth) {
+    ProgramSemanticModel model;
+    constexpr std::uint32_t group_count = 4097U;
+    for (std::uint32_t index = 0U; index < group_count; ++index)
+        append_semantic_exact_value_group(
+            model, SemanticExactValueGroup{index, {index, index + group_count}});
+
+    ASSERT_EQ(model.exact_value_groups.size(), group_count);
+    ASSERT_EQ(model.exact_value_group_members.size(), group_count * 2U);
+    EXPECT_LE(model.exact_value_groups.capacity(), model.exact_value_groups.size() * 2U);
+    EXPECT_LE(model.exact_value_group_members.capacity(), model.exact_value_group_members.size() * 2U);
+    const auto& final_group = model.exact_value_groups.back();
+    EXPECT_EQ(final_group.id, group_count - 1U);
+    EXPECT_EQ(final_group.member_offset, (group_count - 1U) * 2U);
+    EXPECT_TRUE(std::ranges::equal(
+        semantic_exact_value_group_members(model, final_group),
+        std::array<std::uint32_t, 2U>{group_count - 1U, (group_count - 1U) + group_count}));
+    EXPECT_EQ(semantic_exact_value_group(model, final_group).members,
+              (std::vector<std::uint32_t>{group_count - 1U, (group_count - 1U) + group_count}));
+
+    ProgramSemanticModel merged;
+    append_semantic_exact_value_groups(merged, model);
+    ASSERT_EQ(merged.exact_value_groups.size(), model.exact_value_groups.size());
+    ASSERT_EQ(merged.exact_value_group_members.size(), model.exact_value_group_members.size());
+    const auto& merged_final_group = merged.exact_value_groups.back();
+    EXPECT_EQ(merged_final_group.member_offset, final_group.member_offset);
+    EXPECT_TRUE(std::ranges::equal(semantic_exact_value_group_members(merged, merged_final_group),
+                                   semantic_exact_value_group_members(model, final_group)));
+
+    ProgramSemanticModel destination_with_prefix;
+    append_semantic_exact_value_group(destination_with_prefix, SemanticExactValueGroup{0U, {90U, 91U}});
+    ProgramSemanticModel next_batch;
+    append_semantic_exact_value_group(next_batch, SemanticExactValueGroup{1U, {7U, 8U}});
+    append_semantic_exact_value_groups(destination_with_prefix, next_batch);
+    ASSERT_EQ(destination_with_prefix.exact_value_groups.size(), 2U);
+    EXPECT_EQ(destination_with_prefix.exact_value_groups[1U].id, 1U);
+    EXPECT_EQ(destination_with_prefix.exact_value_groups[1U].member_offset, 2U);
+    EXPECT_TRUE(std::ranges::equal(semantic_exact_value_group_members(
+                                       destination_with_prefix,
+                                       destination_with_prefix.exact_value_groups[1U]),
+                                   std::array<std::uint32_t, 2U>{7U, 8U}));
+
+    const auto rows_before_conflicting_batch = destination_with_prefix.exact_value_groups.size();
+    EXPECT_THROW(append_semantic_exact_value_groups(destination_with_prefix, model), std::invalid_argument);
+    EXPECT_EQ(destination_with_prefix.exact_value_groups.size(), rows_before_conflicting_batch)
+        << "A batch with IDs from a different generation must be rejected before destination mutation.";
+}
+
 /// Verifies spill budgets and cancellation fail before replacing resident query rows.
 /// @return No value; each rejected spill must preserve readable and mutable resident postings.
 TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPostingsUnchanged) {
@@ -6795,6 +6846,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         operation_role.bit_width = 32U;
         operation_role.strength = SemanticEvidenceStrength::must;
         use_observations.push_back(operation_role);
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        exact_value_groups.push_back(SemanticExactValueGroupRow{1U, 0U, 2U});
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        exact_value_group_members.push_back(4U);
+        exact_value_group_members.push_back(9U);
         SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
         const SemanticPointsToFactRow points_to_fact{
             4U, 2U, std::nullopt, std::numeric_limits<std::uint32_t>::max(), 0U, 2U,
@@ -6820,19 +6876,24 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         const auto posting_capacity = index.type_evidence_by_occurrence.capacity();
         const auto evidence_capacity = type_evidence.capacity();
         const auto use_observation_capacity = use_observations.capacity();
+        const auto exact_group_capacity = exact_value_groups.capacity();
+        const auto exact_group_member_capacity = exact_value_group_members.capacity();
         const auto points_to_capacity = points_to_facts.capacity();
         const auto points_to_support_capacity = points_to_support_occurrences.capacity();
         const auto escape_fact_capacity = escape_facts.capacity();
         const auto pending_dependency_capacity = pending_dependencies.capacity();
 
         const auto over_budget = spill_semantic_model_tables(
-            index, type_evidence, use_observations, points_to_facts, points_to_support_occurrences,
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options);
         ASSERT_FALSE(over_budget);
         EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
         EXPECT_FALSE(type_evidence.is_backed());
         EXPECT_FALSE(use_observations.is_backed());
+        EXPECT_FALSE(exact_value_groups.is_backed());
+        EXPECT_FALSE(exact_value_group_members.is_backed());
         EXPECT_FALSE(points_to_facts.is_backed());
         EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
@@ -6840,6 +6901,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
+        EXPECT_EQ(exact_value_groups.capacity(), exact_group_capacity);
+        EXPECT_EQ(exact_value_group_members.capacity(), exact_group_member_capacity);
         EXPECT_EQ(points_to_facts.capacity(), points_to_capacity);
         EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
@@ -6850,7 +6913,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
 
         options.maximum_spill_bytes = 4096U;
         const auto cancelled = spill_semantic_model_tables(
-            index, type_evidence, use_observations, points_to_facts, points_to_support_occurrences,
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options,
             [] { return true; });
         ASSERT_FALSE(cancelled);
@@ -6858,6 +6922,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
         EXPECT_FALSE(type_evidence.is_backed());
         EXPECT_FALSE(use_observations.is_backed());
+        EXPECT_FALSE(exact_value_groups.is_backed());
+        EXPECT_FALSE(exact_value_group_members.is_backed());
         EXPECT_FALSE(points_to_facts.is_backed());
         EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
@@ -6865,37 +6931,48 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
+        EXPECT_EQ(exact_value_groups.capacity(), exact_group_capacity);
+        EXPECT_EQ(exact_value_group_members.capacity(), exact_group_member_capacity);
         EXPECT_EQ(points_to_facts.capacity(), points_to_capacity);
         EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
 
         const auto spilled = spill_semantic_model_tables(
-            index, type_evidence, use_observations, points_to_facts, points_to_support_occurrences,
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options);
         ASSERT_TRUE(spilled);
         ASSERT_GT(*spilled, 0U);
         EXPECT_TRUE(index.type_evidence_by_occurrence.is_backed());
         EXPECT_TRUE(type_evidence.is_backed());
         EXPECT_TRUE(use_observations.is_backed());
+        EXPECT_TRUE(exact_value_groups.is_backed());
+        EXPECT_TRUE(exact_value_group_members.is_backed());
         EXPECT_TRUE(points_to_facts.is_backed());
         EXPECT_TRUE(points_to_support_occurrences.is_backed());
         EXPECT_TRUE(escape_facts.is_backed());
         EXPECT_TRUE(pending_dependencies.is_backed());
         EXPECT_EQ(type_evidence.capacity(), 0U);
         EXPECT_EQ(use_observations.capacity(), 0U);
+        EXPECT_EQ(exact_value_groups.capacity(), 0U);
+        EXPECT_EQ(exact_value_group_members.capacity(), 0U);
         EXPECT_EQ(points_to_facts.capacity(), 0U);
         EXPECT_EQ(points_to_support_occurrences.capacity(), 0U);
         EXPECT_EQ(escape_facts.capacity(), 0U);
         EXPECT_EQ(pending_dependencies.capacity(), 0U);
         EXPECT_EQ(type_evidence.backed_bytes(), 2U * sizeof(SemanticTypeEvidence));
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
+        EXPECT_EQ(exact_value_groups.backed_bytes(), sizeof(SemanticExactValueGroupRow));
+        EXPECT_EQ(exact_value_group_members.backed_bytes(), 2U * sizeof(std::uint32_t));
         EXPECT_EQ(points_to_facts.backed_bytes(), sizeof(SemanticPointsToFactRow));
         EXPECT_EQ(points_to_support_occurrences.backed_bytes(), 2U * sizeof(std::uint32_t));
         EXPECT_EQ(escape_facts.backed_bytes(), sizeof(SemanticEscapeFact));
         EXPECT_EQ(pending_dependencies.backed_bytes(), sizeof(SemanticPendingDependency));
         ASSERT_EQ(type_evidence.size(), 2U);
         ASSERT_EQ(use_observations.size(), 1U);
+        ASSERT_EQ(exact_value_groups.size(), 1U);
+        ASSERT_EQ(exact_value_group_members.size(), 2U);
         ASSERT_EQ(points_to_facts.size(), 1U);
         ASSERT_EQ(points_to_support_occurrences.size(), 2U);
         ASSERT_EQ(escape_facts.size(), 1U);
@@ -6905,6 +6982,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(type_evidence[1U].provenance_occurrence, 12U);
         EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
         EXPECT_EQ(use_observations[0U], operation_role);
+        EXPECT_EQ(exact_value_groups[0U], (SemanticExactValueGroupRow{1U, 0U, 2U}));
+        EXPECT_EQ(exact_value_group_members[0U], 4U);
+        EXPECT_EQ(exact_value_group_members[1U], 9U);
         EXPECT_EQ(points_to_facts[0U], points_to_fact);
         EXPECT_EQ(points_to_support_occurrences[0U], 4U);
         EXPECT_EQ(points_to_support_occurrences[1U], 9U);
@@ -6930,6 +7010,22 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         ASSERT_EQ(copied_use_observations.size(), 2U);
         EXPECT_EQ(copied_use_observations.back().role, SemanticUseRole::branch_condition);
         EXPECT_EQ(use_observations.size(), 1U);
+
+        auto copied_exact_value_groups = exact_value_groups;
+        copied_exact_value_groups.push_back(SemanticExactValueGroupRow{2U, 2U, 1U});
+        EXPECT_FALSE(copied_exact_value_groups.is_backed());
+        EXPECT_TRUE(exact_value_groups.is_backed());
+        ASSERT_EQ(copied_exact_value_groups.size(), 2U);
+        EXPECT_EQ(copied_exact_value_groups.back().id, 2U);
+        EXPECT_EQ(exact_value_groups.size(), 1U);
+
+        auto copied_exact_group_members = exact_value_group_members;
+        copied_exact_group_members.push_back(12U);
+        EXPECT_FALSE(copied_exact_group_members.is_backed());
+        EXPECT_TRUE(exact_value_group_members.is_backed());
+        ASSERT_EQ(copied_exact_group_members.size(), 3U);
+        EXPECT_EQ(copied_exact_group_members.back(), 12U);
+        EXPECT_EQ(exact_value_group_members.size(), 2U);
 
         auto copied_escape_facts = escape_facts;
         auto additional_escape = escape_fact;
@@ -6984,6 +7080,23 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
                        std::get<std::int64_t>(field.value) == 1;
             });
     })) << "The spill span exposes a bounded aggregate count for canonical operation-role rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_exact_value_group_row_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span exposes canonical exact-value group rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key ==
+                           "class_recovery.query_index_spill.authoritative_exact_value_group_member_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 2;
+            });
+    })) << "The spill span exposes exact-group member handles in the flat arena.";
     EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
             span.attributes, [](const telemetry::Field& field) {
@@ -8088,10 +8201,12 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
     const auto exact_group_id = model.occurrences[*entry_occurrence].exact_value_group;
     ASSERT_NE(exact_group_id, std::numeric_limits<std::uint32_t>::max());
     EXPECT_EQ(exact_group_id, model.occurrences[*copy_occurrence].exact_value_group);
-    const auto exact_group = std::ranges::find(model.exact_value_groups, exact_group_id, &SemanticExactValueGroup::id);
+    const auto exact_group = std::ranges::find(model.exact_value_groups, exact_group_id,
+                                               &SemanticExactValueGroupRow::id);
     ASSERT_NE(exact_group, model.exact_value_groups.end());
-    EXPECT_TRUE(std::ranges::find(exact_group->members, *entry_occurrence) != exact_group->members.end());
-    EXPECT_TRUE(std::ranges::find(exact_group->members, *copy_occurrence) != exact_group->members.end());
+    const auto exact_members = semantic_exact_value_group_members(model, *exact_group);
+    EXPECT_TRUE(std::ranges::find(exact_members, *entry_occurrence) != exact_members.end());
+    EXPECT_TRUE(std::ranges::find(exact_members, *copy_occurrence) != exact_members.end());
     const auto domain_id = model.occurrences[*entry_occurrence].semantic_domain;
     ASSERT_NE(domain_id, std::numeric_limits<std::uint32_t>::max());
     const auto domain = std::ranges::find(model.semantic_domains, domain_id, &SemanticDomain::id);
@@ -8146,7 +8261,7 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
                                    "class_recovery.value_group_parent_release.remaining_element_count"), 0);
     std::uint64_t exact_member_rows{};
     for (const auto& group : model.exact_value_groups)
-        exact_member_rows += static_cast<std::uint64_t>(group.members.size());
+        exact_member_rows += group.member_count;
     std::uint64_t domain_member_rows{};
     for (const auto& group : model.semantic_domains)
         domain_member_rows += static_cast<std::uint64_t>(group.members.size());
@@ -8163,10 +8278,33 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
                   "class_recovery.value_group_partition_release.domain_member_row_count_transferred"),
               static_cast<std::int64_t>(domain_member_rows));
     ASSERT_TRUE(integer_span_metric(*partition_release,
-                                    "class_recovery.value_group_partition_release.exact_member_capacity_bytes_transferred"));
+                                    "class_recovery.value_group_partition_release.exact_member_staging_capacity_bytes_consumed"));
     EXPECT_GT(*integer_span_metric(
                   *partition_release,
-                  "class_recovery.value_group_partition_release.exact_member_capacity_bytes_transferred"), 0);
+                  "class_recovery.value_group_partition_release.exact_member_staging_capacity_bytes_consumed"), 0);
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.exact_member_table_capacity_bytes"));
+    EXPECT_GT(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.exact_member_table_capacity_bytes"), 0);
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.exact_group_table_capacity_bytes"));
+    EXPECT_GE(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.exact_group_table_capacity_bytes"),
+              static_cast<std::int64_t>(model.exact_value_groups.size() * sizeof(SemanticExactValueGroupRow)));
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.exact_group_count_reserved"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.exact_group_count_reserved"),
+              static_cast<std::int64_t>(model.exact_value_groups.size()));
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.exact_member_count_reserved"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.exact_member_count_reserved"),
+              static_cast<std::int64_t>(exact_member_rows));
     ASSERT_TRUE(integer_span_metric(*partition_release,
                                     "class_recovery.value_group_partition_release.estimated_temporary_bytes_released"));
     EXPECT_GT(*integer_span_metric(

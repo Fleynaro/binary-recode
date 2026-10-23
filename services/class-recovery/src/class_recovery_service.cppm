@@ -2914,8 +2914,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     identity.integer(model.exact_value_groups.size());
     for (const auto& group : model.exact_value_groups) {
         identity.integer(group.id);
-        identity.integer(group.members.size());
-        for (const auto member : group.members)
+        const auto members = semantic_exact_value_group_members(model, group);
+        identity.integer(members.size());
+        for (const auto member : members)
             identity.integer(member);
     }
     identity.integer(model.semantic_domains.size());
@@ -8971,24 +8972,52 @@ public:
                        telemetry::Field{"strategy", "swap_after_member_partition"}});
         value_group_parent_release_span.reset();
 
+        // The partition map already knows the final row totals. Reserve each flat destination once so a large
+        // generation does not keep geometric-growth slack beside the still-live staging partitions.
+        std::size_t exact_group_count_to_materialize{};
+        std::size_t exact_member_count_to_materialize{};
+        for (const auto& [representative, members] : exact_members) {
+            static_cast<void>(representative);
+            if (members.size() < 2U)
+                continue;
+            if (exact_group_count_to_materialize >= std::numeric_limits<std::uint32_t>::max())
+                throw std::length_error{"Exact-value group IDs exceed the reserved occurrence-handle range"};
+            if (members.size() > std::numeric_limits<std::size_t>::max() - exact_member_count_to_materialize)
+                throw std::length_error{"Exact-value group member arena exceeds the host addressable range"};
+            ++exact_group_count_to_materialize;
+            exact_member_count_to_materialize += members.size();
+        }
+        model->exact_value_groups.reserve_for_append(exact_group_count_to_materialize);
+        model->exact_value_group_members.reserve_for_append(exact_member_count_to_materialize);
+
         std::uint64_t exact_member_row_count_transferred{};
-        std::uint64_t exact_member_capacity_bytes_transferred{};
+        std::uint64_t exact_member_staging_capacity_bytes_consumed{};
         std::uint64_t exact_singleton_group_count{};
         for (auto& [representative, members] : exact_members) {
             if (members.size() < 2U) {
                 add_saturated(exact_singleton_group_count, 1U);
                 continue;
             }
+            // Occurrence enumeration is stable today, but sorting here makes the flat group arena's canonical order
+            // explicit and independent of how a future graph source enumerates its local values.
+            std::ranges::sort(members);
             const auto id = static_cast<std::uint32_t>(model->exact_value_groups.size());
             add_saturated(exact_member_row_count_transferred, static_cast<std::uint64_t>(members.size()));
-            add_capacity_bytes(exact_member_capacity_bytes_transferred, members.capacity(), sizeof(std::uint32_t));
+            add_capacity_bytes(exact_member_staging_capacity_bytes_consumed, members.capacity(),
+                               sizeof(std::uint32_t));
             for (const auto member : members)
                 model->occurrences[member].exact_value_group = id;
-            // The map traversal already supplies canonical group order; moving its member buffer preserves that order
-            // while avoiding a second whole-group allocation and element copy in the durable model.
-            model->exact_value_groups.push_back(SemanticExactValueGroup{id, std::move(members)});
+            // The map traversal supplies canonical group order; flatten each sorted component before releasing its
+            // temporary member vector so the published model needs no allocation per exact-value group.
+            append_semantic_exact_value_group(*model, SemanticExactValueGroup{id, std::move(members)});
             static_cast<void>(representative);
         }
+        std::uint64_t exact_member_table_capacity_bytes{};
+        add_capacity_bytes(exact_member_table_capacity_bytes, model->exact_value_group_members.capacity(),
+                           sizeof(std::uint32_t));
+        std::uint64_t exact_group_table_capacity_bytes{};
+        add_capacity_bytes(exact_group_table_capacity_bytes, model->exact_value_groups.capacity(),
+                           sizeof(SemanticExactValueGroupRow));
         std::uint64_t domain_member_row_count_transferred{};
         std::uint64_t domain_member_capacity_bytes_transferred{};
         std::uint64_t domain_singleton_group_count{};
@@ -9073,8 +9102,20 @@ public:
             "class_recovery.value_group_partition_release.domain_member_row_count_transferred",
             bounded_telemetry_count(domain_member_row_count_transferred));
         value_group_partition_release_span->attribute(
-            "class_recovery.value_group_partition_release.exact_member_capacity_bytes_transferred",
-            bounded_telemetry_count(exact_member_capacity_bytes_transferred));
+            "class_recovery.value_group_partition_release.exact_member_staging_capacity_bytes_consumed",
+            bounded_telemetry_count(exact_member_staging_capacity_bytes_consumed));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_member_table_capacity_bytes",
+            bounded_telemetry_count(exact_member_table_capacity_bytes));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_group_table_capacity_bytes",
+            bounded_telemetry_count(exact_group_table_capacity_bytes));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_group_count_reserved",
+            bounded_telemetry_count(exact_group_count_to_materialize));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.exact_member_count_reserved",
+            bounded_telemetry_count(exact_member_count_to_materialize));
         value_group_partition_release_span->attribute(
             "class_recovery.value_group_partition_release.domain_member_capacity_bytes_transferred",
             bounded_telemetry_count(domain_member_capacity_bytes_transferred));
@@ -9098,7 +9139,7 @@ public:
             "exact_and_semantic_group_materialization");
         value_group_partition_release_span->attribute(
             "class_recovery.value_group_partition_release.strategy",
-            "move_member_vectors_then_swap_partitions_and_rules");
+            "flatten_member_ranges_then_swap_partitions_and_rules");
         value_group_partition_release_span->attribute(
             "class_recovery.value_group_partition_release.estimate_scope",
             "map_value_objects_remaining_vector_payload_and_rule_strings_excludes_tree_nodes");
@@ -9116,8 +9157,16 @@ public:
                                         bounded_telemetry_count(exact_member_row_count_transferred)},
                        telemetry::Field{"domain_member_row_count_transferred",
                                         bounded_telemetry_count(domain_member_row_count_transferred)},
-                       telemetry::Field{"exact_member_capacity_bytes_transferred",
-                                        bounded_telemetry_count(exact_member_capacity_bytes_transferred)},
+                       telemetry::Field{"exact_member_staging_capacity_bytes_consumed",
+                                        bounded_telemetry_count(exact_member_staging_capacity_bytes_consumed)},
+                       telemetry::Field{"exact_member_table_capacity_bytes",
+                                        bounded_telemetry_count(exact_member_table_capacity_bytes)},
+                       telemetry::Field{"exact_group_table_capacity_bytes",
+                                        bounded_telemetry_count(exact_group_table_capacity_bytes)},
+                       telemetry::Field{"exact_group_count_reserved",
+                                        bounded_telemetry_count(exact_group_count_to_materialize)},
+                       telemetry::Field{"exact_member_count_reserved",
+                                        bounded_telemetry_count(exact_member_count_to_materialize)},
                        telemetry::Field{"domain_member_capacity_bytes_transferred",
                                         bounded_telemetry_count(domain_member_capacity_bytes_transferred)},
                        telemetry::Field{"exact_singleton_group_count",
@@ -9131,7 +9180,7 @@ public:
                        telemetry::Field{"remaining_entry_count",
                                         bounded_telemetry_count(remaining_value_group_partition_entry_count)},
                        telemetry::Field{"last_consumer", "exact_and_semantic_group_materialization"},
-                       telemetry::Field{"strategy", "move_member_vectors_then_swap_partitions_and_rules"}});
+                       telemetry::Field{"strategy", "flatten_member_ranges_then_swap_partitions_and_rules"}});
         value_group_partition_release_span.reset();
 
         constexpr std::uint64_t occurrence_row_payload_bytes = sizeof(std::uint32_t);
@@ -17997,6 +18046,7 @@ public:
         rebuild_semantic_query_index(*model);
         auto query_index_spill = spill_semantic_model_tables(
             model->query_index, model->type_evidence, model->use_observations,
+            model->exact_value_groups, model->exact_value_group_members,
             model->points_to_facts, model->points_to_support_occurrences, model->escape_facts,
             model->pending_dependencies,
             semantic_table_spill_options_, policy.is_cancelled);
@@ -18023,6 +18073,7 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->cfg_edge_identities);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->global_storage_identities);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->exact_value_groups);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->exact_value_group_members);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->semantic_domains);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->tag_assignments);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->object_groups);
@@ -18645,6 +18696,7 @@ public:
             rebuild_semantic_query_index(*resumed);
             auto query_index_spill = spill_semantic_model_tables(
                 resumed->query_index, resumed->type_evidence, resumed->use_observations,
+                resumed->exact_value_groups, resumed->exact_value_group_members,
                 resumed->points_to_facts, resumed->points_to_support_occurrences,
                 resumed->escape_facts, resumed->pending_dependencies,
                 semantic_table_spill_options_);
@@ -19393,6 +19445,7 @@ public:
         rebuild_semantic_query_index(*resumed);
         auto query_index_spill = spill_semantic_model_tables(
             resumed->query_index, resumed->type_evidence, resumed->use_observations,
+            resumed->exact_value_groups, resumed->exact_value_group_members,
             resumed->points_to_facts, resumed->points_to_support_occurrences,
             resumed->escape_facts, resumed->pending_dependencies,
             semantic_table_spill_options_);
@@ -19587,6 +19640,7 @@ public:
         rebuild_semantic_query_index(*projected);
         auto query_index_spill = spill_semantic_model_tables(
             projected->query_index, projected->type_evidence, projected->use_observations,
+            projected->exact_value_groups, projected->exact_value_group_members,
             projected->points_to_facts, projected->points_to_support_occurrences,
             projected->escape_facts, projected->pending_dependencies,
             semantic_table_spill_options_);
@@ -21264,7 +21318,7 @@ public:
             if (policy.through_exact_bits &&
                 occurrence.exact_value_group != std::numeric_limits<std::uint32_t>::max()) {
                 const auto& group = model.exact_value_groups[occurrence.exact_value_group];
-                for (const auto member : group.members)
+                for (const auto member : semantic_exact_value_group_members(model, group))
                     push_if_allowed(current, member, current.context_id,
                                     SemanticEvidenceStrength::must, SemanticRelationKind::exact_bits);
             }
@@ -21440,6 +21494,7 @@ public:
         rebuild_semantic_query_index(*indexed_model);
         auto query_index_spill = spill_semantic_model_tables(
             indexed_model->query_index, indexed_model->type_evidence, indexed_model->use_observations,
+            indexed_model->exact_value_groups, indexed_model->exact_value_group_members,
             indexed_model->points_to_facts, indexed_model->points_to_support_occurrences,
             indexed_model->escape_facts, indexed_model->pending_dependencies,
             semantic_table_spill_options_, tracked_probe);

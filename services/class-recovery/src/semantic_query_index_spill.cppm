@@ -255,11 +255,13 @@ private:
 
 } // namespace detail
 
-/// Moves sorted postings and authoritative fixed-layout type-use/role/points-to/escape/deferred-work facts into one
-/// temporary map when their combined capacity exceeds the resident budget. Fact rows are not rebuildable accelerators.
+/// Moves sorted postings and authoritative fixed-layout type-use/role/exact-group/points-to/escape/deferred-work facts
+/// into one temporary map when their combined capacity exceeds the resident budget. Fact rows are not rebuildable accelerators.
 /// @param index Query postings already sorted by their canonical keys.
 /// @param type_evidence Canonical scalar, pointer, vector, and aggregate use facts in model row order.
 /// @param use_observations Canonical operation, memory, control-flow, and boundary-role facts in model row order.
+/// @param exact_value_groups Fixed-layout full-width identity groups in model row order.
+/// @param exact_value_group_members Flat sorted occurrence handles referenced by exact-value group rows.
 /// @param points_to_facts Fixed-layout possible-region memberships in model row order.
 /// @param points_to_support_occurrences Flat local provenance handles referenced by points-to fact rows.
 /// @param escape_facts Canonical lifetime-publication routes in model row order.
@@ -269,12 +271,14 @@ private:
 /// @return Aligned mapped bytes, or zero when all table families are within the resident threshold.
 /// @errors Returns invalid_argument for invalid limits or a throwing probe, cancelled on request, and
 ///         resource_unavailable when spill size or temporary storage cannot satisfy the configured limits.
-/// @sideeffects On success, posting, type-use, use-role, points-to membership/provenance, escape, and pending-
-///              dependency tables become immutable backed row tables and their resident capacities are freed.
+/// @sideeffects On success, posting, type-use, use-role, exact-group membership, points-to membership/provenance,
+///              escape, and pending-dependency tables become immutable backed row tables and resident capacities are freed.
 ///              Snapshot encoding is storage-independent.
 export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     SemanticModelQueryIndex& index, SemanticRowTable<SemanticTypeEvidence>& type_evidence,
     SemanticRowTable<SemanticUseObservation>& use_observations,
+    SemanticRowTable<SemanticExactValueGroupRow>& exact_value_groups,
+    SemanticRowTable<std::uint32_t>& exact_value_group_members,
     SemanticRowTable<SemanticPointsToFactRow>& points_to_facts,
     SemanticRowTable<std::uint32_t>& points_to_support_occurrences,
     SemanticRowTable<SemanticEscapeFact>& escape_facts,
@@ -290,11 +294,15 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.process_spill_limit_bytes",
                    detail::telemetry_count(detail::query_index_process_spill_byte_limit));
     span.attribute("class_recovery.query_index_spill.scope",
-                   "query_postings_type_use_roles_points_to_provenance_escape_facts_and_resume_cursors");
+                   "query_postings_type_use_roles_exact_groups_points_to_provenance_escape_facts_and_resume_cursors");
     span.attribute("class_recovery.query_index_spill.authoritative_type_evidence_backed_before",
                    type_evidence.is_backed());
     span.attribute("class_recovery.query_index_spill.authoritative_use_observations_backed_before",
                    use_observations.is_backed());
+    span.attribute("class_recovery.query_index_spill.authoritative_exact_value_groups_backed_before",
+                   exact_value_groups.is_backed());
+    span.attribute("class_recovery.query_index_spill.authoritative_exact_value_group_members_backed_before",
+                   exact_value_group_members.is_backed());
     span.attribute("class_recovery.query_index_spill.authoritative_points_to_facts_backed_before",
                    points_to_facts.is_backed());
     span.attribute("class_recovery.query_index_spill.authoritative_points_to_supports_backed_before",
@@ -320,7 +328,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::uint64_t logical_row_bytes{};
     std::uint64_t total_aligned_bytes{};
     std::uint64_t total_rows{};
-    std::array<std::size_t, 23U> table_offsets{};
+    std::array<std::size_t, 25U> table_offsets{};
     bool size_overflow{};
     const auto include_table = [&]<typename Table>(std::size_t slot, const Table& table) {
         using Row = typename Table::value_type;
@@ -392,11 +400,21 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     const bool points_to_supports_need_backing = !points_to_support_occurrences.is_backed();
     if (points_to_supports_need_backing)
         include_table(22U, points_to_support_occurrences);
-    span.attribute("class_recovery.query_index_spill.table_count", std::int64_t{23});
+    const bool exact_groups_need_backing = !exact_value_groups.is_backed();
+    if (exact_groups_need_backing)
+        include_table(23U, exact_value_groups);
+    const bool exact_group_members_need_backing = !exact_value_group_members.is_backed();
+    if (exact_group_members_need_backing)
+        include_table(24U, exact_value_group_members);
+    span.attribute("class_recovery.query_index_spill.table_count", std::int64_t{25});
     span.attribute("class_recovery.query_index_spill.authoritative_type_evidence_row_count",
                    detail::telemetry_count(type_evidence.size()));
     span.attribute("class_recovery.query_index_spill.authoritative_use_observation_row_count",
                    detail::telemetry_count(use_observations.size()));
+    span.attribute("class_recovery.query_index_spill.authoritative_exact_value_group_row_count",
+                   detail::telemetry_count(exact_value_groups.size()));
+    span.attribute("class_recovery.query_index_spill.authoritative_exact_value_group_member_count",
+                   detail::telemetry_count(exact_value_group_members.size()));
     span.attribute("class_recovery.query_index_spill.authoritative_pending_dependency_row_count",
                    detail::telemetry_count(pending_dependencies.size()));
     span.attribute("class_recovery.query_index_spill.authoritative_escape_fact_row_count",
@@ -443,6 +461,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         pending_dependencies.release_empty_resident_capacity();
         points_to_facts.release_empty_resident_capacity();
         points_to_support_occurrences.release_empty_resident_capacity();
+        exact_value_groups.release_empty_resident_capacity();
+        exact_value_group_members.release_empty_resident_capacity();
         span.attribute("class_recovery.query_index_spill.spilled", false);
         span.attribute("class_recovery.query_index_spill.backing", "empty_index_released");
         span.result("empty_index_released");
@@ -521,7 +541,9 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!pending_dependencies_need_backing || copy_table(19U, pending_dependencies)) &&
         (!escape_facts_need_backing || copy_table(20U, escape_facts)) &&
         (!points_to_facts_need_backing || copy_table(21U, points_to_facts)) &&
-        (!points_to_supports_need_backing || copy_table(22U, points_to_support_occurrences));
+        (!points_to_supports_need_backing || copy_table(22U, points_to_support_occurrences)) &&
+        (!exact_groups_need_backing || copy_table(23U, exact_value_groups)) &&
+        (!exact_group_members_need_backing || copy_table(24U, exact_value_group_members));
     if (!copy_completed) {
         const auto error = copy_error.value_or(
             Error::make(DiagnosticCode::resource_unavailable,
@@ -567,6 +589,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         bind_table(21U, points_to_facts);
     if (points_to_supports_need_backing)
         bind_table(22U, points_to_support_occurrences);
+    if (exact_groups_need_backing)
+        bind_table(23U, exact_value_groups);
+    if (exact_group_members_need_backing)
+        bind_table(24U, exact_value_group_members);
 
     span.attribute("class_recovery.query_index_spill.spilled", true);
     span.attribute("class_recovery.query_index_spill.backing", "temporary_file_mapping_os_paged");
@@ -582,6 +608,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    points_to_facts.is_backed());
     span.attribute("class_recovery.query_index_spill.authoritative_points_to_supports_backed",
                    points_to_support_occurrences.is_backed());
+    span.attribute("class_recovery.query_index_spill.authoritative_exact_value_groups_backed",
+                   exact_value_groups.is_backed());
+    span.attribute("class_recovery.query_index_spill.authoritative_exact_value_group_members_backed",
+                   exact_value_group_members.is_backed());
     span.attribute("class_recovery.query_index_spill.mapped_bytes",
                    detail::telemetry_count(file.value()->size_bytes()));
     span.attribute("class_recovery.query_index_spill.copied_bytes", detail::telemetry_count(copied_bytes));
@@ -610,11 +640,14 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_query_index(
     const std::function<bool()>& is_cancelled = {}) {
     SemanticRowTable<SemanticTypeEvidence> empty_type_evidence;
     SemanticRowTable<SemanticUseObservation> empty_use_observations;
+    SemanticRowTable<SemanticExactValueGroupRow> empty_exact_value_groups;
+    SemanticRowTable<std::uint32_t> empty_exact_value_group_members;
     SemanticRowTable<SemanticPointsToFactRow> empty_points_to_facts;
     SemanticRowTable<std::uint32_t> empty_points_to_support_occurrences;
     SemanticRowTable<SemanticEscapeFact> empty_escape_facts;
     SemanticRowTable<SemanticPendingDependency> empty_pending_dependencies;
     return spill_semantic_model_tables(index, empty_type_evidence, empty_use_observations,
+                                       empty_exact_value_groups, empty_exact_value_group_members,
                                        empty_points_to_facts, empty_points_to_support_occurrences,
                                        empty_escape_facts, empty_pending_dependencies, options, is_cancelled);
 }

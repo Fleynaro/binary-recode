@@ -8676,8 +8676,9 @@ TEST(ClassRecoveryStress, TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparat
     ASSERT_TRUE(tagged_occurrence);
     ASSERT_TRUE(untagged_occurrence);
     const auto exact_identity = std::ranges::find_if(model.exact_value_groups, [&](const auto& group) {
-        return std::ranges::find(group.members, *tagged_occurrence) != group.members.end() &&
-               std::ranges::find(group.members, *untagged_occurrence) != group.members.end();
+        const auto members = semantic_exact_value_group_members(model, group);
+        return std::ranges::find(members, *tagged_occurrence) != members.end() &&
+               std::ranges::find(members, *untagged_occurrence) != members.end();
     });
     EXPECT_EQ(exact_identity, model.exact_value_groups.end())
         << "Clearing tag bits must not union the raw and transformed pointer into one exact-value class.";

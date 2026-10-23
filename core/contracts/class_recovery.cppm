@@ -757,6 +757,21 @@ struct SemanticExactValueGroup final {
     std::vector<std::uint32_t> members;
 };
 
+/// Stores one exact-value identity group while its occurrence members live in a flat model-owned arena.
+struct SemanticExactValueGroupRow final {
+    /// Dense generation-local group identity.
+    std::uint32_t id{};
+    /// First member occurrence in ProgramSemanticModel::exact_value_group_members.
+    std::uint64_t member_offset{};
+    /// Number of contiguous member occurrence handles beginning at member_offset.
+    std::uint64_t member_count{};
+
+    /// Compares the stable group identity and range coordinates in the canonical row.
+    friend bool operator==(const SemanticExactValueGroupRow&, const SemanticExactValueGroupRow&) = default;
+};
+
+static_assert(std::is_trivially_copyable_v<SemanticExactValueGroupRow>);
+
 /// Stores values that can represent one semantic quantity while retaining distinct bit-level identities.
 struct SemanticDomain final {
     /// Dense generation-local domain identity.
@@ -1923,8 +1938,10 @@ struct ProgramSemanticModel final {
     std::vector<SemanticCfgEdgeIdentity> cfg_edge_identities;
     /// Interned module-relative or absolute static ranges used by global-memory observations.
     std::vector<SemanticGlobalStorageIdentity> global_storage_identities;
-    /// Components whose selected machine bits are proven identical.
-    std::vector<SemanticExactValueGroup> exact_value_groups;
+    /// Fixed-layout full-width identity groups; their member handles live in a separate flat arena.
+    SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+    /// Contiguous sorted occurrence-member ranges referenced by exact_value_groups rows.
+    SemanticRowTable<std::uint32_t> exact_value_group_members;
     /// Policy-defined semantic quantity relations that may include computed updates.
     std::vector<SemanticDomain> semantic_domains;
     /// Client-supplied semantic tags stored as a lightweight projection over semantic domains.
@@ -1994,6 +2011,101 @@ struct ProgramSemanticModel final {
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
     std::optional<SemanticBuildPolicyManifest> build_policy_manifest;
 };
+
+/// Returns the stable occurrence-member range belonging to one exact-value group row.
+/// @param model Immutable model whose flat exact-group member arena owns the row's range.
+/// @param row Fixed-layout group row containing the generation-local member coordinates.
+/// @return Read-only member occurrences, or an empty span if the row range is invalid or empty.
+/// @invariants Published models validate every row range before exposure; the empty fallback keeps diagnostics safe.
+[[nodiscard]] inline std::span<const std::uint32_t> semantic_exact_value_group_members(
+    const ProgramSemanticModel& model, const SemanticExactValueGroupRow& row) noexcept {
+    const auto member_count = model.exact_value_group_members.size();
+    if (row.member_offset > member_count || row.member_count > member_count - row.member_offset ||
+        row.member_count == 0U)
+        return {};
+    const auto* first = model.exact_value_group_members.data() + static_cast<std::size_t>(row.member_offset);
+    return {first, static_cast<std::size_t>(row.member_count)};
+}
+
+/// Materializes one owning exact-value group from its compact row and member range.
+/// @param model Immutable model owning the fixed row and flat member arena.
+/// @param row Fixed-layout group row to expand for a value-oriented result.
+/// @return Group value with an independently owned, canonically ordered member vector.
+[[nodiscard]] inline SemanticExactValueGroup semantic_exact_value_group(
+    const ProgramSemanticModel& model, const SemanticExactValueGroupRow& row) {
+    const auto members = semantic_exact_value_group_members(model, row);
+    return SemanticExactValueGroup{row.id, std::vector<std::uint32_t>{members.begin(), members.end()}};
+}
+
+/// Appends one owning exact-value group as a fixed row plus its contiguous member occurrences.
+/// @param model Mutable destination model being constructed or decoded.
+/// @param group Value-oriented exact group whose member sequence is already canonicalized.
+/// @return No value; the row addresses the appended member range.
+/// @errors Throws std::length_error if the arena range exceeds the portable/host addressable range.
+/// @sideeffects Reserves both tables before appending so allocation failure cannot publish a row without its members.
+inline void append_semantic_exact_value_group(ProgramSemanticModel& model, SemanticExactValueGroup group) {
+    const auto member_offset = static_cast<std::uint64_t>(model.exact_value_group_members.size());
+    if (group.members.size() > std::numeric_limits<std::uint64_t>::max() - member_offset ||
+        group.members.size() >
+            std::numeric_limits<std::size_t>::max() - model.exact_value_group_members.size() ||
+        model.exact_value_groups.size() == std::numeric_limits<std::size_t>::max())
+        throw std::length_error{"Exact-value group member arena exceeds the supported range"};
+    model.exact_value_group_members.reserve_for_append(group.members.size());
+    model.exact_value_groups.reserve_for_append(1U);
+    model.exact_value_group_members.append_range(group.members.begin(), group.members.end());
+    model.exact_value_groups.push_back(SemanticExactValueGroupRow{
+        group.id, member_offset, static_cast<std::uint64_t>(group.members.size())});
+}
+
+/// Appends a streamed batch of exact-value groups and rebases every flat member range.
+/// @param destination Mutable whole-model generation that already owns all rows preceding the batch.
+/// @param source Temporary decoded batch whose group IDs already equal their final whole-model row positions.
+/// @return No value; copied rows address the corresponding member values in destination.
+/// @precondition Destination rows are canonical and source group IDs are dense beginning at
+///               destination.exact_value_groups.size(); this preserves occurrence-to-group handles while snapshot
+///               rows are streamed in serialized order.
+/// @errors Throws std::length_error for an unrepresentable combined arena and std::invalid_argument for invalid source
+///          ranges or noncontiguous generation-global group IDs.
+/// @sideeffects Reserves both destination tables before copying any rows or member handles.
+inline void append_semantic_exact_value_groups(ProgramSemanticModel& destination,
+                                               const ProgramSemanticModel& source) {
+    if (&destination == &source)
+        throw std::invalid_argument{"An exact-value group table cannot append itself"};
+    const auto member_offset = static_cast<std::uint64_t>(destination.exact_value_group_members.size());
+    const auto source_member_count = static_cast<std::uint64_t>(source.exact_value_group_members.size());
+    if (source_member_count > std::numeric_limits<std::uint64_t>::max() - member_offset ||
+        source.exact_value_group_members.size() >
+            std::numeric_limits<std::size_t>::max() - destination.exact_value_group_members.size() ||
+        source.exact_value_groups.size() >
+            std::numeric_limits<std::size_t>::max() - destination.exact_value_groups.size())
+        throw std::length_error{"Combined exact-value group tables exceed the supported range"};
+    std::uint64_t expected_source_offset{};
+    auto expected_group_id = destination.exact_value_groups.size();
+    for (const auto& source_row : source.exact_value_groups) {
+        if (source_row.id != expected_group_id)
+            throw std::invalid_argument{"Source exact-value group IDs are not contiguous in the destination generation"};
+        ++expected_group_id;
+        if (source_row.member_offset != expected_source_offset ||
+            source_row.member_offset > source_member_count ||
+            source_row.member_count < 2U ||
+            source_row.member_count > source_member_count - source_row.member_offset)
+            throw std::invalid_argument{"Source exact-value group has a noncanonical member range"};
+        if (source_row.member_offset > std::numeric_limits<std::uint64_t>::max() - member_offset)
+            throw std::length_error{"Rebased exact-value member range exceeds the portable offset range"};
+        expected_source_offset += source_row.member_count;
+    }
+    if (expected_source_offset != source_member_count)
+        throw std::invalid_argument{"Source exact-value member arena has unreferenced rows"};
+    destination.exact_value_group_members.reserve_for_append(source.exact_value_group_members.size());
+    destination.exact_value_groups.reserve_for_append(source.exact_value_groups.size());
+    destination.exact_value_group_members.append_range(source.exact_value_group_members.begin(),
+                                                        source.exact_value_group_members.end());
+    for (const auto& source_row : source.exact_value_groups) {
+        auto row = source_row;
+        row.member_offset += member_offset;
+        destination.exact_value_groups.push_back(row);
+    }
+}
 
 /// Returns the stable support-occurrence range belonging to a points-to fact row.
 /// @param model Immutable model whose flat points-to support array owns the row's range.
