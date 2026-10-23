@@ -1,6 +1,10 @@
 // Module purpose: This module projects committed project events into queryable instruction, function, typed-data,
 // memory, symbol, and data-type state. Reference facts live only in the shared SQLite materialized view, while
 // immutable snapshots pin a read transaction to the same revision as the in-memory entities.
+module;
+
+#include <nlohmann/json.hpp>
+
 export module recode.runtime.projections.software_model;
 
 import std;
@@ -519,6 +523,82 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Project-model enumeration page offset exceeds its supported iterator range"));
         if (auto entity_query = entity_query_handle(); entity_query) {
+            if (enumeration.kind == Kind::functions || enumeration.kind == Kind::symbols ||
+                enumeration.kind == Kind::data_types || enumeration.kind == Kind::data_type_files) {
+                // Migration-owned families can span many pages while the ordinary event index stays empty. Probe
+                // their total from offset zero first: asking the event index for a later offset would reject that
+                // offset before the migration fallback could serve it.
+                const auto migration_kind = enumeration.kind == Kind::functions ? "function" :
+                                            enumeration.kind == Kind::symbols ? "symbol" :
+                                            enumeration.kind == Kind::data_types ? "data_type" : "data_type_file";
+                auto imported = (*entity_query)->migration_entity_page(
+                    migration_kind, 0U, offset == 0U ? limit : 1U);
+                if (!imported)
+                    return std::unexpected(imported.error());
+                if (imported->total_count != 0U) {
+                    if (offset != 0U) {
+                        imported = (*entity_query)->migration_entity_page(migration_kind, offset, limit);
+                        if (!imported)
+                            return std::unexpected(imported.error());
+                    }
+                    const auto import_format = imported->format_id;
+                    Page migration_page{enumeration.kind, offset, imported->total_count,
+                                        enumeration.kind == Kind::functions
+                                            ? decltype(Page::rows){std::vector<core::FunctionSnapshot>{}}
+                                        : enumeration.kind == Kind::symbols
+                                            ? decltype(Page::rows){std::vector<core::Symbol>{}}
+                                        : enumeration.kind == Kind::data_types
+                                            ? decltype(Page::rows){std::vector<core::DataTypeDescriptor>{}}
+                                            : decltype(Page::rows){std::vector<core::DataTypeFileBinding>{}}};
+                    for (const auto& entity : imported->entities) {
+                        if (enumeration.kind == Kind::functions) {
+                            auto function = decode_migration_function(entity, import_format);
+                            if (!function)
+                                return std::unexpected(function.error());
+                            std::get<std::vector<core::FunctionSnapshot>>(migration_page.rows)
+                                .push_back(std::move(*function));
+                            continue;
+                        }
+                        nlohmann::json payload;
+                        try {
+                            payload = nlohmann::json::parse(entity.payload_json);
+                        } catch (const nlohmann::json::exception&) {
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "A migrated model record contains malformed JSON"));
+                        }
+                        if (enumeration.kind == Kind::symbols) {
+                            auto symbol = decode_migration_symbol(entity.source_id, payload);
+                            if (!symbol)
+                                return std::unexpected(symbol.error());
+                            std::get<std::vector<core::Symbol>>(migration_page.rows).push_back(std::move(*symbol));
+                        } else {
+                            const auto model = payload.find("model");
+                            if (model == payload.end())
+                                return std::unexpected(core::Error::make(
+                                    core::DiagnosticCode::event_corrupt, "A migrated model record has no normalized model"));
+                            if (enumeration.kind == Kind::data_types) {
+                                auto type = decode_migration_data_type(*model);
+                                if (!type)
+                                    return std::unexpected(type.error());
+                                std::get<std::vector<core::DataTypeDescriptor>>(migration_page.rows).push_back(
+                                    std::move(*type));
+                            } else {
+                                auto file = decode_migration_data_type_file(entity);
+                                if (!file)
+                                    return std::unexpected(file.error());
+                                std::get<std::vector<core::DataTypeFileBinding>>(migration_page.rows).push_back(
+                                    std::move(*file));
+                            }
+                        }
+                    }
+                    if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                            migration_page, enumeration.kind, offset, limit);
+                        !valid)
+                        return std::unexpected(valid.error());
+                    return migration_page;
+                }
+            }
             auto selected = (*entity_query)->page(enumeration.kind, offset, limit);
             if (!selected)
                 return std::unexpected(selected.error());
@@ -742,6 +822,19 @@ public:
         return page;
     }
 
+    /// Reads one bounded page from the latest migration snapshot using the provider-neutral entity envelope.
+    /// @param kind Stable normalized entity family recorded by the migration provider.
+    /// @param offset Zero-based source-identity position requested from the pinned project revision.
+    /// @param limit Maximum records requested, bounded by the common project-model page size.
+    /// @return Import identity and normalized entities, or a query, bounds, or projection-integrity error.
+    [[nodiscard]] core::Result<core::contracts::MigrationEntityPage>
+    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->migration_entity_page(kind, offset, limit);
+    }
+
     /// Reads a bounded substring-search page from the pinned SQLite function-name projection.
     /// @param request Literal name query, optional last-modified/entity cursor, and result limit.
     /// @return Stable total match count and newest-first decoded snapshots, or an index/storage diagnostic.
@@ -772,6 +865,33 @@ public:
                     return std::unexpected(decoded.error());
                 }
                 page.rows.push_back({std::move(*decoded), event.created_at});
+            }
+            if (page.total_count == 0U && request.query.empty()) {
+                // Compact migrations have no per-function events, so the durable queue scans their normalized
+                // function rows through the same stable-ID cursor instead of treating the project as empty.
+                const auto after_source_id = request.cursor_last_modified_at &&
+                                                     *request.cursor_last_modified_at != 0U
+                                                 ? std::string_view{}
+                                                 : std::string_view{request.cursor_entity_id};
+                auto imported = (*entity_query)->migration_entity_page_after_source_id(
+                    "function", after_source_id, request.limit);
+                if (!imported)
+                    return std::unexpected(imported.error());
+                if (imported->total_count != 0U) {
+                    Page migrated_page{imported->total_count, {}};
+                    migrated_page.rows.reserve(imported->entities.size());
+                    for (const auto& entity : imported->entities) {
+                        auto function = decode_migration_function(entity, imported->format_id);
+                        if (!function)
+                            return std::unexpected(function.error());
+                        // Migration snapshots are immutable; zero is the shared ordering stamp and source ID is keyset.
+                        migrated_page.rows.push_back({std::move(*function), 0U});
+                    }
+                    if (const auto valid = validate_project_model_function_text_search_page(request, migrated_page);
+                        !valid)
+                        return std::unexpected(valid.error());
+                    return migrated_page;
+                }
             }
             if (const auto valid = validate_project_model_function_text_search_page(request, page); !valid) {
                 log_entity_query_failure("function_text_search_page_validate", valid.error());
@@ -808,6 +928,15 @@ public:
                 return std::unexpected(selected.error());
             }
             Page page{std::move(selected->category_counts), std::move(selected->rows)};
+            // A compact migration owns one history event rather than SymbolStateChanged rows, so the ordinary symbol
+            // index is empty even though the snapshot has complete saved symbol records.
+            if (page.category_counts.empty() && (request.filter == "all" || request.filter == "globals")) {
+                auto migrated = migration_symbol_text_search_page(**entity_query, request);
+                if (!migrated)
+                    return std::unexpected(migrated.error());
+                if (!migrated->category_counts.empty())
+                    page = std::move(*migrated);
+            }
             if (const auto valid = validate_project_model_symbol_text_search_page(request, page); !valid) {
                 log_entity_query_failure("symbol_text_search_page_validate", valid.error());
                 return std::unexpected(valid.error());
@@ -862,6 +991,21 @@ public:
             if (const auto valid = validate_project_model_type_text_search_page(request, page); !valid) {
                 log_entity_query_failure("type_text_search_page_validate", valid.error());
                 return std::unexpected(valid.error());
+            }
+            // Compact imports keep type graphs in migration_entities instead of creating one native type event per
+            // descriptor, so the ordinary SQLite search index can be empty while the project still owns many types.
+            if (page.category_counts.empty() &&
+                (request.filter == "all" || request.filter == "types" || request.filter == "fields")) {
+                auto migrated = migration_type_text_search_page(**entity_query, request);
+                if (!migrated)
+                    return std::unexpected(migrated.error());
+                if (!migrated->category_counts.empty()) {
+                    if (const auto valid = validate_project_model_type_text_search_page(request, *migrated); !valid) {
+                        log_entity_query_failure("migration_type_text_search_page_validate", valid.error());
+                        return std::unexpected(valid.error());
+                    }
+                    page = std::move(*migrated);
+                }
             }
             return page;
         }
@@ -1092,6 +1236,16 @@ public:
                 if (pinned_entity_query_)
                     return std::nullopt;
             } else if (!*selected) {
+                // Compact migration imports intentionally avoid one event per function, so the event index cannot
+                // resolve a direct tail-call target until this query consults the bounded imported function family.
+                if (pinned_entity_query_) {
+                    auto migrated = migration_function_at(**query, address);
+                    if (!migrated) {
+                        log_entity_query_failure("function_at_migration", migrated.error());
+                        return std::nullopt;
+                    }
+                    return std::move(*migrated);
+                }
                 return std::nullopt;
             } else {
                 auto decoded = decode_entity_row<core::FunctionSnapshot>(
@@ -1118,6 +1272,19 @@ public:
                 if (pinned_entity_query_)
                     return std::unexpected(event.error());
             } else if (!*event) {
+                if (pinned_entity_query_) {
+                    const auto imported = (*query)->migration_entity_by_source_id("function", entity_id);
+                    if (!imported)
+                        return std::unexpected(imported.error());
+                    if (imported->has_value()) {
+                        const auto& [format_id, entity] = imported->value();
+                        auto decoded = decode_migration_function(entity, format_id);
+                        if (!decoded)
+                            return std::unexpected(decoded.error());
+                        return std::optional<core::FunctionSnapshot>{std::move(*decoded)};
+                    }
+                    return std::optional<core::FunctionSnapshot>{};
+                }
                 return std::optional<core::FunctionSnapshot>{};
             } else {
                 auto decoded = decode_entity_row<core::FunctionSnapshot>(
@@ -1706,7 +1873,38 @@ public:
                 if (pinned_entity_query_)
                     return std::nullopt;
             } else {
-                return std::nullopt;
+                // Field and signature rendering resolves many IDs while listing a type catalog. An indexed lookup
+                // prevents each resolution from re-decoding all imported descriptors and turning that listing quadratic.
+                auto imported = (*entity_query)->migration_entity_by_model_id("data_type", id);
+                if (!imported) {
+                    log_entity_query_failure("data_type_migration_lookup", imported.error());
+                    if (pinned_entity_query_)
+                        return std::nullopt;
+                } else if (*imported) {
+                    nlohmann::json payload;
+                    try {
+                        payload = nlohmann::json::parse((**imported).payload_json);
+                    } catch (const nlohmann::json::exception&) {
+                        log_entity_query_failure(
+                            "data_type_migration_json",
+                            core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "A migrated datatype payload contains malformed JSON"));
+                        return std::nullopt;
+                    }
+                    const auto model = payload.find("model");
+                    if (model == payload.end()) {
+                        log_entity_query_failure(
+                            "data_type_migration_model",
+                            core::Error::make(core::DiagnosticCode::event_corrupt,
+                                              "A migrated datatype payload has no normalized descriptor"));
+                        return std::nullopt;
+                    }
+                    auto decoded = decode_migration_data_type(*model);
+                    if (decoded)
+                        return std::move(*decoded);
+                    log_entity_query_failure("data_type_migration_decode", decoded.error());
+                    return std::nullopt;
+                }
             }
         }
         return model_query::SoftwareModelQuery::data_type(query_context(), id);
@@ -1734,8 +1932,27 @@ public:
             log_entity_query_failure("data_type_file", event.error());
             return std::unexpected(event.error());
         }
-        if (!*event)
-            return std::optional<core::DataTypeFileBinding>{};
+        if (!*event) {
+            // Migration headers are immutable snapshot models rather than TypeFileStateChanged events, so consult the
+            // provider-neutral family only after the native identity index confirms no edited file exists.
+            auto imported = (*entity_query)->migration_entity_by_model_id("data_type_file", id);
+            if (!imported) {
+                log_entity_query_failure("data_type_file_migration_lookup", imported.error());
+                return std::unexpected(imported.error());
+            }
+            if (!*imported)
+                return std::optional<core::DataTypeFileBinding>{};
+            auto decoded = decode_migration_data_type_file(**imported);
+            if (!decoded) {
+                log_entity_query_failure("data_type_file_migration_decode", decoded.error());
+                return std::unexpected(decoded.error());
+            }
+            if (decoded->id != id)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Migration type-file identity lookup returned a binding outside the requested identity"));
+            return std::optional<core::DataTypeFileBinding>{std::move(*decoded)};
+        }
         auto decoded = decode_entity_row<core::DataTypeFileBinding>(
             **event, [](const auto& model) { return model.data_type_files(); });
         if (!decoded) {
@@ -1765,8 +1982,32 @@ public:
             log_entity_query_failure("data_type_file_by_path", event.error());
             return std::unexpected(event.error());
         }
-        if (!*event)
+        if (!*event) {
+            // The SQLite path index covers native type-file events; immutable migration headers are resolved from
+            // their compact family page, which is small compared with the imported descriptor collection.
+            std::optional<core::DataTypeFileBinding> match;
+            const auto scanned = for_each_migration_data_type_file(
+                **entity_query, [&](const auto& entity) -> core::Result<void> {
+                    auto decoded = decode_migration_data_type_file(entity);
+                    if (!decoded)
+                        return std::unexpected(decoded.error());
+                    if (decoded->relative_path != relative_path)
+                        return {};
+                    if (match)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Migration type-file path is bound to more than one model"));
+                    match = std::move(*decoded);
+                    return {};
+                });
+            if (!scanned) {
+                log_entity_query_failure("data_type_file_path_migration_lookup", scanned.error());
+                return std::unexpected(scanned.error());
+            }
+            if (match)
+                return match;
             return std::optional<core::DataTypeFileBinding>{};
+        }
         auto decoded = decode_entity_row<core::DataTypeFileBinding>(
             **event, [](const auto& model) { return model.data_type_files(); });
         if (!decoded) {
@@ -1797,6 +2038,33 @@ public:
             log_entity_query_failure("data_type_file_paths_for_types", paths.error());
             return std::unexpected(paths.error());
         }
+        std::set<std::pair<std::string, std::string>> present;
+        for (const auto& path : *paths)
+            present.emplace(path.type_id, path.relative_path);
+        const auto scanned = for_each_migration_data_type_file(
+            **entity_query, [&](const auto& entity) -> core::Result<void> {
+                auto binding = decode_migration_data_type_file(entity);
+                if (!binding)
+                    return std::unexpected(binding.error());
+                for (const auto& type_id : binding->type_ids) {
+                    if (std::ranges::find(type_ids, type_id) == type_ids.end() ||
+                        !present.emplace(type_id, binding->relative_path).second)
+                        continue;
+                    if (paths->size() >= core::contracts::maximum_project_model_type_file_path_lookup_count)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "Migration type-file memberships exceed the bounded lookup result size"));
+                    paths->push_back(core::contracts::ProjectModelTypeFilePath{type_id, binding->relative_path});
+                }
+                return {};
+            });
+        if (!scanned) {
+            log_entity_query_failure("data_type_file_membership_migration_lookup", scanned.error());
+            return std::unexpected(scanned.error());
+        }
+        std::ranges::sort(*paths, [](const auto& left, const auto& right) {
+            return std::tie(left.type_id, left.relative_path) < std::tie(right.type_id, right.relative_path);
+        });
         return paths;
     }
 
@@ -1812,6 +2080,785 @@ public:
     }
 
 private:
+    /// Searches compactly stored migrated global symbols while retaining only one bounded result page.
+    /// @param entity_query Pinned SQLite reader that owns the durable migration snapshot rows.
+    /// @param request Literal query, global/all filter, continuation cursor, and per-group page limit.
+    /// @return Exact global match count and bounded stable rows, or a snapshot/query integrity diagnostic.
+    [[nodiscard]] static core::Result<core::contracts::ProjectModelSymbolTextSearchPage>
+    migration_symbol_text_search_page(
+        recode::runtime::storage::SqliteEntityQuery& entity_query,
+        const core::contracts::ProjectModelSymbolTextSearchRequest& request) {
+        using Page = core::contracts::ProjectModelSymbolTextSearchPage;
+        using Match = core::contracts::ProjectModelSymbolTextSearchMatch;
+        Page page;
+        const auto first = entity_query.migration_entity_page("symbol", 0U, 64U);
+        if (!first)
+            return std::unexpected(first.error());
+        if (first->total_count == 0U)
+            return page;
+
+        const auto lower = [](std::string value) {
+            for (auto& character : value)
+                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            return value;
+        };
+        const auto query = lower(request.query);
+        std::map<std::pair<std::string, std::uint64_t>, Match> locations;
+        for (std::size_t offset{}; offset < first->total_count; offset += 64U) {
+            auto selected = offset == 0U ? core::Result<core::contracts::MigrationEntityPage>{*first}
+                                         : entity_query.migration_entity_page("symbol", offset, 64U);
+            if (!selected)
+                return std::unexpected(selected.error());
+            for (const auto& entity : selected->entities) {
+                nlohmann::json payload;
+                try {
+                    payload = nlohmann::json::parse(entity.payload_json);
+                } catch (const nlohmann::json::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated symbol record contains malformed JSON"));
+                }
+                if (!payload.is_object())
+                    continue;
+                const auto symbol_type = payload.value("symbol_type", std::string{});
+                if (symbol_type != "GLOBAL_VAR" && symbol_type != "LABEL")
+                    continue;
+                auto symbol = decode_migration_symbol(entity.source_id, payload);
+                if (!symbol)
+                    return std::unexpected(symbol.error());
+                if (!symbol->address)
+                    continue;
+                const auto address_text = payload.value("address", std::string{});
+                const auto searchable = lower(symbol->name + " " + symbol->namespace_name + " " +
+                                              entity.source_id + " " + address_text);
+                if (!query.empty() && searchable.find(query) == std::string::npos)
+                    continue;
+                Match match{entity.source_id, symbol->name, symbol->address, "global", "globals", 0U};
+                const auto key = std::pair{symbol->address->space.name(), symbol->address->offset};
+                const auto existing = locations.find(key);
+                if (existing == locations.end() || (!existing->second.entity_id.empty() && symbol->primary))
+                    locations.insert_or_assign(key, std::move(match));
+            }
+        }
+
+        std::vector<Match> ordered;
+        ordered.reserve(locations.size());
+        for (auto& [address, match] : locations) {
+            static_cast<void>(address);
+            ordered.push_back(std::move(match));
+        }
+        std::ranges::sort(ordered, {}, &Match::entity_id);
+        page.category_counts.emplace("globals", ordered.size());
+        if (request.cursor_last_modified_at && *request.cursor_last_modified_at != 0U)
+            return page;
+        const auto visible_group_requested = request.page_category.empty() || request.page_category == "globals";
+        if (visible_group_requested) {
+            auto begin = ordered.begin();
+            if (request.cursor_last_modified_at)
+                begin = std::upper_bound(begin, ordered.end(), request.cursor_entity_id,
+                                         [](std::string_view id, const Match& match) {
+                                             return id < match.entity_id;
+                                         });
+            const auto remaining = static_cast<std::size_t>(ordered.end() - begin);
+            const auto end = begin + static_cast<std::ptrdiff_t>(std::min(request.limit, remaining));
+            page.rows.insert(page.rows.end(), std::make_move_iterator(begin), std::make_move_iterator(end));
+        }
+        return page;
+    }
+
+    /// Searches the normalized datatype family when compact migration imports have no native type-event index rows.
+    /// @param entity_query Revision-pinned SQLite reader that owns the imported type and generated-file records.
+    /// @param request Literal query, result grouping, cursor, category selection, and bounded per-group limit.
+    /// @return Exact category counts and bounded matching descriptors, or a snapshot-integrity diagnostic.
+    [[nodiscard]] static core::Result<core::contracts::ProjectModelTypeTextSearchPage>
+    migration_type_text_search_page(
+        recode::runtime::storage::SqliteEntityQuery& entity_query,
+        const core::contracts::ProjectModelTypeTextSearchRequest& request) {
+        using Page = core::contracts::ProjectModelTypeTextSearchPage;
+        using Match = core::contracts::ProjectModelTypeTextSearchMatch;
+        struct Candidate final {
+            /// Search identity and source path retained for one bounded result row.
+            Match match;
+            /// Shared parent descriptor retained only while one of its result rows remains on a result page.
+            std::shared_ptr<const core::DataTypeDescriptor> type;
+        };
+
+        Page page;
+        const auto first = entity_query.migration_entity_page("data_type", 0U, 64U);
+        if (!first)
+            return std::unexpected(first.error());
+        if (first->total_count == 0U)
+            return page;
+
+        // Case-fold search text once per comparison while converting through unsigned bytes so high-bit input is safe.
+        const auto lower = [](std::string_view value) {
+            std::string result{value};
+            for (auto& character : result)
+                character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            return result;
+        };
+        const auto query = lower(request.query);
+        // Map persisted type kinds to the category tokens consumed by the frontend's type filter.
+        const auto category_for_kind = [](core::DataTypeKind kind) -> std::string_view {
+            switch (kind) {
+                case core::DataTypeKind::pointer:
+                    return "pointer";
+                case core::DataTypeKind::array:
+                    return "array";
+                case core::DataTypeKind::structure:
+                    return "struct";
+                case core::DataTypeKind::union_type:
+                    return "union";
+                case core::DataTypeKind::enumeration:
+                    return "enum";
+                case core::DataTypeKind::typedef_type:
+                    return "typedef";
+                case core::DataTypeKind::function_definition:
+                    return "function-signature";
+                default:
+                    return "primitive";
+            }
+        };
+        // Field results share the types group unless the caller explicitly requests field-only search.
+        const auto type_category = [](std::string_view category) {
+            return category == "fields" ? std::string_view{"fields"} : std::string_view{"types"};
+        };
+
+        // Compact snapshots intentionally avoid synthesizing one event/index row for each imported type. Build only
+        // the small name lookup required to preserve field searches by referenced-type name; descriptors remain
+        // paged and only the requested result rows are retained below.
+        std::unordered_map<std::string, std::string> type_names;
+        for (std::size_t offset{}; offset < first->total_count; offset += 64U) {
+            auto selected = offset == 0U ? core::Result<core::contracts::MigrationEntityPage>{*first}
+                                         : entity_query.migration_entity_page("data_type", offset, 64U);
+            if (!selected)
+                return std::unexpected(selected.error());
+            if (selected->kind != "data_type" || selected->offset != offset ||
+                selected->total_count != first->total_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated datatype name page disagrees with its manifest"));
+            for (const auto& entity : selected->entities) {
+                nlohmann::json payload;
+                try {
+                    payload = nlohmann::json::parse(entity.payload_json);
+                } catch (const nlohmann::json::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated datatype payload contains malformed JSON"));
+                }
+                const auto model = payload.find("model");
+                if (!payload.is_object() || model == payload.end() || !model->is_object() ||
+                    !model->contains("id") || !model->at("id").is_string() ||
+                    !model->contains("name") || !model->at("name").is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated datatype is missing its searchable identity"));
+                const auto [existing, inserted] = type_names.emplace(
+                    model->at("id").get<std::string>(), model->at("name").get<std::string>());
+                if (!inserted)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        existing->second == model->at("name").get<std::string>()
+                            ? "A migrated datatype identity is duplicated"
+                            : "A migrated datatype identity has conflicting names"));
+            }
+        }
+
+        std::unordered_map<std::string, std::string> file_paths;
+        if (const auto files_read = for_each_migration_data_type_file(
+                entity_query, [&](const auto& entity) -> core::Result<void> {
+                    auto binding = decode_migration_data_type_file(entity);
+                    if (!binding)
+                        return std::unexpected(binding.error());
+                    const auto [existing, inserted] = file_paths.emplace(binding->id, binding->relative_path);
+                    if (!inserted && existing->second != binding->relative_path)
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "A migrated datatype file identity has conflicting relative paths"));
+                    return {};
+                });
+            !files_read)
+            return std::unexpected(files_read.error());
+
+        std::map<std::string, std::vector<Candidate>> candidates_by_group;
+        // Keep page ordering deterministic and consistent with the native search index's recency/identity order.
+        const auto candidate_precedes = [](const Candidate& left, const Candidate& right) {
+            if (left.match.last_modified_at != right.match.last_modified_at)
+                return left.match.last_modified_at > right.match.last_modified_at;
+            return left.match.entity_id < right.match.entity_id;
+        };
+        // Count every category match, then retain only rows eligible for the requested page and cursor.
+        const auto record_match = [&](std::string category, std::string result_id,
+                                      const std::shared_ptr<const core::DataTypeDescriptor>& type,
+                                      const std::string& relative_path) {
+            const std::string group = request.filter == "types" ? category :
+                                                               std::string{type_category(category)};
+            ++page.category_counts[group];
+            // Category counts describe the whole search even when this page selects just one group.
+            if ((!request.page_category.empty() && request.page_category != group) ||
+                (request.filter == "types" && request.category_filter != "all" &&
+                 request.category_filter != category))
+                return;
+            // Apply the stable keyset cursor before considering rows for the bounded result page.
+            if (request.cursor_last_modified_at &&
+                (*request.cursor_last_modified_at > 0U ||
+                 (*request.cursor_last_modified_at == 0U && result_id <= request.cursor_entity_id)))
+                return;
+
+            Candidate candidate{Match{std::move(result_id), type->id, std::move(category), relative_path, 0U}, type};
+            auto& selected = candidates_by_group[group];
+            const auto position = std::ranges::lower_bound(selected, candidate, candidate_precedes);
+            // Keep at most the requested number of best matches per group so archive size cannot inflate results.
+            if (position == selected.end() && selected.size() >= request.limit)
+                return;
+            selected.insert(position, std::move(candidate));
+            if (selected.size() > request.limit)
+                selected.pop_back();
+        };
+        // An empty query deliberately means browse all imported types, matching the native type-search contract.
+        const auto matches_query = [&](std::string_view value) {
+            return query.empty() || lower(value).find(query) != std::string::npos;
+        };
+
+        for (std::size_t offset{}; offset < first->total_count; offset += 64U) {
+            auto selected = offset == 0U ? core::Result<core::contracts::MigrationEntityPage>{*first}
+                                         : entity_query.migration_entity_page("data_type", offset, 64U);
+            if (!selected)
+                return std::unexpected(selected.error());
+            if (selected->kind != "data_type" || selected->offset != offset ||
+                selected->total_count != first->total_count)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated datatype page disagrees with its manifest"));
+            for (const auto& entity : selected->entities) {
+                nlohmann::json payload;
+                try {
+                    payload = nlohmann::json::parse(entity.payload_json);
+                } catch (const nlohmann::json::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated datatype payload contains malformed JSON"));
+                }
+                const auto model = payload.find("model");
+                if (!payload.is_object() || model == payload.end())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated datatype has no normalized model"));
+                auto decoded = decode_migration_data_type(*model);
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                auto type = std::make_shared<const core::DataTypeDescriptor>(std::move(*decoded));
+                const auto file = file_paths.find(type->file_id);
+                const auto relative_path = file != file_paths.end()
+                                               ? file->second
+                                               : !type->path.empty() ? type->path
+                                                                     : "types/" + type->name + ".h";
+                const auto kind = model->at("kind").get<std::string>();
+                std::string type_text = type->id + " " + type->name + " " + type->namespace_name + " " +
+                                        type->path + " " + type->comment + " " + kind + " " +
+                                        std::to_string(type->size) + " types/ " + type->name + ".h " +
+                                        relative_path + " " + std::to_string(type->fields.size());
+                if (request.filter != "fields" && matches_query(type_text))
+                    record_match(std::string{category_for_kind(type->kind)}, type->id, type, relative_path);
+
+                if (request.filter == "types")
+                    continue;
+                for (const auto& field : type->fields) {
+                    const auto referenced = type_names.find(field.type_id);
+                    const auto referenced_name = referenced == type_names.end() ? std::string_view{} :
+                                                                                  std::string_view{referenced->second};
+                    const auto field_text = field.id + " " + field.name + " " + field.type_id + " " + field.comment +
+                                            " " + type->id + " " + type->name + " " + type->namespace_name + " " +
+                                            type->path + " " + relative_path + " " + std::string{referenced_name};
+                    if (matches_query(field_text))
+                        record_match("field", field.id, type, relative_path);
+                }
+            }
+        }
+
+        std::unordered_map<std::string, std::shared_ptr<const core::DataTypeDescriptor>> unique_types;
+        for (auto& [group, selected] : candidates_by_group) {
+            static_cast<void>(group);
+            for (auto& candidate : selected) {
+                if (unique_types.emplace(candidate.type->id, candidate.type).second)
+                    page.types.push_back(*candidate.type);
+                page.matches.push_back(std::move(candidate.match));
+            }
+        }
+        return page;
+    }
+
+    /// Decodes one lossless imported function record into the shared snapshot consumed by project queries.
+    /// @param entity Normalized migration row whose source ID remains the stable function identity.
+    /// @param format_id Provider format that owns the saved function and signature facts.
+    /// @return Function name, exact body ranges, ABI signature, and a stable external-space key when needed, or a
+    /// corrupt-record diagnostic.
+    [[nodiscard]] static core::Result<core::FunctionSnapshot> decode_migration_function(
+        const core::contracts::MigrationEntity& entity, std::string_view format_id) {
+        if (entity.kind != "function" || entity.source_id.empty() || format_id.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated function row has no stable family identity"));
+        nlohmann::json payload;
+        try {
+            payload = nlohmann::json::parse(entity.payload_json);
+        } catch (const nlohmann::json::exception&) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated function payload contains malformed JSON"));
+        }
+        if (!payload.is_object() || !payload.contains("name") || !payload["name"].is_string() ||
+            payload["name"].get_ref<const std::string&>().empty() || !payload.contains("entry") ||
+            !payload["entry"].is_string() || !payload.contains("namespace") ||
+            !payload["namespace"].is_string() || !payload.contains("body_ranges") ||
+            !payload["body_ranges"].is_array())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated function is missing its name, entry, or body ranges"));
+        bool external_function{};
+        if (const auto external = payload.find("external"); external != payload.end()) {
+            if (!external->is_boolean())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated function external flag is invalid"));
+            external_function = external->get<bool>();
+        }
+        const auto entry = parse_migration_function_entry_address(
+            payload["entry"].get_ref<const std::string&>(), external_function);
+        if (!entry)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "A migrated function entry is neither a mapped address nor a valid external Ghidra key"));
+
+        core::FunctionSnapshot function;
+        function.key = core::FunctionKey{core::EntityId{entity.source_id}, *entry};
+        function.name = payload["name"].get<std::string>();
+        function.namespace_name = payload["namespace"].get<std::string>();
+        function.source = std::string{format_id};
+        function.analysis_status = "migrated";
+        if (payload.contains("external")) {
+            function.external = external_function;
+            function.external_state = core::FactState::present;
+        }
+        const auto read_flag = [&](std::string_view key, bool& target) -> core::Result<void> {
+            const auto value = payload.find(std::string{key});
+            if (value == payload.end())
+                return {};
+            if (!value->is_boolean())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated function ABI flag is invalid"));
+            target = value->get<bool>();
+            return {};
+        };
+        if (const auto read = read_flag("no_return", function.no_return); !read)
+            return std::unexpected(read.error());
+
+        // The normalized GZF body map stores inclusive endpoints, matching the core range contract exactly.
+        for (const auto& value : payload["body_ranges"]) {
+            if (!value.is_object() || !value.contains("start") || !value["start"].is_string() ||
+                !value.contains("end") || !value["end"].is_string())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated function body range is malformed"));
+            const auto start = parse_migration_model_address(value["start"].get_ref<const std::string&>());
+            const auto end = parse_migration_model_address(value["end"].get_ref<const std::string&>());
+            if (!start || !end || start->space != end->space || start->offset > end->offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated function body range has invalid endpoints"));
+            function.body.add(core::AddressRange{*start, *end});
+        }
+
+        const auto return_type = payload.find("return_type_id");
+        if (return_type != payload.end()) {
+            if (!return_type->is_string() || return_type->get_ref<const std::string&>().empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated function return type identity is invalid"));
+            core::FunctionSignature signature;
+            signature.return_type = core::DataTypeId{return_type->get<std::string>()};
+            signature.source = std::string{format_id};
+            if (const auto convention = payload.find("calling_convention"); convention != payload.end()) {
+                if (!convention->is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated function calling convention is invalid"));
+                signature.calling_convention.name = convention->get<std::string>();
+            }
+            if (const auto read = read_flag("no_return", signature.no_return); !read)
+                return std::unexpected(read.error());
+            if (const auto read = read_flag("variadic", signature.variadic); !read)
+                return std::unexpected(read.error());
+            if (const auto read = read_flag("inline_hint", signature.inline_hint); !read)
+                return std::unexpected(read.error());
+            if (const auto read = read_flag("this_call", signature.this_call); !read)
+                return std::unexpected(read.error());
+            if (const auto parameters = payload.find("parameters"); parameters != payload.end()) {
+                if (!parameters->is_array())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated function parameter collection is invalid"));
+                for (const auto& value : *parameters) {
+                    if (!value.is_object() || !value.contains("name") || !value["name"].is_string() ||
+                        !value.contains("type_id") || !value["type_id"].is_string() ||
+                        value["type_id"].get_ref<const std::string&>().empty() || !value.contains("ordinal") ||
+                        !value["ordinal"].is_number_integer())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "A migrated function parameter is missing its name, type, or ordinal"));
+                    const auto ordinal_value = value["ordinal"].get<std::int64_t>();
+                    if (ordinal_value < 0 || ordinal_value > std::numeric_limits<std::uint32_t>::max())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::event_corrupt, "A migrated function parameter ordinal is invalid"));
+                    core::FunctionParameter parameter;
+                    parameter.name = value["name"].get<std::string>();
+                    parameter.type = core::DataTypeId{value["type_id"].get<std::string>()};
+                    parameter.ordinal = static_cast<std::uint32_t>(ordinal_value);
+                    if (const auto id = value.find("id"); id != value.end()) {
+                        if (!id->is_string())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt, "A migrated function parameter identity is invalid"));
+                        parameter.id = id->get<std::string>();
+                    }
+                    if (const auto comment = value.find("comment"); comment != value.end()) {
+                        if (!comment->is_string())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt, "A migrated function parameter comment is invalid"));
+                        parameter.comment = comment->get<std::string>();
+                    }
+                    if (const auto indirect = value.find("indirect"); indirect != value.end()) {
+                        if (!indirect->is_boolean())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::event_corrupt, "A migrated function parameter mode is invalid"));
+                        parameter.indirect = indirect->get<bool>();
+                    }
+                    signature.parameters.push_back(std::move(parameter));
+                }
+                std::ranges::sort(signature.parameters, {}, &core::FunctionParameter::ordinal);
+            }
+            function.signature = std::move(signature);
+            function.signature_state = core::FactState::present;
+        }
+        return function;
+    }
+
+    /// Looks up one compactly imported function without expanding it into ordinary per-function events.
+    /// @param query Revision-pinned SQLite reader that owns the immutable migration snapshot.
+    /// @param address Function entry whose migrated identity is requested.
+    /// @return Matching snapshot, no value when the import has no such entry, or a page/record diagnostic.
+    [[nodiscard]] static core::Result<std::optional<core::FunctionSnapshot>> migration_function_at(
+        const storage::SqliteEntityQuery& query, const core::Address& address) {
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        std::optional<std::string> expected_format;
+        while (!expected_total || offset < *expected_total) {
+            const auto page = query.migration_entity_page(
+                "function", offset, core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->kind != "function" || page->offset != offset ||
+                (expected_total && page->total_count != *expected_total) ||
+                (expected_format && page->format_id != *expected_format))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The migrated function page changed during entry lookup"));
+            expected_total = page->total_count;
+            expected_format = page->format_id;
+            for (const auto& entity : page->entities) {
+                auto function = decode_migration_function(entity, page->format_id);
+                if (!function)
+                    return std::unexpected(function.error());
+                if (function->key.entry == address)
+                    return std::optional<core::FunctionSnapshot>{std::move(*function)};
+            }
+            if (page->entities.empty()) {
+                if (offset == *expected_total)
+                    break;
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The migrated function page ended before its declared total"));
+            }
+            if (page->entities.size() > *expected_total - offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "The migrated function page exceeds its declared total"));
+            offset += page->entities.size();
+        }
+        return std::optional<core::FunctionSnapshot>{};
+    }
+
+    /// Decodes one GZF symbol payload into the common symbol view used by decompilation and navigation.
+    /// @param source_id Stable migration identity retained from the source symbol table.
+    /// @param payload Normalized GZF symbol data, including the optional datatype relationship.
+    /// @return A typed symbol, or an integrity diagnostic when required fields are malformed.
+    [[nodiscard]] static core::Result<core::Symbol> decode_migration_symbol(
+        std::string_view source_id, const nlohmann::json& payload) {
+        if (source_id.empty() || !payload.is_object() || !payload.contains("name") || !payload["name"].is_string() ||
+            !payload.contains("namespace") || !payload["namespace"].is_string() ||
+            !payload.contains("symbol_type") || !payload["symbol_type"].is_string() ||
+            !payload.contains("source") || !payload["source"].is_string())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated symbol is missing its normalized identity fields"));
+        core::Symbol symbol;
+        symbol.id = core::EntityId{std::string{source_id}};
+        symbol.name = payload["name"].get<std::string>();
+        symbol.namespace_name = payload["namespace"].get<std::string>();
+        const auto& symbol_type = payload["symbol_type"].get_ref<const std::string&>();
+        const bool label_has_data_type = symbol_type == "LABEL" && payload.contains("data_type_id") &&
+                                         payload["data_type_id"].is_string() &&
+                                         !payload["data_type_id"].get_ref<const std::string&>().empty();
+        // Ghidra stores labels for named defined data in the same Symbols table; its Data row supplies the canonical
+        // type relationship that distinguishes a global variable from a code or navigation label.
+        symbol.kind = symbol_type == "FUNCTION" ? core::SymbolKind::function
+                      : symbol_type == "LABEL" ? (label_has_data_type ? core::SymbolKind::data : core::SymbolKind::label)
+                      : symbol_type == "NAMESPACE" || symbol_type == "CLASS" ? core::SymbolKind::namespace_scope
+                      : symbol_type == "GLOBAL_VAR" || symbol_type == "LOCAL_VAR" ? core::SymbolKind::data
+                                                                                   : core::SymbolKind::unknown;
+        if (payload.contains("external") && payload["external"].is_boolean() && payload["external"].get<bool>())
+            // External GZF functions keep a FUNCTION source type but must remain distinguishable from local bodies.
+            symbol.kind = core::SymbolKind::external;
+        const auto& source = payload["source"].get_ref<const std::string&>();
+        symbol.source = source == "USER_DEFINED" ? core::SymbolSource::user
+                        : source == "IMPORTED" ? core::SymbolSource::import
+                        : source == "DEFAULT" ? core::SymbolSource::default_name
+                                               : core::SymbolSource::analysis;
+        if (payload.contains("primary") && payload["primary"].is_boolean())
+            symbol.primary = payload["primary"].get<bool>();
+        if (payload.contains("address") && payload["address"].is_string()) {
+            const auto& encoded_address = payload["address"].get_ref<const std::string&>();
+            const auto parsed = parse_migration_model_address(encoded_address);
+            if (parsed)
+                symbol.address = *parsed;
+            else if (encoded_address.starts_with("ghidra-key:"))
+                // Opaque external program keys are not RAM addresses; retain them so imported IAT references can
+                // resolve the original external symbol name during decompilation.
+                symbol.external_identity = encoded_address;
+        }
+        if (payload.contains("data_type_id") && payload["data_type_id"].is_string())
+            symbol.data_type = core::DataTypeId{payload["data_type_id"].get<std::string>()};
+        return symbol;
+    }
+
+    /// Decodes one normalized descriptor graph into the core type model used by rendering and source lookup.
+    /// @param model GZF descriptor JSON nested in its lossless migration entity payload.
+    /// @return Typed descriptor, or an integrity diagnostic when nested fields do not match the common schema.
+    [[nodiscard]] static core::Result<core::DataTypeDescriptor> decode_migration_data_type(
+        const nlohmann::json& model) {
+        if (!model.is_object() || !model.contains("id") || !model["id"].is_string() ||
+            !model.contains("name") || !model["name"].is_string() || !model.contains("kind") ||
+            !model["kind"].is_string())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated datatype descriptor is missing its identity"));
+        static const std::map<std::string_view, core::DataTypeKind> kinds{
+            {"void", core::DataTypeKind::void_type}, {"boolean", core::DataTypeKind::boolean},
+            {"signed_integer", core::DataTypeKind::signed_integer},
+            {"unsigned_integer", core::DataTypeKind::unsigned_integer},
+            {"floating_point", core::DataTypeKind::floating_point}, {"pointer", core::DataTypeKind::pointer},
+            {"array", core::DataTypeKind::array}, {"structure", core::DataTypeKind::structure},
+            {"union", core::DataTypeKind::union_type}, {"typedef", core::DataTypeKind::typedef_type},
+            {"enumeration", core::DataTypeKind::enumeration},
+            {"function_definition", core::DataTypeKind::function_definition}, {"unknown", core::DataTypeKind::unknown}};
+        const auto kind = kinds.find(model["kind"].get_ref<const std::string&>());
+        if (kind == kinds.end())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated datatype descriptor has an unknown kind"));
+        core::DataTypeDescriptor type;
+        type.id = model["id"].get<std::string>();
+        type.name = model["name"].get<std::string>();
+        type.path = model.value("path", std::string{});
+        type.namespace_name = model.value("namespace_name", std::string{});
+        type.kind = kind->second;
+        type.size = model.value("size", 0U);
+        type.alignment = model.value("alignment", 0U);
+        type.signed_value = model.value("signed_value", false);
+        if (model.contains("source_archive") && model["source_archive"].is_string())
+            type.source_archive = model["source_archive"].get<std::string>();
+        type.element_type = model.value("element_type", std::string{});
+        type.element_count = model.value("element_count", 0U);
+        type.declaration = model.value("declaration", std::string{});
+        type.comment = model.value("comment", std::string{});
+        type.file_id = model.value("file_id", std::string{});
+        if (model.contains("fields") && model["fields"].is_array()) {
+            for (const auto& field : model["fields"]) {
+                if (!field.is_object() || !field.contains("id") || !field["id"].is_string() ||
+                    !field.contains("name") || !field["name"].is_string() ||
+                    !field.contains("type_id") || !field["type_id"].is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated datatype field is malformed"));
+                type.fields.push_back(core::DataTypeField{
+                    field["id"].get<std::string>(), field["name"].get<std::string>(),
+                    field["type_id"].get<std::string>(), field.value("offset", 0U), field.value("length", 0U),
+                    field.value("bit_offset", 0U), field.value("bit_size", 0U), field.value("ordinal", 0U),
+                    field.value("comment", std::string{})});
+            }
+        }
+        if (model.contains("enum_values") && model["enum_values"].is_array()) {
+            for (const auto& value : model["enum_values"]) {
+                if (!value.is_object() || !value.contains("id") || !value["id"].is_string() ||
+                    !value.contains("name") || !value["name"].is_string() ||
+                    !value.contains("value") || !value["value"].is_number_integer())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated datatype enumeration value is malformed"));
+                type.enum_values.push_back(core::DataTypeEnumValue{
+                    value["id"].get<std::string>(), value["name"].get<std::string>(),
+                    value["value"].get<std::int64_t>(), value.value("ordinal", 0U),
+                    value.value("comment", std::string{})});
+            }
+        }
+        if (model.contains("function_signature") && model["function_signature"].is_object()) {
+            const auto& source_signature = model["function_signature"];
+            if (!source_signature.contains("return_type") || !source_signature["return_type"].is_string() ||
+                !source_signature.contains("parameters") || !source_signature["parameters"].is_array())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated function type signature is malformed"));
+            core::DataTypeFunctionSignature signature;
+            signature.return_type = source_signature["return_type"].get<std::string>();
+            signature.calling_convention = source_signature.value("calling_convention", std::string{});
+            signature.variadic = source_signature.value("variadic", false);
+            signature.no_return = source_signature.value("no_return", false);
+            signature.inline_hint = source_signature.value("inline_hint", false);
+            signature.this_call = source_signature.value("this_call", false);
+            signature.return_storage = source_signature.value("return_storage", std::string{});
+            for (const auto& parameter : source_signature["parameters"]) {
+                if (!parameter.is_object() || !parameter.contains("id") || !parameter["id"].is_string() ||
+                    !parameter.contains("name") || !parameter["name"].is_string() ||
+                    !parameter.contains("type_id") || !parameter["type_id"].is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated function type parameter is malformed"));
+                signature.parameters.push_back(core::DataTypeParameter{
+                    parameter["id"].get<std::string>(), parameter["name"].get<std::string>(),
+                    parameter["type_id"].get<std::string>(), parameter.value("ordinal", 0U),
+                    parameter.value("storage", std::string{}), parameter.value("comment", std::string{})});
+            }
+            type.function_signature = std::move(signature);
+        }
+        return type;
+    }
+
+    /// Decodes one provider-neutral imported header binding without consulting the native type-file event reducer.
+    /// @param entity Lossless migration entity whose normalized model identifies the generated header and members.
+    /// @return Typed binding, or an integrity diagnostic when its payload is malformed or ambiguous.
+    [[nodiscard]] static core::Result<core::DataTypeFileBinding> decode_migration_data_type_file(
+        const core::contracts::MigrationEntity& entity) {
+        if (entity.kind != "data_type_file")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migration type-file page contains a different entity family"));
+        nlohmann::json payload;
+        try {
+            payload = nlohmann::json::parse(entity.payload_json);
+        } catch (const nlohmann::json::exception&) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated type-file payload contains malformed JSON"));
+        }
+        const auto model = payload.find("model");
+        if (!payload.is_object() || model == payload.end() || !model->is_object() ||
+            !model->contains("id") || !model->at("id").is_string() || model->at("id").get<std::string>().empty() ||
+            !model->contains("relative_path") || !model->at("relative_path").is_string() ||
+            model->at("relative_path").get<std::string>().empty() || !model->contains("type_ids") ||
+            !model->at("type_ids").is_array())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated type-file binding is missing its identity or members"));
+
+        core::DataTypeFileBinding binding;
+        binding.id = model->at("id").get<std::string>();
+        binding.relative_path = model->at("relative_path").get<std::string>();
+        if (model->contains("readonly") && !model->at("readonly").is_boolean())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated type-file readonly flag is invalid"));
+        binding.readonly = model->value("readonly", true);
+        const auto revision = model->find("revision");
+        if (revision != model->end()) {
+            if (!revision->is_number_integer())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated type-file revision is invalid"));
+            if (revision->is_number_unsigned()) {
+                binding.revision = revision->get<std::uint64_t>();
+            } else {
+                const auto signed_revision = revision->get<std::int64_t>();
+                if (signed_revision < 0)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated type-file revision is invalid"));
+                binding.revision = static_cast<std::uint64_t>(signed_revision);
+            }
+        }
+        std::set<std::string> unique_type_ids;
+        for (const auto& type_id : model->at("type_ids")) {
+            if (!type_id.is_string() || type_id.get<std::string>().empty() ||
+                !unique_type_ids.emplace(type_id.get<std::string>()).second)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated type-file binding has an invalid or duplicate member"));
+            binding.type_ids.push_back(type_id.get<std::string>());
+        }
+        if (binding.type_ids.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "A migrated type-file binding contains no datatype members"));
+        return binding;
+    }
+
+    /// Visits every bounded page of the latest imported generated-header family in stable source-ID order.
+    /// @param query Revision-pinned SQLite reader that owns the migration snapshot rows.
+    /// @param handler Callback for each type-file entity; returning an error stops the scan immediately.
+    /// @return Success after the complete family is visited, or a page, storage, or callback diagnostic.
+    template <typename Handler>
+    [[nodiscard]] static core::Result<void> for_each_migration_data_type_file(
+        const storage::SqliteEntityQuery& query, Handler&& handler) {
+        std::size_t offset{};
+        std::optional<std::size_t> total_count;
+        while (!total_count || offset < *total_count) {
+            auto page = query.migration_entity_page(
+                "data_type_file", offset, core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->kind != "data_type_file" || page->offset != offset ||
+                (total_count && page->total_count != *total_count))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "A migration type-file page disagrees with its stable family manifest"));
+            total_count = page->total_count;
+            if (page->entities.empty()) {
+                if (offset == *total_count)
+                    break;
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migration type-file family ended before its declared total"));
+            }
+            if (page->entities.size() > *total_count - offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migration type-file page exceeds its declared family total"));
+            for (const auto& entity : page->entities) {
+                if (const auto visited = handler(entity); !visited)
+                    return std::unexpected(visited.error());
+            }
+            offset += page->entities.size();
+        }
+        return {};
+    }
+
+    /// Maps an external Ghidra program key to a stable, non-memory entry for the generic function snapshot model.
+    /// @param text Entry emitted by the migration address-map decoder.
+    /// @param external Whether the imported record explicitly identifies this function as external.
+    /// @return Mapped program address or an opaque-key address in `ghidra-external`, when the record is external.
+    [[nodiscard]] static std::optional<core::Address> parse_migration_function_entry_address(
+        std::string_view text, bool external) {
+        if (const auto mapped = parse_migration_model_address(text); mapped)
+            return mapped;
+        constexpr std::string_view external_key_prefix{"ghidra-key:0x"};
+        if (!external || !text.starts_with(external_key_prefix))
+            return std::nullopt;
+
+        // Ghidra external addresses are ProgramDB identities rather than byte locations; keeping their raw key in a
+        // dedicated space preserves search/function identity while making accidental memory-based decompilation fail.
+        const auto digits = text.substr(external_key_prefix.size());
+        std::uint64_t key{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), key, 16);
+        if (error != std::errc{} || end != digits.data() + digits.size())
+            return std::nullopt;
+        return core::Address{core::AddressSpaceId{"ghidra-external"}, key};
+    }
+
+    /// Parses a saved default-space or named-space address without treating opaque source keys as RAM addresses.
+    /// @param text Address emitted by the GZF address-map decoder.
+    /// @return Typed address for hexadecimal keys, or no value for opaque/unparseable addresses.
+    [[nodiscard]] static std::optional<core::Address> parse_migration_model_address(std::string_view text) {
+        if (text.starts_with("ghidra-key:"))
+            return std::nullopt;
+        const auto marker = text.rfind("0x");
+        if (marker == std::string_view::npos)
+            return std::nullopt;
+        const auto digits = text.substr(marker + 2U);
+        std::uint64_t offset{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), offset, 16);
+        if (error != std::errc{} || end != digits.data() + digits.size())
+            return std::nullopt;
+        auto space = std::string{text.substr(0U, marker)};
+        if (space.ends_with(':'))
+            space.pop_back();
+        if (space.empty())
+            space = "ram";
+        return core::Address{core::AddressSpaceId{std::move(space)}, offset};
+    }
+
     /// Owns one reversible associative-container change without cloning unrelated projection rows.
     class UndoAction {
     public:
@@ -2397,6 +3444,13 @@ private:
                                       "Projection event is missing numeric field " + std::string{name}));
             return number(name);
         };
+        if (event.event_type == "ProjectMigrationImported") {
+            if (event.aggregate_kind != "migration" || event.source_service != "project_migrator" ||
+                !core::events::has_supported_project_migration_import_fields_v1(fields))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Project migration event has an invalid producer, aggregate, or snapshot reference"));
+        }
         if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type ||
             event.event_type == core::events::analyzer_reference_set_part_event_type ||
             event.event_type == core::events::analyzer_reference_set_manifest_event_type) {

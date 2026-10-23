@@ -123,6 +123,9 @@ int main(int argc, char** argv) {
     service.set_debug_event_publisher([&server](JsonValue params) { server.notify("debug/event", std::move(params)); });
     service.set_analysis_progress_publisher(
         [&server](JsonValue params) { server.notify("analysis/progress", std::move(params)); });
+    // Keeps migration progress on the notification channel used by project lifecycle Webviews.
+    service.set_migration_progress_publisher(
+        [&server](JsonValue params) { server.notify("project/migrationProgress", std::move(params)); });
     // Adds precise generated-file invalidation alongside the server's universal write event.
     server.set_write_completed_hook([&](std::string_view method, const JsonValue& result) {
         if (active_server == nullptr)

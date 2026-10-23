@@ -417,6 +417,149 @@ public:
         return publish_internal(std::move(artifact), std::move(dependencies), lease_owner, false);
     }
 
+    /// Records a stable no-code disposition and completes the leased task in the same SQLite transaction.
+    /// @param task_id Claimed decompilation task whose exact function generation was checked.
+    /// @param function_identity Stable imported or analyzed function identity owned by the task.
+    /// @param input_fingerprint Immutable function, memory, type, and decoder input identity used for classification.
+    /// @param project_revision Revision whose function body was checked against the decoded instruction length.
+    /// @param lease_owner Owner token that must still hold the task's running lease.
+    /// @param result_key Bounded terminal reason persisted in queue history for the no-code disposition.
+    /// @return Published when the no-code result is current, superseded when a newer task exists, or a diagnostic.
+    [[nodiscard]] core::Result<ArtifactPublicationStatus>
+    complete_no_code_task(std::uint64_t task_id, std::string_view function_identity,
+                          std::string_view input_fingerprint, std::uint64_t project_revision,
+                          std::string_view lease_owner, std::string_view result_key) {
+        const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (task_id == 0U || task_id > maximum || function_identity.empty() || input_fingerprint.empty() ||
+            project_revision > maximum || lease_owner.empty() || result_key.empty() || result_key.size() > 512U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "No-code task completion requires a valid task, function, input, revision, lease, and result key"));
+
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto task_id_text = std::to_string(task_id);
+        const auto running = connection_->query_text_rows(
+            "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=? AND input_fingerprint=? "
+            "AND status='running' AND lease_owner=?;",
+            std::array<std::string, 4>{task_id_text, std::string(function_identity), std::string(input_fingerprint),
+                                       std::string(lease_owner)});
+        if (!running)
+            return std::unexpected(running.error());
+        if (running->size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "No-code task no longer owns its durable queue lease"));
+
+        const auto latest = connection_->query_text_rows(
+            "SELECT COALESCE(MAX(task_id),0) FROM runtime_tasks WHERE queue_name='decompilation' "
+            "AND task_kind='decompile_function' AND function_identity=?;",
+            std::array<std::string, 1>{std::string(function_identity)});
+        if (!latest || latest->size() != 1U || latest->front().size() != 1U)
+            return std::unexpected(latest ? core::Error::make(
+                                               core::DiagnosticCode::projection_failure,
+                                               "No-code task generation query returned an invalid row")
+                                          : latest.error());
+        const auto latest_task_id = dependency_index_detail::parse_u64(latest->front().front(),
+                                                                        "latest no-code task identity");
+        if (!latest_task_id)
+            return std::unexpected(latest_task_id.error());
+        const auto now = std::to_string(now_milliseconds());
+        if (*latest_task_id > task_id) {
+            const auto superseded = connection_->execute_cached(
+                "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
+                "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
+                "AND lease_owner=?;",
+                std::array<std::string, 4>{now, now, task_id_text, std::string(lease_owner)});
+            if (!superseded)
+                return std::unexpected(superseded.error());
+            if (*superseded != 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict, "No-code task lease changed before supersession"));
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return ArtifactPublicationStatus::superseded;
+        }
+
+        if (const auto removed = delete_function_rows(function_identity); !removed)
+            return std::unexpected(removed.error());
+        if (const auto deleted = connection_->execute_cached(
+                "DELETE FROM function_artifacts WHERE function_identity=?;",
+                std::array<std::string, 1>{std::string(function_identity)});
+            !deleted)
+            return std::unexpected(deleted.error());
+        const auto terminal = connection_->execute_cached(
+            "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
+            "last_seen_project_revision,updated_at_ms) VALUES(?,?,?,'no_code',?,?) "
+            "ON CONFLICT(project_id,function_identity) DO UPDATE SET input_fingerprint=excluded.input_fingerprint,"
+            "status='no_code',last_seen_project_revision=excluded.last_seen_project_revision,"
+            "updated_at_ms=excluded.updated_at_ms;",
+            std::array<std::string, 5>{project_id_, std::string(function_identity), std::string(input_fingerprint),
+                                       std::to_string(project_revision), now});
+        if (!terminal)
+            return std::unexpected(terminal.error());
+        const auto completed = connection_->execute_cached(
+            "UPDATE runtime_tasks SET status='completed',result_key=?,lease_owner=NULL,lease_expires_at_ms=NULL,"
+            "completed_at_ms=?,updated_at_ms=?,last_error='' WHERE task_id=? AND status='running' AND lease_owner=?;",
+            std::array<std::string, 5>{std::string(result_key), now, now, task_id_text, std::string(lease_owner)});
+        if (!completed)
+            return std::unexpected(completed.error());
+        if (*completed != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "No-code task lease changed before atomic completion"));
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return ArtifactPublicationStatus::published;
+    }
+
+    /// Lists function identities whose current durable input generation has a terminal no-code disposition.
+    /// The returned identities are sorted so source-tree inventory can filter them with bounded logarithmic lookups.
+    /// @return Sorted no-code function identities, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<std::string>> no_code_function_identities() const {
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT function_identity FROM dependency_backfill_functions WHERE project_id=? AND status='no_code' "
+            "ORDER BY function_identity ASC;",
+            std::array<std::string, 1>{project_id_});
+        if (!rows)
+            return std::unexpected(rows.error());
+        std::vector<std::string> identities;
+        identities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 1U || row.front().empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "No-code function query returned an invalid row"));
+            identities.push_back(row.front());
+        }
+        return identities;
+    }
+
+    /// Reports whether this exact input generation has a durable terminal no-code result.
+    /// @param function_identity Stable function identity selected by the pinned project query.
+    /// @param input_fingerprint Current function, memory, type, and decoder input identity.
+    /// @return True only for a no-code marker with the matching fingerprint, or a storage diagnostic.
+    [[nodiscard]] core::Result<bool> has_no_code_result(std::string_view function_identity,
+                                                        std::string_view input_fingerprint) const {
+        if (function_identity.empty() || input_fingerprint.empty())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "No-code result lookup requires a function and input identity"));
+        std::scoped_lock lock{mutex_};
+        const auto rows = connection_->query_text_rows(
+            "SELECT status FROM dependency_backfill_functions WHERE project_id=? AND function_identity=? "
+            "AND input_fingerprint=?;",
+            std::array<std::string, 3>{project_id_, std::string(function_identity), std::string(input_fingerprint)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return false;
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "No-code result query returned an invalid row"));
+        return rows->front().front() == "no_code";
+    }
+
     /// Checks the source-task generation fence before reusing an already durable artifact for file publication.
     /// @param task_id Stable queue row that owns the prospective output publication.
     /// @param function_identity Function identity whose generated files would be written.
@@ -1153,7 +1296,7 @@ public:
             if (status->size() != 1U || status->front().size() != 1U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Staged dependency function status is unavailable"));
-            if (status->front().front() != "complete")
+            if (status->front().front() != "complete" && status->front().front() != "no_code")
                 unresolved.push_back(function_identity);
         }
         if (const auto committed = transaction->commit(); !committed)
@@ -1294,7 +1437,8 @@ public:
         std::scoped_lock lock{mutex_};
         const auto rows = connection_->query_text_rows(
             "SELECT function_identity FROM dependency_backfill_functions WHERE project_id=? AND status<>'complete' "
-            "AND status<>'removed' AND function_identity>? ORDER BY function_identity ASC LIMIT ?;",
+            "AND status<>'no_code' AND status<>'removed' AND function_identity>? "
+            "ORDER BY function_identity ASC LIMIT ?;",
             std::array<std::string, 3>{project_id_, std::string(after_function_identity), std::to_string(limit)});
         if (!rows)
             return std::unexpected(rows.error());
@@ -1323,7 +1467,7 @@ public:
             return set_coverage(project_revision, 0U, 0U);
         std::scoped_lock lock{mutex_};
         const auto counts = connection_->query_text_rows(
-            "SELECT count(*),sum(CASE WHEN status='complete' THEN 1 ELSE 0 END) FROM "
+            "SELECT count(*),sum(CASE WHEN status IN ('complete','no_code') THEN 1 ELSE 0 END) FROM "
             "dependency_backfill_functions WHERE project_id=? AND status<>'removed';",
             std::array<std::string, 1>{project_id_});
         if (!counts)
@@ -1476,7 +1620,7 @@ private:
                 "status TEXT NOT NULL CHECK(status IN ('complete','partial','unknown')),updated_at_ms INTEGER NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS dependency_backfill_functions(project_id TEXT NOT NULL,function_identity TEXT "
                 "NOT NULL,input_fingerprint TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN "
-                "('pending','complete','partial','unknown','removed')),updated_at_ms INTEGER NOT NULL,"
+                "('pending','complete','partial','unknown','removed','no_code')),updated_at_ms INTEGER NOT NULL,"
                 "last_seen_project_revision INTEGER NOT NULL DEFAULT 0,"
                 "PRIMARY KEY(project_id,function_identity));"
                 "CREATE INDEX IF NOT EXISTS dependency_backfill_uncovered ON dependency_backfill_functions(project_id,"
@@ -1498,46 +1642,67 @@ private:
                 dependency_index_detail::parse_u64(version->front().front(), "dependency schema version");
             if (!stored)
                 return std::unexpected(stored.error());
-            if (*stored > 4U)
+            if (*stored > 5U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure, "Runtime dependency schema is not supported",
                     "Back up the project and open it with a backend that supports this sidecar version."));
-            if (*stored == 4U)
+            if (*stored == 5U)
                 return {};
-            const auto columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_functions);");
-            if (!columns)
-                return std::unexpected(columns.error());
-            const bool has_last_seen_revision = std::ranges::any_of(*columns, [](const auto& row) {
-                return row.size() > 1U && row[1] == "last_seen_project_revision";
-            });
-            if (!has_last_seen_revision) {
-                const auto altered = connection_->execute_cached(
-                    "ALTER TABLE dependency_backfill_functions ADD COLUMN last_seen_project_revision INTEGER NOT NULL "
-                    "DEFAULT 0;");
-                if (!altered)
-                    return std::unexpected(altered.error());
+            if (*stored < 4U) {
+                const auto columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_functions);");
+                if (!columns)
+                    return std::unexpected(columns.error());
+                const bool has_last_seen_revision = std::ranges::any_of(*columns, [](const auto& row) {
+                    return row.size() > 1U && row[1] == "last_seen_project_revision";
+                });
+                if (!has_last_seen_revision) {
+                    const auto altered = connection_->execute_cached(
+                        "ALTER TABLE dependency_backfill_functions ADD COLUMN last_seen_project_revision INTEGER NOT NULL "
+                        "DEFAULT 0;");
+                    if (!altered)
+                        return std::unexpected(altered.error());
+                }
+                const auto state_columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_state);");
+                if (!state_columns)
+                    return std::unexpected(state_columns.error());
+                const bool has_registry_flag = std::ranges::any_of(*state_columns, [](const auto& row) {
+                    return row.size() > 1U && row[1] == "registry_initialized";
+                });
+                if (!has_registry_flag) {
+                    const auto altered = connection_->execute_cached(
+                        "ALTER TABLE dependency_backfill_state ADD COLUMN registry_initialized INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK(registry_initialized IN (0,1));");
+                    if (!altered)
+                        return std::unexpected(altered.error());
+                }
+                const auto migrated = connection_->execute_cached(
+                    "UPDATE runtime_schema_versions SET version='4' WHERE component='dependency_index';");
+                if (!migrated)
+                    return std::unexpected(migrated.error());
             }
-            const auto state_columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_state);");
-            if (!state_columns)
-                return std::unexpected(state_columns.error());
-            const bool has_registry_flag = std::ranges::any_of(*state_columns, [](const auto& row) {
-                return row.size() > 1U && row[1] == "registry_initialized";
-            });
-            if (!has_registry_flag) {
-                const auto altered = connection_->execute_cached(
-                    "ALTER TABLE dependency_backfill_state ADD COLUMN registry_initialized INTEGER NOT NULL DEFAULT 0 "
-                    "CHECK(registry_initialized IN (0,1));");
-                if (!altered)
-                    return std::unexpected(altered.error());
-            }
-            const auto migrated = connection_->execute_cached(
-                "UPDATE runtime_schema_versions SET version='4' WHERE component='dependency_index';");
-            if (!migrated)
-                return std::unexpected(migrated.error());
+
+            // Version 5 adds a durable terminal state. SQLite cannot widen the old CHECK constraint in place, so copy
+            // the small function registry transactionally and restore its covering index before recording the version.
+            if (const auto rebuilt = connection_->execute(
+                    "DROP INDEX IF EXISTS dependency_backfill_uncovered;"
+                    "ALTER TABLE dependency_backfill_functions RENAME TO dependency_backfill_functions_v4;"
+                    "CREATE TABLE dependency_backfill_functions(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
+                    "input_fingerprint TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN "
+                    "('pending','complete','partial','unknown','removed','no_code')),updated_at_ms INTEGER NOT NULL,"
+                    "last_seen_project_revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,function_identity));"
+                    "INSERT INTO dependency_backfill_functions(project_id,function_identity,input_fingerprint,status,"
+                    "updated_at_ms,last_seen_project_revision) SELECT project_id,function_identity,input_fingerprint,status,"
+                    "updated_at_ms,last_seen_project_revision FROM dependency_backfill_functions_v4;"
+                    "DROP TABLE dependency_backfill_functions_v4;"
+                    "CREATE INDEX dependency_backfill_uncovered ON dependency_backfill_functions(project_id,status,"
+                    "function_identity);"
+                    "UPDATE runtime_schema_versions SET version='5' WHERE component='dependency_index';");
+                !rebuilt)
+                return std::unexpected(rebuilt.error());
             return {};
         }
         if (const auto recorded = connection_->execute_cached(
-                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','4');");
+                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','5');");
             !recorded)
             return std::unexpected(recorded.error());
         return {};

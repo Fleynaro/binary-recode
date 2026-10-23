@@ -1,0 +1,110 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Latest backend project/migration start records. Copy the structured trace_id into the dashboard variable to focus the progress panel.",
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": true,
+        "showCommonLabels": false,
+        "showLabels": false,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "expr": "{service_name=\"recode-backend\"} |= \"Project migration started\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Recent Migration Starts",
+      "type": "logs"
+    },
+    {
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "description": "Bounded migration lifecycle and progress logs. Expand a row for structured counters; records are throttled to a three-second cadence.",
+      "gridPos": {
+        "h": 22,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "id": 2,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": true,
+        "showCommonLabels": false,
+        "showLabels": false,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "expr": "{service_name=\"recode-backend\"} | trace_id =~ \"$trace_id\" |~ \"GZF|Project migration\" | line_format \"{{__line__}}{{if .recode_migration_phase}} | phase={{.recode_migration_phase}}{{end}}{{if .recode_migration_source_table}} | table={{.recode_migration_source_table}}{{end}}{{if .recode_migration_active_kind}} | active={{.recode_migration_active_kind}}{{end}}{{if .recode_migration_entity_kind}} | kind={{.recode_migration_entity_kind}}{{end}}{{if .recode_migration_table_rows_total}} | table_rows={{.recode_migration_table_rows_completed}}/{{.recode_migration_table_rows_total}}{{end}}{{if .recode_migration_source_rows_total}} | rows={{.recode_migration_source_rows_completed}}/{{.recode_migration_source_rows_total}}{{end}}{{if .recode_migration_family_total}} | family={{.recode_migration_family_completed}}/{{.recode_migration_family_total}}{{end}}{{if .recode_migration_progress_percent}} | overall={{.recode_migration_completed_work}}/{{.recode_migration_total_work}} ({{.recode_migration_progress_percent}}%){{end}}{{if .recode_migration_expanded_bytes_total}} | expanded_bytes={{.recode_migration_expanded_bytes_completed}}/{{.recode_migration_expanded_bytes_total}}{{end}}{{if .recode_migration_snapshot_bytes_total}} | snapshot_bytes={{.recode_migration_snapshot_bytes_completed}}/{{.recode_migration_snapshot_bytes_total}}{{end}}{{if .recode_migration_entity_count_total}} | projected_entities={{.recode_migration_entity_count_completed}}/{{.recode_migration_entity_count_total}}{{end}}{{if .recode_migration_entity_count}} | entities={{.recode_migration_entity_count}}{{end}}{{if .recode_migration_events_log_bytes}} | events.log_bytes={{.recode_migration_events_log_bytes}}{{end}}{{if .recode_migration_snapshot_bytes}} | snapshot_bytes={{.recode_migration_snapshot_bytes}}{{end}}{{if .recode_migration_projection_bytes}} | projection_bytes={{.recode_migration_projection_bytes}}{{end}}{{if .recode_migration_project_bytes}} | project_bytes={{.recode_migration_project_bytes}}{{end}}{{if .recode_migration_elapsed_ms}} | elapsed_ms={{.recode_migration_elapsed_ms}}{{end}}{{if .recode_migration_duration_ms}} | duration_ms={{.recode_migration_duration_ms}}{{end}}\"",
+          "queryType": "range",
+          "refId": "A"
+        }
+      ],
+      "title": "Migration Progress by Phase, Table, and Entity Family",
+      "type": "logs"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": [
+    "recode",
+    "migration",
+    "gzf"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "text": ".*",
+          "value": ".*"
+        },
+        "hide": 0,
+        "label": "Trace ID",
+        "name": "trace_id",
+        "query": ".*",
+        "skipUrlSync": false,
+        "type": "textbox"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "GZF Migration Progress",
+  "uid": "recode-gzf-migration-progress",
+  "version": 1
+}

@@ -70,6 +70,7 @@ set(RECODE_CORE_MODULES
     contracts/trace_recorder.cppm
     contracts/trace_analysis.cppm
     contracts/test_snapshot_recorder.cppm
+    contracts/migration.cppm
     events/events.cppm
     events/schema_registry.cppm
     events/event.cppm
@@ -82,6 +83,7 @@ set(RECODE_CORE_MODULES
     events/symbol_events.cppm
     events/type_events.cppm
     events/analysis_events.cppm
+    events/migration_events.cppm
 )
 
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)

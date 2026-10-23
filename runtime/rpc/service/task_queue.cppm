@@ -42,16 +42,42 @@ public:
         const auto configuration = facade->runtime_task_configuration();
         if (!configuration)
             throw RpcError{-32000, configuration.error().message};
+        const auto backfill = facade->runtime_dependency_backfill_progress();
+        if (!backfill)
+            throw RpcError{-32000, backfill.error().message};
+        JsonValue backfill_status = object({{"registryInitialized", false},
+                                            {"enumerationComplete", false},
+                                            {"projectRevision", std::int64_t{0}},
+                                            {"totalFunctions", std::int64_t{0}},
+                                            {"cursorFunctionId", ""},
+                                            {"leaseActive", false}});
+        if (backfill->has_value()) {
+            const auto& progress = backfill->value();
+            auto cursor_function_id = progress.cursor_function_identity;
+            if (cursor_function_id.size() > 256U)
+                cursor_function_id.resize(256U);
+            backfill_status = object({{"registryInitialized", progress.registry_initialized},
+                                      {"enumerationComplete", progress.enumeration_complete},
+                                      {"projectRevision", bounded_count(progress.project_revision)},
+                                      {"totalFunctions", bounded_count(progress.total_functions)},
+                                      {"cursorFunctionId", std::move(cursor_function_id)},
+                                      {"leaseActive", progress.lease_active}});
+        }
         span.attribute("recode.task_queue.pending_count", static_cast<std::int64_t>(counts->pending));
         span.attribute("recode.task_queue.running_count", static_cast<std::int64_t>(counts->running));
         span.attribute("recode.task_queue.concurrency_limit",
                        static_cast<std::int64_t>(configuration->concurrency_limit));
+        span.attribute("recode.backfill.enumeration_complete",
+                       backfill_status.at("enumerationComplete").boolean());
+        span.attribute("recode.backfill.total_functions",
+                       backfill_status.at("totalFunctions").integer());
         span.result("ok");
         return object({{"queue", "decompilation"},
                        {"enabled", configuration->enabled},
                        {"concurrencyLimit", static_cast<std::int64_t>(configuration->concurrency_limit)},
                        {"activeWorkers", bounded_count(counts->running)},
                        {"queueRevision", bounded_count(counts->revision)},
+                       {"backfill", std::move(backfill_status)},
                        {"counts", object({{"pending", bounded_count(counts->pending)},
                                           {"running", bounded_count(counts->running)},
                                           {"retryWait", bounded_count(counts->retry_wait)},

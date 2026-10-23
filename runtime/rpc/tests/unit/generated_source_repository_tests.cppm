@@ -67,6 +67,35 @@ TEST(RuntimeRpcGeneratedSourceRepository, CachesArtifactsAndInvalidatesOneFuncti
     EXPECT_TRUE(repository.contains_artifact("FUN_10000:7"));
 }
 
+/// Verifies concurrent report readers can publish independent immutable artifacts through one bounded repository.
+TEST(RuntimeRpcGeneratedSourceRepository, PublishesIndependentArtifactsConcurrently) {
+    source::GeneratedSourceRepository repository;
+    constexpr std::size_t worker_count{8U};
+    std::barrier start_barrier{static_cast<std::ptrdiff_t>(worker_count)};
+    std::vector<source::GeneratedArtifactHandle> artifacts(worker_count);
+    std::vector<std::jthread> workers;
+    workers.reserve(worker_count);
+    for (std::size_t index = 0U; index < worker_count; ++index) {
+        workers.emplace_back([&, index] {
+            start_barrier.arrive_and_wait();
+            const auto key = "FUN_" + std::to_string(index) + ":1";
+            artifacts[index] = repository.get_or_create_artifact(key, [index] {
+                source::GeneratedFunctionArtifact artifact;
+                artifact.source = "int report_" + std::to_string(index) + "();";
+                return artifact;
+            });
+        });
+    }
+    for (auto& worker : workers)
+        worker.join();
+
+    for (std::size_t index = 0U; index < worker_count; ++index) {
+        ASSERT_TRUE(artifacts[index]);
+        EXPECT_EQ(artifacts[index]->source, "int report_" + std::to_string(index) + "();");
+        EXPECT_TRUE(repository.contains_artifact("FUN_" + std::to_string(index) + ":1"));
+    }
+}
+
 /// Verifies pressure refuses unaccounted retention, while pinned handles survive explicit invalidation and later eviction.
 TEST(RuntimeRpcGeneratedSourceRepository, KeepsPinnedArtifactsChargedAcrossPressureAndInvalidation) {
     storage::CacheBudgetLimits limits;
@@ -157,6 +186,21 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayN
         function_path.generic_string(), project_root.generic_string()));
     EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path_shape(
         "types/pdb/Entity.h", project_root.generic_string()));
+
+#if defined(_WIN32)
+    // VS Code's file URI conversion can lowercase the drive letter while the project root keeps its original spelling.
+    auto lowercase_drive_root = project_root.generic_string();
+    ASSERT_GE(lowercase_drive_root.size(), 2U);
+    ASSERT_EQ(lowercase_drive_root[1], ':');
+    lowercase_drive_root[0] = static_cast<char>(lowercase_drive_root[0] + ('a' - 'A'));
+    EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path_shape(
+        lowercase_drive_root + "/recode/functions/FUN_ABCD/FUN_ABCD.cpp", project_root.generic_string()));
+    EXPECT_EQ(source::GeneratedSourceRepository::type_header_relative_path(
+                  lowercase_drive_root + "/recode/types/pdb/Entity.h", project_root.generic_string()),
+              std::optional<std::string>{"types/pdb/Entity.h"});
+    EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(
+        lowercase_drive_root + "/recode/globals/default.h", project_root.generic_string()));
+#endif
 
     const auto global_header =
         project_root / "recode" / source::GeneratedSourceRepository::global_header_relative_path();

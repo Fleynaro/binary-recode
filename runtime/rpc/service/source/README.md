@@ -50,6 +50,13 @@ missing `.cpp` or `.h` outputs are reconstructed synchronously from that input
 instead of creating a publication-only task row. Presentation schema upgrades
 also rebuild from the retained native input, so updated source rendering takes
 effect without rerunning native decompilation.
+GZF migration explicitly publishes this tree before its RPC completes, creates
+the stable `types`, `functions`, and `globals` roots, stages the project-local
+Patch SDK, and starts background generation for the imported function inventory.
+Each datatype binding renders to its own category-preserving header; a shared
+identity-to-header index keeps cross-type include resolution bounded as the type
+catalog grows. Pointer and array wrapper headers document their canonical type
+identity so every imported type-file navigation path resolves to a real file.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
 rename and local-type overlays. Function-scoped parameter and local renames

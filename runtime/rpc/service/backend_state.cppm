@@ -64,6 +64,10 @@ private:
         std::string compiler;
         /// Explicit opt-in fixture profile; empty for ordinary user projects.
         std::string fixtureProfile;
+        /// Stable provider format identity for projects opened from a migration snapshot.
+        std::string migrationFormat;
+        /// Original file or folder path recorded for a migrated project.
+        std::string migrationSourcePath;
         /// Whether initial analysis has completed for the current project revision.
         bool analysisComplete{};
     };

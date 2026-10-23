@@ -16,6 +16,35 @@ namespace generated_source_repository_detail {
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
 using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
 
+/// Compares a normalized path prefix using the filesystem's case rules.
+/// @param path Candidate absolute or relative path being classified.
+/// @param prefix Expected prefix, including a trailing separator when a directory boundary matters.
+/// @return True when the candidate begins with the complete prefix; Windows comparisons ignore ASCII letter case.
+[[nodiscard]] bool path_starts_with(std::string_view path, std::string_view prefix) noexcept {
+    if (path.size() < prefix.size())
+        return false;
+#if defined(_WIN32)
+    const auto fold_ascii = [](unsigned char character) noexcept {
+        return character >= static_cast<unsigned char>('A') && character <= static_cast<unsigned char>('Z')
+                   ? static_cast<unsigned char>(character + ('a' - 'A'))
+                   : character;
+    };
+    return std::ranges::equal(prefix, path.substr(0U, prefix.size()), [&](char expected, char actual) {
+        return fold_ascii(static_cast<unsigned char>(expected)) == fold_ascii(static_cast<unsigned char>(actual));
+    });
+#else
+    return path.starts_with(prefix);
+#endif
+}
+
+/// Compares a normalized path suffix using the filesystem's case rules.
+/// @param path Candidate normalized path supplied by the editor or RPC caller.
+/// @param suffix Expected generated path suffix beginning at a directory boundary.
+/// @return True when the candidate ends with the complete suffix.
+[[nodiscard]] bool path_ends_with(std::string_view path, std::string_view suffix) noexcept {
+    return path.size() >= suffix.size() && path_starts_with(path.substr(path.size() - suffix.size()), suffix);
+}
+
 /// Adds estimated allocation bytes without allowing malformed or enormous artifacts to wrap the budget counter.
 /// @param current Partial byte estimate accumulated from an artifact value.
 /// @param additional Newly measured capacity or object overhead.
@@ -171,7 +200,8 @@ using GeneratedArtifactHandle = std::shared_ptr<const GeneratedFunctionArtifact>
 using GeneratedGlobalSymbolsHandle = std::shared_ptr<const std::map<std::string, GeneratedGlobalSymbol>>;
 
 /// Owns process-local generated function artifacts and derived global-symbol snapshots.
-/// The RPC service serializes repository access; returned shared handles keep immutable data and budget leases alive after eviction.
+/// A narrow internal mutex protects cache bookkeeping because bounded report batches and queue publishers can now
+/// request independent artifacts concurrently; expensive artifact construction remains outside the lock.
 class GeneratedSourceRepository final {
 public:
     /// Binds this repository to the process-wide cache budget or an isolated test budget.
@@ -211,7 +241,10 @@ public:
                                                         std::string_view extension) {
         std::ranges::replace(path, '\\', '/');
         const auto expected = function_source_relative_path(function, extension).generic_string();
-        return path == expected || path.ends_with("/" + expected);
+        const auto absolute_suffix = "/" + expected;
+        return (path.size() == expected.size() &&
+                generated_source_repository_detail::path_starts_with(path, expected)) ||
+               generated_source_repository_detail::path_ends_with(path, absolute_suffix);
     }
 
     /// Identifies function source/header paths before a caller scans the function inventory for an exact match.
@@ -226,8 +259,9 @@ public:
         const auto recode_prefix = std::string{"recode/functions/"};
         const auto absolute_prefix =
             (std::filesystem::path(project_root) / "recode" / "functions").generic_string() + "/";
-        return path.starts_with(relative_prefix) || path.starts_with(recode_prefix) ||
-               path.starts_with(absolute_prefix);
+        return generated_source_repository_detail::path_starts_with(path, relative_prefix) ||
+               generated_source_repository_detail::path_starts_with(path, recode_prefix) ||
+               generated_source_repository_detail::path_starts_with(path, absolute_prefix);
     }
 
     /// Converts a recognized generated type-header path into the exact SQLite type-file key.
@@ -242,11 +276,11 @@ public:
         const auto absolute_prefix =
             (std::filesystem::path(project_root) / "recode" / "types").generic_string() + "/";
         std::string relative_path;
-        if (path.starts_with(absolute_prefix))
+        if (generated_source_repository_detail::path_starts_with(path, absolute_prefix))
             relative_path = "types/" + path.substr(absolute_prefix.size());
-        else if (path.starts_with("recode/types/"))
+        else if (generated_source_repository_detail::path_starts_with(path, "recode/types/"))
             relative_path = path.substr(std::string_view{"recode/"}.size());
-        else if (path.starts_with("types/"))
+        else if (generated_source_repository_detail::path_starts_with(path, "types/"))
             relative_path = std::move(path);
         else
             return std::nullopt;
@@ -344,22 +378,23 @@ public:
         std::string normalized{path};
         std::ranges::replace(normalized, '\\', '/');
         const auto relative = global_header_relative_path().generic_string();
-        if (normalized == relative || normalized == "recode/" + relative)
+        if ((normalized.size() == relative.size() &&
+             generated_source_repository_detail::path_starts_with(normalized, relative)) ||
+            (normalized.size() == relative.size() + std::string_view{"recode/"}.size() &&
+             generated_source_repository_detail::path_starts_with(normalized, "recode/" + relative)))
             return true;
         auto absolute = (std::filesystem::path(project_root) / "recode" / relative).generic_string();
         std::ranges::replace(absolute, '\\', '/');
-        return normalized == absolute;
+        return normalized.size() == absolute.size() &&
+               generated_source_repository_detail::path_starts_with(normalized, absolute);
     }
 
     /// Finds and pins one cached artifact by its stable function-and-revision key.
     /// @param key Stable cache key produced by the source generation caller.
     /// @return Shared immutable handle, or empty when the key is not cached; the handle survives LRU eviction.
     [[nodiscard]] GeneratedArtifactHandle find_artifact(std::string_view key) const {
-        const auto artifact = artifacts_.find(std::string{key});
-        if (artifact == artifacts_.end())
-            return {};
-        touch_artifact(artifact);
-        return make_artifact_handle(artifact->second);
+        const std::scoped_lock lock{mutex_};
+        return find_artifact_locked(key);
     }
 
     /// Reports whether the repository has an artifact for a stable function-and-revision key.
@@ -369,9 +404,9 @@ public:
         return static_cast<bool>(find_artifact(key));
     }
 
-    /// Returns a cached artifact or generates one shared, budgeted immutable handle for the current serialized caller.
+    /// Returns a cached artifact or generates one budgeted immutable handle for the requested key.
     /// @param key Stable cache key produced by the source generation caller.
-    /// @param factory Produces the artifact only when no matching entry exists; exceptions leave the cache unchanged.
+    /// @param factory Produces the artifact only when no matching entry is cached; it runs without the cache lock.
     /// @return Shared artifact handle that remains valid when its cache entry is later evicted.
     /// @throws RpcError when the generated artifact alone exceeds its category budget or process admission is full.
     [[nodiscard]] GeneratedArtifactHandle
@@ -401,11 +436,14 @@ public:
         auto budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
                                                  {entry->resident_bytes, 0U, 0U},
                                                  recode::runtime::storage::CacheAccessPattern::interactive);
-        // Evict only entries with no active shared handle; pinned source-map or mutation requests keep their charge.
-        while (!budget && evict_one_unpinned_artifact())
-            budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
-                                                {entry->resident_bytes, 0U, 0U},
-                                                recode::runtime::storage::CacheAccessPattern::interactive);
+        // Only cache bookkeeping is serialized during pressure relief; other functions can keep rendering concurrently.
+        if (!budget) {
+            const std::scoped_lock lock{mutex_};
+            while (!budget && evict_one_unpinned_artifact())
+                budget = cache_budget_->try_reserve(recode::runtime::storage::CacheCategory::generated_artifacts,
+                                                    {entry->resident_bytes, 0U, 0U},
+                                                    recode::runtime::storage::CacheAccessPattern::interactive);
+        }
         if (!budget) {
             const auto reported_bytes = std::min<std::uint64_t>(
                 entry->resident_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
@@ -423,6 +461,10 @@ public:
         constexpr std::uint64_t maximum_cached_artifact_bytes{64ULL * 1024ULL * 1024ULL};
         constexpr std::size_t maximum_cached_artifact_count{128U};
         const bool local_cache_eligible = entry->resident_bytes <= maximum_cached_artifact_bytes;
+        const std::scoped_lock lock{mutex_};
+        // A queue publisher or another report worker may have populated this key while the factory ran.
+        if (const auto cached = find_artifact_locked(key))
+            return cached;
         while (local_cache_eligible && !recent_artifact_keys_.empty() &&
                (artifacts_.size() >= maximum_cached_artifact_count ||
                 cached_artifact_bytes_ > maximum_cached_artifact_bytes - entry->resident_bytes)) {
@@ -441,7 +483,8 @@ public:
     }
 
     /// Removes every generated function artifact while retaining process-local source overlays.
-    void clear_artifacts() const noexcept {
+    void clear_artifacts() const {
+        const std::scoped_lock lock{mutex_};
         artifacts_.clear();
         recent_artifact_keys_.clear();
         cached_artifact_bytes_ = 0U;
@@ -450,6 +493,7 @@ public:
     /// Removes cached artifacts for one function across every canonical revision.
     /// @param function_id Stable function entity ID followed by the cache-key delimiter.
     void invalidate_function(std::string_view function_id) const {
+        const std::scoped_lock lock{mutex_};
         const auto prefix = std::string{function_id} + ":";
         for (auto artifact = artifacts_.begin(); artifact != artifacts_.end();) {
             if (!artifact->first.starts_with(prefix)) {
@@ -464,7 +508,8 @@ public:
 
     /// Returns a pinned global-symbol view whose cache charge survives replacement while a caller reads it.
     /// @return Immutable handle to the current snapshot, or empty after it has been cleared.
-    [[nodiscard]] GeneratedGlobalSymbolsHandle generated_global_symbols() const noexcept {
+    [[nodiscard]] GeneratedGlobalSymbolsHandle generated_global_symbols() const {
+        const std::scoped_lock lock{mutex_};
         return generated_global_symbols_;
     }
 
@@ -472,6 +517,7 @@ public:
     /// @param symbols Complete symbol map derived from the current generated function artifacts.
     /// @throws RpcError when the aggregate symbol view exceeds its configured budget.
     void set_generated_global_symbols(std::map<std::string, GeneratedGlobalSymbol> symbols) const {
+        const std::scoped_lock lock{mutex_};
         const auto resident_bytes = generated_source_repository_detail::estimate_global_symbols_bytes(symbols);
         const auto charged_bytes = generated_source_repository_detail::saturating_add(
             resident_bytes, sizeof(CachedGlobalSymbols));
@@ -494,7 +540,7 @@ public:
                            telemetry::Field{"recode.cache.requested_resident_bytes",
                                             static_cast<std::int64_t>(reported_bytes)}});
             throw RpcError{-32001,
-                           "The global generated-symbol snapshot exceeds the shared runtime cache budget; reduce the "
+                           "The global generated-symbol snapshot exceeds the shared cache budget; reduce the "
                            "selected project scope or retry after other cache entries are released."};
         }
         auto retained = std::make_shared<CachedGlobalSymbols>();
@@ -504,7 +550,8 @@ public:
     }
 
     /// Clears the derived global-symbol view after the canonical query snapshot changes.
-    void clear_generated_global_symbols() const noexcept {
+    void clear_generated_global_symbols() const {
+        const std::scoped_lock lock{mutex_};
         generated_global_symbols_.reset();
     }
 
@@ -594,7 +641,7 @@ public:
     }
 
     /// Removes one generated file after restoring owner-write permission, if the path still exists.
-    /// @param path Generated file to remove; a missing path is treated as an already-completed removal.
+    /// @param path Generated file to remove; a missing file is treated as an already-completed removal.
     /// @return True when a file was removed, or false when it was already absent.
     /// @throws RpcError when inspecting, changing permissions, or removing the path fails.
     [[nodiscard]] static bool remove_generated_file(const std::filesystem::path& path) {
@@ -675,7 +722,7 @@ public:
 
     /// Removes one project's generated source tree after making its files writable.
     /// @param project_root Absolute root directory recorded for the project.
-    /// @return No value when cleanup succeeds, or a filesystem diagnostic when it fails.
+    /// @return No value when cleanup succeeds, or a filesystem diagnostic when cleanup fails.
     [[nodiscard]] static std::optional<std::string> remove_generated_root(std::string_view project_root) noexcept {
         if (project_root.empty())
             return std::nullopt;
@@ -686,23 +733,50 @@ public:
                 return "Unable to inspect generated source root: " + error.message();
             return std::nullopt;
         }
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, error)) {
+        constexpr std::array retry_delays{std::chrono::milliseconds{25}, std::chrono::milliseconds{75},
+                                          std::chrono::milliseconds{175}};
+        for (std::size_t attempt{};; ++attempt) {
+            error.clear();
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(root, error)) {
+                if (error)
+                    break;
+                if (!entry.is_regular_file(error))
+                    continue;
+                make_generated_writable(entry.path(), error);
+                if (error)
+                    break;
+            }
             if (error)
-                break;
-            if (!entry.is_regular_file(error))
-                continue;
-            make_generated_writable(entry.path(), error);
-            if (error)
-                break;
-        }
-        if (!error)
+                return "Unable to prepare generated source root for removal: " + error.message();
+
             std::filesystem::remove_all(root, error);
-        if (error)
-            return "Unable to remove generated source root: " + error.message();
-        return std::nullopt;
+            if (!error)
+                return std::nullopt;
+            if (attempt == retry_delays.size())
+                return "Unable to remove generated source root after bounded retries: " + error.message();
+
+            // Antivirus and editor file-system hooks can briefly hold a just-published source file on Windows.
+            // Retry the bounded cleanup instead of reporting a false project-close failure for a transient lock.
+            std::this_thread::sleep_for(retry_delays[attempt]);
+            if (!std::filesystem::exists(root, error) && !error)
+                return std::nullopt;
+            if (error)
+                return "Unable to inspect generated source root during retry: " + error.message();
+        }
     }
 
 private:
+    /// Finds and pins an artifact while the caller owns `mutex_`.
+    /// @param key Stable cache key produced by the source generation caller.
+    /// @return Shared immutable handle, or empty when the key is not cached.
+    [[nodiscard]] GeneratedArtifactHandle find_artifact_locked(std::string_view key) const {
+        const auto artifact = artifacts_.find(std::string{key});
+        if (artifact == artifacts_.end())
+            return {};
+        touch_artifact(artifact);
+        return make_artifact_handle(artifact->second);
+    }
+
     /// Compares candidate source bytes with an existing generated file using fixed memory regardless of file size.
     /// @param path Existing generated file whose bytes are checked.
     /// @param text Candidate UTF-8 contents that would replace the file.
@@ -781,8 +855,8 @@ private:
         return GeneratedArtifactHandle{entry, &entry->value};
     }
 
-    /// Promotes a retained artifact to the most-recently-used position without allocating a new list node.
-    /// @param artifact Existing map entry with a valid LRU iterator.
+    /// Promotes a retained artifact while the repository mutex protects its LRU node.
+    /// @param artifact Existing map entry with a valid LRU iterator; the caller must own `mutex_`.
     void touch_artifact(const ArtifactMap::const_iterator& artifact) const {
         if (!artifact->second->in_lru)
             return;
@@ -792,6 +866,7 @@ private:
     }
 
     /// Removes one least-recently-used artifact only when no caller currently pins its handle.
+    /// The caller must own `mutex_` so the map, LRU list, and resident-byte total change atomically.
     /// @return True when one reusable entry was evicted and its budget lease can be released.
     [[nodiscard]] bool evict_one_unpinned_artifact() const {
         for (auto recent = recent_artifact_keys_.rbegin(); recent != recent_artifact_keys_.rend(); ++recent) {
@@ -811,6 +886,8 @@ private:
 
     /// Process-wide coordinator shared with revision-pinned listing caches.
     std::shared_ptr<recode::runtime::storage::CacheBudgetManager> cache_budget_;
+    /// Protects cache maps, LRU links, byte accounting, and the shared-symbol snapshot.
+    mutable std::mutex mutex_;
     /// Generated function artifacts retained by their stable function-and-revision keys.
     mutable ArtifactMap artifacts_;
     /// Newest-first artifact keys used for bounded LRU admission and eviction.

@@ -37,6 +37,16 @@ public:
         return session_->load_primary_binary();
     }
 
+    /// Installs native decoder and decompiler services over an imported project image without emitting model events.
+    /// @param executable_path Project-local executable reconstructed from the common migration source-byte entity.
+    /// @param overlays Saved initialized memory slices that replace bytes from the original executable image.
+    /// @return Preferred image base for presentation, or the underlying PE, architecture, or Sleigh diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
+        const std::filesystem::path& executable_path,
+        std::vector<project::ProjectMemoryOverlaySegment> overlays = {}) {
+        return session_->initialize_migration_decompiler(executable_path, std::move(overlays));
+    }
+
     /// Runs the project analysis lifecycle and returns committed revision evidence.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze() {
         return session_->analyze();
@@ -182,6 +192,12 @@ public:
         return session_->durable_artifact(function_identity);
     }
 
+    /// Returns terminal no-code identities so generated-source inventory can omit functions with no decodable body.
+    /// @return Sorted identities from the durable decompilation index, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<std::string>> no_code_function_identities() const {
+        return session_->no_code_function_identities();
+    }
+
     /// Ensures the current native result is produced by the durable queue and waits for required output publication.
     /// @param function_identity Stable function ID selected from the current project revision.
     /// @param timeout Maximum caller wait; queued work remains durable if this caller stops waiting.
@@ -208,6 +224,24 @@ public:
                                                                   std::string_view input_fingerprint,
                                                                   std::string_view presentation_json) const {
         return session_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
+    }
+
+    /// Commits a normalized source snapshot through the project's immutable-object, event, and projection path.
+    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// @param format_id Stable source-format identity registered by a migration provider.
+    /// @param source_name Display-safe source Program name.
+    /// @param source_path Canonical source file or folder selected for migration.
+    /// @param source_snapshot_id Provider identity or digest describing the exported source state.
+    /// @param entity_counts_json Compact JSON object with exact normalized entity family counts.
+    /// @param source_metadata_json Provider-neutral source metadata retained with the event.
+    /// @return Durable revision and measured project storage totals, or a persistence diagnostic.
+    [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_snapshot(
+        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+        std::string source_metadata_json) {
+        return session_->import_migration_snapshot(snapshot_path, std::move(format_id), std::move(source_name),
+                                                   std::move(source_path), std::move(source_snapshot_id),
+                                                   std::move(entity_counts_json), std::move(source_metadata_json));
     }
 
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
@@ -301,13 +335,31 @@ public:
                                    std::move(local_variable_overrides), std::move(signature_override));
     }
 
-    /// Decompiles functions in bounded waves and consumes each result span before releasing its storage.
+    /// Queues native decompilation from an immutable project or migration function snapshot.
+    /// @param function Function snapshot selected by the current project model.
+    /// @param priority Scheduling class; interactive work can outrank source-tree generation.
+    /// @param wait_for_capacity Whether submission waits for worker-queue capacity.
+    /// @param local_variable_overrides Function-scoped local type selections applied only to this request.
+    /// @param signature_override Optional ABI snapshot that preserves an inferred prototype during local type edits.
+    /// @return A queued decompilation task, or a failed task when the native context is unavailable.
+    [[nodiscard]] recode::runtime::workers::Task<core::Result<core::Decompilation>>
+    decompile(core::FunctionSnapshot function,
+              recode::runtime::workers::WorkPriority priority =
+                  recode::runtime::workers::WorkPriority::interactive,
+              bool wait_for_capacity = false,
+              std::vector<core::VariableDescription> local_variable_overrides = {},
+              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
+        return session_->decompile(std::move(function), priority, wait_for_capacity,
+                                   std::move(local_variable_overrides), std::move(signature_override));
+    }
+
+    /// Decompiles function snapshots in bounded waves and consumes each result span before releasing its storage.
     ///
     /// `functions` retain input ordering; the consumer receives a non-retainable span and its first input index.
     /// It returns an error if a function fails or the consumer rejects a completed wave.
-    /// @param functions Function identities or snapshots to decompile as one batch.
+    /// @param functions Immutable function snapshots to decompile as one batch.
     /// @param consume_wave Callback that consumes one coalesced trigger wave.
-    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
+    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionSnapshot> functions,
                                                      const core::contracts::DecompilationBatchConsumer& consume_wave) {
         return session_->decompile_batch(functions, consume_wave);
     }

@@ -5,6 +5,7 @@ export module recode.runtime.rpc.service.source.text_builder;
 
 import recode.core;
 import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.runtime.rpc.service.source.type_rendering;
 import std;
 
 export namespace recode::runtime::rpc::service::source {
@@ -15,6 +16,8 @@ namespace core = recode::core;
 struct GeneratedSourceTextContext final {
     /// Generated files that contain projected data type declarations.
     std::vector<core::DataTypeFileBinding> data_type_files;
+    /// Fast identity-to-header lookup built once so one-header-per-type projects do not scan the full catalog per edge.
+    std::unordered_map<std::string, std::string> type_file_paths_by_id;
     /// Callback that resolves a data-type identity to a descriptor borrowed from the active query snapshot.
     /// Returned pointers stay valid only while the snapshot or renderer-owned lookup cache remains alive.
     std::function<const core::DataTypeDescriptor*(std::string_view)> find_type;
@@ -27,6 +30,40 @@ struct GeneratedSourceTextContext final {
 /// Produces deterministic C++ text for canonical type files and generated global declarations.
 class GeneratedSourceTextBuilder final {
 public:
+    /// Builds the dependency index shared by a generated-source rendering pass.
+    /// @param bindings Canonical type-file bindings whose members each point at their owning generated header.
+    /// @return Owning map from stable data-type identity to project-relative header path.
+    [[nodiscard]] static std::unordered_map<std::string, std::string> index_type_file_paths(
+        std::span<const core::DataTypeFileBinding> bindings) {
+        std::size_t membership_count{};
+        for (const auto& binding : bindings)
+            membership_count += binding.type_ids.size();
+        std::unordered_map<std::string, std::string> paths;
+        paths.reserve(membership_count);
+        for (const auto& binding : bindings)
+            for (const auto& type_id : binding.type_ids)
+                paths.try_emplace(type_id, binding.relative_path);
+        return paths;
+    }
+
+    /// Resolves a type's generated header in constant time, with a small-fixture fallback for direct builder callers.
+    /// @param context Rendering context containing bindings and an optional prebuilt identity index.
+    /// @param type_id Stable canonical data-type identity to locate.
+    /// @return Project-relative path when the type owns a generated header, or an empty optional otherwise.
+    [[nodiscard]] static std::optional<std::string_view> type_file_path(
+        const GeneratedSourceTextContext& context, std::string_view type_id) {
+        if (!context.type_file_paths_by_id.empty()) {
+            const auto found = context.type_file_paths_by_id.find(std::string{type_id});
+            if (found == context.type_file_paths_by_id.end())
+                return std::nullopt;
+            return found->second;
+        }
+        for (const auto& binding : context.data_type_files)
+            if (std::ranges::find(binding.type_ids, type_id) != binding.type_ids.end())
+                return binding.relative_path;
+        return std::nullopt;
+    }
+
     /// Renders canonical descriptors into the generated type header for one bound file.
     /// @param types Data type descriptors to validate or render.
     /// @param relative_path Project-relative path to use for the generated file.
@@ -126,7 +163,8 @@ public:
             while (begin < qualified_namespace.size()) {
                 const auto separator = qualified_namespace.find("::", begin);
                 const auto end = separator == std::string_view::npos ? qualified_namespace.size() : separator;
-                result += "namespace " + std::string{qualified_namespace.substr(begin, end - begin)} + " {\n";
+                result += "namespace " + TypeRendering::source_identifier(qualified_namespace.substr(begin, end - begin)) +
+                          " {\n";
                 if (separator == std::string_view::npos)
                     break;
                 begin = separator + 2U;
@@ -159,40 +197,56 @@ public:
             if (type->kind != core::DataTypeKind::structure && type->kind != core::DataTypeKind::union_type &&
                 type->kind != core::DataTypeKind::enumeration)
                 continue;
-            if (!type->namespace_name.empty())
-                result += open_namespace(type->namespace_name);
+            const auto type_namespace = TypeRendering::source_namespace_name(type->namespace_name);
+            const auto type_name = TypeRendering::source_name(*type);
+            if (!type_namespace.empty())
+                result += open_namespace(type_namespace);
             if (type->kind == core::DataTypeKind::structure)
-                result += "struct " + type->name + ";\n";
+                result += "struct " + type_name + ";\n";
             else if (type->kind == core::DataTypeKind::union_type)
-                result += "union " + type->name + ";\n";
+                result += "union " + type_name + ";\n";
             else {
                 const auto underlying = type->signed_value ? "int" : "uint";
-                result += "enum class " + type->name + " : std::" + underlying +
+                result += "enum class " + type_name + " : std::" + underlying +
                           std::to_string(type->size * 8U) + "_t;\n";
             }
-            if (!type->namespace_name.empty())
-                result += close_namespace(type->namespace_name);
+            if (!type_namespace.empty())
+                result += close_namespace(type_namespace);
         }
-        for (const auto& binding : context.data_type_files) {
-            if (binding.relative_path == relative_path)
-                continue;
-            const bool referenced =
-                std::ranges::any_of(binding.type_ids, [&](const auto& id) { return dependencies.contains(id); });
-            if (!referenced)
-                continue;
-            result += "\n#include \"" + std::filesystem::path(binding.relative_path).generic_string() + "\"";
-        }
+        std::set<std::string> include_paths;
+        for (const auto& dependency_id : dependencies)
+            if (const auto path = type_file_path(context, dependency_id); path && *path != relative_path)
+                include_paths.emplace(std::filesystem::path(*path).generic_string());
+        for (const auto& include_path : include_paths)
+            result += "\n#include \"" + include_path + "\"";
         result += "\n\n";
+        std::set<std::string> emitted_source_declarations;
         for (const auto* type_pointer : ordered_types) {
             const auto& type = *type_pointer;
-            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array)
+            if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::array) {
+                // Pointer and array descriptors are real Ghidra catalog entries, but C++ expresses them as declarators;
+                // keeping a small annotated header makes their indexed source path resolve to a real project file.
+                result += "// <recode-type id=\"" + type.id + "\">\n// Ghidra " +
+                          std::string{type.kind == core::DataTypeKind::pointer ? "pointer" : "array"} +
+                          " type wrapper for " +
+                          (type.element_type.empty() ? std::string{"an unresolved element"} : type.element_type) +
+                          ".\n// </recode-type>\n\n";
+                continue;
+            }
+            const auto type_namespace = TypeRendering::source_namespace_name(type.namespace_name);
+            const auto type_name = TypeRendering::source_name(type);
+            const auto declaration_key = type_namespace.empty() ? type_name : type_namespace + "::" + type_name;
+            if (!emitted_source_declarations.emplace(declaration_key).second)
+                continue;
+            // `bool` is a C++ built-in; emitting `using bool = bool` would make the whole imported header ill-formed.
+            if (type.kind == core::DataTypeKind::boolean && type_name == "bool")
                 continue;
             if (!type.comment.empty())
                 result += "// " + comment(type.comment) + "\n";
             result += "// <recode-type id=\"" + type.id + "\">\n";
             // Namespace blocks keep the declaration identifier itself valid C++ while preserving its PDB scope.
-            if (!type.namespace_name.empty())
-                result += open_namespace(type.namespace_name);
+            if (!type_namespace.empty())
+                result += open_namespace(type_namespace);
             switch (type.kind) {
                 case core::DataTypeKind::structure:
                 case core::DataTypeKind::union_type: {
@@ -201,7 +255,7 @@ public:
                     result += is_structure ? "struct " : "union ";
                     if (type.alignment != 0)
                         result += "alignas(" + std::to_string(type.alignment) + ") ";
-                    result += type.name + " {\n";
+                    result += type_name + " {\n";
                     std::vector<const core::DataTypeField*> ordered_fields;
                     ordered_fields.reserve(type.fields.size());
                     for (const auto& field : type.fields)
@@ -300,14 +354,14 @@ public:
                     }
                     result += "};\n#pragma pack(pop)\n";
                     if (type.size != 0)
-                        result += "static_assert(sizeof(" + type.name + ") == " + std::to_string(type.size) +
-                                  ", \"ReCode type size mismatch: " + type.name + "\");\n";
+                        result += "static_assert(sizeof(" + type_name + ") == " + std::to_string(type.size) +
+                                  ", \"ReCode type size mismatch: " + type_name + "\");\n";
                     if (type.alignment != 0)
-                        result += "static_assert(alignof(" + type.name + ") == " + std::to_string(type.alignment) +
-                                  ", \"ReCode type alignment mismatch: " + type.name + "\");\n";
+                        result += "static_assert(alignof(" + type_name + ") == " + std::to_string(type.alignment) +
+                                  ", \"ReCode type alignment mismatch: " + type_name + "\");\n";
                     for (const auto& field : type.fields)
                         if (field.bit_size == 0)
-                            result += "static_assert(offsetof(" + type.name + ", " + field.name +
+                            result += "static_assert(offsetof(" + type_name + ", " + field.name +
                                       ") == " + std::to_string(field.offset) +
                                       ", \"ReCode field offset mismatch: " + field.name + "\");\n";
                     break;
@@ -315,31 +369,39 @@ public:
                 case core::DataTypeKind::enumeration: {
                     const auto signed_type = type.signed_value ? "int" : "uint";
                     const auto width = type.size * 8U;
-                    result += "enum class " + type.name + " : std::" + signed_type + std::to_string(width) + "_t {\n";
+                    result += "enum class " + type_name + " : std::" + signed_type + std::to_string(width) + "_t {\n";
                     for (const auto& value : type.enum_values)
                         result += "    " + value.name + " = " + std::to_string(value.value) + "," + " // " +
                                   (value.comment.empty() ? "No comment" : comment(value.comment)) + "\n";
                     result += "};\n";
                     if (type.size != 0)
-                        result += "static_assert(sizeof(" + type.name + ") == " + std::to_string(type.size) +
-                                  ", \"ReCode enum size mismatch: " + type.name + "\");\n";
+                        result += "static_assert(sizeof(" + type_name + ") == " + std::to_string(type.size) +
+                                  ", \"ReCode enum size mismatch: " + type_name + "\");\n";
                     if (type.alignment != 0)
-                        result += "static_assert(alignof(" + type.name + ") == " + std::to_string(type.alignment) +
-                                  ", \"ReCode enum alignment mismatch: " + type.name + "\");\n";
+                        result += "static_assert(alignof(" + type_name + ") == " + std::to_string(type.alignment) +
+                                  ", \"ReCode enum alignment mismatch: " + type_name + "\");\n";
                     break;
                 }
                 case core::DataTypeKind::typedef_type:
-                    result += "using " + type.name + " = " + context.source_type_spelling(type.element_type) + ";\n";
+                    result += "using " + type_name + " = " + context.source_type_spelling(type.element_type) + ";\n";
                     break;
                 case core::DataTypeKind::function_definition:
                     if (!type.function_signature) {
-                        result += "using " + type.name + " = void(*)();\n";
+                        const auto function_spelling = type.source_archive && *type.source_archive == "ghidra.gzf"
+                                                           ? std::string{"void()"}
+                                                           : std::string{"void(*)()"};
+                        result += "using " + type_name + " = " + function_spelling + ";\n";
                         break;
                     }
                     for (const auto& parameter : type.function_signature->parameters)
                         result += "// Parameter " + parameter.name + ": " +
                                   (parameter.comment.empty() ? "No comment" : comment(parameter.comment)) + "\n";
-                    result += "using " + type.name + " = " +
+                    if (type.source_archive && *type.source_archive == "ghidra.gzf") {
+                        const auto function_type = context.source_type_declaration(type.id, std::string{});
+                        result += "using " + type_name + " = " + function_type + ";\n";
+                        break;
+                    }
+                    result += "using " + type_name + " = " +
                               context.source_type_spelling(type.function_signature->return_type) + "(*) (";
                     for (std::size_t index = 0; index < type.function_signature->parameters.size(); ++index) {
                         if (index != 0)
@@ -356,21 +418,21 @@ public:
                     break;
                 default:
                     if (type.kind == core::DataTypeKind::void_type)
-                        result += "using " + type.name + " = void;\n";
+                        result += "using " + type_name + " = void;\n";
                     else if (type.kind == core::DataTypeKind::boolean)
-                        result += "using " + type.name + " = bool;\n";
+                        result += "using " + type_name + " = bool;\n";
                     else if (type.kind == core::DataTypeKind::floating_point)
-                        result += "using " + type.name + " = float;\n";
+                        result += "using " + type_name + " = " + (type.size == 8U ? "double" : "float") + ";\n";
                     else {
                         const auto width = std::min<std::uint32_t>(64, std::max<std::uint32_t>(8, type.size * 8));
                         const auto integer_type = type.kind == core::DataTypeKind::signed_integer ? "int" : "uint";
-                        result += "using " + type.name + " = std::" + integer_type + std::to_string(width) + "_t;\n";
+                        result += "using " + type_name + " = std::" + integer_type + std::to_string(width) + "_t;\n";
                     }
                     break;
             }
             result += "// </recode-type>\n\n";
-            if (!type.namespace_name.empty())
-                result += close_namespace(type.namespace_name) + "\n";
+            if (!type_namespace.empty())
+                result += close_namespace(type_namespace) + "\n";
         }
         // The decompiler emits `code **` for indirect calls with no recovered prototype. A plain function type keeps
         // its existing `(**(code **)slot)()` expressions valid C++ while preserving the x64 RAX result width.
@@ -412,11 +474,8 @@ public:
                     add_dependency(type->element_type, visited);
                     return;
                 }
-                for (const auto& binding : type_files)
-                    if (std::ranges::find(binding.type_ids, type->id) != binding.type_ids.end()) {
-                        dependencies.insert(std::filesystem::path(binding.relative_path).generic_string());
-                        break;
-                    }
+                if (const auto path = type_file_path(context, type->id))
+                    dependencies.insert(std::filesystem::path(*path).generic_string());
                 if (!type->element_type.empty())
                     add_dependency(type->element_type, visited);
                 if (type->function_signature) {
@@ -530,12 +589,8 @@ public:
                 type->kind == core::DataTypeKind::array)
                 continue;
 
-            for (const auto& binding : bindings) {
-                if (std::ranges::find(binding.type_ids, type->id) == binding.type_ids.end())
-                    continue;
-                include_paths.insert(std::filesystem::path(binding.relative_path).generic_string());
-                break;
-            }
+            if (const auto path = type_file_path(context, type->id))
+                include_paths.insert(std::filesystem::path(*path).generic_string());
         }
 
         for (const auto& binding : bindings) {

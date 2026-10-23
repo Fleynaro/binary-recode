@@ -15,6 +15,7 @@ import recode.core.processor_context;
 import recode.core.reference;
 import recode.core.symbol;
 import recode.core.data_type;
+import recode.core.contracts.migration;
 
 export namespace recode::core::contracts {
 
@@ -1087,6 +1088,21 @@ public:
             Error::make(DiagnosticCode::unsupported,
                         "This project query provider cannot return bounded project-model enumeration pages",
                         "Implement stable provider-backed paging before using whole-collection currentness."));
+    }
+
+    /// Returns one bounded page of preserved normalized entities from the latest migration import.
+    /// @param kind Stable normalized source entity family, such as `function` or `memory_chunk`.
+    /// @param offset Zero-based source-identity position requested from the provider.
+    /// @param limit Maximum entity count; implementations must cap it at the shared project-model page limit.
+    /// @return Import identity, exact family total, and bounded common-format entities, or a storage diagnostic.
+    [[nodiscard]] virtual Result<MigrationEntityPage>
+    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const {
+        static_cast<void>(kind);
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot read normalized migration entities"));
     }
 
     /// Returns one bounded page from an exact function or symbol name-and-namespace search.

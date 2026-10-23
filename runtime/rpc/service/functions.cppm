@@ -137,10 +137,16 @@ public:
 
             std::vector<const core::FunctionSnapshot*> selected;
             selected.reserve(requested_ids.empty() ? context_.functions.size() : requested_ids.size());
-            for (const auto& function : context_.functions)
+            std::vector<std::size_t> selected_function_indices;
+            selected_function_indices.reserve(selected.capacity());
+            for (std::size_t function_index{}; function_index < context_.functions.size(); ++function_index) {
+                const auto& function = context_.functions[function_index];
                 if (!function.external &&
-                    (requested_ids.empty() || requested_ids.contains(function.key.entity.value())))
+                    (requested_ids.empty() || requested_ids.contains(function.key.entity.value()))) {
                     selected.push_back(std::addressof(function));
+                    selected_function_indices.push_back(function_index);
+                }
+            }
             // The oracle orders by entry address regardless of how a caller arranged an explicit ID list.
             std::ranges::sort(selected, [](const auto* left, const auto* right) {
                 if (left->key.entry != right->key.entry)
@@ -156,33 +162,189 @@ public:
             std::set<std::string> exported_function_ids;
             for (const auto* function : selected)
                 exported_function_ids.insert(function->key.entity.value());
+            const FunctionCallRelationships no_call_relationships;
 
+            // A small fixed batch hides durable decompilation waits without creating one thread per function or
+            // retaining an unbounded set of in-flight report documents for large projects.
+            constexpr std::size_t maximum_report_workers{4U};
+            constexpr std::size_t maximum_in_flight_report_instructions{16'384U};
+            const auto hardware_worker_count = static_cast<std::size_t>(std::thread::hardware_concurrency());
+            const auto worker_count = selected.empty()
+                                          ? 0U
+                                          : std::min({selected.size(), maximum_report_workers,
+                                                      std::max<std::size_t>(hardware_worker_count, 1U)});
+            span.attribute("recode.function_report.worker_count", static_cast<std::int64_t>(worker_count));
+            span.attribute("recode.function_report.in_flight_instruction_budget",
+                           static_cast<std::int64_t>(maximum_in_flight_report_instructions));
+            // Instruction ownership sizes estimate temporary listing and low-P-Code rows without copying any rows.
+            const auto estimate_report_instruction_count = [&](const auto& function, std::size_t function_index) {
+                if (function_index < context_.function_instruction_indices.size() &&
+                    function_index < context_.functions.size() &&
+                    context_.functions[function_index].key.entity == function.key.entity)
+                    return context_.function_instruction_indices[function_index].size();
+                return static_cast<std::size_t>(std::ranges::count_if(context_.instructions, [&](const auto& instruction) {
+                    return instruction.key.address.space == function.key.entry.space &&
+                           function.body.contains(instruction.key.address);
+                }));
+            };
+            std::vector<std::size_t> report_instruction_counts;
+            report_instruction_counts.reserve(selected.size());
+            for (std::size_t index{}; index < selected.size(); ++index)
+                report_instruction_counts.push_back(
+                    estimate_report_instruction_count(*selected[index], selected_function_indices[index]));
             JsonValue::Array reports;
             reports.reserve(selected.size());
             std::size_t original_instruction_total{};
             std::size_t pcode_operation_total{};
             std::size_t markdown_byte_total{};
             std::size_t tail_branch_call_site_total{};
-            const FunctionCallRelationships no_call_relationships;
-            for (const auto* function : selected) {
+            // Completed Markdown is moved into the response immediately, so temporary report memory stays inside
+            // the fixed-size worker window instead of growing with the project's function count.
+            const auto append_rendered_report = [&](std::size_t index, RenderedFunctionReport rendered) {
+                const auto* function = selected[index];
                 const auto relationships = call_relationships.find(function->key.entity.value());
                 if (relationships != call_relationships.end())
                     tail_branch_call_site_total += relationships->second.tail_branch_call_site_count;
-                const auto rendered = render_function_report(
-                    *function,
-                    relationships == call_relationships.end() ? no_call_relationships : relationships->second,
-                    exported_function_ids);
                 original_instruction_total += rendered.original_instruction_count;
                 pcode_operation_total += rendered.pcode_operation_count;
                 markdown_byte_total += rendered.markdown.size();
                 reports.push_back(object({{"functionId", function->key.entity.value()},
-                                          {"name", rendered.name},
+                                          {"name", std::move(rendered.name)},
                                           {"entryAddress", context_.address_string(function->key.entry)},
                                           {"originalInstructionCount",
                                            static_cast<std::int64_t>(rendered.original_instruction_count)},
                                           {"pcodeOperationCount",
                                            static_cast<std::int64_t>(rendered.pcode_operation_count)},
-                                          {"markdown", rendered.markdown}}));
+                                          {"markdown", std::move(rendered.markdown)}}));
+            };
+            const auto worker_context = telemetry::capture_context(telemetry::current_operation_id());
+            if (worker_count == 1U) {
+                for (std::size_t index{}; index < selected.size(); ++index) {
+                    const auto* function = selected[index];
+                    const auto relationships = call_relationships.find(function->key.entity.value());
+                    append_rendered_report(
+                        index, render_function_report(
+                                   *function, selected_function_indices[index],
+                                   relationships == call_relationships.end() ? no_call_relationships
+                                                                             : relationships->second,
+                                   exported_function_ids));
+                }
+            } else if (worker_count > 1U) {
+                // Each slot holds one in-flight report; modulo reuse is allowed only after the main thread consumes it.
+                std::vector<std::optional<RenderedFunctionReport>> completed_reports(worker_count);
+                std::vector<std::size_t> completed_indices(worker_count, std::numeric_limits<std::size_t>::max());
+                std::vector<std::size_t> completed_instruction_charges(worker_count);
+                std::mutex report_window_mutex;
+                std::condition_variable report_window_changed;
+                std::size_t next_to_schedule{};
+                std::size_t next_to_consume{};
+                std::size_t in_flight_instruction_count{};
+                bool stop_workers{};
+                std::exception_ptr report_failure;
+                const auto render_reports = [&] {
+                    const telemetry::ContextScope context_scope{worker_context};
+                    while (true) {
+                        std::size_t index{};
+                        {
+                            std::unique_lock lock{report_window_mutex};
+                            report_window_changed.wait(lock, [&] {
+                                if (stop_workers || next_to_schedule >= selected.size())
+                                    return true;
+                                const auto window_available = next_to_schedule < next_to_consume + worker_count;
+                                const auto estimated_instructions = report_instruction_counts[next_to_schedule];
+                                const auto instruction_budget_available =
+                                    in_flight_instruction_count == 0U ||
+                                    (in_flight_instruction_count <= maximum_in_flight_report_instructions &&
+                                     estimated_instructions <=
+                                         maximum_in_flight_report_instructions - in_flight_instruction_count);
+                                return window_available && instruction_budget_available;
+                            });
+                            if (stop_workers || next_to_schedule >= selected.size())
+                                return;
+                            index = next_to_schedule++;
+                            const auto estimated_instructions = report_instruction_counts[index];
+                            const auto charge = std::min(estimated_instructions,
+                                                         maximum_in_flight_report_instructions);
+                            in_flight_instruction_count += charge;
+                            completed_instruction_charges[index % worker_count] = charge;
+                        }
+
+                        RenderedFunctionReport rendered;
+                        try {
+                            const auto* function = selected[index];
+                            const auto relationships = call_relationships.find(function->key.entity.value());
+                            rendered = render_function_report(
+                                *function, selected_function_indices[index],
+                                relationships == call_relationships.end() ? no_call_relationships
+                                                                          : relationships->second,
+                                exported_function_ids);
+                        } catch (...) {
+                            {
+                                const std::scoped_lock lock{report_window_mutex};
+                                if (!report_failure)
+                                    report_failure = std::current_exception();
+                                stop_workers = true;
+                            }
+                            report_window_changed.notify_all();
+                            return;
+                        }
+                        {
+                            const std::scoped_lock lock{report_window_mutex};
+                            const auto slot = index % worker_count;
+                            completed_reports[slot].emplace(std::move(rendered));
+                            completed_indices[slot] = index;
+                        }
+                        report_window_changed.notify_all();
+                    }
+                };
+
+                std::vector<std::jthread> workers;
+                workers.reserve(worker_count);
+                try {
+                    for (std::size_t index = 0U; index < worker_count; ++index)
+                        workers.emplace_back(render_reports);
+                    for (std::size_t expected_index = 0U; expected_index < selected.size(); ++expected_index) {
+                        std::optional<RenderedFunctionReport> rendered;
+                        {
+                            std::unique_lock lock{report_window_mutex};
+                            const auto slot = expected_index % worker_count;
+                            report_window_changed.wait(lock, [&] {
+                                return report_failure || completed_indices[slot] == expected_index;
+                            });
+                            if (report_failure) {
+                                stop_workers = true;
+                                lock.unlock();
+                                report_window_changed.notify_all();
+                                std::rethrow_exception(report_failure);
+                            }
+                            rendered = std::move(completed_reports[slot]);
+                            completed_reports[slot].reset();
+                            completed_indices[slot] = std::numeric_limits<std::size_t>::max();
+                            in_flight_instruction_count -= completed_instruction_charges[slot];
+                            completed_instruction_charges[slot] = 0U;
+                            ++next_to_consume;
+                        }
+                        report_window_changed.notify_all();
+                        append_rendered_report(expected_index, std::move(*rendered));
+                    }
+                } catch (...) {
+                    {
+                        const std::scoped_lock lock{report_window_mutex};
+                        stop_workers = true;
+                    }
+                    report_window_changed.notify_all();
+                    for (auto& worker : workers)
+                        if (worker.joinable())
+                            worker.join();
+                    throw;
+                }
+                {
+                    const std::scoped_lock lock{report_window_mutex};
+                    stop_workers = true;
+                }
+                report_window_changed.notify_all();
+                for (auto& worker : workers)
+                    worker.join();
             }
 
             span.attribute("recode.function_report.total_local_function_count",
@@ -1137,42 +1299,60 @@ private:
         std::size_t tail_branch_call_site_count{};
     };
 
-    /// Selects the function's rows from the current snapshot ownership index without opening additional Listing scopes.
-    /// The copied instruction vector already belongs to this RPC snapshot; reusing its positional index prevents
-    /// project-wide report generation from competing with interactive Listing reads for shared cache admission.
+    /// Selects immutable instruction references from the current snapshot without copying instruction payloads.
+    /// Sorting compact snapshot indices preserves address order and the first duplicate boundary while avoiding a
+    /// per-row tree allocation and copying potentially large P-Code vectors into each temporary Listing result.
     /// @param function Function whose body ranges bound the indexed instruction rows.
+    /// @param function_index Function's positional index in the immutable snapshot vector.
     /// @return Address-ordered instructions with duplicate candidate boundaries collapsed to the first active row.
-    [[nodiscard]] std::vector<core::Instruction>
-    function_listing_instructions(const core::FunctionSnapshot& function) const {
-        std::map<core::Address, core::Instruction> by_address;
-        const auto function_index = context_.function_index_by_entry.find(function.key.entry);
-        bool owner_index_available{};
-        if (function_index != context_.function_index_by_entry.end() &&
-            function_index->second < context_.function_instruction_indices.size() &&
-            function_index->second < context_.functions.size() &&
-            context_.functions[function_index->second].key.entity == function.key.entity) {
-            owner_index_available = true;
-            for (const auto instruction_index : context_.function_instruction_indices[function_index->second]) {
+    [[nodiscard]] std::vector<const core::Instruction*>
+    function_listing_instructions(const core::FunctionSnapshot& function, std::size_t function_index) const {
+        std::vector<std::pair<std::size_t, std::size_t>> ordered_indices;
+        const bool owner_index_available = function_index < context_.function_instruction_indices.size() &&
+                                           function_index < context_.functions.size() &&
+                                           context_.functions[function_index].key.entity == function.key.entity;
+        if (owner_index_available) {
+            const auto& owned_indices = context_.function_instruction_indices[function_index];
+            ordered_indices.reserve(owned_indices.size());
+            for (std::size_t ownership_order{}; ownership_order < owned_indices.size(); ++ownership_order) {
+                const auto instruction_index = owned_indices[ownership_order];
                 if (instruction_index >= context_.instructions.size())
                     continue;
                 const auto& instruction = context_.instructions[instruction_index];
                 if (instruction.key.address.space == function.key.entry.space &&
                     function.body.contains(instruction.key.address))
-                    by_address.try_emplace(instruction.key.address, instruction);
+                    ordered_indices.emplace_back(ownership_order, instruction_index);
             }
         }
         // Keep older or intentionally narrow contexts usable when they do not carry the snapshot ownership index.
-        if (!owner_index_available)
-            for (const auto& instruction : context_.instructions)
+        if (!owner_index_available) {
+            ordered_indices.reserve(context_.instructions.size());
+            for (std::size_t instruction_index{}; instruction_index < context_.instructions.size(); ++instruction_index) {
+                const auto& instruction = context_.instructions[instruction_index];
                 if (instruction.key.address.space == function.key.entry.space &&
                     function.body.contains(instruction.key.address))
-                    by_address.try_emplace(instruction.key.address, instruction);
+                    ordered_indices.emplace_back(instruction_index, instruction_index);
+            }
+        }
 
-        std::vector<core::Instruction> result;
-        result.reserve(by_address.size());
-        for (auto& [address, instruction] : by_address) {
-            static_cast<void>(address);
-            result.push_back(std::move(instruction));
+        std::ranges::sort(ordered_indices, [&](const auto& left, const auto& right) {
+            const auto& left_address = context_.instructions[left.second].key.address;
+            const auto& right_address = context_.instructions[right.second].key.address;
+            if (left_address != right_address)
+                return left_address < right_address;
+            return left.first < right.first;
+        });
+
+        std::vector<const core::Instruction*> result;
+        result.reserve(ordered_indices.size());
+        std::optional<core::Address> previous_address;
+        for (const auto& [ownership_order, instruction_index] : ordered_indices) {
+            static_cast<void>(ownership_order);
+            const auto* instruction = std::addressof(context_.instructions[instruction_index]);
+            if (previous_address && *previous_address == instruction->key.address)
+                continue;
+            previous_address = instruction->key.address;
+            result.push_back(instruction);
         }
         return result;
     }
@@ -1197,17 +1377,18 @@ private:
             callers_by_function.try_emplace(function_id);
         }
 
-        for (const auto& caller : context_.functions) {
+        for (std::size_t caller_index{}; caller_index < context_.functions.size(); ++caller_index) {
+            const auto& caller = context_.functions[caller_index];
             if (caller.external)
                 continue;
             const auto caller_id = caller.key.entity.value();
-            for (const auto& instruction : function_listing_instructions(caller)) {
-                const auto kind = instruction.flow.kind;
+            for (const auto* instruction : function_listing_instructions(caller, caller_index)) {
+                const auto kind = instruction->flow.kind;
                 const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
                 const bool direct_branch_candidate = kind == core::FlowKind::branch;
-                if ((!direct_call_flow && !direct_branch_candidate) || !instruction.flow.target)
+                if ((!direct_call_flow && !direct_branch_candidate) || !instruction->flow.target)
                     continue;
-                const auto callees = functions_by_entry.find(*instruction.flow.target);
+                const auto callees = functions_by_entry.find(*instruction->flow.target);
                 // Imported or unresolved targets have no local address-named function report to link from this export.
                 if (callees == functions_by_entry.end())
                     continue;
@@ -1216,7 +1397,7 @@ private:
                     const auto& callee_id = callee->key.entity.value();
                     if (direct_branch_candidate) {
                         // A branch outside the caller's body transfers its continuation to each target candidate.
-                        if (caller_id == callee_id || caller.body.contains(*instruction.flow.target))
+                        if (caller_id == callee_id || caller.body.contains(*instruction->flow.target))
                             continue;
                         is_tail_call_site = true;
                     }
@@ -1438,11 +1619,13 @@ private:
 
     /// Assembles one per-function report from canonical snapshots, decoded low P-Code, and generated C source.
     /// @param function Local function snapshot selected from the active project.
+    /// @param function_index Function's positional index in the immutable snapshot vector.
     /// @param call_relationships Unique local callers and callees detected for the selected function.
     /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
     /// @return Markdown and instruction counters used by the batch response and telemetry.
     [[nodiscard]] RenderedFunctionReport render_function_report(
-        const core::FunctionSnapshot& function, const FunctionCallRelationships& call_relationships,
+        const core::FunctionSnapshot& function, std::size_t function_index,
+        const FunctionCallRelationships& call_relationships,
         const std::set<std::string>& exported_function_ids) const {
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
@@ -1486,23 +1669,27 @@ private:
         if (body_ranges_text.empty())
             body_ranges_text = "<empty body>";
 
-        const auto owned_instructions = function_listing_instructions(function);
+        const auto owned_instructions = function_listing_instructions(function, function_index);
 
         std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;
         low_pcode_rows.reserve(owned_instructions.size());
-        for (const auto& instruction_value : owned_instructions) {
-            const auto* instruction = std::addressof(instruction_value);
+        for (const auto* instruction : owned_instructions) {
             std::vector<std::string> operations_text;
             try {
-                const auto operations = context_.low_pcode_operations
-                                            ? context_.low_pcode_operations(*instruction)
-                                            : instruction->pcode.operations;
-                if (operations.empty()) {
+                // Persisted snapshot P-Code is immutable, so format it in place and decode only legacy rows that lack
+                // operations; copying every instruction's operation vector here multiplies report CPU and heap use.
+                std::vector<core::PcodeOp> decoded_operations;
+                const auto* operations = std::addressof(instruction->pcode.operations);
+                if (operations->empty() && context_.low_pcode_operations) {
+                    decoded_operations = context_.low_pcode_operations(*instruction);
+                    operations = std::addressof(decoded_operations);
+                }
+                if (operations->empty()) {
                     operations_text.emplace_back("<instruction has no p-code operations>");
                 } else {
-                    rendered.pcode_operation_count += operations.size();
-                    operations_text.reserve(operations.size());
-                    for (const auto& operation : operations)
+                    rendered.pcode_operation_count += operations->size();
+                    operations_text.reserve(operations->size());
+                    for (const auto& operation : *operations)
                         operations_text.push_back(report_pcode_operation(operation));
                 }
             } catch (const std::exception& error) {

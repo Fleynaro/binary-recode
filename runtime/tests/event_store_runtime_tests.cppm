@@ -174,6 +174,26 @@ TEST(RuntimeInfrastructureTest, SqliteCachedTypedBindingsReuseAndInvalidateAfter
     EXPECT_EQ(statistics.schema_invalidations, 1U);
 }
 
+/// Verifies cached SQLite binds copy borrowed text before a bounded projection batch can release its row storage.
+TEST(RuntimeInfrastructureTest, SqliteCachedBorrowedTextViewsCopyBeforeReturning) {
+    const auto directory = temporary_project_path("sqlite-borrowed-text-bindings");
+    const auto opened = storage::SqliteConnection::open(directory / "borrowed.sqlite");
+    ASSERT_TRUE(opened);
+    ASSERT_TRUE((*opened)->execute("CREATE TABLE borrowed_values(value TEXT NOT NULL);"));
+
+    std::string source{"migration payload"};
+    const std::vector<storage::SqliteParameter> values{storage::SqliteTextView{source}};
+    ASSERT_TRUE((*opened)->execute_cached(
+        "INSERT INTO borrowed_values(value) VALUES(?);", values));
+    source.assign("released and changed");
+
+    const auto stored = (*opened)->query_text_rows("SELECT value FROM borrowed_values;");
+    ASSERT_TRUE(stored);
+    ASSERT_EQ(stored->size(), 1U);
+    ASSERT_EQ(stored->front().size(), 1U);
+    EXPECT_EQ(stored->front().front(), "migration payload");
+}
+
 /// Verifies that an incomplete trailing frame is discarded while a complete history record survives recovery.
 TEST(RuntimeInfrastructureTest, EventLogRecoversIncompleteTail) {
     const auto directory = temporary_project_path("tail-recovery");

@@ -105,6 +105,11 @@ if /I "%MODE%"=="services" (
     set "TEST_FILTER=^recode_service_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="migration" (
+    set "BUILD_TARGET=ghidra_gzf_migrator_tests"
+    set "TEST_FILTER=^ghidra_gzf_migrator_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="project" (
     set "BUILD_TARGET=recode_project_tests"
     set "TEST_FILTER=^recode_project_tests$"
@@ -446,6 +451,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="rpc" set "BUILD_TARGET=recode-backend"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_services"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_service_tests"
+    if /I "%MODE%"=="migration" set "BUILD_TARGET=ghidra_gzf_migrator"
     if /I "%MODE%"=="project" set "BUILD_TARGET=recode_runtime_project"
     if /I "%MODE%"=="integration" set "BUILD_TARGET=architecture_end_to_end_tests"
     if /I "%MODE%"=="replay" set "BUILD_TARGET=architecture_replay_tests"

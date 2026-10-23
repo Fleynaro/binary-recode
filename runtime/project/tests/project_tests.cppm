@@ -510,14 +510,14 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         << (cached_durable_artifact ? "" : cached_durable_artifact.error().message);
     EXPECT_EQ(cached_durable_artifact->task_id, durable_artifact->task_id);
 
-    std::vector<core::FunctionKey> batch_keys;
+    std::vector<core::FunctionSnapshot> batch_functions;
     const auto batch_count = std::min<std::size_t>(5U, repeated_functions.size());
-    batch_keys.reserve(batch_count);
+    batch_functions.reserve(batch_count);
     for (std::size_t index = 0; index < batch_count; ++index)
-        batch_keys.push_back(repeated_functions[index].key);
+        batch_functions.push_back(repeated_functions[index]);
     std::vector<std::size_t> wave_sizes;
     std::vector<core::EntityId> batched_functions;
-    const auto batch = facade->decompile_batch(batch_keys, [&](std::size_t offset,
+    const auto batch = facade->decompile_batch(batch_functions, [&](std::size_t offset,
                                                                 std::span<const core::Decompilation> wave) {
         EXPECT_EQ(offset, batched_functions.size());
         wave_sizes.push_back(wave.size());
@@ -528,10 +528,10 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
         return core::Result<void>{};
     });
     ASSERT_TRUE(batch) << (batch ? "" : batch.error().message);
-    ASSERT_EQ(batched_functions.size(), batch_keys.size());
+    ASSERT_EQ(batched_functions.size(), batch_functions.size());
     EXPECT_EQ(wave_sizes, (std::vector<std::size_t>{2U, 2U, 1U}));
-    for (std::size_t index = 0; index < batch_keys.size(); ++index)
-        EXPECT_EQ(batched_functions[index], batch_keys[index].entity);
+    for (std::size_t index = 0; index < batch_functions.size(); ++index)
+        EXPECT_EQ(batched_functions[index], batch_functions[index].key.entity);
 
     facade->close();
     runtime->shutdown();

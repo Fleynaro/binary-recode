@@ -416,6 +416,12 @@ TEST(DecompilerServicePrototypeProvider, AppliesGuardDispatchFixupToExactWindows
     ASSERT_TRUE(target_prototype);
     EXPECT_EQ(target_prototype->call_fixup, std::optional<std::string>{"guard_dispatch_icall"});
 
+    root.name = "_guard_dispatch_icall_nop";
+    QueryPrototypeProvider noop_enabled{nullptr, code_space, root, {}, architecture, {}, true};
+    const auto noop_prototype = noop_enabled.prototype_at(root.key.entry.offset);
+    ASSERT_TRUE(noop_prototype);
+    EXPECT_EQ(noop_prototype->call_fixup, std::optional<std::string>{"guard_dispatch_icall"});
+
     root.name = "guard_dispatch_lookalike";
     QueryPrototypeProvider lookalike{nullptr, code_space, root, {}, architecture, {}, true};
     const auto lookalike_prototype = lookalike.prototype_at(root.key.entry.offset);
@@ -439,17 +445,20 @@ TEST(DecompilerServicePrototypeProvider, FindsGuardDispatchEntryByExactFunctionS
     exact_target.kind = core::SymbolKind::function;
     core::Symbol wrong_name = exact_target;
     wrong_name.address = core::Address{code_space, 0xB400U};
-    wrong_name.name = "_guard_dispatch_icall_nop";
+    wrong_name.name = "guard_dispatch_lookalike";
+    core::Symbol exact_noop_target = exact_target;
+    exact_noop_target.address = core::Address{code_space, 0xB400U};
+    exact_noop_target.name = "_guard_dispatch_icall_nop";
     core::Symbol wrong_kind = exact_target;
     wrong_kind.address = core::Address{code_space, 0xB420U};
     wrong_kind.kind = core::SymbolKind::data;
     core::Symbol wrong_space = exact_target;
     wrong_space.address = core::Address{foreign_space, 0xB3E0U};
-    const std::array symbols{exact_target, wrong_name, wrong_kind, wrong_space};
+    const std::array symbols{exact_target, exact_noop_target, wrong_name, wrong_kind, wrong_space};
 
     const auto entries = guard_dispatch_function_entries(symbols, code_space);
 
-    EXPECT_EQ(entries, (std::set<std::uint64_t>{0xB3E0U}));
+    EXPECT_EQ(entries, (std::set<std::uint64_t>{0xB3E0U, 0xB400U}));
 }
 
 /// Keeps call-fixup metadata available without a signature and leaves forwarded arguments unconstrained.
@@ -998,6 +1007,26 @@ TEST(DecompilerServiceFlowProvider, RewritesOnlyUnconditionalDirectBranchesAsTai
     EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::indirect_call));
     EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::return_op));
     EXPECT_FALSE(can_apply_direct_tail_call_override(core::FlowKind::none));
+}
+
+/// Restricts the CFG dispatcher call conversion to the named no-op target and an indirect unconditional JMP.
+TEST(DecompilerServiceFlowProvider, RecognizesOnlyExactGuardDispatchNoopTransfers) {
+    core::FunctionSnapshot target;
+    target.name = "_guard_dispatch_icall_nop";
+    core::Instruction transfer;
+    transfer.mnemonic = "JMP qword ptr [0x14000C1E8]";
+    transfer.flow.kind = core::FlowKind::indirect_branch;
+
+    EXPECT_TRUE(is_guard_dispatch_noop_transfer(transfer, target));
+
+    target.name = "guard_dispatch_lookalike";
+    EXPECT_FALSE(is_guard_dispatch_noop_transfer(transfer, target));
+    target.name = "_guard_dispatch_icall_nop";
+    transfer.flow.kind = core::FlowKind::branch;
+    EXPECT_FALSE(is_guard_dispatch_noop_transfer(transfer, target));
+    transfer.flow.kind = core::FlowKind::indirect_branch;
+    transfer.mnemonic = "CALL qword ptr [0x14000C1E8]";
+    EXPECT_FALSE(is_guard_dispatch_noop_transfer(transfer, target));
 }
 
 /// Allows CALL_RETURN only when every exact computed-jump edge names a compatible returning function outside the root.

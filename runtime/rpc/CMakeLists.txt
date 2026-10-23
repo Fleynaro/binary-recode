@@ -64,6 +64,7 @@ add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::RuntimeProject
     ReCode::PcodeEmulator
+    ghidra_gzf_migrator
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
     ReCode::TtdRecorder

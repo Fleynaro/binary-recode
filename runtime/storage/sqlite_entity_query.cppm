@@ -60,6 +60,18 @@ struct SqliteSymbolTextSearchPage final {
     std::vector<contracts::ProjectModelSymbolTextSearchMatch> rows;
 };
 
+/// Carries a bounded compact-migration keyset page without inventing an ordinal offset for source IDs.
+struct SqliteMigrationEntityKeysetPage final {
+    /// Import event whose normalized rows are being traversed.
+    std::string event_id;
+    /// Provider format needed to decode the normalized payloads.
+    std::string format_id;
+    /// Exact family count persisted in the import manifest.
+    std::size_t total_count{};
+    /// Rows strictly after the requested source-ID cursor.
+    std::vector<contracts::MigrationEntity> entities;
+};
+
 /// Serves indexed current-entity pages from one SQLite read transaction and hydrates selected rows from the event log.
 /// The connection must already be pinned to the same committed projection revision as the owning query snapshot.
 class SqliteEntityQuery final {
@@ -74,6 +86,325 @@ public:
                       core::ProjectId project, core::Revision revision)
         : connection_(std::move(connection)), event_store_(std::move(event_store)), project_(std::move(project)),
           revision_(revision) {}
+
+    /// Resolves one normalized migration model by its stable ID without scanning its entity family.
+    /// @param kind Normalized source family containing the model record, such as `data_type`.
+    /// @param model_id Stable common-model identity stored at `payload.model.id`.
+    /// @return One bounded common-format entity, no value when absent, or a query/storage-integrity error.
+    [[nodiscard]] core::Result<std::optional<contracts::MigrationEntity>>
+    migration_entity_by_model_id(std::string_view kind, std::string_view model_id) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entity_by_model_id",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        if (!connection_ || kind.empty() || kind.size() > 128U || model_id.empty() || model_id.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration model identity is outside its supported bounds");
+            span.fail(error, "validate_model_identity");
+            return std::unexpected(error);
+        }
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::vector<std::string>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return std::optional<contracts::MigrationEntity>{};
+        }
+        if (imports->size() != 1U || imports->front().size() != 1U || imports->front().front().empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> values{project_.value(), imports->front().front(), std::string{kind},
+                                              std::string{model_id}};
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;",
+            values);
+        if (!rows) {
+            span.fail(rows.error(), "select_migration_model");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("not_found");
+            return std::optional<contracts::MigrationEntity>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[0].empty() || rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration model identity is duplicated or has an invalid payload row");
+            span.fail(error, "validate_migration_model");
+            return std::unexpected(error);
+        }
+        span.result("found");
+        return std::optional<contracts::MigrationEntity>{contracts::MigrationEntity{
+            std::string{kind}, rows->front()[0], rows->front()[1]}};
+    }
+
+    /// Resolves one compact migrated entity by its durable source identity without scanning the family.
+    /// @param kind Normalized source family containing the record, such as `function`.
+    /// @param source_id Stable identity used by migration tasks and the shared function model.
+    /// @return Provider format plus the exact entity row, no value when absent, or a query/integrity error.
+    [[nodiscard]] core::Result<std::optional<std::pair<std::string, contracts::MigrationEntity>>>
+    migration_entity_by_source_id(std::string_view kind, std::string_view source_id) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entity_by_source_id",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        if (!connection_ || kind.empty() || kind.size() > 128U || source_id.empty() || source_id.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration source identity is outside its supported bounds");
+            span.fail(error, "validate_source_identity");
+            return std::unexpected(error);
+        }
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::array<std::string, 1>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return std::optional<std::pair<std::string, contracts::MigrationEntity>>{};
+        }
+        if (imports->size() != 1U || imports->front().size() != 2U || imports->front()[0].empty() ||
+            imports->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "AND source_id=? LIMIT 2;",
+            std::array<std::string, 4>{project_.value(), imports->front()[0], std::string{kind},
+                                       std::string{source_id}});
+        if (!rows) {
+            span.fail(rows.error(), "select_migration_source");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("not_found");
+            return std::optional<std::pair<std::string, contracts::MigrationEntity>>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[0] != source_id ||
+            rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration source identity is duplicated or has an invalid payload");
+            span.fail(error, "validate_migration_source");
+            return std::unexpected(error);
+        }
+        span.result("found");
+        return std::optional<std::pair<std::string, contracts::MigrationEntity>>{
+            std::pair{imports->front()[1], contracts::MigrationEntity{std::string{kind}, rows->front()[0],
+                                                                       rows->front()[1]}}};
+    }
+    /// Reads a stable page of provider-neutral records from the latest committed migration snapshot.
+    /// @param kind Normalized entity family selected by the caller.
+    /// @param offset Zero-based row position in stable source-identity order.
+    /// @param limit Requested row count, bounded by the project-model page contract.
+    /// @return Import metadata and a complete bounded page, or an argument, integrity, or storage error.
+    [[nodiscard]] core::Result<contracts::MigrationEntityPage>
+    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entities", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || kind.empty() || kind.size() > 128U || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration entity page is outside its supported bounds");
+            span.fail(error, "validate_migration_page");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> project_values{project_.value()};
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            project_values);
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            // The projection file is project-local; an unfiltered identity read distinguishes an empty import from
+            // a stale or misbound reader without returning another project's normalized records.
+            const auto latest_import = connection_->query_text_rows_without_span(
+                "SELECT project_id,format_id FROM migration_imports ORDER BY sequence DESC LIMIT 1;", {});
+            if (!latest_import) {
+                span.fail(latest_import.error(), "inspect_unmatched_migration_identity");
+                return std::unexpected(latest_import.error());
+            }
+            if (!latest_import->empty() && latest_import->front().size() == 2U &&
+                latest_import->front()[0] != project_.value()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Migration import project identity does not match its query reader (reader=" + project_.value() +
+                        ", import=" + latest_import->front()[0] + ").");
+                span.fail(error, "validate_unmatched_migration_identity");
+                return std::unexpected(error);
+            }
+            if (offset != 0U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migration entity offset exceeds the empty import collection");
+                span.fail(error, "validate_empty_migration_page");
+                return std::unexpected(error);
+            }
+            span.result("no_migration_import");
+            return contracts::MigrationEntityPage{{}, {}, std::string{kind}, 0U, 0U, {}};
+        }
+        if (imports->size() != 1U || imports->front().size() != 2U || imports->front()[0].empty() ||
+            imports->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const auto& import_id = imports->front()[0];
+        const auto count_rows = connection_->query_text_rows_without_span(
+            "SELECT COUNT(*) FROM migration_entities WHERE project_id=? AND event_id=? AND kind=?;",
+            std::array<std::string, 3>{project_.value(), import_id, std::string{kind}});
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_migration_entities");
+            return std::unexpected(count_rows.error());
+        }
+        std::size_t total{};
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Migration entity count query returned an invalid row shape");
+            span.fail(error, "validate_migration_entity_count");
+            return std::unexpected(error);
+        }
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] = std::from_chars(
+            count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size() || offset > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration entity count or requested offset is invalid");
+            span.fail(error, "validate_migration_entity_offset");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "ORDER BY source_id LIMIT ? OFFSET ?;",
+            std::array<std::string, 5>{project_.value(), import_id, std::string{kind}, std::to_string(limit),
+                                       std::to_string(offset)});
+        if (!rows) {
+            span.fail(rows.error(), "read_migration_entities");
+            return std::unexpected(rows.error());
+        }
+        const auto expected = std::min(limit, total - offset);
+        if (rows->size() != expected) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration entity page does not cover its declared count");
+            span.fail(error, "validate_migration_entity_page");
+            return std::unexpected(error);
+        }
+        contracts::MigrationEntityPage result{import_id, imports->front()[1], std::string{kind}, offset, total, {}};
+        result.entities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Migration entity projection contains an invalid record row");
+                span.fail(error, "validate_migration_entity_row");
+                return std::unexpected(error);
+            }
+            result.entities.push_back({result.kind, row[0], row[1]});
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.entities.size()));
+        span.result("migration_entities_loaded");
+        return result;
+    }
+
+    /// Reads imported entities after a stable source ID so dependency backfill remains linear at large project sizes.
+    /// @param kind Normalized source family selected by the caller; currently used for compact function records.
+    /// @param after_source_id Exclusive keyset cursor, or empty to begin at the first source identity.
+    /// @param limit Requested row count, bounded by the project-model page contract.
+    /// @return Manifest family count and bounded rows, or an integrity/storage error.
+    [[nodiscard]] core::Result<SqliteMigrationEntityKeysetPage>
+    migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
+                                          std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entities.keyset", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || kind != "function" || after_source_id.size() > 4096U || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Keyset migration page is outside its supported bounds");
+            span.fail(error, "validate_migration_keyset");
+            return std::unexpected(error);
+        }
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id,json_extract(entity_counts_json,'$.function') FROM migration_imports "
+            "WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::array<std::string, 1>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return SqliteMigrationEntityKeysetPage{};
+        }
+        if (imports->size() != 1U || imports->front().size() != 3U || imports->front()[0].empty() ||
+            imports->front()[1].empty() || imports->front()[2].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const auto& event_id = imports->front()[0];
+        std::size_t total{};
+        const auto& count_text = imports->front()[2];
+        const auto [count_end, count_error] =
+            std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Migration import function count is missing or malformed");
+            span.fail(error, "parse_migration_function_count");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "AND source_id>? ORDER BY source_id LIMIT ?;",
+            std::array<std::string, 5>{project_.value(), event_id, std::string{kind}, std::string{after_source_id},
+                                       std::to_string(limit)});
+        if (!rows) {
+            span.fail(rows.error(), "read_migration_keyset_page");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > limit || rows->size() > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration keyset page exceeds its declared family count");
+            span.fail(error, "validate_migration_keyset_page");
+            return std::unexpected(error);
+        }
+        SqliteMigrationEntityKeysetPage result{event_id, imports->front()[1], total, {}};
+        result.entities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Migration entity projection contains an invalid record row");
+                span.fail(error, "validate_migration_keyset_row");
+                return std::unexpected(error);
+            }
+            result.entities.push_back({std::string{kind}, row[0], row[1]});
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.entities.size()));
+        span.result("migration_keyset_page_loaded");
+        return result;
+    }
 
     /// Returns one deterministic page of current function, instruction, symbol, region, type, or type-file events.
     /// @param kind Collection family whose current entity rows are requested.

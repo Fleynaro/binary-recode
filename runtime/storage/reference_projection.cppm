@@ -216,6 +216,37 @@ namespace core = recode::core;
     return {};
 }
 
+/// Removes only the prior compact-import reference owner before a replacement migration snapshot is materialized.
+/// @param connection SQLite projection connection inside the committed migration event transaction.
+/// @return Success after stale imported rows and hidden owner state are removed, or the first SQLite error.
+[[nodiscard]] core::Result<void> clear_migration_reference_projection(SqliteConnection& connection) {
+    constexpr std::string_view owner{"project_migration"};
+    const std::vector<std::string> owner_values{std::string{owner}};
+    for (const auto sql : {"DELETE FROM references_projection WHERE producer_id=?;",
+                           "DELETE FROM reference_scope_heads WHERE producer_id=?;",
+                           "DELETE FROM reference_set_parts WHERE producer_id=?;"}) {
+        if (const auto removed = connection.execute_cached(sql, owner_values); !removed)
+            return std::unexpected(removed.error());
+    }
+    return {};
+}
+
+/// Adds one normalized external-project relation without expanding the compact event log into per-reference events.
+/// @param connection SQLite projection connection inside the committed migration event transaction.
+/// @param event The single durable snapshot event that owns the complete imported relationship set.
+/// @param reference One validated provider-neutral relation decoded from the migration snapshot object.
+/// @return Success after the indexed reference row is inserted, or a persistence diagnostic.
+[[nodiscard]] core::Result<void> persist_migration_reference(
+    SqliteConnection& connection, const core::events::EventEnvelope& event, core::Reference reference) {
+    core::events::AnalyzerReferenceSet rows;
+    rows.scope = event.event_id.value();
+    rows.producer_id = "project_migration";
+    rows.producer_version = "1";
+    rows.read_set_fingerprint = event.event_id.value();
+    rows.references.push_back(std::move(reference));
+    return persist_reference_rows(connection, event, rows, {});
+}
+
 /// Atomically replaces one producer/resource reference materialization from its complete durable event.
 /// @param connection Open SQLite connection inside the caller's event transaction.
 /// @param event Committed analyzer reference-set event whose decoded rows replace the exact scoped owner.

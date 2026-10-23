@@ -31,6 +31,7 @@ import recode.runtime.rpc.service.trace_test_snapshot_rpc;
 import recode.runtime.rpc.service.pcode_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.service.source.tree;
+import recode.services.migrators.ghidra.gzf.project_migrator;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.trace_recording;
@@ -52,6 +53,7 @@ namespace ttd_recorder = recode::services::debugger::win_ttd::recorder;
 // The PE loader intentionally exports the portable namespace `pe` at module scope.
 namespace pe = ::pe;
 namespace source = recode::runtime::rpc::service::source;
+namespace ghidra_gzf = recode::services::migrators::ghidra::gzf;
 using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::EventsRpcService;
@@ -80,6 +82,60 @@ using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
 
 export namespace recode::runtime::rpc {
+
+/// Owns the normalized NDJSON interchange file until its bytes have been copied into project storage.
+class MigrationSnapshotFile final {
+public:
+    /// Creates a unique temporary snapshot filename without reusing caller-owned data.
+    /// @return Owned temporary path, or a filesystem diagnostic when no safe name can be reserved.
+    [[nodiscard]] static core::Result<MigrationSnapshotFile> create() {
+        std::error_code error;
+        const auto directory = std::filesystem::temp_directory_path(error);
+        if (error)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to locate a temporary directory for migration output"));
+        std::random_device entropy;
+        const auto token = (static_cast<std::uint64_t>(entropy()) << 32U) ^ entropy() ^
+                           static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        auto path = directory / ("recode-migration-" + std::to_string(token) + ".ndjson");
+        if (std::filesystem::exists(path, error) || error)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to reserve a unique temporary migration snapshot"));
+        return MigrationSnapshotFile{std::move(path)};
+    }
+
+    /// Removes only the unique normalized snapshot owned by this migration request.
+    ~MigrationSnapshotFile() {
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+    }
+
+    /// Prevents two owners from deleting the same migration output.
+    MigrationSnapshotFile(const MigrationSnapshotFile&) = delete;
+    /// Prevents assignment from replacing another request's temporary output.
+    MigrationSnapshotFile& operator=(const MigrationSnapshotFile&) = delete;
+    /// Transfers sole cleanup ownership of the generated snapshot path.
+    MigrationSnapshotFile(MigrationSnapshotFile&& other) noexcept : path_(std::move(other.path_)) {
+        other.path_.clear();
+    }
+    /// Prevents moving a second cleanup owner over this snapshot.
+    MigrationSnapshotFile& operator=(MigrationSnapshotFile&&) = delete;
+
+    /// Returns the private path used by the extractor sink and object-store writer.
+    /// @return Unique normalized snapshot path owned by this value.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    /// Retains the request-specific snapshot path until its immutable object is published.
+    /// @param path Unique temporary file path returned by the operating system temp directory.
+    explicit MigrationSnapshotFile(std::filesystem::path path) : path_(std::move(path)) {}
+
+    /// Unique normalized snapshot file removed when this guard leaves scope.
+    std::filesystem::path path_;
+};
+
 /// Adapts the native project facade and canonical projection to the frontend
 /// RPC DTOs. Presentation indexes and marker state stay process-local, while
 /// analytical rows always originate from the native query view. Separate
@@ -149,6 +205,12 @@ public:
     /// @param publisher Callback that writes one progress notification through the active RPC server.
     void set_analysis_progress_publisher(std::function<void(JsonValue)> publisher) {
         analysis_progress_publisher_ = std::move(publisher);
+    }
+
+    /// Routes migration lifecycle snapshots to the JSON-RPC owner without coupling providers to transport writes.
+    /// @param publisher Callback that writes one migration-progress notification through the active server.
+    void set_migration_progress_publisher(std::function<void(JsonValue)> publisher) {
+        migration_progress_publisher_ = std::move(publisher);
     }
 
     /// Stops all core debugger threads while the RPC notification transport is still alive.
@@ -247,6 +309,12 @@ public:
             return ProjectRpcService::workspace_initialize(params, project_rpc_context(lock));
         if (method == "project/status")
             return ProjectRpcService::status(project_rpc_context(lock).current_project());
+        if (method == "project/migrationFormats")
+            return migration_formats();
+        if (method == "project/migrate")
+            return migrate_project(params, lock);
+        if (method == "project/migrationEntities")
+            return migration_entities(params);
         if (method == "project/create")
             return ProjectRpcService::create(params, project_rpc_context(lock));
         if (method == "project/close")
@@ -796,6 +864,14 @@ private:
         return value->string();
     }
 
+    /// Converts a nonnegative project count to JsonValue's signed integer range without wrapping.
+    /// @param value Unsigned byte or entity count generated by project storage or a migration provider.
+    /// @return Exact signed value when representable, otherwise the maximum JSON integer.
+    [[nodiscard]] static JsonValue bounded_json_integer(std::uint64_t value) {
+        return JsonValue{static_cast<std::int64_t>(
+            std::min<std::uint64_t>(value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))};
+    }
+
     /// Returns a required object member and rejects non-object parameter bags.
     /// @param value JSON value to encode, validate, or store.
     /// @param key Key identifying the attribute, header, or map entry to access.
@@ -898,6 +974,37 @@ private:
         if (error != std::errc{} || end != text.data() + text.size())
             throw RpcError{-32602, "Invalid address: " + std::string(value)};
         return core::Address{core::AddressSpaceId{"ram"}, result};
+    }
+
+    /// Decodes a compact hexadecimal migration byte field with a hard allocation bound.
+    /// @param encoded Even-length hexadecimal text from one normalized migration entity.
+    /// @return Owned bytes, or a malformed/oversized source diagnostic.
+    [[nodiscard]] static core::Result<std::vector<core::Byte>> decode_migration_hex(std::string_view encoded) {
+        constexpr std::size_t maximum_migration_image_bytes{512U * 1024U * 1024U};
+        if (encoded.size() % 2U != 0U || encoded.size() / 2U > maximum_migration_image_bytes)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
+                                                     "A migrated byte field is malformed or exceeds the image limit"));
+        // ASCII-only decoding keeps imported payloads independent of the machine locale.
+        const auto digit_value = [](char value) -> int {
+            if (value >= '0' && value <= '9')
+                return value - '0';
+            if (value >= 'a' && value <= 'f')
+                return value - 'a' + 10;
+            if (value >= 'A' && value <= 'F')
+                return value - 'A' + 10;
+            return -1;
+        };
+        std::vector<core::Byte> bytes;
+        bytes.reserve(encoded.size() / 2U);
+        for (std::size_t offset{}; offset < encoded.size(); offset += 2U) {
+            const int high = digit_value(encoded[offset]);
+            const int low = digit_value(encoded[offset + 1U]);
+            if (high < 0 || low < 0)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
+                                                         "A migrated byte field contains non-hexadecimal text"));
+            bytes.push_back(static_cast<core::Byte>((high << 4) | low));
+        }
+        return bytes;
     }
 
     /// Serializes raw bytes as lowercase hexadecimal for instruction DTOs.
@@ -1415,6 +1522,10 @@ private:
         const auto query = live_query->pinned_snapshot();
         query_state_.project_query = live_query;
         query_state_.functions = query->functions();
+        // The compact migration event projects source entities separately so source-only fields remain lossless.
+        // Materialize the shared function view from that projection when this project has no native function events.
+        if (query_state_.functions.empty() && !project_state_.descriptor.migrationFormat.empty())
+            query_state_.functions = migrated_function_snapshots(*query);
         for (auto& function : query_state_.functions) {
             if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
                 rename != source_state_.function_renames.end())
@@ -1436,9 +1547,15 @@ private:
         // Only loader-owned PE image regions are section boundaries; debugger/trace ranges are a separate feature.
         std::erase_if(query_state_.memory_regions,
                       [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
+        if (query_state_.memory_regions.empty() && !project_state_.descriptor.migrationFormat.empty())
+            query_state_.memory_regions = migrated_memory_region_snapshots(*query);
         std::ranges::sort(query_state_.memory_regions,
                           [](const auto& left, const auto& right) { return left.range.start < right.range.start; });
+        if (query_state_.instructions.empty() && !project_state_.descriptor.migrationFormat.empty())
+            query_state_.instructions = migrated_instruction_snapshots(*query);
         query_state_.symbols = query->symbols();
+        if (query_state_.symbols.empty() && !project_state_.descriptor.migrationFormat.empty())
+            query_state_.symbols = migrated_symbol_snapshots(*query);
         // Entry ties use entity identity as a stable display choice while candidate APIs retain every function.
         std::ranges::sort(query_state_.functions, [](const auto& left, const auto& right) {
             if (left.key.entry != right.key.entry)
@@ -1715,6 +1832,723 @@ private:
         }
     }
 
+    /// Loads initialized memory entities as validated immutable overlays for native decompilation.
+    /// @param query Revision-pinned project query that owns the compact migration entity snapshot.
+    /// @return Saved memory ranges, or a page, address, byte-content, or resource diagnostic.
+    [[nodiscard]] core::Result<std::vector<project::ProjectMemoryOverlaySegment>>
+    migrated_memory_overlay_segments(const core::contracts::IProjectQuery& query) const {
+        constexpr std::size_t maximum_total_overlay_bytes{512U * 1024U * 1024U};
+        std::vector<project::ProjectMemoryOverlaySegment> result;
+        std::size_t total_bytes{};
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            // Pin the declared family size so an interrupted projection page cannot be mistaken for a complete image.
+            const auto page = query.migration_entity_page(
+                "memory_bytes", offset, core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->kind != "memory_bytes" || page->format_id != project_state_.descriptor.migrationFormat ||
+                page->offset != offset || (expected_total && page->total_count != *expected_total))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure,
+                    "The migrated memory page disagrees with the pinned source entity manifest"));
+            expected_total = page->total_count;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity contains invalid JSON"));
+                }
+                const auto* address = payload.find("address");
+                const auto* length = payload.find("length");
+                const auto* bytes_hex = payload.find("bytes_hex");
+                if (!payload.is_object() || address == nullptr || !address->is_string() || length == nullptr ||
+                    !length->is_integer() || length->integer() <= 0 || bytes_hex == nullptr || !bytes_hex->is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity is missing its byte range"));
+                auto bytes = decode_migration_hex(bytes_hex->string());
+                if (!bytes)
+                    return std::unexpected(bytes.error());
+                if (static_cast<std::uint64_t>(length->integer()) != bytes->size() ||
+                    bytes->size() > maximum_total_overlay_bytes - total_bytes)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Migrated initialized memory exceeds its supported decompilation limit"));
+                total_bytes += bytes->size();
+                try {
+                    result.push_back(project::ProjectMemoryOverlaySegment{parse_address(address->string()),
+                                                                          std::move(*bytes)});
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity has an invalid address"));
+                }
+            }
+            if (page->entities.empty()) {
+                if (offset == *expected_total)
+                    break;
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure, "The migrated memory page ended before its declared total"));
+            }
+            if (page->entities.size() > *expected_total - offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure, "The migrated memory page exceeds its declared total"));
+            offset += page->entities.size();
+        }
+        return result;
+    }
+
+    /// Reconstructs a durable PE input and native decompiler context from common migration entities.
+    /// Projects without one embedded PE File Bytes record remain open and usable, but cannot decompile natively.
+    /// @return Image base when native x86 PE decompilation is ready, or a source/storage/architecture diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migrated_decompiler() {
+        telemetry::Span span{"rpc.migration.decompiler_context", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "migration"};
+        span.attribute("recode.migration.format_id", project_state_.descriptor.migrationFormat);
+        if (!project_state_.facade) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "No migrated project is open");
+            span.fail(error, "project_closed");
+            return std::unexpected(error);
+        }
+        const auto pinned = project_state_.facade->query()->pinned_snapshot();
+        if (!pinned) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The migration projection could not be pinned");
+            span.fail(error, "pin_migration_projection");
+            return std::unexpected(error);
+        }
+        const auto file_page = pinned->migration_entity_page("memory_file_bytes", 0U, 1U);
+        if (!file_page) {
+            span.fail(file_page.error(), "read_migration_file_bytes");
+            return std::unexpected(file_page.error());
+        }
+        if (file_page->kind != "memory_file_bytes" ||
+            file_page->format_id != project_state_.descriptor.migrationFormat || file_page->offset != 0U ||
+            file_page->total_count != 1U || file_page->entities.size() != 1U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "The migration source does not contain exactly one embedded executable image",
+                "Use a migration source that preserves its original executable File Bytes entity.");
+            span.fail(error, "validate_migration_file_bytes");
+            return std::unexpected(error);
+        }
+        JsonValue file_payload;
+        try {
+            file_payload = JsonValue::parse(file_page->entities.front().payload_json);
+        } catch (const std::exception&) {
+            const auto error = core::Error::make(core::DiagnosticCode::parse_failure,
+                                                 "The migrated executable entity contains invalid JSON");
+            span.fail(error, "parse_migration_file_bytes");
+            return std::unexpected(error);
+        }
+        const auto* original_hex = file_payload.find("original_bytes_hex");
+        if (original_hex == nullptr || !original_hex->is_string()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::parse_failure,
+                "The migrated executable entity has no original file contents",
+                "Use an archive that preserves the original Ghidra File Bytes record.");
+            span.fail(error, "validate_migration_file_contents");
+            return std::unexpected(error);
+        }
+        auto executable_bytes = decode_migration_hex(original_hex->string());
+        if (!executable_bytes || executable_bytes->empty()) {
+            const auto error = executable_bytes
+                                   ? core::Error::make(core::DiagnosticCode::parse_failure,
+                                                       "The migrated executable image is empty")
+                                   : executable_bytes.error();
+            span.fail(error, "decode_migration_file_contents");
+            return std::unexpected(error);
+        }
+        std::error_code filesystem_error;
+        const auto runtime_directory = std::filesystem::path{project_state_.descriptor.rootPath} / ".recode" / "runtime";
+        std::filesystem::create_directories(runtime_directory, filesystem_error);
+        if (filesystem_error) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to create storage for the migrated executable",
+                                                 "Choose a writable project folder with enough free disk space.");
+            span.fail(error, "create_migration_image_directory");
+            return std::unexpected(error);
+        }
+        const auto executable_path = runtime_directory / "migration-primary.exe";
+        if (executable_bytes->size() > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The migrated executable exceeds the supported file size");
+            span.fail(error, "validate_migration_file_size");
+            return std::unexpected(error);
+        }
+        std::ofstream executable_output(executable_path, std::ios::binary | std::ios::trunc);
+        if (!executable_output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to materialize the migrated executable",
+                                                 "Verify that the project folder is writable and has enough free space.");
+            span.fail(error, "write_migration_image");
+            return std::unexpected(error);
+        }
+        executable_output.write(reinterpret_cast<const char*>(executable_bytes->data()),
+                                 static_cast<std::streamsize>(executable_bytes->size()));
+        executable_output.flush();
+        if (!executable_output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "The migrated executable could not be written completely",
+                                                 "Check the project folder and available disk space, then reopen the project.");
+            span.fail(error, "write_migration_image");
+            return std::unexpected(error);
+        }
+        auto overlays = migrated_memory_overlay_segments(*pinned);
+        if (!overlays) {
+            span.fail(overlays.error(), "read_migration_memory_overlays");
+            return std::unexpected(overlays.error());
+        }
+        const auto overlay_count = overlays->size();
+        auto initialized = project_state_.facade->initialize_migration_decompiler(executable_path, std::move(*overlays));
+        if (!initialized) {
+            span.fail(initialized.error(), "initialize_native_services");
+            return std::unexpected(initialized.error());
+        }
+        query_state_.preferred_image_base = *initialized;
+        span.attribute("recode.migration.memory_overlay_count", static_cast<std::int64_t>(overlay_count));
+        span.attribute("recode.migration.executable_bytes", static_cast<std::int64_t>(executable_bytes->size()));
+        span.result("ready");
+        return *initialized;
+    }
+
+    /// Converts normalized imported function records into the existing workspace function summary model.
+    /// @param query Revision-pinned query that owns the migration import projection.
+    /// @return Every imported function with its stable identity, name, entry, and body ranges.
+    /// @throws RpcError if the durable migration page or one common function record is malformed.
+    [[nodiscard]] std::vector<core::FunctionSnapshot>
+    migrated_function_snapshots(const core::contracts::IProjectQuery& query) const {
+        std::vector<core::FunctionSnapshot> result;
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            const auto page = query.migration_entity_page("function", offset,
+                                                          core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                throw RpcError{-32001, "Unable to read imported function records: " + page.error().message};
+            if (page->kind != "function" || page->format_id != project_state_.descriptor.migrationFormat ||
+                page->offset != offset || (expected_total && page->total_count != *expected_total))
+                throw RpcError{-32001,
+                               "The imported function page disagrees with its pinned migration manifest (kind=" +
+                                   page->kind + ", format=" + page->format_id + ", expected_format=" +
+                                   project_state_.descriptor.migrationFormat + ", offset=" +
+                                   std::to_string(page->offset) + ", expected_offset=" + std::to_string(offset) +
+                                   ", total=" + std::to_string(page->total_count) + ")."};
+            expected_total = page->total_count;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "The imported function projection contains malformed JSON."};
+                }
+                const auto* name = payload.find("name");
+                const auto* entry = payload.find("entry");
+                const auto* name_space = payload.find("namespace");
+                const auto* body_ranges = payload.find("body_ranges");
+                if (!payload.is_object() || name == nullptr || !name->is_string() || name->string().empty() ||
+                    entry == nullptr || !entry->is_string() || entry->string().empty() ||
+                    name_space == nullptr || !name_space->is_string() || body_ranges == nullptr ||
+                    !body_ranges->is_array() || entity.source_id.empty())
+                    throw RpcError{-32001, "The imported function projection is missing common function fields."};
+
+                core::FunctionSnapshot function;
+                function.key = core::FunctionKey{core::EntityId{entity.source_id}, parse_address(entry->string())};
+                function.name = name->string();
+                function.namespace_name = name_space->string();
+                function.source = page->format_id;
+                function.analysis_status = "migrated";
+                if (const auto* external = payload.find("external"); external != nullptr && external->is_boolean()) {
+                    function.external = external->boolean();
+                    function.external_state = core::FactState::present;
+                }
+                if (const auto* no_return = payload.find("no_return"); no_return != nullptr && no_return->is_boolean())
+                    function.no_return = no_return->boolean();
+                if (const auto* return_type = payload.find("return_type_id");
+                    return_type != nullptr && return_type->is_string() && !return_type->string().empty()) {
+                    core::FunctionSignature signature;
+                    signature.return_type = core::DataTypeId{return_type->string()};
+                    signature.source = page->format_id;
+                    if (const auto* convention = payload.find("calling_convention");
+                        convention != nullptr && convention->is_string())
+                        signature.calling_convention.name = convention->string();
+                    if (const auto* no_return = payload.find("no_return");
+                        no_return != nullptr && no_return->is_boolean())
+                        signature.no_return = no_return->boolean();
+                    if (const auto* variadic = payload.find("variadic");
+                        variadic != nullptr && variadic->is_boolean())
+                        signature.variadic = variadic->boolean();
+                    if (const auto* inline_hint = payload.find("inline_hint");
+                        inline_hint != nullptr && inline_hint->is_boolean())
+                        signature.inline_hint = inline_hint->boolean();
+                    if (const auto* this_call = payload.find("this_call");
+                        this_call != nullptr && this_call->is_boolean())
+                        signature.this_call = this_call->boolean();
+                    // Rebuild the ordered common signature here because the workspace model, decompiler, and source
+                    // renderer all consume FunctionParameter objects rather than the lossless JSON payload.
+                    if (const auto* parameters = payload.find("parameters"); parameters != nullptr) {
+                        if (!parameters->is_array())
+                            throw RpcError{-32001, "An imported function signature has malformed parameters."};
+                        for (const auto& value : parameters->array()) {
+                            const auto* parameter_name = value.find("name");
+                            const auto* parameter_type = value.find("type_id");
+                            const auto* ordinal = value.find("ordinal");
+                            if (!value.is_object() || parameter_name == nullptr || !parameter_name->is_string() ||
+                                parameter_type == nullptr || !parameter_type->is_string() ||
+                                parameter_type->string().empty() || ordinal == nullptr || !ordinal->is_integer() ||
+                                ordinal->integer() < 0 ||
+                                static_cast<std::uint64_t>(ordinal->integer()) >
+                                    std::numeric_limits<std::uint32_t>::max())
+                                throw RpcError{-32001, "An imported function parameter is missing its name, type, or ordinal."};
+
+                            core::FunctionParameter parameter;
+                            parameter.name = parameter_name->string();
+                            parameter.type = core::DataTypeId{parameter_type->string()};
+                            parameter.ordinal = static_cast<std::uint32_t>(ordinal->integer());
+                            if (const auto* id = value.find("id"); id != nullptr && id->is_string())
+                                parameter.id = id->string();
+                            if (const auto* comment = value.find("comment"); comment != nullptr && comment->is_string())
+                                parameter.comment = comment->string();
+                            if (const auto* indirect = value.find("indirect"); indirect != nullptr && indirect->is_boolean())
+                                parameter.indirect = indirect->boolean();
+                            signature.parameters.push_back(std::move(parameter));
+                        }
+                        std::ranges::sort(signature.parameters, {}, &core::FunctionParameter::ordinal);
+                    }
+                    function.signature = std::move(signature);
+                    function.signature_state = core::FactState::present;
+                }
+
+                // Ghidra body ranges are inclusive, matching AddressRangeSet and the native function snapshot model.
+                for (const auto& range : body_ranges->array()) {
+                    const auto* start = range.find("start");
+                    const auto* end = range.find("end");
+                    if (!range.is_object() || start == nullptr || !start->is_string() ||
+                        end == nullptr || !end->is_string())
+                        throw RpcError{-32001, "An imported function body range has an invalid address pair."};
+                    function.body.add({parse_address(start->string()), parse_address(end->string())});
+                }
+                result.push_back(std::move(function));
+            }
+            if (page->entities.empty()) {
+                if (offset == *expected_total)
+                    break;
+                throw RpcError{-32001, "The imported function page is incomplete or exceeds its declared total."};
+            }
+            if (page->entities.size() > *expected_total - offset)
+                throw RpcError{-32001, "The imported function page is incomplete or exceeds its declared total."};
+            offset += page->entities.size();
+        }
+        return result;
+    }
+
+    /// Converts normalized saved-instruction records into assembly rows for the established Listing view.
+    /// @param query Revision-pinned query that owns the migration import projection.
+    /// @return Every imported instruction with its saved address, exact bytes, mnemonic, and operands.
+    /// @throws RpcError if the durable migration page or an instruction payload is malformed.
+    [[nodiscard]] std::vector<core::Instruction>
+    migrated_instruction_snapshots(const core::contracts::IProjectQuery& query) const {
+        std::vector<core::Instruction> result;
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            const auto page = query.migration_entity_page("instruction", offset,
+                                                          core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                throw RpcError{-32001, "Unable to read imported instruction records: " + page.error().message};
+            if (page->kind != "instruction" || page->format_id != project_state_.descriptor.migrationFormat ||
+                page->offset != offset || (expected_total && page->total_count != *expected_total))
+                throw RpcError{-32001, "The imported instruction page disagrees with its pinned migration manifest."};
+            expected_total = page->total_count;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "The imported instruction projection contains malformed JSON."};
+                }
+                const auto* address = payload.find("address");
+                const auto* length = payload.find("length");
+                const auto* mnemonic = payload.find("mnemonic");
+                const auto* operands = payload.find("operands");
+                const auto* bytes = payload.find("bytes_hex");
+                const auto* flow_type = payload.find("flow_type");
+                if (!payload.is_object() || address == nullptr || !address->is_string() ||
+                    length == nullptr || !length->is_integer() || length->integer() <= 0 ||
+                    mnemonic == nullptr || !mnemonic->is_string() || operands == nullptr || !operands->is_array() ||
+                    bytes == nullptr || !bytes->is_string() || flow_type == nullptr || !flow_type->is_string() ||
+                    entity.source_id.empty())
+                    throw RpcError{-32001, "The imported instruction projection is missing common listing fields."};
+                const auto& hex = bytes->string();
+                if (hex.size() % 2U != 0U || hex.size() / 2U != static_cast<std::size_t>(length->integer()))
+                    throw RpcError{-32001, "An imported instruction has inconsistent byte and length metadata."};
+
+                std::vector<std::uint8_t> byte_values;
+                byte_values.reserve(hex.size() / 2U);
+                for (std::size_t index{}; index < hex.size(); index += 2U) {
+                    unsigned int byte{};
+                    const auto [end, error] = std::from_chars(hex.data() + index, hex.data() + index + 2U, byte, 16);
+                    if (error != std::errc{} || end != hex.data() + index + 2U || byte > 0xffU)
+                        throw RpcError{-32001, "An imported instruction contains malformed byte text."};
+                    byte_values.push_back(static_cast<std::uint8_t>(byte));
+                }
+
+                core::Instruction instruction;
+                instruction.key = core::InstructionKey{core::EntityId{entity.source_id},
+                                                       parse_address(address->string())};
+                instruction.length = static_cast<std::size_t>(length->integer());
+                instruction.bytes = core::Bytes{std::move(byte_values)};
+                instruction.mnemonic = mnemonic->string();
+                instruction.architecture = project_state_.descriptor.architecture;
+                instruction.provenance = "migration:" + page->format_id;
+                for (const auto& operand : operands->array()) {
+                    if (!operand.is_string())
+                        throw RpcError{-32001, "An imported instruction contains a nontext operand."};
+                    if (!instruction.assembly.empty())
+                        instruction.assembly += ", ";
+                    instruction.assembly += operand.string();
+                }
+                if (!instruction.assembly.empty())
+                    instruction.assembly = instruction.mnemonic + " " + instruction.assembly;
+                else
+                    instruction.assembly = instruction.mnemonic;
+                const auto& flow = flow_type->string();
+                instruction.flow.kind = flow.find("CONDITIONAL_JUMP") != std::string::npos
+                                            ? core::FlowKind::conditional_branch
+                                        : flow.find("COMPUTED_JUMP") != std::string::npos
+                                            ? core::FlowKind::indirect_branch
+                                        : flow.find("UNCONDITIONAL_JUMP") != std::string::npos
+                                            ? core::FlowKind::branch
+                                        : flow.find("CALL") != std::string::npos
+                                            ? core::FlowKind::call
+                                        : flow.find("RETURN") != std::string::npos
+                                            ? core::FlowKind::return_op
+                                            : core::FlowKind::none;
+                instruction.flow.has_fallthrough = flow.find("JUMP") == std::string::npos &&
+                                                   flow.find("RETURN") == std::string::npos;
+                instruction.flow.terminal = !instruction.flow.has_fallthrough;
+                if (const auto* flow_target = payload.find("flow_target"); flow_target != nullptr) {
+                    // Direct RAM targets let function lookup resolve calls and tail jumps; indirect varnodes are
+                    // deliberately omitted by extraction and never become fabricated addresses here.
+                    if (!flow_target->is_string())
+                        throw RpcError{-32001, "An imported instruction has a malformed direct flow target."};
+                    instruction.flow.target = parse_address(flow_target->string());
+                }
+                result.push_back(std::move(instruction));
+            }
+            if (page->entities.empty()) {
+                if (offset == *expected_total)
+                    break;
+                throw RpcError{-32001, "The imported instruction page is incomplete."};
+            }
+            if (page->entities.size() > *expected_total - offset)
+                throw RpcError{-32001, "The imported instruction page exceeds its declared total."};
+            offset += page->entities.size();
+        }
+        return result;
+    }
+
+    /// Restores the Ghidra memory map from its compact, durable block and sub-block records.
+    /// The Listing needs executable ranges before it can expose imported instructions; migration snapshots keep those
+    /// records separate from native PE-loader events so reopening a project must rebuild this bounded view.
+    /// @param query Revision-pinned query that owns the imported memory entity families.
+    /// @return Ordered mapped intervals with source permissions and initialization metadata.
+    /// @throws RpcError if an entity page, memory range, permission field, or parent relationship is malformed.
+    [[nodiscard]] std::vector<core::MemoryRegion>
+    migrated_memory_region_snapshots(const core::contracts::IProjectQuery& query) const {
+        constexpr std::size_t maximum_memory_blocks{65'536U};
+        constexpr std::size_t maximum_memory_sub_blocks{262'144U};
+        constexpr std::size_t maximum_memory_regions{262'144U};
+        telemetry::Span span{"rpc.migration.restore_memory_map", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "migration"};
+
+        struct MemoryBlockRecord {
+            /// Stable imported block identity used to join child records and Listing segment IDs.
+            std::string source_id;
+            /// Start address decoded from Ghidra's address map.
+            core::Address start;
+            /// Inclusive address count recorded by the source Program.
+            std::uint64_t length{};
+            /// Saved Ghidra block label shown as the Listing segment name.
+            std::string name;
+            /// Read, write, and execute flags from Ghidra's MemoryBlock API contract.
+            core::MemoryPermissions permissions;
+            /// Source sub-block intervals retained until they can be assembled in address order.
+            std::vector<std::tuple<std::string, std::uint64_t, std::uint64_t, std::uint64_t>> sub_blocks;
+        };
+
+        const auto field = [](const JsonValue& payload, std::string_view name) -> const JsonValue* {
+            const auto* fields = payload.find("fields");
+            if (fields == nullptr || !fields->is_array())
+                return nullptr;
+            for (const auto& item : fields->array()) {
+                const auto* field_name = item.find("name");
+                if (field_name == nullptr || !field_name->is_string() || field_name->string() != name)
+                    continue;
+                const auto* value = item.find("value");
+                if (value == nullptr)
+                    return nullptr;
+                if (value->is_array())
+                    return value->array().size() == 1U ? &value->array().front() : nullptr;
+                return value;
+            }
+            return nullptr;
+        };
+        const auto unsigned_field = [&](const JsonValue& payload, std::string_view name)
+            -> std::optional<std::uint64_t> {
+            const auto* value = field(payload, name);
+            if (value == nullptr || !value->is_integer() || value->integer() < 0)
+                return std::nullopt;
+            return static_cast<std::uint64_t>(value->integer());
+        };
+        const auto read_family = [&](std::string_view kind, std::size_t maximum_total,
+                                     const auto& accept) {
+            std::size_t offset{};
+            std::optional<std::size_t> expected_total;
+            while (!expected_total || offset < *expected_total) {
+                const auto page = query.migration_entity_page(
+                    kind, offset, core::contracts::maximum_project_model_enumeration_page_size);
+                if (!page)
+                    throw RpcError{-32001, "Unable to restore imported " + std::string{kind} +
+                                               " records: " + page.error().message};
+                if (page->kind != kind || page->format_id != project_state_.descriptor.migrationFormat ||
+                    page->offset != offset || (expected_total && page->total_count != *expected_total))
+                    throw RpcError{-32001, "The imported " + std::string{kind} +
+                                               " page disagrees with its pinned migration manifest."};
+                expected_total = page->total_count;
+                if (*expected_total > maximum_total)
+                    throw RpcError{-32001, "The imported " + std::string{kind} +
+                                               " family exceeds the bounded memory-map restore limit."};
+                for (const auto& entity : page->entities)
+                    accept(entity);
+                if (page->entities.empty()) {
+                    if (offset == *expected_total)
+                        break;
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " page ended before its total."};
+                }
+                if (page->entities.size() > *expected_total - offset)
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " page exceeds its total."};
+                offset += page->entities.size();
+            }
+            return expected_total.value_or(0U);
+        };
+
+        try {
+            std::map<std::string, MemoryBlockRecord, std::less<>> blocks;
+            const auto block_count = read_family("memory_block", maximum_memory_blocks,
+                                                 [&](const auto& entity) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "An imported Ghidra memory block contains malformed JSON."};
+                }
+                const auto* address = payload.find("address");
+                const auto* source_key = payload.find("source_key");
+                const auto name = field(payload, "Name");
+                const auto length = unsigned_field(payload, "Length");
+                const auto flags = unsigned_field(payload, "Flags");
+                if (!payload.is_object() || address == nullptr || !address->is_string() ||
+                    source_key == nullptr || !source_key->is_string() || entity.source_id.empty() ||
+                    name == nullptr || !name->is_string() || !length || *length == 0U || !flags ||
+                    *flags > std::numeric_limits<std::uint8_t>::max())
+                    throw RpcError{-32001, "An imported Ghidra memory block is missing its address, name, length, or flags."};
+                core::Address start;
+                try {
+                    start = parse_address(address->string());
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "An imported Ghidra memory block has an invalid start address."};
+                }
+                if (*length - 1U > std::numeric_limits<std::uint64_t>::max() - start.offset)
+                    throw RpcError{-32001, "An imported Ghidra memory block exceeds its address space."};
+                const auto flag_bits = static_cast<std::uint8_t>(*flags);
+                MemoryBlockRecord record{
+                    .source_id = entity.source_id,
+                    .start = std::move(start),
+                    .length = *length,
+                    .name = name->string(),
+                    .permissions = core::MemoryPermissions{.readable = (flag_bits & 0x04U) != 0U,
+                                                           .writable = (flag_bits & 0x02U) != 0U,
+                                                           .executable = (flag_bits & 0x01U) != 0U},
+                };
+                if (!blocks.emplace(source_key->string(), std::move(record)).second)
+                    throw RpcError{-32001, "The imported Ghidra memory map contains duplicate block identities."};
+            });
+            const auto sub_block_count = read_family("memory_sub_block", maximum_memory_sub_blocks,
+                                                     [&](const auto& entity) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "An imported Ghidra memory sub-block contains malformed JSON."};
+                }
+                const auto parent_id = unsigned_field(payload, "Parent ID");
+                const auto offset = unsigned_field(payload, "Starting Offset");
+                const auto length = unsigned_field(payload, "Length");
+                const auto type = unsigned_field(payload, "Type");
+                if (!parent_id || !offset || !length || *length == 0U || !type || *type > 4U ||
+                    entity.source_id.empty())
+                    throw RpcError{-32001, "An imported Ghidra memory sub-block is missing its parent or range."};
+                const auto parent = blocks.find(std::to_string(*parent_id));
+                if (parent == blocks.end() || *offset > parent->second.length ||
+                    *length > parent->second.length - *offset)
+                    throw RpcError{-32001, "An imported Ghidra memory sub-block exceeds or lacks its parent block."};
+                parent->second.sub_blocks.emplace_back(entity.source_id, *offset, *length, *type);
+            });
+
+            std::vector<core::MemoryRegion> regions;
+            regions.reserve(std::min(maximum_memory_regions, sub_block_count + block_count));
+            const auto append_region = [&](const MemoryBlockRecord& block, std::string id, std::string name,
+                                           std::uint64_t start_delta, std::uint64_t length,
+                                           bool initialized, bool file_backed) {
+                if (regions.size() >= maximum_memory_regions)
+                    throw RpcError{-32001, "The imported Ghidra memory map exceeds the bounded region limit."};
+                if (length == 0U || start_delta > block.length || length > block.length - start_delta)
+                    throw RpcError{-32001, "An imported Ghidra memory interval exceeds its parent block."};
+                const auto offset = block.start.offset + start_delta;
+                const auto last_delta = length - 1U;
+                if (last_delta > std::numeric_limits<std::uint64_t>::max() - offset)
+                    throw RpcError{-32001, "An imported Ghidra memory interval exceeds its address space."};
+                core::MemoryRegion region;
+                region.id = core::EntityId{std::move(id)};
+                region.range = core::AddressRange{core::Address{block.start.space, offset},
+                                                  core::Address{block.start.space, offset + last_delta}};
+                region.name = std::move(name);
+                region.permissions = block.permissions;
+                region.initialized = initialized;
+                region.headers = block.name == "Headers";
+                region.file_backed = file_backed;
+                region.provenance = "migration:" + project_state_.descriptor.migrationFormat;
+                regions.push_back(std::move(region));
+            };
+
+            for (auto& [source_key, block] : blocks) {
+                static_cast<void>(source_key);
+                auto& sub_blocks = block.sub_blocks;
+                std::ranges::sort(sub_blocks, {}, [](const auto& sub_block) { return std::get<1>(sub_block); });
+                if (sub_blocks.empty()) {
+                    append_region(block, block.source_id, block.name, 0U, block.length, false, false);
+                    continue;
+                }
+                std::uint64_t cursor{};
+                for (const auto& [sub_block_id, offset, length, type] : sub_blocks) {
+                    if (offset < cursor)
+                        throw RpcError{-32001, "Imported Ghidra memory sub-blocks overlap within a memory block."};
+                    if (offset > cursor)
+                        append_region(block, block.source_id + ".gap." + std::to_string(cursor),
+                                      block.name + " (uninitialized)", cursor, offset - cursor, false, false);
+                    const bool initialized = type != 3U;
+                    append_region(block, sub_block_id, block.name, offset, length, initialized, type == 4U);
+                    cursor = offset + length;
+                }
+                if (cursor < block.length)
+                    append_region(block, block.source_id + ".gap." + std::to_string(cursor),
+                                  block.name + " (uninitialized)", cursor, block.length - cursor, false, false);
+            }
+            std::ranges::sort(regions, [](const auto& left, const auto& right) {
+                if (left.range.start != right.range.start)
+                    return left.range.start < right.range.start;
+                return left.id.value() < right.id.value();
+            });
+            span.attribute("recode.migration.memory_block_count", static_cast<std::int64_t>(block_count));
+            span.attribute("recode.migration.memory_sub_block_count", static_cast<std::int64_t>(sub_block_count));
+            span.attribute("recode.migration.memory_region_count", static_cast<std::int64_t>(regions.size()));
+            span.result("restored");
+            return regions;
+        } catch (const RpcError& error) {
+            span.attribute("recode.error.stage", "restore_memory_map");
+            span.fail(error.what());
+            throw;
+        }
+    }
+
+    /// Converts normalized symbols into the stable symbol view used by workspace labels and navigation.
+    /// @param query Revision-pinned query that owns the migration import projection.
+    /// @return Every imported symbol with its saved name, namespace, address, and origin metadata.
+    /// @throws RpcError if the durable migration page or a symbol payload is malformed.
+    [[nodiscard]] std::vector<core::Symbol>
+    migrated_symbol_snapshots(const core::contracts::IProjectQuery& query) const {
+        std::vector<core::Symbol> result;
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            const auto page = query.migration_entity_page("symbol", offset,
+                                                          core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                throw RpcError{-32001, "Unable to read imported symbol records: " + page.error().message};
+            if (page->kind != "symbol" || page->format_id != project_state_.descriptor.migrationFormat ||
+                page->offset != offset || (expected_total && page->total_count != *expected_total))
+                throw RpcError{-32001, "The imported symbol page disagrees with its pinned migration manifest."};
+            expected_total = page->total_count;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "The imported symbol projection contains malformed JSON."};
+                }
+                const auto* name = payload.find("name");
+                const auto* name_space = payload.find("namespace");
+                const auto* address = payload.find("address");
+                const auto* symbol_type = payload.find("symbol_type");
+                const auto* source = payload.find("source");
+                if (!payload.is_object() || name == nullptr || !name->is_string() || name->string().empty() ||
+                    name_space == nullptr || !name_space->is_string() || symbol_type == nullptr ||
+                    !symbol_type->is_string() || source == nullptr || !source->is_string() || entity.source_id.empty()) {
+                    // Identify only the source row and failed field classes so diagnostics never echo stored names.
+                    throw RpcError{-32001,
+                                   "The imported symbol projection is missing common symbol fields for " +
+                                       entity.source_id + " (name=" + (name && name->is_string() ? "valid" : "invalid") +
+                                       ", namespace=" + (name_space && name_space->is_string() ? "valid" : "invalid") +
+                                       ", symbol_type=" + (symbol_type && symbol_type->is_string() ? "valid" : "invalid") +
+                                       ", source=" + (source && source->is_string() ? "valid" : "invalid") + ")."};
+                }
+                core::Symbol symbol;
+                symbol.id = core::EntityId{entity.source_id};
+                symbol.name = name->string();
+                symbol.namespace_name = name_space->string();
+                if (address != nullptr && address->is_string()) {
+                    symbol.address = parse_address(address->string());
+                    if (!symbol.address && address->string().starts_with("ghidra-key:"))
+                        // Preserve the opaque external key separately from addressable RAM or IAT locations.
+                        symbol.external_identity = address->string();
+                }
+                const auto& source_kind = source->string();
+                symbol.source = source_kind == "USER_DEFINED" ? core::SymbolSource::user
+                                : source_kind == "IMPORTED"   ? core::SymbolSource::import
+                                : source_kind == "DEFAULT"    ? core::SymbolSource::default_name
+                                                               : core::SymbolSource::analysis;
+                if (const auto* primary = payload.find("primary"); primary != nullptr && primary->is_boolean())
+                    symbol.primary = primary->boolean();
+                if (const auto* data_type = payload.find("data_type_id");
+                    data_type != nullptr && data_type->is_string() && !data_type->string().empty())
+                    symbol.data_type = core::DataTypeId{data_type->string()};
+                if (const auto* external = payload.find("external"); external != nullptr && external->is_boolean())
+                    symbol.kind = external->boolean() ? core::SymbolKind::external
+                                      : symbol_type->string() == "FUNCTION" ? core::SymbolKind::function
+                                      : symbol_type->string() == "LABEL" ? core::SymbolKind::label
+                                                                         : core::SymbolKind::data;
+                result.push_back(std::move(symbol));
+            }
+            if (page->entities.empty()) {
+                if (offset == *expected_total)
+                    break;
+                throw RpcError{-32001, "The imported symbol page is incomplete."};
+            }
+            if (page->entities.size() > *expected_total - offset)
+                throw RpcError{-32001, "The imported symbol page exceeds its declared total."};
+            offset += page->entities.size();
+        }
+        return result;
+    }
+
     /// Evicts generated source for one function after a scoped edit changes its body or declaration.
     /// @param function_id Stable ID of the function whose source artifact must be regenerated.
     void invalidate_function_source_artifacts(std::string_view function_id) {
@@ -1806,6 +2640,10 @@ private:
         // Persist the validated opt-in so a later folder activation recreates the same fixture profile.
         if (!project_state_.descriptor.fixtureProfile.empty())
             descriptor_fields.emplace("fixtureProfile", project_state_.descriptor.fixtureProfile);
+        if (!project_state_.descriptor.migrationFormat.empty()) {
+            descriptor_fields.emplace("migrationFormat", project_state_.descriptor.migrationFormat);
+            descriptor_fields.emplace("migrationSourcePath", project_state_.descriptor.migrationSourcePath);
+        }
         output << JsonValue{std::move(descriptor_fields)}.stringify();
     }
 
@@ -1916,16 +2754,32 @@ private:
     /// Validates one project descriptor, opens its binary, and initializes ordinary or explicitly selected fixture types.
     /// @param descriptor Untrusted JSON descriptor from project/create or workspace/initialize.
     /// @param state_lock Backend-state lock that protects the active-project transition and worker drain.
+    /// @param defer_model_refresh True only while a new migration project is awaiting its first committed import event.
     /// @throws RpcError when a required field, optional fixture profile, binary, native open, load, or seed write fails.
     /// @post The descriptor and loaded image agree, and only an explicit profile may seed analyzer fixture types.
-    void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock) {
+    void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock,
+                         bool defer_model_refresh = false) {
         service::BackendProjectDescriptor next;
         next.id = required_string(descriptor, "id");
         next.name = required_string(descriptor, "name");
         next.rootPath = absolute_path(required_string(descriptor, "rootPath"), "rootPath");
-        next.binaryPath = absolute_path(required_string(descriptor, "binaryPath"), "binaryPath");
-        next.architecture = required_string(descriptor, "architecture");
-        next.compiler = required_string(descriptor, "compiler");
+        if (const auto* migration_format = descriptor.find("migrationFormat"); migration_format != nullptr) {
+            if (!migration_format->is_string() || migration_format->string().empty())
+                throw RpcError{-32602, "migrationFormat must be a nonempty string when provided"};
+            next.migrationFormat = migration_format->string();
+            next.migrationSourcePath = absolute_path(required_string(descriptor, "migrationSourcePath"),
+                                                     "migrationSourcePath");
+            next.binaryPath = next.migrationSourcePath;
+            const auto* architecture = descriptor.find("architecture");
+            next.architecture = architecture != nullptr && architecture->is_string() ? architecture->string()
+                                                                                       : "unknown";
+            const auto* compiler = descriptor.find("compiler");
+            next.compiler = compiler != nullptr && compiler->is_string() ? compiler->string() : "unknown";
+        } else {
+            next.binaryPath = absolute_path(required_string(descriptor, "binaryPath"), "binaryPath");
+            next.architecture = required_string(descriptor, "architecture");
+            next.compiler = required_string(descriptor, "compiler");
+        }
         if (const auto* complete = descriptor.find("analysisComplete"); complete != nullptr) {
             if (!complete->is_boolean())
                 throw RpcError{-32602, "analysisComplete must be boolean"};
@@ -1946,8 +2800,10 @@ private:
         core::BinaryArtifact artifact;
         artifact.id = core::ArtifactId{project_state_.descriptor.id + ".binary"};
         artifact.display_name = project_state_.descriptor.name;
-        artifact.format = "PE";
-        artifact.locator = project_state_.descriptor.binaryPath;
+        const bool migrated_project = !project_state_.descriptor.migrationFormat.empty();
+        artifact.format = migrated_project ? project_state_.descriptor.migrationFormat : "PE";
+        artifact.locator = migrated_project ? project_state_.descriptor.migrationSourcePath
+                                            : project_state_.descriptor.binaryPath;
         // A portable project may have no source at this locator; the manifest supplies identity while size stays advisory.
         std::error_code input_path_error;
         if (std::filesystem::is_regular_file(project_state_.descriptor.binaryPath, input_path_error) &&
@@ -1964,26 +2820,33 @@ private:
         config.load_options.strict = true;
         config.load_options.parse_directories = true;
         config.promote_legacy_analysis = true;
-        // Initial image and fixture writes must finish before analysis can retain SQLite readers across commits.
-        // A full refresh is queued below for profiles that previously enabled load-triggered delta analysis.
-        config.automatic_analysis_enabled = false;
-        // Durable decompilation work waits until this service registers the required function-file publisher below.
+        // Fresh user projects wait for Analyze; persisted ready projects and explicit test fixtures keep their
+        // established load-triggered delta behavior for runtime integration coverage.
+        config.automatic_analysis_enabled = !migrated_project &&
+                                            (project_state_.descriptor.analysisComplete ||
+                                             !project_state_.descriptor.fixtureProfile.empty());
+        // Initial image/fixture writes and stable source publishers precede durable decompilation admission.
         config.defer_task_dispatch_until_callbacks_registered = true;
-        // Dependency backfill and targeted refresh share one decompilation task whose terminal state includes files.
         config.publish_decompilation_source_files = true;
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
         project_state_.facade = std::move(*opened);
-        const auto loaded = project_state_.facade->load();
-        if (!loaded) {
-            project_state_.facade->close();
-            project_state_.facade.reset();
-            throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
+        if (!migrated_project) {
+            const auto loaded = project_state_.facade->load();
+            if (!loaded) {
+                project_state_.facade->close();
+                project_state_.facade.reset();
+                throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
+            }
+            query_state_.preferred_image_base = loaded->preferred_image_base;
+            project_state_.analyzed = false;
+            ensure_builtin_type_projection();
+        } else {
+            query_state_.preferred_image_base = 0U;
+            query_state_.image_id = "migration:" + project_state_.descriptor.id;
+            project_state_.analyzed = project_state_.descriptor.analysisComplete;
         }
-        query_state_.preferred_image_base = loaded->preferred_image_base;
-        project_state_.analyzed = false;
-        ensure_builtin_type_projection();
         if (!project_state_.descriptor.fixtureProfile.empty()) {
             // Only the validated descriptor opt-in enables fixture data; executable names never select test behavior.
             telemetry::Span fixture_span{"rpc.project.fixture_seed", telemetry::current_operation_id(),
@@ -2007,25 +2870,37 @@ private:
                            std::array{telemetry::Field{"recode.project.fixture_profile",
                                                        project_state_.descriptor.fixtureProfile}});
         }
-        refresh_model();
-        // The runtime stays source-agnostic; registration alone does not release first-pass work before analysis settles.
+        // A first-time migration descriptor has no ProjectMigrationImported event until the next step commits it.
+        if (!defer_model_refresh)
+            refresh_model();
+        // Durable decompilation must publish both function files and shared headers before a task completes.
         project_state_.facade->set_generated_source_task_publisher(
             [this](const auto& function, const auto& artifact) {
                 return source_rpc_.publish_queued_function_source(function, artifact);
             });
-        // The analysis-stable queue activation barrier writes shared include files before any function task starts.
         project_state_.facade->set_generated_project_headers_publisher(
             [this] { return source_rpc_.publish_project_headers(); });
+        // Reopened migrated projects rebuild their native memory/decoder context before queue admission.
+        if (migrated_project && !defer_model_refresh) {
+            const auto initialized = initialize_migrated_decompiler();
+            if (!initialized)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
+                                          "Migrated project opened without native decompiler services",
+                                          initialized.error());
+        }
         write_descriptor();
-        if (project_state_.descriptor.analysisComplete)
+        if (project_state_.descriptor.analysisComplete && !migrated_project)
             run_native_analysis();
         else if (!project_state_.descriptor.fixtureProfile.empty()) {
             // Fixture commits were intentionally deferred; now analyze the complete initialized project once.
             project_state_.facade->enable_automatic_analysis();
         }
-        // Queue admission follows the latest startup analysis snapshot, keeping initial generations near one per function.
-        if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled)
-            throw RpcError{-32001, "Unable to start project decompilation: " + enabled.error().message};
+        // Migration opens defer queue activation until the imported event and native context are both committed.
+        // Otherwise dependency backfill can observe an empty model and permanently mark its first scan complete.
+        if (!defer_model_refresh) {
+            if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled)
+                throw RpcError{-32001, "Unable to start project decompilation: " + enabled.error().message};
+        }
     }
 
     /// Seeds only native primitive aliases for ordinary projects and migrates their generated header membership.
@@ -2170,6 +3045,545 @@ private:
             .source_tree = [this] { return source_rpc_.source_tree(); },
             .source_tree_background = [this] { return source_rpc_.source_tree(true); },
         };
+    }
+
+    /// Returns the registered source formats that can be selected in the migration dialog.
+    /// @return Provider IDs, display labels, source kinds, and extension hints without machine-specific paths.
+    [[nodiscard]] static JsonValue migration_formats() {
+        ghidra_gzf::GzfProjectMigrator migrator;
+        const auto format = migrator.format();
+        JsonValue::Array source_kinds;
+        for (const auto kind : format.source_kinds)
+            source_kinds.emplace_back(kind == core::contracts::MigrationSourceKind::file ? "file" : "directory");
+        JsonValue::Array extensions;
+        for (const auto& extension : format.extension_hints)
+            extensions.emplace_back(extension);
+        return object({{"formats", JsonValue::Array{object({{"id", format.id},
+                                                             {"displayName", format.display_name},
+                                                             {"sourceKinds", JsonValue{std::move(source_kinds)}},
+                                                             {"extensions", JsonValue{std::move(extensions)}}})}}});
+    }
+
+    /// Reads one bounded page of provider-neutral entities from the active project's latest migration.
+    /// @param params RPC object containing kind, optional offset, and optional limit.
+    /// @return Import metadata and entity payload objects in stable source-identity order.
+    /// @throws RpcError when no project is open or any page field is invalid.
+    [[nodiscard]] JsonValue migration_entities(const JsonValue& params) const {
+        if (!project_state_.facade)
+            throw RpcError{-32001, "No project is open."};
+        const auto kind = required_string(params, "kind");
+        const auto read_count = [&](std::string_view key, std::uint64_t fallback) {
+            const auto* value = params.find(key);
+            if (value == nullptr)
+                return fallback;
+            if (!value->is_integer() || value->integer() < 0)
+                throw RpcError{-32602, "The migration entity page " + std::string{key} + " must be nonnegative."};
+            return static_cast<std::uint64_t>(value->integer());
+        };
+        const auto offset = read_count("offset", 0U);
+        const auto limit = read_count("limit", 64U);
+        if (offset > std::numeric_limits<std::size_t>::max() || limit == 0U || limit > 64U)
+            throw RpcError{-32602, "Migration entity pages require a valid offset and a limit from 1 through 64."};
+        const auto page = project_state_.facade->query()->migration_entity_page(
+            kind, static_cast<std::size_t>(offset), static_cast<std::size_t>(limit));
+        if (!page)
+            throw RpcError{page.error().code == core::DiagnosticCode::invalid_argument ? -32602 : -32001,
+                           page.error().message};
+        JsonValue::Array entities;
+        entities.reserve(page->entities.size());
+        for (const auto& entity : page->entities) {
+            try {
+                entities.push_back(object({{"sourceId", entity.source_id},
+                                           {"payload", JsonValue::parse(entity.payload_json)}}));
+            } catch (const std::exception&) {
+                throw RpcError{-32001, "The committed migration projection contains invalid entity JSON."};
+            }
+        }
+        return object({{"importId", page->import_id},
+                       {"formatId", page->format_id},
+                       {"kind", page->kind},
+                       {"offset", bounded_json_integer(page->offset)},
+                       {"totalCount", bounded_json_integer(page->total_count)},
+                       {"entities", JsonValue{std::move(entities)}}});
+    }
+
+    /// Publishes one bounded migration progress snapshot and isolates transport failures from project persistence.
+    /// @param snapshot Provider phase, overall work, and per-family counters to send to the active frontend.
+    /// @param sequence Monotonic notification sequence local to this migration RPC operation.
+    void publish_migration_progress(const core::contracts::MigrationProgressSnapshot& snapshot,
+                                    std::uint64_t sequence) noexcept {
+        if (!migration_progress_publisher_)
+            return;
+        JsonValue::Array entities;
+        entities.reserve(snapshot.entities.size());
+        for (const auto& entity : snapshot.entities) {
+            entities.push_back(object({{"kind", entity.kind},
+                                       {"displayName", entity.display_name},
+                                       {"completed", bounded_json_integer(entity.completed)},
+                                       {"total", bounded_json_integer(entity.total)},
+                                       {"complete", entity.complete}}));
+        }
+        const auto percent = snapshot.total_work == 0U
+                                 ? JsonValue{}
+                                 : JsonValue{static_cast<std::int64_t>(std::min<long double>(
+                                       100.0L, static_cast<long double>(snapshot.completed_work) * 100.0L /
+                                                   static_cast<long double>(snapshot.total_work)))};
+        try {
+            migration_progress_publisher_(object({{"operationId", telemetry::current_operation_id().value()},
+                                                  {"sequence", bounded_json_integer(sequence)},
+                                                  {"phase", snapshot.phase},
+                                                  {"message", snapshot.message},
+                                                  {"activeKind", snapshot.active_kind},
+                                                  {"completedWork", bounded_json_integer(snapshot.completed_work)},
+                                                  {"totalWork", bounded_json_integer(snapshot.total_work)},
+                                                  {"percent", percent},
+                                                  {"entities", JsonValue{std::move(entities)}}}));
+        } catch (...) {
+            telemetry::log(telemetry::Severity::warning, "migration",
+                           "Migration progress notification could not be delivered",
+                           std::array{telemetry::Field{"recode.migration.progress.publish_failed", true}});
+        }
+    }
+
+    /// Appends a UTF-8 JSON string to a compact record buffer without constructing a generic JSON DOM.
+    /// @param destination Reusable snapshot line that receives one quoted and escaped string value.
+    /// @param value UTF-8 entity kind or source identity supplied by the validated migration provider.
+    /// @return Nothing; bytes outside JSON's required quote, backslash, and control escaping remain unchanged.
+    static void append_migration_json_string(std::string& destination, std::string_view value) {
+        static constexpr std::string_view hexadecimal_digits{"0123456789abcdef"};
+        destination.push_back('"');
+        for (const unsigned char character : value) {
+            switch (character) {
+            case '"': destination.append("\\\""); break;
+            case '\\': destination.append("\\\\"); break;
+            case '\b': destination.append("\\b"); break;
+            case '\f': destination.append("\\f"); break;
+            case '\n': destination.append("\\n"); break;
+            case '\r': destination.append("\\r"); break;
+            case '\t': destination.append("\\t"); break;
+            default:
+                if (character < 0x20U) {
+                    destination.append("\\u00");
+                    destination.push_back(hexadecimal_digits[character >> 4U]);
+                    destination.push_back(hexadecimal_digits[character & 0x0fU]);
+                } else {
+                    destination.push_back(static_cast<char>(character));
+                }
+            }
+        }
+        destination.push_back('"');
+    }
+
+    /// Validates a source, extracts a common snapshot, and publishes one durable migrated project.
+    /// @param params RPC object with formatId, sourcePath, destinationPath, and optional projectName.
+    /// @param state_lock Backend-state lock protecting the current project transition and cleanup.
+    /// @return Project identity, exact entity counts, and event/projection/object-store sizes.
+    /// @throws RpcError when the source, destination, exporter, event commit, or project descriptor is invalid.
+    [[nodiscard]] JsonValue migrate_project(const JsonValue& params, std::unique_lock<std::mutex>& state_lock) {
+        telemetry::Span span{"rpc.project.migrate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "migration"};
+        /// Logs an operation-level failure even when request or destination validation exits before extraction.
+        struct MigrationOutcomeGuard final {
+            /// Bounded registered format identifier associated with this request, when available.
+            std::string format_id;
+            /// Stable stage name updated at service boundaries without exposing local paths or payloads.
+            std::string stage{"validate_request"};
+            /// Bounded failure category retained for operational diagnosis without logging selected paths.
+            std::string failure_category{"unknown"};
+            /// Marks the operation complete after durable persistence and the final response are ready.
+            bool completed{};
+
+            /// Emits one best-effort structured failure record during stack unwinding or a rejected request.
+            ~MigrationOutcomeGuard() noexcept {
+                if (completed)
+                    return;
+                try {
+                    telemetry::log_required(
+                        telemetry::Severity::error, "migration", "Project migration failed",
+                        std::array{telemetry::Field{"recode.migration.format_id", format_id},
+                                   telemetry::Field{"recode.migration.stage", stage},
+                                   telemetry::Field{"recode.migration.failure_category", failure_category},
+                                   telemetry::Field{"recode.migration.result", std::string{"failed"}}});
+                } catch (...) {
+                    // A diagnostics failure must not replace the original RPC error during unwinding.
+                }
+            }
+        } outcome;
+        // Publish before validation so early source and destination failures still reach the new-window progress report.
+        std::uint64_t notification_sequence{};
+        core::contracts::MigrationProgressSnapshot last_progress{
+            .phase = "validation", .message = "Validating migration source and destination", .active_kind = {},
+            .completed_work = 0U, .total_work = 0U, .entities = {}};
+        const core::contracts::MigrationProgressHandler report = [&](const auto& progress) {
+            last_progress = progress;
+            publish_migration_progress(progress, ++notification_sequence);
+        };
+        publish_migration_progress(last_progress, ++notification_sequence);
+        bool terminal_progress_published{};
+        const auto publish_failure = [&](std::string message) {
+            // A final failure snapshot prevents the UI from mistaking the last in-flight phase for a diagnosis.
+            if (terminal_progress_published)
+                return;
+            auto failed_progress = last_progress;
+            failed_progress.phase = "failed";
+            failed_progress.message = message.empty()
+                                          ? "Migration stopped before completion. Check the source and destination, then try again."
+                                          : std::move(message);
+            publish_migration_progress(failed_progress, ++notification_sequence);
+            terminal_progress_published = true;
+        };
+        /// Emits a terminal fallback if any throw path escaped before a detailed failure snapshot was published.
+        struct MigrationProgressGuard final {
+            /// Operation success flag shared with the telemetry outcome guard.
+            bool& completed;
+            /// Prevents duplicate terminal notifications after a provider-specific failure report.
+            bool& terminal_published;
+            /// Best-effort callback that snapshots the most recently completed migration stage.
+            std::function<void()> publish_fallback;
+
+            /// Keeps every failed RPC from leaving the frontend on an in-flight progress message.
+            ~MigrationProgressGuard() noexcept {
+                if (completed || terminal_published)
+                    return;
+                try {
+                    publish_fallback();
+                } catch (...) {
+                    // Progress delivery must not replace the original RPC failure during stack unwinding.
+                }
+            }
+        } progress_guard{outcome.completed, terminal_progress_published, [&] {
+            if (outcome.failure_category == "unknown")
+                outcome.failure_category = "unexpected_failure";
+            publish_failure("Migration stopped before completion. Check the source archive and destination folder, then try again.");
+        }};
+        ghidra_gzf::GzfProjectMigrator migrator;
+        const auto format = migrator.format();
+        const auto format_id = required_string(params, "formatId");
+        if (format_id == format.id) {
+            outcome.format_id = format.id;
+            telemetry::log(
+                telemetry::Severity::info, "migration", "Project migration started",
+                std::array{telemetry::Field{"recode.migration.format_id", format.id},
+                           telemetry::Field{"recode.migration.source_kind", std::string{"file"}}});
+        }
+        if (format_id != format.id) {
+            outcome.failure_category = "unsupported_format";
+            publish_failure("The requested migration format is not registered by this backend.");
+            throw RpcError{-32602, "The requested migration format is not registered by this backend"};
+        }
+        const auto source_path = std::filesystem::path{absolute_path(required_string(params, "sourcePath"), "sourcePath")};
+        const auto destination_path = std::filesystem::path{
+            absolute_path(required_string(params, "destinationPath"), "destinationPath")};
+        outcome.stage = "validate_source";
+        const auto inspection = migrator.validate(core::contracts::MigrationSource{source_path});
+        if (!inspection) {
+            outcome.failure_category = "source_validation_failed";
+            publish_failure(inspection.error().message);
+            throw RpcError{-32602, inspection.error().message};
+        }
+        outcome.stage = "inspect_destination";
+        std::error_code filesystem_error;
+        if (std::filesystem::exists(destination_path, filesystem_error) &&
+            !std::filesystem::is_directory(destination_path, filesystem_error)) {
+            outcome.failure_category = "destination_not_directory";
+            publish_failure("The migration destination must be a folder. Choose an empty destination folder.");
+            throw RpcError{-32602, "The migration destination must be a folder"};
+        }
+        if (filesystem_error) {
+            outcome.failure_category = "destination_inspection_failed";
+            publish_failure("The migration destination could not be inspected. Choose a writable folder.");
+            throw RpcError{-32602, "The migration destination could not be inspected. Choose a writable folder."};
+        }
+        const auto recode_directory = destination_path / ".recode";
+        const auto generated_source_directory = destination_path / "recode";
+        // Refuse both metadata and generated-source collisions so rollback can safely remove a partial fresh import.
+        const bool has_project_metadata = std::filesystem::exists(recode_directory, filesystem_error);
+        const bool has_generated_sources = !filesystem_error &&
+                                           std::filesystem::exists(generated_source_directory, filesystem_error);
+        if (has_project_metadata || has_generated_sources || filesystem_error) {
+            outcome.failure_category = filesystem_error ? "destination_inspection_failed"
+                                                        : "destination_contains_project_data";
+            const std::string message = filesystem_error
+                                            ? "The migration destination could not be inspected. Choose a writable, empty folder."
+                                            : "The destination already contains ReCode project data. Choose an empty folder or open the existing project.";
+            publish_failure(message);
+            throw RpcError{-32602, message};
+        }
+
+        const auto temporary = MigrationSnapshotFile::create();
+        if (!temporary)
+            throw RpcError{-32001, temporary.error().message};
+        // One bounded reusable stream buffer and one line write per entity avoid formatted iostream/DOM work in the
+        // multi-million-record hot path. A previous unusually large payload cannot keep its capacity forever.
+        std::vector<char> snapshot_stream_buffer(1024U * 1024U);
+        std::ofstream snapshot_output;
+        static_cast<void>(snapshot_output.rdbuf()->pubsetbuf(
+            snapshot_stream_buffer.data(), static_cast<std::streamsize>(snapshot_stream_buffer.size())));
+        snapshot_output.open(temporary->path(), std::ios::binary | std::ios::trunc);
+        if (!snapshot_output)
+            throw RpcError{-32001, "Unable to create the normalized migration snapshot"};
+        outcome.stage = "extract_source";
+        JsonValue program_metadata{JsonValue::Object{}};
+        std::string source_program_name = inspection->source_name;
+        std::string architecture = "unknown";
+        std::string compiler = "unknown";
+        std::string snapshot_line;
+        snapshot_line.reserve(1024U);
+        const core::contracts::MigrationEntityHandler accept = [&](core::contracts::MigrationEntity entity)
+            -> core::Result<void> {
+            // MigrationEntity's contract requires one JSON object; registered providers build it with their typed
+            // serializers, and the durable snapshot reader validates every record during projection application.
+            // Avoid a second parse here because a six-million-instruction archive would repeat it for every row.
+            if (entity.kind == "program") {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migration provider emitted invalid Program JSON"));
+                }
+                program_metadata = payload;
+                if (const auto* name = payload.find("name"); name != nullptr && name->is_string())
+                    source_program_name = name->string();
+                if (const auto* language = payload.find("language_id"); language != nullptr && language->is_string())
+                    architecture = language->string();
+                if (const auto* compiler_id = payload.find("compiler_spec_id");
+                    compiler_id != nullptr && compiler_id->is_string())
+                    compiler = compiler_id->string();
+            }
+            if (entity.payload_json.size() >
+                static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch, "A migration entity exceeds the snapshot write limit"));
+            snapshot_line.clear();
+            snapshot_line.append("{\"record\":\"entity\",\"schema_version\":1,\"kind\":");
+            append_migration_json_string(snapshot_line, entity.kind);
+            snapshot_line.append(",\"source_id\":");
+            append_migration_json_string(snapshot_line, entity.source_id);
+            snapshot_line.append(",\"payload\":");
+            snapshot_line.append(entity.payload_json);
+            snapshot_line.append("}\n");
+            snapshot_output.write(snapshot_line.data(), static_cast<std::streamsize>(snapshot_line.size()));
+            if (!snapshot_output)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to write the normalized migration snapshot"));
+            if (snapshot_line.capacity() > 64U * 1024U * 1024U) {
+                std::string{}.swap(snapshot_line);
+                snapshot_line.reserve(1024U);
+            }
+            return {};
+        };
+        const auto manifest_result = [&]() -> core::Result<core::contracts::MigrationManifest> {
+            telemetry::Span snapshot_span{"rpc.project.migrate.extract_snapshot", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "project"};
+            snapshot_span.attribute("recode.migration.format_id", format.id);
+            auto result = migrator.extract(*inspection, accept, report);
+            if (!result) {
+                snapshot_span.fail(result.error(), "extract_source");
+                outcome.failure_category = "source_extraction_failed";
+                publish_failure(result.error().message);
+                span.fail(result.error(), "extract_source");
+                return std::unexpected(result.error());
+            }
+            snapshot_span.result("completed");
+            return result;
+        }();
+        if (!manifest_result)
+            throw RpcError{-32001, manifest_result.error().message};
+        const auto& manifest = *manifest_result;
+        std::uint64_t entity_total{};
+        JsonValue::Object entity_counts;
+        JsonValue::Array entity_summaries;
+        for (const auto& entity : manifest.entities) {
+            if (entity.total > std::numeric_limits<std::uint64_t>::max() - entity_total)
+                throw RpcError{-32001, "The migration entity total exceeds the supported project range"};
+            entity_total += entity.total;
+            entity_counts.emplace(entity.kind, bounded_json_integer(entity.total));
+            entity_summaries.push_back(object({{"kind", entity.kind},
+                                               {"displayName", entity.display_name},
+                                               {"completed", bounded_json_integer(entity.completed)},
+                                               {"total", bounded_json_integer(entity.total)},
+                                               {"complete", true}}));
+        }
+        snapshot_output << object({{"record", "complete"},
+                                   {"schema_version", std::int64_t{1}},
+                                   {"entity_count", bounded_json_integer(entity_total)}}).stringify()
+                       << '\n';
+        snapshot_output.flush();
+        snapshot_output.close();
+        if (!snapshot_output)
+            throw RpcError{-32001, "Unable to finish the normalized migration snapshot"};
+        std::error_code snapshot_size_error;
+        const auto normalized_snapshot_bytes = std::filesystem::file_size(temporary->path(), snapshot_size_error);
+        if (snapshot_size_error)
+            throw RpcError{-32001, "Unable to measure the normalized migration snapshot"};
+        telemetry::log_required(
+            telemetry::Severity::info, "project", "Normalized migration snapshot extraction completed",
+            std::array{telemetry::Field{"recode.migration.format_id", format.id},
+                       telemetry::Field{"recode.migration.entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           entity_total, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.snapshot_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           normalized_snapshot_bytes,
+                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
+        const auto entity_counts_json = JsonValue{entity_counts}.stringify();
+
+        auto projected_progress = last_progress;
+        projected_progress.phase = "projection";
+        projected_progress.message = "Building the ReCode event log and entity projection";
+        projected_progress.active_kind.clear();
+        projected_progress.completed_work = projected_progress.total_work == 0U
+                                                ? 0U
+                                                : projected_progress.total_work / 2U;
+        projected_progress.entities = manifest.entities;
+        last_progress = projected_progress;
+        publish_migration_progress(projected_progress, ++notification_sequence);
+
+        const auto ticks = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto project_id = core::make_identifier("migration-project", ticks);
+        std::string project_name = source_program_name;
+        if (const auto* requested_name = params.find("projectName"); requested_name != nullptr) {
+            if (!requested_name->is_string() || requested_name->string().empty())
+                throw RpcError{-32602, "projectName must be a nonempty string when provided"};
+            project_name = requested_name->string();
+        }
+        const auto descriptor = object({{"id", project_id},
+                                        {"name", project_name},
+                                        {"rootPath", destination_path.generic_string()},
+                                        {"migrationFormat", format.id},
+                                        {"migrationSourcePath", inspection->path.generic_string()},
+                                        {"architecture", architecture},
+                                        {"compiler", compiler},
+                                        {"analysisComplete", true}});
+        bool created_project_storage{};
+        try {
+            outcome.stage = "persist_project";
+            created_project_storage = true;
+            open_descriptor(descriptor, state_lock, true);
+            auto source_metadata = JsonValue::parse(inspection->metadata_json);
+            source_metadata.object().emplace("program", std::move(program_metadata));
+            const auto persisted = project_state_.facade->import_migration_snapshot(
+                temporary->path(), format.id, source_program_name, inspection->path.generic_string(),
+                manifest.source_snapshot_id, entity_counts_json, source_metadata.stringify());
+            if (!persisted) {
+                outcome.failure_category = "project_persistence_failed";
+                publish_failure(persisted.error().message);
+                span.fail(persisted.error(), "persist_project_snapshot");
+                throw RpcError{-32001, persisted.error().message};
+            }
+            project_state_.analyzed = true;
+            project_state_.descriptor.analysisComplete = true;
+            write_descriptor();
+            refresh_model();
+            // Native context is derived state; keep the imported snapshot open even if this PE cannot be decompiled.
+            const auto native_context = initialize_migrated_decompiler();
+            if (!native_context)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
+                                          "Migration completed without native decompiler services",
+                                          native_context.error());
+            // Admit work only after the compact migration projection and migrated instruction memory are queryable.
+            // This uses the same durable task queue as post-analysis decompilation and source materialization.
+            if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled) {
+                outcome.failure_category = "decompilation_queue_start_failed";
+                publish_failure(enabled.error().message);
+                throw RpcError{-32001, "Unable to start migrated project decompilation: " + enabled.error().message};
+            }
+            // Publishing now makes imported headers and globals visible as soon as the project window opens; the
+            // explicit background mode also starts the existing low-priority decompilation pass for migrated functions.
+            outcome.stage = "materialize_generated_source_tree";
+            const auto generated_tree = source_rpc_.source_tree(true, true);
+            std::size_t generated_type_header_count{};
+            for (const auto& file : generated_tree.at("files").array())
+                if (file.at("kind").string() == "type-header")
+                    ++generated_type_header_count;
+            span.attribute("recode.migration.generated_type_header_count",
+                           static_cast<std::int64_t>(generated_type_header_count));
+            span.attribute("recode.migration.source_generation_state",
+                           generated_tree.at("generation").at("state").string());
+            outcome.stage = "initialize_project_patch_sdk";
+            const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
+            RuntimePatchArtifactService::initialize_project(
+                std::filesystem::path{project_state_.descriptor.rootPath}, sdk_source_root);
+            std::uint64_t native_image_bytes{};
+            if (native_context) {
+                // Include the project-local executable materialization in the user-visible project size.
+                std::error_code image_size_error;
+                native_image_bytes = std::filesystem::file_size(
+                    std::filesystem::path{project_state_.descriptor.rootPath} / ".recode" / "runtime" /
+                        "migration-primary.exe",
+                    image_size_error);
+                if (image_size_error)
+                    native_image_bytes = 0U;
+            }
+            auto completed_progress = last_progress;
+            completed_progress.phase = "complete";
+            completed_progress.message = "Project migration completed";
+            completed_progress.active_kind.clear();
+            completed_progress.completed_work = completed_progress.total_work;
+            completed_progress.entities = manifest.entities;
+            last_progress = completed_progress;
+            publish_migration_progress(completed_progress, ++notification_sequence);
+            span.attribute("recode.migration.entity_count", bounded_json_integer(entity_total).integer());
+            span.attribute("recode.migration.snapshot_bytes", bounded_json_integer(persisted->snapshot_bytes).integer());
+            span.attribute("recode.project.migration.events_log_bytes",
+                           bounded_json_integer(persisted->events_log_bytes).integer());
+            span.attribute("recode.project.migration.projection_bytes",
+                           bounded_json_integer(persisted->projection_bytes).integer());
+            const auto reported_project_bytes =
+                native_image_bytes > std::numeric_limits<std::uint64_t>::max() - persisted->project_bytes
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : persisted->project_bytes + native_image_bytes;
+            span.attribute("recode.project.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer());
+            span.result("completed");
+            telemetry::log(
+                telemetry::Severity::info, "migration", "Project migration completed",
+                std::array{telemetry::Field{"recode.migration.format_id", format.id},
+                           telemetry::Field{"recode.migration.entity_count", bounded_json_integer(entity_total).integer()},
+                           telemetry::Field{"recode.migration.snapshot_bytes", bounded_json_integer(persisted->snapshot_bytes).integer()},
+                           telemetry::Field{"recode.migration.events_log_bytes", bounded_json_integer(persisted->events_log_bytes).integer()},
+                           telemetry::Field{"recode.migration.projection_bytes", bounded_json_integer(persisted->projection_bytes).integer()},
+                           telemetry::Field{"recode.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer()},
+                           telemetry::Field{"recode.migration.result", std::string{"completed"}}});
+            const auto status = ProjectRpcService::status(ProjectStatusSnapshot{
+                .open = true, .analyzed = true, .id = project_state_.descriptor.id,
+                .name = project_state_.descriptor.name, .root_path = project_state_.descriptor.rootPath,
+                .binary_path = project_state_.descriptor.binaryPath,
+                .architecture = project_state_.descriptor.architecture,
+                .compiler = project_state_.descriptor.compiler});
+            auto response = object({{"project", status.at("project")},
+                                    {"manifest", object({{"formatId", manifest.format_id},
+                                                         {"sourceName", source_program_name},
+                                                         {"sourceSnapshotId", manifest.source_snapshot_id},
+                                                         {"metadata", JsonValue::parse(source_metadata.stringify())},
+                                                         {"entityCounts", JsonValue{std::move(entity_counts)}},
+                                                         {"entities", JsonValue{std::move(entity_summaries)}}})},
+                                    {"storage", object({{"snapshotBytes", bounded_json_integer(persisted->snapshot_bytes)},
+                                                         {"snapshotStoredBytes", bounded_json_integer(persisted->snapshot_stored_bytes)},
+                                                         {"eventsLogBytes", bounded_json_integer(persisted->events_log_bytes)},
+                                                         {"projectionBytes", bounded_json_integer(persisted->projection_bytes)},
+                                                         {"objectStoreBytes", bounded_json_integer(persisted->object_store_bytes)},
+                                                         {"projectBytes", bounded_json_integer(reported_project_bytes)}})}});
+            outcome.stage = "complete";
+            outcome.completed = true;
+            return response;
+        } catch (...) {
+            if (created_project_storage) {
+                close_project(state_lock);
+                std::error_code cleanup_error;
+                const auto canonical_destination = std::filesystem::weakly_canonical(destination_path, cleanup_error);
+                const auto canonical_metadata = std::filesystem::weakly_canonical(recode_directory, cleanup_error);
+                if (!cleanup_error && canonical_metadata.parent_path() == canonical_destination &&
+                    canonical_metadata.filename() == ".recode")
+                    std::filesystem::remove_all(canonical_metadata, cleanup_error);
+                cleanup_error.clear();
+                const auto canonical_generated_sources =
+                    std::filesystem::weakly_canonical(generated_source_directory, cleanup_error);
+                if (!cleanup_error && canonical_generated_sources.parent_path() == canonical_destination &&
+                    canonical_generated_sources.filename() == "recode")
+                    std::filesystem::remove_all(canonical_generated_sources, cleanup_error);
+            }
+            throw;
+        }
     }
 
     /// Runs the established full profile for a project reopened as analyzed.
@@ -3755,6 +5169,8 @@ private:
     TraceRecordingCoordinator trace_recording_;
     /// Transport callback for best-effort analysis lifecycle updates.
     std::function<void(JsonValue)> analysis_progress_publisher_;
+    /// Transport callback for migration phases, per-family counters, and terminal outcomes.
+    std::function<void(JsonValue)> migration_progress_publisher_;
     /// Current project lifecycle and facade state.
     service::BackendProjectState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.

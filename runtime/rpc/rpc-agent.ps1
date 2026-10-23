@@ -154,6 +154,10 @@ function Send-RpcRequest {
 
     Add-Type -AssemblyName System.Net.Http
     $client = [System.Net.Http.HttpClient]::new()
+    if ($method -eq 'project/migrate') {
+        # Large source archives are imported synchronously; leave enough time for extraction and projection on large projects.
+        $client.Timeout = [TimeSpan]::FromMinutes(90)
+    }
     try {
         $message = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $uri)
         $message.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new(

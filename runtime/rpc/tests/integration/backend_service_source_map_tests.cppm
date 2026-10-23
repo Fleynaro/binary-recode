@@ -204,9 +204,24 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
               }),
               selected_function_task_count)
         << "A second refresh of the same published generation must not create a duplicate queue task";
-    const auto selected_function_map =
-        service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
-    EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());
+    {
+        telemetry::SpanCaptureScope captured_function_map;
+        const auto selected_function_map =
+            service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
+        EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());
+        const auto function_map_span = std::ranges::find_if(captured_function_map.spans(), [](const auto& span) {
+            return span.name == "rpc.source.map";
+        });
+        ASSERT_NE(function_map_span, captured_function_map.spans().end());
+        const auto function_lookup_mode = std::ranges::find_if(
+            function_map_span->attributes, [](const auto& attribute) {
+                return attribute.key == "recode.rpc.source.map.lookup_mode";
+            });
+        ASSERT_NE(function_lookup_mode, function_map_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::string>(function_lookup_mode->value));
+        EXPECT_EQ(std::get<std::string>(function_lookup_mode->value), "non_type_document")
+            << "Function source maps must not enumerate the project-wide type-file catalog";
+    }
 
     const auto concurrent_request_started = std::chrono::steady_clock::now();
     EXPECT_NO_THROW(static_cast<void>(service().handle("workspace/load", object({}))));
@@ -235,8 +250,26 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
     });
     ASSERT_NE(type_file, files.end());
-    const auto type_map = service().handle("source/map", object({{"documentPath", type_file->at("absolutePath")}}));
-    EXPECT_FALSE(type_map.at("entries").array().empty());
+    auto type_map = JsonValue{nullptr};
+    {
+        telemetry::SpanCaptureScope captured_type_map;
+        type_map = service().handle("source/map", object({{"documentPath", type_file->at("absolutePath")}}));
+        EXPECT_FALSE(type_map.at("entries").array().empty());
+        const auto type_map_span = std::ranges::find_if(captured_type_map.spans(), [](const auto& span) {
+            return span.name == "rpc.source.map";
+        });
+        ASSERT_NE(type_map_span, captured_type_map.spans().end());
+        const auto type_lookup_mode = std::ranges::find_if(type_map_span->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.rpc.source.map.lookup_mode";
+        });
+        ASSERT_NE(type_lookup_mode, type_map_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::string>(type_lookup_mode->value));
+        EXPECT_EQ(std::get<std::string>(type_lookup_mode->value), "derived_type_file");
+        EXPECT_EQ(std::ranges::count_if(captured_type_map.spans(), [](const auto& span) {
+                      return span.name == "storage.sqlite_entity_query.type_file_by_path";
+                  }),
+                  1U);
+    }
     bool resolved_type_symbol = false;
     for (const auto& entry : type_map.at("entries").array()) {
         const auto& range = entry.at("range");

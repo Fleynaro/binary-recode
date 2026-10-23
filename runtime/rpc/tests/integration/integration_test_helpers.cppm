@@ -252,21 +252,28 @@ void make_tree_writable(const std::filesystem::path& root) {
     return std::nullopt;
 }
 
-/// Waits for the replacement's durable marker without assuming the launched target exits on its own.
-/// @param marker_path The file the runtime-patch hook appends after it begins executing.
-/// @param timeout The maximum time to wait for the hook to create the marker.
-/// @return True once the marker exists as a regular file; false if the deadline expires first.
+/// Waits until the replacement's marker contains enough bytes to be read as a complete record.
+/// @param marker_path The file the runtime-patch hook creates before writing its marker bytes.
+/// @param expected_size The minimum marker length the caller must observe before reading the file.
+/// @param timeout The maximum time to wait for the complete marker bytes.
+/// @return True once a regular marker file reaches the expected size; false if the deadline expires first.
 [[nodiscard]] bool wait_for_runtime_patch_marker(const std::filesystem::path& marker_path,
-                                                 std::chrono::milliseconds timeout) {
+                                                 std::uintmax_t expected_size, std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::error_code error;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (std::filesystem::is_regular_file(marker_path, error) && !error)
-            return true;
+        if (std::filesystem::is_regular_file(marker_path, error) && !error) {
+            const auto actual_size = std::filesystem::file_size(marker_path, error);
+            if (!error && actual_size >= expected_size)
+                return true;
+        }
         error.clear();
         std::this_thread::sleep_for(std::chrono::milliseconds{25});
     }
-    return std::filesystem::is_regular_file(marker_path, error) && !error;
+    if (!std::filesystem::is_regular_file(marker_path, error) || error)
+        return false;
+    const auto actual_size = std::filesystem::file_size(marker_path, error);
+    return !error && actual_size >= expected_size;
 }
 #endif
 } // namespace recode::runtime::rpc::tests

@@ -255,6 +255,102 @@ data_object_refresh_keys(std::span<const recode::core::DataObject> objects) {
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
 
+namespace recode::runtime::project::detail {
+
+namespace core = recode::core;
+
+/// Gives imported initialized bytes precedence while retaining PE section metadata and fallback reads.
+class LayeredMemoryProvider final : public core::contracts::IMemoryProvider {
+public:
+    /// Combines a parsed executable image with the memory bytes captured by a project migration.
+    /// @param base Immutable PE image used for section metadata and reads outside imported overlays.
+    /// @param overlays Exact memory slices that take precedence over the original PE image.
+    LayeredMemoryProvider(std::shared_ptr<const core::contracts::IMemoryProvider> base,
+                          std::vector<ProjectMemoryOverlaySegment> overlays)
+        : base_(std::move(base)), overlays_(std::move(overlays)) {
+        std::ranges::sort(overlays_, {}, [](const auto& overlay) {
+            return std::pair{overlay.start.space.name(), overlay.start.offset};
+        });
+    }
+
+    /// Returns a stable identity for the base image and every imported overlay segment.
+    /// @return Versioned fingerprint, or the base provider's diagnostic when unavailable.
+    [[nodiscard]] core::Result<std::string> content_fingerprint() const override {
+        const auto base_fingerprint = base_->content_fingerprint();
+        if (!base_fingerprint)
+            return std::unexpected(base_fingerprint.error());
+        std::string identity = "project-memory-overlay.v1\n" + *base_fingerprint + "\n";
+        for (const auto& overlay : overlays_) {
+            identity.append(overlay.start.space.name());
+            identity.push_back(':');
+            identity.append(std::to_string(overlay.start.offset));
+            identity.push_back(':');
+            identity.append(core::sha256_digest_hex(std::span<const core::Byte>{overlay.bytes}));
+            identity.push_back('\n');
+        }
+        return "project-memory-overlay-sha256-v1-" + core::sha256_digest_hex(identity);
+    }
+
+    /// Reads a mapped PE range and replaces any overlapping bytes with the imported memory snapshot.
+    /// @param address Starting address of the requested memory read.
+    /// @param size Number of bytes to read.
+    /// @return Exact layered bytes, or the base provider's address/range diagnostic.
+    [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
+        if (size > std::numeric_limits<std::uint64_t>::max() - address.offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migrated memory read exceeds the address space"));
+        auto result = base_->read(address, size);
+        if (!result)
+            return std::unexpected(result.error());
+        auto bytes = result->values();
+        const auto read_end = address.offset + static_cast<std::uint64_t>(size);
+        for (const auto& overlay : overlays_) {
+            if (overlay.start.space != address.space || overlay.bytes.empty() ||
+                overlay.bytes.size() > std::numeric_limits<std::uint64_t>::max() - overlay.start.offset)
+                continue;
+            const auto overlay_end = overlay.start.offset + static_cast<std::uint64_t>(overlay.bytes.size());
+            const auto overlap_start = std::max(address.offset, overlay.start.offset);
+            const auto overlap_end = std::min(read_end, overlay_end);
+            if (overlap_start >= overlap_end)
+                continue;
+            const auto overlay_offset = static_cast<std::size_t>(overlap_start - overlay.start.offset);
+            const auto result_offset = static_cast<std::size_t>(overlap_start - address.offset);
+            const auto overlap_size = static_cast<std::size_t>(overlap_end - overlap_start);
+            // Replace only the intersecting slice so imported bytes preserve the original address layout.
+            std::copy_n(overlay.bytes.begin() + static_cast<std::ptrdiff_t>(overlay_offset), overlap_size,
+                        bytes.begin() + static_cast<std::ptrdiff_t>(result_offset));
+        }
+        return core::Bytes{std::move(bytes)};
+    }
+
+    /// Returns the PE region containing the requested address.
+    /// @param address Address whose containing region is requested.
+    /// @return Base-image region when mapped, otherwise no value.
+    [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
+        return base_->region_at(std::move(address));
+    }
+
+    /// Returns the PE section map used to classify code, read-only data, and writable ranges.
+    /// @return Owned mapped-region snapshots from the base image.
+    [[nodiscard]] std::vector<core::MemoryRegion> regions() const override {
+        return base_->regions();
+    }
+
+    /// Preserves any volatile-range declarations from the wrapped provider.
+    /// @return Volatile ranges reported by the base provider.
+    [[nodiscard]] std::vector<core::AddressRange> volatile_ranges() const override {
+        return base_->volatile_ranges();
+    }
+
+private:
+    /// Immutable PE provider retained for reads outside imported snapshots and section classification.
+    std::shared_ptr<const core::contracts::IMemoryProvider> base_;
+    /// Ordered imported memory ranges whose saved contents override original executable bytes.
+    std::vector<ProjectMemoryOverlaySegment> overlays_;
+};
+
+} // namespace recode::runtime::project::detail
+
 export namespace recode::runtime::project {
 
 namespace core = recode::core;
@@ -283,12 +379,23 @@ inline constexpr std::size_t maximum_automatic_analysis_pending_payload_bytes{32
 /// Stops one automatic drain from looping forever if a producer feedback cycle does not reach quiescence.
 inline constexpr std::size_t maximum_automatic_analysis_waves{8U};
 
-
-
-
-
-
-
+/// Reports the durable files and immutable snapshot size produced by one project migration commit.
+struct ProjectMigrationCommitSummary final {
+    /// Revision assigned to the compact migration event after projection application.
+    core::Revision revision;
+    /// Canonical NDJSON snapshot length stored in the immutable object store.
+    std::uint64_t snapshot_bytes{};
+    /// Physical bytes used by the content-addressed immutable snapshot pack.
+    std::uint64_t snapshot_stored_bytes{};
+    /// Current size of the authoritative append-only event log.
+    std::uint64_t events_log_bytes{};
+    /// Current SQLite projection database size including active WAL/SHM sidecars.
+    std::uint64_t projection_bytes{};
+    /// Total immutable object-store file size.
+    std::uint64_t object_store_bytes{};
+    /// Total `.recode` directory size, including metadata, event log, projections, and immutable objects.
+    std::uint64_t project_bytes{};
+};
 
 /// Owns one project's lifecycle, services, authoritative history, and current projection.
 class ProjectSession final : public core::contracts::ICommandHandler,
@@ -331,7 +438,14 @@ public:
                                                 "Verify the configured project path and available disk permissions.");
             return fail_open("create_directory", diagnostic);
         }
-        auto object_store = storage_objects::ObjectStore::open(config.directory / "objects");
+        // Whole-project migration snapshots can exceed four GiB even though the store retains only one bounded
+        // segment in memory at a time. Give project objects a finite 32 GiB ceiling and compress their independent
+        // segments so replayable history does not duplicate multi-gigabyte JSON snapshots on disk.
+        storage_objects::ObjectStoreOptions object_store_options;
+        object_store_options.codec = storage_objects::ObjectCodec::zstd_frame;
+        object_store_options.maximum_object_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+        auto object_store = storage_objects::ObjectStore::open(
+            config.directory / "objects", object_store_options);
         if (!object_store)
             return fail_open("object_store", object_store.error());
         telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
@@ -782,6 +896,15 @@ public:
         return dependency_index_->get_artifact(function_identity, fingerprint);
     }
 
+    /// Reads terminal no-code identities so source publication can omit functions without a valid instruction.
+    /// @return Sorted identities whose current durable decompilation task recorded a no-code result, or a storage error.
+    [[nodiscard]] core::Result<std::vector<std::string>> no_code_function_identities() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project decompilation index is unavailable"));
+        return dependency_index_->no_code_function_identities();
+    }
+
     /// Enqueues missing durable work and waits until its current artifact has been atomically published.
     /// @param function_identity Stable function ID selected from the current project snapshot.
     /// @param timeout Maximum caller wait; durable work remains queued if this observation times out.
@@ -819,6 +942,16 @@ public:
                 return std::unexpected(current.error());
             else if (current->has_value())
                 return std::move(current->value());
+        }
+        if (!force_refresh) {
+            const auto terminal_no_code = dependency_index_->has_no_code_result(function_identity, fingerprint);
+            if (!terminal_no_code)
+                return std::unexpected(terminal_no_code.error());
+            if (*terminal_no_code)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unsupported,
+                    "This function has no complete instruction inside its imported body range",
+                    "Repair or reanalyze the function body before requesting a native source artifact."));
         }
         if (cancellation.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
@@ -900,6 +1033,17 @@ public:
                 return std::move(artifact->value());
             }
             if (task->status == "completed" || task->status == "superseded") {
+                // A durable no-code completion intentionally has no artifact. Treat its result key as terminal here;
+                // otherwise this waiter would create successor rows forever for an unchanged impossible body range.
+                if (task->status == "completed" && task->result_key.starts_with("no_code:")) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::unsupported,
+                        "This function has no complete instruction inside its imported body range",
+                        "Repair or reanalyze the function body before requesting a native source artifact.");
+                    span.attribute("recode.task.decompilation_outcome", "no_code");
+                    span.result("no_code");
+                    return std::unexpected(error);
+                }
                 // A newer request may arrive after this generation commits but before its waiter observes the
                 // artifact; the index then correctly hides the old result, so join or create the pending successor.
                 const auto successor = task_queue_->enqueue_page(std::span{&request, 1U});
@@ -937,14 +1081,133 @@ public:
         return dependency_index_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
     }
 
+    /// Stores one normalized migration snapshot and commits a compact event that makes it replayable.
+    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// @param format_id Stable migration format identity registered by a provider.
+    /// @param source_name Display-safe source Program name.
+    /// @param source_path Canonical file or folder path selected for migration.
+    /// @param source_snapshot_id Provider identity or digest describing the exported source state.
+    /// @param entity_counts_json Compact JSON object mapping normalized entity families to exact counts.
+    /// @param source_metadata_json Provider-neutral source metadata retained for future readers.
+    /// @return Durable revision and measured project storage totals, or a storage/event diagnostic.
+    [[nodiscard]] core::Result<ProjectMigrationCommitSummary> import_migration_snapshot(
+        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+        std::string source_metadata_json) {
+        std::scoped_lock lock{mutex_};
+        if (state_.status == ProjectStatus::closed || !object_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::project_closed, "Project migration requires an open project session"));
+        telemetry::Span span{"project.migration.commit_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.migration.format_id", format_id);
+        std::ifstream snapshot(snapshot_path, std::ios::binary);
+        if (!snapshot)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "The normalized migration snapshot is not readable",
+                "Verify temporary-file access and retry the migration."));
+        const auto stored = object_store_->write_stream("project-migration", 1U, snapshot);
+        if (!stored) {
+            span.fail(stored.error(), "write_snapshot_object");
+            return std::unexpected(stored.error());
+        }
+        span.attribute("recode.migration.snapshot_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           stored->reference.byte_length, std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.migration.snapshot_stored_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           stored->stored_byte_length, std::numeric_limits<std::int64_t>::max())));
+        const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
+        const auto event = core::events::project_migration_imported(
+            config_.id, std::move(format_id), std::move(source_name), std::move(source_path),
+            std::move(source_snapshot_id), stored->reference.object_namespace, stored->reference.object_id.value(),
+            stored->reference.schema_version, stored->reference.byte_length, std::move(entity_counts_json),
+            std::move(source_metadata_json), correlation);
+        const auto committed = commit(std::span{&event, 1U}, std::nullopt);
+        if (!committed) {
+            span.fail(committed.error(), "commit_migration_event");
+            return std::unexpected(committed.error());
+        }
+
+        std::error_code error;
+        const auto file_size = [&error](const std::filesystem::path& path) -> core::Result<std::uint64_t> {
+            if (!std::filesystem::exists(path, error)) {
+                if (error)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure, "Unable to inspect a project migration output file"));
+                return 0U;
+            }
+            const auto size = std::filesystem::file_size(path, error);
+            if (error)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to measure a project migration output file"));
+            return size;
+        };
+        std::uint64_t projection_bytes{};
+        for (const auto suffix : {"projection.sqlite", "projection.sqlite-wal", "projection.sqlite-shm"}) {
+            const auto size = file_size(config_.directory / suffix);
+            if (!size)
+                return std::unexpected(size.error());
+            projection_bytes += *size;
+        }
+        std::uint64_t object_store_bytes{};
+        for (std::filesystem::recursive_directory_iterator iterator{config_.directory / "objects", error}, end;
+             iterator != end && !error; iterator.increment(error)) {
+            if (iterator->is_regular_file(error) && !error) {
+                const auto size = iterator->file_size(error);
+                if (!error)
+                    object_store_bytes += size;
+            }
+        }
+        if (error) {
+            const auto failure = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to measure the immutable migration object store");
+            span.fail(failure, "measure_object_store");
+            return std::unexpected(failure);
+        }
+        const auto log_bytes = file_size(config_.directory / "events.log");
+        if (!log_bytes)
+            return std::unexpected(log_bytes.error());
+        std::uint64_t project_bytes{};
+        const auto metadata_root = config_.directory.parent_path();
+        for (std::filesystem::recursive_directory_iterator iterator{metadata_root, error}, end;
+             iterator != end && !error; iterator.increment(error)) {
+            if (iterator->is_regular_file(error) && !error) {
+                const auto size = iterator->file_size(error);
+                if (!error)
+                    project_bytes += size;
+            }
+        }
+        if (error) {
+            const auto failure = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to measure completed project migration storage");
+            span.fail(failure, "measure_project_size");
+            return std::unexpected(failure);
+        }
+        span.attribute("recode.project.migration.revision", static_cast<std::int64_t>(state_.revision.value));
+        span.attribute("recode.project.migration.events_log_bytes", static_cast<std::int64_t>(*log_bytes));
+        span.attribute("recode.project.migration.projection_bytes", static_cast<std::int64_t>(projection_bytes));
+        span.attribute("recode.project.migration.object_store_bytes", static_cast<std::int64_t>(object_store_bytes));
+        span.attribute("recode.project.migration.project_bytes", static_cast<std::int64_t>(project_bytes));
+        span.result("snapshot_committed");
+        return ProjectMigrationCommitSummary{state_.revision, stored->reference.byte_length,
+                                             stored->stored_byte_length, *log_bytes, projection_bytes,
+                                             object_store_bytes, project_bytes};
+    }
+
 private:
     /// Starts the resumable scanner after recovery; deferred compositions gate admission at the initialization barrier.
     /// @return Success when the worker thread is created, or a resource diagnostic when the runtime cannot start it.
     [[nodiscard]] core::Result<void> start_dependency_backfill_worker() {
         if (dependency_backfill_thread_.joinable())
             return {};
+        // The scanner outlives project-open and must retain its trace and bounded test-capture state for page-level
+        // diagnostics; without this snapshot its asynchronous spans are detached from the migration operation.
+        const auto parent_context = telemetry::capture_context();
         try {
-            dependency_backfill_thread_ = std::jthread([this](std::stop_token stop) {
+            dependency_backfill_thread_ = std::jthread([this, parent_context](std::stop_token stop) {
+                telemetry::ContextScope context_scope{parent_context};
                 run_dependency_backfill(stop);
             });
         } catch (const std::system_error& error) {
@@ -1272,6 +1535,10 @@ private:
                 const auto diagnostic = core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
                     "Dependency backfill page could not be committed and will be retried", error.what());
+                telemetry::Span failure_span{"runtime.dependency_backfill.failure", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "dependency_backfill"};
+                failure_span.attribute("recode.project.id", config_.id.value());
+                failure_span.fail(error.what());
                 report_error("page", diagnostic);
                 if (owns_lease)
                     static_cast<void>(dependency_index_->release_backfill(lease_owner));
@@ -1280,6 +1547,10 @@ private:
                 const auto diagnostic = core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
                     "Dependency backfill failed with an unknown runtime error");
+                telemetry::Span failure_span{"runtime.dependency_backfill.failure", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "dependency_backfill"};
+                failure_span.attribute("recode.project.id", config_.id.value());
+                failure_span.fail(diagnostic.message);
                 report_error("page", diagnostic);
                 if (owns_lease)
                     static_cast<void>(dependency_index_->release_backfill(lease_owner));
@@ -1328,6 +1599,58 @@ private:
                 return std::unexpected(removed.error());
             span.result("obsolete_function");
             return task_queue::TaskHandlerResult{"obsolete:function_unavailable", false};
+        }
+
+        const auto& selected_function = selected->value();
+        const auto selected_ranges = selected_function.body.ranges();
+        const bool migrated_one_byte_body = selected_function.analysis_status == "migrated" &&
+                                            selected_ranges.size() == 1U &&
+                                            selected_ranges.front().start == selected_function.key.entry &&
+                                            selected_ranges.front().end == selected_function.key.entry;
+        if (migrated_one_byte_body && !query_snapshot->instruction_at(selected_function.key.entry)) {
+            // GZF keeps executable bytes even when Ghidra saved no listing row; admit a one-byte instruction such as
+            // RET, and classify only opcodes whose decoded length cannot fit the authoritative imported body.
+            bool decoded_instruction_exceeds_body{};
+            if (decompiler_memory_ && architecture_ && architecture_->language_id.starts_with("x86:LE:")) {
+                const auto region = decompiler_memory_->region_at(selected_function.key.entry);
+                if (region && region->range.end.space == selected_function.key.entry.space &&
+                    region->range.end.offset >= selected_function.key.entry.offset) {
+                    const auto available = region->range.end.offset - selected_function.key.entry.offset + 1U;
+                    const auto decode_size = static_cast<std::size_t>(std::min<std::uint64_t>(available, 15U));
+                    const auto bytes = decompiler_memory_->read(selected_function.key.entry, decode_size);
+                    if (bytes && !bytes->empty()) {
+                        core::ProcessorContext context;
+                        if (architecture_->language_id == "x86:LE:64:default")
+                            context = decompiler_service::x86_64_processor_context();
+                        else if (architecture_->language_id == "x86:LE:32:default")
+                            context = core::ProcessorContext{{{"addrsize", 1}, {"opsize", 1},
+                                                              {"rexprefix", 0}, {"longMode", 0}}};
+                        const core::contracts::DecodeRequest request{selected_function.key.entry, *bytes,
+                                                                     std::move(context)};
+                        const auto decoded = decoder_->decode(request);
+                        decoded_instruction_exceeds_body = decoded && decoded->length > 1U;
+                    }
+                }
+            }
+            if (decoded_instruction_exceeds_body) {
+                constexpr std::string_view no_code_result{"no_code:instruction_exceeds_function_body"};
+                const auto completed = dependency_index_->complete_no_code_task(
+                    static_cast<std::uint64_t>(task.task_id), task.function_identity,
+                    decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected_function),
+                    query_snapshot->current_revision().value, task.lease_owner, no_code_result);
+                if (!completed)
+                    return std::unexpected(completed.error());
+                const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
+                                         ? std::string_view{"no_code"}
+                                         : std::string_view{"superseded"};
+                span.attribute("recode.task.decompilation_outcome", "instruction_exceeds_function_body");
+                span.result(outcome);
+                return task_queue::TaskHandlerResult{
+                    std::string{*completed == decompilation_index::ArtifactPublicationStatus::published
+                                    ? no_code_result
+                                    : std::string_view{"superseded"}},
+                    true};
+            }
         }
 
         const auto publish_source_and_complete = [&](const decompilation_index::FunctionArtifactEnvelope& artifact)
@@ -1393,7 +1716,8 @@ private:
         request.function = selected->value();
         request.read_revision = query_snapshot->current_revision();
         request.providers = core::contracts::ProviderContext{
-            std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_), image_, query_snapshot, architecture_};
+            std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
+            decompiler_memory_ ? decompiler_memory_ : image_, query_snapshot, architecture_};
         const auto native_result = decompiler_->decompile_now(request);
         if (stop.stop_requested())
             return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
@@ -1689,7 +2013,92 @@ public:
             decoder_read_handle_.store(decoder_, std::memory_order_release);
         if (loaded)
             image_read_handle_.store(image_, std::memory_order_release);
+        if (loaded)
+            decompiler_memory_ = image_;
         return loaded;
+    }
+
+    /// Opens the imported executable and binds saved memory to the ordinary native decompiler services.
+    /// This setup is derived from the migration snapshot and deliberately commits no per-function or per-instruction
+    /// events, preserving the compact migration event history.
+    /// @param executable_path Project-local PE materialized from the common migration File Bytes entity.
+    /// @param overlays Imported initialized memory slices that override original PE bytes.
+    /// @return Preferred image base needed by listing and address rendering, or a load/architecture diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
+        const std::filesystem::path& executable_path, std::vector<ProjectMemoryOverlaySegment> overlays) {
+        const auto current_operation_id = telemetry::current_operation_id();
+        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
+        telemetry::Span span{"project.migration.decompiler_context", operation_id,
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.migration.memory_overlay_count", static_cast<std::int64_t>(overlays.size()));
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed, "Project is closed");
+            span.fail(error, "project_closed");
+            return std::unexpected(error);
+        }
+        for (const auto& overlay : overlays) {
+            if (overlay.start.space.name() != "ram" || overlay.bytes.empty() ||
+                overlay.bytes.size() > std::numeric_limits<std::uint64_t>::max() - overlay.start.offset) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migrated memory contains an invalid address range");
+                span.fail(error, "validate_memory_overlays");
+                return std::unexpected(error);
+            }
+        }
+        core::BinaryArtifact artifact;
+        artifact.id = core::ArtifactId{config_.id.value() + ".migration-image"};
+        artifact.display_name = executable_path.filename().string();
+        artifact.format = "PE";
+        artifact.locator = executable_path.string();
+        artifact.primary = true;
+        auto loaded = loader_.load(artifact, config_.load_options);
+        if (!loaded) {
+            span.fail(loaded.error(), "parse_migrated_executable");
+            return std::unexpected(loaded.error());
+        }
+        auto image = loader_.open(executable_path, config_.load_options);
+        if (!image) {
+            span.fail(image.error(), "open_migrated_memory_image");
+            return std::unexpected(image.error());
+        }
+        std::filesystem::path specification = config_.sleigh_specification;
+        if (specification.empty()) {
+            const auto& language = loaded->architecture.language_id;
+            // The runtime currently bundles native specifications for its supported x86 PE architectures.
+            if (language == "x86:LE:64:default")
+                specification = std::filesystem::path{SLEIGH_RUNTIME_SPECIFICATION_DIR} / "x86-64.sla";
+            else if (language == "x86:LE:32:default")
+                specification = std::filesystem::path{SLEIGH_RUNTIME_SPECIFICATION_DIR} / "x86.sla";
+            else {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::unsupported,
+                    "The migrated executable architecture has no configured Sleigh specification",
+                    "Use a supported x86 PE project or provide a matching Sleigh specification.");
+                span.fail(error, "select_migrated_architecture");
+                return std::unexpected(error);
+            }
+        }
+        auto decoder = sleigh_service::SleighService::open(specification);
+        if (!decoder) {
+            span.fail(decoder.error(), "open_migrated_decoder");
+            return std::unexpected(decoder.error());
+        }
+        auto layered_memory = std::make_shared<detail::LayeredMemoryProvider>(*image, std::move(overlays));
+        image_ = std::move(*image);
+        decoder_ = std::move(*decoder);
+        decoder_read_handle_.store(decoder_, std::memory_order_release);
+        image_read_handle_.store(image_, std::memory_order_release);
+        architecture_ = std::make_shared<core::ArchitectureDescription>(loaded->architecture);
+        decompiler_memory_ = std::move(layered_memory);
+        decompiler_ = std::make_shared<decompiler_service::DecompilerService>(specification, projection_,
+                                                                              decompiler_memory_);
+        config_.sleigh_specification = specification;
+        span.attribute("recode.sleigh.language_id", architecture_->language_id);
+        span.attribute("recode.sleigh.sla_filename", specification.filename().string());
+        span.result("ready");
+        return loaded->details.image_base;
     }
 
     /// Starts analysis with the established complete native profile.
@@ -1817,14 +2226,9 @@ public:
             schedule_pending_automatic_analysis();
         return result;
     }
-    /// Queues native decompilation of one current function snapshot at the requested priority.
-    ///
-    /// `function` identifies the current snapshot; `priority` controls worker scheduling, and
-    /// `wait_for_capacity` blocks only this caller while a full queue drains.
-    /// It returns a task; a missing function snapshot produces a failed task.
-    /// The request is queued as one worker operation and may outlive this method call.
-    /// The root function and query providers share one immutable revision snapshot through completion.
-    /// @param function Function identity or snapshot to process.
+    /// Prepares native decompilation for one function key and uses an imported snapshot when no native row exists.
+    /// The request captures one immutable query revision and may outlive this method after worker admission.
+    /// @param function Stable function identity whose entry point must resolve in the query or imported fallback.
     /// @param priority Scheduling priority assigned to the work.
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
     /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
@@ -1836,7 +2240,8 @@ public:
               workers::WorkPriority priority = workers::WorkPriority::interactive,
               bool wait_for_capacity = false,
               std::vector<core::VariableDescription> local_variable_overrides = {},
-              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
+              std::optional<core::FunctionSignature> signature_override = std::nullopt,
+              std::optional<core::FunctionSnapshot> imported_function = std::nullopt) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.prepare", operation_id, telemetry::SpanKind::internal, "project"};
@@ -1861,6 +2266,10 @@ public:
         }
         const auto read_revision = query_snapshot->current_revision();
         auto current = query_snapshot->function_at(function.entry);
+        // Migration snapshots live in the provider-neutral entity projection instead of one event per function.
+        // RPC source materialization passes its selected immutable snapshot through this fallback.
+        if (!current && imported_function && config_.primary_artifact.format != "PE")
+            current = std::move(imported_function);
         if (!current || !decompiler_) {
             const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "No decoded function/decompiler is available");
@@ -1875,7 +2284,7 @@ public:
         request.read_revision = read_revision;
         request.providers =
             core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-                                             image_, query_snapshot, architecture_};
+                                             decompiler_memory_ ? decompiler_memory_ : image_, query_snapshot, architecture_};
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
         span.attribute("recode.function.address", core::format_address(current->key.entry));
@@ -1908,14 +2317,30 @@ public:
         }
     }
 
-    /// Decompiles function keys in bounded worker-pool waves and preserves their input order.
-    ///
-    /// `functions` are submitted in order and `consume_wave` receives each bounded result span with its first index.
-    /// It returns an error on submission, worker, or consumer failure after draining the active wave.
-    /// The consumer span is valid only for its call, so no project-sized result vector is retained.
-    /// @param functions Function identities or snapshots to decompile as one batch.
-    /// @param consume_wave Callback that consumes one coalesced trigger wave.
-    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
+    /// Queues decompilation for one complete function snapshot while preferring any newer canonical project row.
+    /// @param function Immutable function snapshot selected by the project or imported migration projection.
+    /// @param priority Scheduling class assigned to the native decompilation.
+    /// @param wait_for_capacity Whether submission waits for bounded worker-queue capacity.
+    /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
+    /// @param signature_override Optional ABI snapshot that preserves an inferred prototype during local type edits.
+    /// @return A queued decompilation task, or a failed task when the snapshot or native services are unavailable.
+    [[nodiscard]] workers::Task<core::Result<core::Decompilation>>
+    decompile(core::FunctionSnapshot function,
+              workers::WorkPriority priority = workers::WorkPriority::interactive,
+              bool wait_for_capacity = false,
+              std::vector<core::VariableDescription> local_variable_overrides = {},
+              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
+        auto key = function.key;
+        return decompile(std::move(key), priority, wait_for_capacity, std::move(local_variable_overrides),
+                         std::move(signature_override), std::move(function));
+    }
+
+    /// Decompiles function snapshots in bounded worker-pool waves and preserves their input order.
+    /// Each consumer span is valid only during its callback, so no project-sized result vector is retained.
+    /// @param functions Immutable function snapshots to decompile as one batch.
+    /// @param consume_wave Callback receiving the first input index and one bounded result span.
+    /// @return Success after all waves are consumed, or a submission, worker, or consumer diagnostic.
+    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionSnapshot> functions,
                                                      const core::contracts::DecompilationBatchConsumer& consume_wave) {
         telemetry::Span span{"project.decompile.batch", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
@@ -3460,6 +3885,8 @@ private:
     pe_service::PeLoaderService loader_;
     /// Binary image associated with the selected process or project.
     std::shared_ptr<pe_service::PeImage> image_;
+    /// Memory provider consumed by decompilation; migrated sessions layer saved memory over the original PE image.
+    std::shared_ptr<const core::contracts::IMemoryProvider> decompiler_memory_;
     /// P-code decoder used to interpret instruction bytes.
     std::shared_ptr<sleigh_service::SleighService> decoder_;
     /// Decompiler service used to lift analyzed functions.

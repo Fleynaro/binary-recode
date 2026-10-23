@@ -183,6 +183,60 @@ TEST(RuntimeDependencyIndex, SourceArtifactRemainsRunningUntilOutputIsPublished)
     EXPECT_EQ(after_output->result_key, "source:" + std::to_string(enqueued->front().task_id));
 }
 
+/// Verifies a no-code result atomically completes its task and does not re-enter resumable dependency backfill.
+TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameInputs) {
+    ScopedDependencyIndexDirectory directory{"no-code-terminal"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code",
+                                     "function:no-code", R"({"schemaVersion":1})", "input:5", 5U, 10,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code", "input:5", 5U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "completed");
+    EXPECT_EQ(stored_task->result_key, "no_code:instruction_exceeds_function_body");
+    const auto no_code = (*index)->has_no_code_result("function:no-code", "input:5");
+    ASSERT_TRUE(no_code) << (no_code ? "" : no_code.error().message);
+    EXPECT_TRUE(*no_code);
+
+    const auto lease = (*index)->claim_backfill("lease:backfill", 5U, 1U);
+    ASSERT_TRUE(lease) << (lease ? "" : lease.error().message);
+    ASSERT_TRUE(*lease);
+    const std::array<std::pair<std::string, std::string>, 1> staged{{{"function:no-code", "input:5"}}};
+    const auto unresolved = (*index)->stage_backfill_functions("lease:backfill", staged);
+    ASSERT_TRUE(unresolved) << (unresolved ? "" : unresolved.error().message);
+    EXPECT_TRUE(unresolved->empty());
+    ASSERT_TRUE((*index)->advance_backfill("lease:backfill", std::nullopt, {}, true));
+    ASSERT_TRUE((*index)->reconcile_coverage(5U));
+    const auto coverage = (*index)->coverage();
+    ASSERT_TRUE(coverage) << (coverage ? "" : coverage.error().message);
+    EXPECT_TRUE(coverage->complete);
+    EXPECT_EQ(coverage->total_functions, 1U);
+    EXPECT_EQ(coverage->complete_functions, 1U);
+
+    auto reopened = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code");
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto restored = (*reopened)->has_no_code_result("function:no-code", "input:5");
+    ASSERT_TRUE(restored) << (restored ? "" : restored.error().message);
+    EXPECT_TRUE(*restored);
+}
+
 /// Verifies a newer generation queued during source publication prevents the older task from writing files.
 TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration) {
     ScopedDependencyIndexDirectory directory{"source-output-successor"};

@@ -87,6 +87,36 @@ TEST(SleighRuntime, DecodesRegisterMove) {
     expect_varnode(result->pcode[0].inputs[0], "register", 0x8U, 8U);
 }
 
+/// Verifies an isolated translator returns identical decoded semantics while avoiding the shared runtime lock.
+TEST(SleighRuntime, IsolatedRuntimeMatchesSharedDecoder) {
+    auto shared = make_decoder();
+    sleigh_runtime::Decoder isolated(
+        "x86-64.sla", sleigh_runtime::DecoderRuntimeSharing::isolated);
+    const std::array<std::uint8_t, 5> bytes{0xe8, 0x0b, 0x00, 0x00, 0x00};
+
+    const auto shared_result = shared.decode(0x140000100ULL, bytes, x86_64_context());
+    const auto isolated_result = isolated.decode(0x140000100ULL, bytes, x86_64_context());
+
+    ASSERT_TRUE(shared_result.has_value()) << shared_result.error().message;
+    ASSERT_TRUE(isolated_result.has_value()) << isolated_result.error().message;
+    EXPECT_EQ(isolated_result->length, shared_result->length);
+    EXPECT_EQ(isolated_result->mnemonic, shared_result->mnemonic);
+    EXPECT_EQ(isolated_result->assembly, shared_result->assembly);
+    ASSERT_EQ(isolated_result->operands.size(), shared_result->operands.size());
+    for (std::size_t index{}; index < shared_result->operands.size(); ++index) {
+        EXPECT_EQ(isolated_result->operands[index].text, shared_result->operands[index].text);
+        EXPECT_EQ(isolated_result->operands[index].kind, shared_result->operands[index].kind);
+        EXPECT_EQ(isolated_result->operands[index].value, shared_result->operands[index].value);
+    }
+    EXPECT_EQ(isolated_result->flow.kind, shared_result->flow.kind);
+    ASSERT_EQ(isolated_result->flow.target.has_value(), shared_result->flow.target.has_value());
+    if (shared_result->flow.target)
+        EXPECT_EQ(*isolated_result->flow.target, *shared_result->flow.target);
+    ASSERT_EQ(isolated_result->pcode.size(), shared_result->pcode.size());
+    for (std::size_t index{}; index < shared_result->pcode.size(); ++index)
+        EXPECT_EQ(isolated_result->pcode[index].opcode, shared_result->pcode[index].opcode);
+}
+
 /// Verifies convention setup resolves named aliases through the loaded SLA and reports unsupported names cleanly.
 TEST(SleighRuntime, ResolvesNamedRegisterStorage) {
     auto decoder = make_decoder();

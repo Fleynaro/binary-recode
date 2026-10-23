@@ -15,8 +15,58 @@ class TypeRendering final {
 public:
     /// Returns the C++ name of a declaration with its namespace path attached.
     /// @param type Canonical type descriptor whose namespace and identifier form one source name.
+    /// @return Namespace-qualified source name suitable for generated C++.
     [[nodiscard]] static std::string qualified_name(const core::DataTypeDescriptor& type) {
-        return type.namespace_name.empty() ? type.name : type.namespace_name + "::" + type.name;
+        const auto name = source_name(type);
+        const auto name_space = source_namespace_name(type.namespace_name);
+        return name_space.empty() ? name : name_space + "::" + name;
+    }
+
+    /// Returns the identifier used in generated C++ while preserving imported names in the project model.
+    /// @param type Canonical descriptor whose source spelling may differ from its archive display name.
+    /// @return A valid source identifier, with GZF scalar names mapped to ReCode's width-explicit aliases.
+    [[nodiscard]] static std::string source_name(const core::DataTypeDescriptor& type) {
+        if (type.kind == core::DataTypeKind::boolean)
+            return "bool";
+        // Built-in keywords are valid C type spellings and must not be escaped as user-defined identifiers.
+        // GZF may preserve these descriptors as unknown/typedef nodes, so their semantic name is also authoritative.
+        if (type.name == "wchar_t" || type.name == "char8_t" || type.name == "char16_t" ||
+            type.name == "char32_t" || type.name == "float" || type.name == "double")
+            return type.name;
+        if (type.source_archive && *type.source_archive == "ghidra.gzf") {
+            if (type.kind == core::DataTypeKind::void_type)
+                return "void_t";
+            if ((type.kind == core::DataTypeKind::signed_integer ||
+                 type.kind == core::DataTypeKind::unsigned_integer) &&
+                (type.size == 1U || type.size == 2U || type.size == 4U || type.size == 8U))
+                return std::string{type.kind == core::DataTypeKind::signed_integer ? "int" : "uint"} +
+                       std::to_string(type.size);
+            if (type.kind == core::DataTypeKind::floating_point && (type.size == 4U || type.size == 8U))
+                return "float" + std::to_string(type.size);
+        }
+        return source_identifier(type.name);
+    }
+
+    /// Sanitizes one archived namespace path for generated C++ declarations without changing saved metadata.
+    /// @param name_space Source category or namespace path joined with `::`.
+    /// @return Namespace path whose components are legal C++ identifiers, or an empty string for global scope.
+    [[nodiscard]] static std::string source_namespace_name(std::string_view name_space) {
+        std::string result;
+        std::size_t begin{};
+        while (begin < name_space.size()) {
+            const auto separator = name_space.find("::", begin);
+            const auto end = separator == std::string_view::npos ? name_space.size() : separator;
+            const auto component = name_space.substr(begin, end - begin);
+            if (!component.empty()) {
+                if (!result.empty())
+                    result += "::";
+                result += source_identifier(component);
+            }
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 2U;
+        }
+        return result;
     }
 
     /// Maps a canonical data type kind to the stable frontend wire category.
@@ -76,9 +126,10 @@ public:
     }
 
     /// Finds a whole identifier token so generated-source maps never select a substring of a larger name.
-    /// @param line Source line or log line to process.
-    /// @param token Cancellation token or authentication token associated with the operation.
-    /// @param start The start input used to identify or retrieve the requested value.
+    /// @param line Source line or log line to search.
+    /// @param token Exact identifier spelling to find as a standalone token.
+    /// @param start First source offset to include in the search.
+    /// @return Offset of the first whole-token match, or no value when none exists.
     [[nodiscard]] static std::optional<std::size_t> find_identifier(std::string_view line, std::string_view token,
                                                                     std::size_t start = 0U) {
         if (token.empty())
@@ -97,7 +148,37 @@ public:
         return std::nullopt;
     }
 
-    /// Resolves an ID to its readable base spelling, expanding pointer and array wrappers recursively.
+    /// Converts an arbitrary archived name or namespace component into a valid C++ identifier.
+    /// @param value Original identifier or category component from an external type manager.
+    /// @return Stable sanitized identifier; C++ keywords receive a suffix so declarations remain parseable.
+    [[nodiscard]] static std::string source_identifier(std::string_view value) {
+        std::string result;
+        result.reserve(value.size() + 1U);
+        for (const auto character : value) {
+            const auto byte = static_cast<unsigned char>(character);
+            result.push_back(std::isalnum(byte) || character == '_' ? character : '_');
+        }
+        if (result.empty())
+            result = "unnamed_type";
+        if (std::isdigit(static_cast<unsigned char>(result.front())) != 0)
+            result.insert(result.begin(), '_');
+        static const std::set<std::string_view> keywords{
+            "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case",
+            "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const",
+            "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await", "co_return", "co_yield",
+            "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
+            "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long",
+            "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq",
+            "private", "protected", "public", "register", "reinterpret_cast", "requires", "return", "short",
+            "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template", "this",
+            "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+            "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"};
+        if (keywords.contains(result))
+            result += "_recode";
+        return result;
+    }
+
+    /// Resolves an ID to a readable source spelling, expanding GZF scalar aliases and pointer/array wrappers.
     /// @param id Stable type identity to resolve.
     /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.
     /// @return The base spelling and wrapper suffixes used by generated declarations.
@@ -111,10 +192,22 @@ public:
             if (!active.insert(type->id).second)
                 return qualified_name(*type);
             std::string result;
-            if (type->kind == core::DataTypeKind::pointer)
+            if (type->kind == core::DataTypeKind::pointer && type->source_archive &&
+                *type->source_archive == "ghidra.gzf") {
+                const auto target = resolver(type->element_type);
+                if (target && target->kind == core::DataTypeKind::function_definition &&
+                    target->source_archive && *target->source_archive == "ghidra.gzf")
+                    result = source_declaration(current_id, {}, resolver);
+                else
+                    result = self(self, type->element_type) + "*";
+            } else if (type->kind == core::DataTypeKind::pointer)
                 result = self(self, type->element_type) + "*";
             else if (type->kind == core::DataTypeKind::array)
                 result = self(self, type->element_type) + "[" + std::to_string(type->element_count) + "]";
+            else if (type->kind == core::DataTypeKind::typedef_type && type->source_archive &&
+                     *type->source_archive == "ghidra.gzf" &&
+                     (type->name == "ulong64" || type->name == "ULONG64"))
+                result = self(self, type->element_type);
             else
                 result = qualified_name(*type);
             active.erase(type->id);
@@ -127,7 +220,7 @@ public:
     /// @param id Stable type identity to resolve.
     /// @param declarator Name or abstract declarator inserted into the C++ declaration.
     /// @param resolver Borrowed lookup that returns a descriptor copy or no value for an unknown ID.
-    /// @return A C++ type declaration such as `uint32_t values[4]` or `uint32_t (*pointer)[4]`.
+    /// @return A C++ declaration such as `uint32_t values[4]`, `uint32_t (*pointer)[4]`, or a typed function pointer.
     template <typename Resolver>
     [[nodiscard]] static std::string source_declaration(std::string_view id, std::string declarator,
                                                         const Resolver& resolver) {
@@ -151,6 +244,47 @@ public:
             } else if (type->kind == core::DataTypeKind::array) {
                 current_declarator += "[" + std::to_string(type->element_count) + "]";
                 result = self(self, type->element_type, std::move(current_declarator));
+            } else if (type->kind == core::DataTypeKind::typedef_type && type->source_archive &&
+                       *type->source_archive == "ghidra.gzf" &&
+                       (type->name == "ulong64" || type->name == "ULONG64")) {
+                result = self(self, type->element_type, std::move(current_declarator));
+            } else if (type->kind == core::DataTypeKind::function_definition && type->function_signature &&
+                       type->source_archive && *type->source_archive == "ghidra.gzf") {
+                const auto& signature = *type->function_signature;
+                auto convention = signature.calling_convention;
+                if (convention == "cdecl" || convention == "stdcall" || convention == "fastcall" ||
+                    convention == "thiscall" || convention == "vectorcall")
+                    convention = "__" + convention;
+                if (convention != "__cdecl" && convention != "__stdcall" && convention != "__fastcall" &&
+                    convention != "__thiscall" && convention != "__vectorcall")
+                    convention.clear();
+
+                result = source_spelling(signature.return_type, resolver);
+                if (current_declarator.empty()) {
+                    result += " ";
+                    if (!convention.empty())
+                        result += "(" + convention + ")";
+                    result += "(";
+                } else {
+                    result += " (";
+                    if (!convention.empty())
+                        result += convention + " ";
+                    result += current_declarator + ")(";
+                }
+                for (std::size_t index{}; index < signature.parameters.size(); ++index) {
+                    if (index != 0U)
+                        result += ", ";
+                    const auto& parameter = signature.parameters[index];
+                    result += self(self, parameter.type_id, parameter.name);
+                }
+                if (signature.variadic) {
+                    if (!signature.parameters.empty())
+                        result += ", ";
+                    result += "...";
+                } else if (signature.parameters.empty()) {
+                    result += "void";
+                }
+                result += ")";
             } else {
                 result = qualified_name(*type) + " " + current_declarator;
             }
