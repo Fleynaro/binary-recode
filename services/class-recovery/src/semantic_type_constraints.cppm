@@ -80,7 +80,7 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
     std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
     std::uint64_t transfer_relation_count{};
     for (std::uint32_t relation_index = 0U; relation_index < model.relations.size(); ++relation_index) {
-        const auto& relation = model.relations[relation_index];
+        const auto relation = model.relations.view(relation_index);
         const bool carries_interpretation = relation.kind == SemanticRelationKind::exact_bits ||
                                             relation.kind == SemanticRelationKind::call_argument ||
                                             relation.kind == SemanticRelationKind::call_return ||
@@ -145,7 +145,7 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
         if (adjacency == transfer_adjacency.end())
             continue;
         for (const auto relation_index : adjacency->second) {
-            const auto& relation = model.relations[relation_index];
+            const auto relation = model.relations.view(relation_index);
             if (relation.source_bits->end_bit != width)
                 continue;
 

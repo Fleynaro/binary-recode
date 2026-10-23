@@ -633,9 +633,11 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
 }
 
 /// Produces a sortable semantic identity that excludes relation support rows but includes every interpretation axis.
+/// @tparam Relation Owning relation value or allocation-free relation-table view.
 /// @param relation Relation fact whose machine meaning must remain distinct from other facts.
 /// @return Stable tuple key for grouping exact duplicate relations without losing separate callsite contexts.
-[[nodiscard]] auto semantic_relation_identity(const SemanticRelationFact& relation) {
+template <typename Relation>
+[[nodiscard]] auto semantic_relation_identity(const Relation& relation) {
     return std::tuple{
         std::to_underlying(relation.kind), relation.source_occurrence, relation.destination_occurrence,
         relation.source_bits.has_value(), relation.source_bits ? relation.source_bits->begin_bit : 0U,
@@ -657,39 +659,47 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     std::vector<std::size_t> relation_order(model.relations.size());
     std::iota(relation_order.begin(), relation_order.end(), 0U);
     std::ranges::stable_sort(relation_order, [&](std::size_t left, std::size_t right) {
-        return semantic_relation_identity(model.relations[left]) < semantic_relation_identity(model.relations[right]);
+        return semantic_relation_identity(model.relations.view(left)) <
+               semantic_relation_identity(model.relations.view(right));
     });
 
-    std::vector<std::pair<std::size_t, SemanticRelationFact>> unique_relations;
-    unique_relations.reserve(model.relations.size());
+    struct RelationGroup final {
+        std::size_t first_index{};
+        std::size_t begin{};
+        std::size_t end{};
+    };
+    std::vector<RelationGroup> relation_groups;
+    relation_groups.reserve(model.relations.size());
     for (std::size_t begin = 0U; begin < relation_order.size();) {
-        const auto& first = model.relations[relation_order[begin]];
-        const auto identity = semantic_relation_identity(first);
+        const auto identity = semantic_relation_identity(model.relations.view(relation_order[begin]));
         std::size_t end = begin + 1U;
         auto first_index = relation_order[begin];
-        auto merged = first;
         for (; end < relation_order.size() &&
-               semantic_relation_identity(model.relations[relation_order[end]]) == identity; ++end) {
+               semantic_relation_identity(model.relations.view(relation_order[end])) == identity; ++end) {
             const auto source_index = relation_order[end];
             first_index = std::min(first_index, source_index);
-            const auto& supports = model.relations[source_index].support_occurrences;
+        }
+        relation_groups.push_back(RelationGroup{first_index, begin, end});
+        begin = end;
+    }
+    std::ranges::sort(relation_groups, {}, &RelationGroup::first_index);
+    const auto removed_relations = model.relations.size() - relation_groups.size();
+    SemanticRelationFactTable canonical_relations;
+    canonical_relations.reserve(relation_groups.size());
+    for (const auto& group : relation_groups) {
+        auto merged = model.relations.get(relation_order[group.begin]);
+        merged.support_occurrences.clear();
+        for (auto position = group.begin; position < group.end; ++position) {
+            const auto supports = model.relations.view(relation_order[position]).support_occurrences;
             merged.support_occurrences.insert(merged.support_occurrences.end(), supports.begin(), supports.end());
         }
         std::ranges::sort(merged.support_occurrences);
         merged.support_occurrences.erase(
             std::unique(merged.support_occurrences.begin(), merged.support_occurrences.end()),
             merged.support_occurrences.end());
-        unique_relations.emplace_back(first_index, std::move(merged));
-        begin = end;
+        canonical_relations.push_back(std::move(merged));
     }
-    std::ranges::sort(unique_relations, {}, &std::pair<std::size_t, SemanticRelationFact>::first);
-    const auto removed_relations = model.relations.size() - unique_relations.size();
-    model.relations.clear();
-    model.relations.reserve(unique_relations.size());
-    for (auto& [first_index, relation] : unique_relations) {
-        static_cast<void>(first_index);
-        model.relations.push_back(std::move(relation));
-    }
+    model.relations = std::move(canonical_relations);
 
     std::set<std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
                         SemanticEvidenceStrength, std::uint32_t, SemanticTypeBoundKind,
@@ -757,7 +767,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     ProgramSemanticModel& model, std::span<const FunctionWork> work,
     const std::map<std::uint32_t, std::uint32_t>& callsite_contexts) {
     std::vector<std::unordered_set<GlobalDfgId>> storage_needed_by_function(model.functions.size());
-    for (const auto& relation : model.relations) {
+    for (const auto& relation : model.relations.views()) {
         if (relation.kind != SemanticRelationKind::call_argument)
             continue;
         for (const auto occurrence_index : {relation.source_occurrence, relation.destination_occurrence}) {
@@ -928,7 +938,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
 
                 for (std::uint32_t relation_index = 0U;
                      relation_index < model.relations.size(); ++relation_index) {
-                    const auto& relation = model.relations[relation_index];
+                    const auto relation = model.relations.view(relation_index);
                     if (relation.kind != SemanticRelationKind::call_argument ||
                         relation.boundary_occurrence != route.call_occurrence ||
                         relation.source_occurrence >= model.occurrences.size() ||
@@ -984,7 +994,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
                                     const auto corroborating_relation = std::ranges::find_if(
                                         route.argument_relation_indexes, [&](std::uint32_t relation_index) {
                                             return relation_index < model.relations.size() &&
-                                                model.relations[relation_index].source_occurrence == *base_root;
+                                                model.relations.view(relation_index).source_occurrence == *base_root;
                                         });
                                     const SemanticMemoryGuardFieldBinding binding{
                                         alternative_index, predicate_index, is_left_operand, field_index, *base_root,
@@ -1072,7 +1082,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     const ProgramSemanticModel& model, std::uint32_t relation_index) {
     if (relation_index >= model.relations.size())
         return std::nullopt;
-    const auto& relation = model.relations[relation_index];
+    const auto relation = model.relations.view(relation_index);
     const auto role = semantic_relation_use_role(relation.kind);
     const auto no_context = std::numeric_limits<std::uint32_t>::max();
     if (!role || relation.source_occurrence >= model.occurrences.size() ||
@@ -1391,7 +1401,7 @@ struct SemanticUseObservationBuildResult final {
             relation_budget_exhausted = true;
             break;
         }
-        const auto& relation = model.relations[relation_index];
+        const auto relation = model.relations.view(relation_index);
         const auto role = semantic_relation_use_role(relation.kind);
         if (!role)
             continue;
@@ -2198,7 +2208,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     /// Maps relation direction to the interpretation role whose dependency is being resumed.
     /// @param relation Relation row carried by one pointer transfer.
     /// @return The narrowest existing role represented by that relation category.
-    const auto role_for_transfer = [&](const SemanticRelationFact& relation) {
+    const auto role_for_transfer = [&](const auto& relation) {
         // Machine-use observations refine ambiguous memory-value edges; other relations have a direct role mapping.
         switch (relation.kind) {
         case SemanticRelationKind::address_expression: return SemanticUseRole::memory_address;
@@ -2218,7 +2228,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
 
     std::map<std::uint32_t, std::vector<PointerTransfer>> transfers_by_source;
     for (std::uint32_t relation_index = 0U; relation_index < model.relations.size(); ++relation_index) {
-        const auto& relation = model.relations[relation_index];
+        const auto relation = model.relations.view(relation_index);
         if (relation.kind == SemanticRelationKind::address_expression && relation.byte_displacement &&
             relation.source_occurrence < model.occurrences.size() &&
             relation.destination_occurrence < model.occurrences.size() &&
@@ -2268,7 +2278,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         for (auto ordinal = first_transfer_ordinal;
              ordinal < static_cast<std::uint64_t>(outgoing->second.size()); ++ordinal) {
             const auto& transfer = outgoing->second[static_cast<std::size_t>(ordinal)];
-            const auto& relation = model.relations[transfer.relation_index];
+            const auto relation = model.relations.view(transfer.relation_index);
             // A known incompatible context cannot consume this source fact; keep it as a separate alternative.
             if (source_fact.context_id != no_context && relation.context_id != no_context &&
                 source_fact.context_id != relation.context_id)
@@ -2324,7 +2334,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         // strand the remaining high-fan-out relations behind an early continue.
         if (dependency.transfer_ordinal < std::numeric_limits<std::uint64_t>::max())
             schedule_next_source_transfer(dependency.source_fact_index, dependency.transfer_ordinal + 1U);
-        const auto& relation = model.relations[dependency.relation_index];
+        const auto relation = model.relations.view(dependency.relation_index);
         const auto context = dependency.context_id;
         const PointerTransfer transfer{dependency.destination_occurrence, dependency.relation_index};
         auto byte_displacement = source_fact.byte_displacement;
@@ -2485,7 +2495,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     }
 
     // Explicit asynchronous capture contracts describe retention even though their dispatch is deferred.
-    for (const auto& relation : model.relations)
+    for (const auto& relation : model.relations.views())
         if (relation.kind == SemanticRelationKind::external_callback_capture &&
             is_pointer_occurrence(relation.source_occurrence))
             add_escapes_for_pointer(relation.source_occurrence, SemanticEscapeSink::callback_capture,
@@ -3383,7 +3393,7 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         }
     }
     identity.integer(model.relations.size());
-    for (const auto& relation : model.relations) {
+    for (const auto& relation : model.relations.views()) {
         identity.integer(std::to_underlying(relation.kind));
         identity.integer(relation.source_occurrence);
         identity.integer(relation.destination_occurrence);
@@ -3566,7 +3576,7 @@ void enrich_frontier_coordinates(ProgramSemanticModel& model) {
             retain_context(field.context_id);
             retain_range(field.logical_bits);
         }
-        for (const auto& relation : model.relations) {
+        for (const auto& relation : model.relations.views()) {
             if (matches_occurrence(relation.source_occurrence)) {
                 retain_context(relation.context_id);
                 retain_range(relation.source_bits);
@@ -6562,7 +6572,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
     const auto no_context = std::numeric_limits<std::uint32_t>::max();
     std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
     for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
-        const auto& relation = model.relations[relation_index];
+        const auto relation = model.relations.view(relation_index);
         const bool address_transform = relation.kind == SemanticRelationKind::address_expression &&
                                        relation.byte_displacement &&
                                        relation.transformation == SemanticTransformationKind::address_calculation;
@@ -6606,7 +6616,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
         if (adjacency == transfer_adjacency.end())
             continue;
         for (const auto relation_index : adjacency->second) {
-            const auto& relation = model.relations[relation_index];
+            const auto relation = model.relations.view(relation_index);
             const bool address_transform = relation.kind == SemanticRelationKind::address_expression &&
                                            relation.byte_displacement &&
                                            relation.transformation == SemanticTransformationKind::address_calculation;
@@ -6693,7 +6703,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
         }));
     span.attribute("class_recovery.existing_same_object_relations", existing_same_object_relations);
     // Seed all prior passes first so exact-value evidence cannot re-emit an already materialized contextual edge.
-    for (const auto& relation : model.relations) {
+    for (const auto& relation : model.relations.views()) {
         if (relation.kind == SemanticRelationKind::same_object)
             emitted_object_edges.emplace(
                 relation.source_occurrence, relation.destination_occurrence,
@@ -6701,7 +6711,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
     }
     span.attribute("class_recovery.existing_same_object_edge_keys",
                    static_cast<std::int64_t>(emitted_object_edges.size()));
-    for (const auto& relation : model.relations) {
+    for (const auto& relation : model.relations.views()) {
         if (relation.kind == SemanticRelationKind::same_object)
             continue;
         if (relation.kind != SemanticRelationKind::exact_bits &&
@@ -6725,12 +6735,22 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
                                           boundary, relation.context_id).second)
             continue;
         link_groups(relation.source_occurrence, relation.destination_occurrence);
-        object_transfers.push_back(SemanticRelationFact{
-            SemanticRelationKind::same_object, relation.source_occurrence, relation.destination_occurrence,
-            relation.source_bits, relation.destination_bits, relation.boundary_occurrence, relation.context_id,
-            relation.support_occurrences, relation.strength, relation.guard, relation.transformation});
+        SemanticRelationFact object_transfer;
+        object_transfer.kind = SemanticRelationKind::same_object;
+        object_transfer.source_occurrence = relation.source_occurrence;
+        object_transfer.destination_occurrence = relation.destination_occurrence;
+        object_transfer.source_bits = relation.source_bits;
+        object_transfer.destination_bits = relation.destination_bits;
+        object_transfer.boundary_occurrence = relation.boundary_occurrence;
+        object_transfer.context_id = relation.context_id;
+        object_transfer.support_occurrences.assign(relation.support_occurrences.begin(),
+                                                   relation.support_occurrences.end());
+        object_transfer.strength = relation.strength;
+        object_transfer.guard = relation.guard;
+        object_transfer.transformation = relation.transformation;
+        object_transfers.push_back(std::move(object_transfer));
     }
-    model.relations.insert(model.relations.end(), object_transfers.begin(), object_transfers.end());
+    model.relations.append_range(object_transfers.begin(), object_transfers.end());
     // Address calculations preserve a pointer interpretation but describe distinct adjusted views. Link their
     // object groups for navigation while keeping them out of the same-object relation and exact-bit union rules.
     std::set<std::uint32_t> pointer_occurrences;
@@ -6742,7 +6762,7 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
     std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
         emitted_subobject_views;
     std::vector<SemanticRelationFact> subobject_views;
-    for (const auto& relation : model.relations) {
+    for (const auto& relation : model.relations.views()) {
         if (relation.kind == SemanticRelationKind::subobject && relation.byte_displacement &&
             *relation.byte_displacement > 0) {
             emitted_subobject_views.emplace(
@@ -6771,15 +6791,15 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
                 base_occurrence, view_occurrence, relation.context_id,
                 relation.boundary_occurrence.value_or(no_context), displacement).second)
             continue;
-        auto view_relation = relation;
+        auto view_relation = relation.to_value();
         view_relation.kind = SemanticRelationKind::subobject;
         view_relation.source_occurrence = base_occurrence;
         view_relation.destination_occurrence = view_occurrence;
         view_relation.byte_displacement = displacement;
         subobject_views.push_back(std::move(view_relation));
     }
-    model.relations.insert(model.relations.end(), subobject_views.begin(), subobject_views.end());
-    for (const auto& relation : model.relations) {
+    model.relations.append_range(subobject_views.begin(), subobject_views.end());
+    for (const auto& relation : model.relations.views()) {
         if (relation.kind != SemanticRelationKind::address_expression || !relation.byte_displacement ||
             relation.transformation != SemanticTransformationKind::address_calculation ||
             !pointer_occurrences.contains(relation.source_occurrence) ||
@@ -13975,7 +13995,7 @@ public:
         using AddressRelationKey =
             std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t, std::string>;
         std::set<AddressRelationKey> emitted_pointer_adjustments;
-        for (const auto& relation : model->relations) {
+        for (const auto& relation : model->relations.views()) {
             if (relation.kind == SemanticRelationKind::address_expression && relation.byte_displacement)
                 emitted_pointer_adjustments.emplace(
                     relation.source_occurrence, relation.destination_occurrence,
@@ -16203,7 +16223,7 @@ public:
         std::vector<std::vector<std::uint32_t>> call_adjacency(function_count);
         std::vector<std::vector<std::uint32_t>> reverse_call_adjacency(function_count);
         std::vector<bool> recursive_self_edge(function_count, false);
-        for (const auto& relation : model->relations) {
+        for (const auto& relation : model->relations.views()) {
             if (relation.kind != SemanticRelationKind::call_argument || !relation.boundary_occurrence ||
                 relation.boundary_occurrence.value() >= model->occurrences.size() ||
                 relation.destination_occurrence >= model->occurrences.size())
@@ -16444,7 +16464,7 @@ public:
         /// @param edge Candidate semantic relation from the immutable relation table.
         /// @return True when equal source/destination bit ranges identify an exact local copy edge.
         /// @invariants Cross-function exact relations are call bindings, not local receiver-definition edges.
-        const auto is_exact_incoming_relation = [&](const SemanticRelationFact& edge) {
+        const auto is_exact_incoming_relation = [&](const auto& edge) {
             return edge.kind == SemanticRelationKind::exact_bits && edge.source_bits && edge.destination_bits &&
                    edge.source_bits->begin_bit == edge.destination_bits->begin_bit &&
                    edge.source_bits->end_bit == edge.destination_bits->end_bit &&
@@ -16455,13 +16475,13 @@ public:
         /// @param edge Candidate semantic relation from the immutable relation table.
         /// @return True when boundary and signed byte displacement provenance are both available.
         /// @invariants The relation remains an address transformation and never becomes object identity.
-        const auto is_address_incoming_relation = [](const SemanticRelationFact& edge) {
+        const auto is_address_incoming_relation = [](const auto& edge) {
             return edge.kind == SemanticRelationKind::address_expression && edge.boundary_occurrence &&
                    edge.byte_displacement;
         };
         std::uint64_t exact_incoming_candidate_count{};
         std::uint64_t address_incoming_candidate_count{};
-        for (const auto& edge : model->relations) {
+        for (const auto& edge : model->relations.views()) {
             if (is_exact_incoming_relation(edge))
                 ++exact_incoming_candidate_count;
             else if (is_address_incoming_relation(edge))
@@ -16470,7 +16490,7 @@ public:
         exact_incoming.reserve(static_cast<std::size_t>(exact_incoming_candidate_count));
         address_incoming.reserve(static_cast<std::size_t>(address_incoming_candidate_count));
         for (std::uint32_t relation_index = 0U; relation_index < model->relations.size(); ++relation_index) {
-            const auto& edge = model->relations[relation_index];
+            const auto edge = model->relations.view(relation_index);
             const ProjectionIncomingRelationRow row{edge.destination_occurrence, relation_index};
             if (is_exact_incoming_relation(edge))
                 exact_incoming.push_back(row);
@@ -16583,7 +16603,7 @@ public:
             return evidence.bit_width;
         };
         for (std::uint32_t relation_index = 0U; relation_index < model->relations.size(); ++relation_index) {
-            const auto& binding = model->relations[relation_index];
+            const auto binding = model->relations.view(relation_index);
             if (binding.kind != SemanticRelationKind::call_argument ||
                 (binding.strength != SemanticEvidenceStrength::must &&
                  binding.strength != SemanticEvidenceStrength::may) || !binding.boundary_occurrence ||
@@ -16622,7 +16642,7 @@ public:
             if (scheduled_projection_work.size() >= policy.maximum_work_items) {
                 if (!projection_budget_exhausted) {
                     const auto boundary = binding_index < model->relations.size()
-                                              ? model->relations[binding_index].boundary_occurrence
+                                              ? model->relations.view(binding_index).boundary_occurrence
                                               : std::nullopt;
                     model->complete = false;
                     model->frontiers.push_back(SemanticFrontier{
@@ -16681,7 +16701,7 @@ public:
             if (item.binding_relation_index >= model->relations.size() ||
                 item.source_field_index >= model->fields.size())
                 continue;
-            const auto& binding = model->relations[item.binding_relation_index];
+            const auto binding = model->relations.view(item.binding_relation_index);
             const auto field_index = item.source_field_index;
             // Copy this row before appending: model.fields can reallocate as the transitive queue grows.
             const auto field = model->fields[field_index];
@@ -16770,7 +16790,7 @@ public:
                 }
                 ++projection_walk_state_count;
                 bool advanced{};
-                const auto enqueue_parent = [&](const SemanticRelationFact& edge, std::int64_t displacement) {
+                const auto enqueue_parent = [&](const auto& edge, std::int64_t displacement) {
                     const auto source = edge.source_occurrence;
                     if (std::ranges::find(state.path, source) != state.path.end()) {
                         route_incomplete = true;
@@ -16790,7 +16810,7 @@ public:
                     exact_incoming_relation_visit_count += static_cast<std::uint64_t>(
                         std::distance(exact_first, exact_last));
                     for (auto row = exact_first; row != exact_last; ++row) {
-                        const auto& edge = model->relations[row->relation_index];
+                        const auto edge = model->relations.view(row->relation_index);
                         if (model->occurrences[edge.source_occurrence].function_index == caller_function &&
                             edge.source_bits->begin_bit == 0U && edge.destination_bits->begin_bit == 0U) {
                             ++pointer_width_lookup_count;
@@ -16815,7 +16835,7 @@ public:
                     address_incoming_relation_visit_count += static_cast<std::uint64_t>(
                         std::distance(address_first, address_last));
                     for (auto row = address_first; row != address_last; ++row) {
-                        const auto& edge = model->relations[row->relation_index];
+                        const auto edge = model->relations.view(row->relation_index);
                         if (model->occurrences[edge.source_occurrence].function_index != caller_function ||
                             edge.boundary_occurrence != binding.boundary_occurrence ||
                             edge.context_id != binding.context_id)
@@ -18028,14 +18048,18 @@ public:
                         normalize_guard(model->occurrences[*route.call_occurrence].function_index, route.guard);
             }
         }
-        for (auto& relation : model->relations) {
+        for (std::size_t relation_index = 0U; relation_index < model->relations.size(); ++relation_index) {
+            auto relation = model->relations.get(relation_index);
             auto function_index = relation.source_occurrence < model->occurrences.size()
                                       ? model->occurrences[relation.source_occurrence].function_index
                                       : std::numeric_limits<std::uint32_t>::max();
             if (relation.context_id < model->contexts.size() &&
                 model->contexts[relation.context_id].function_index < model->functions.size())
                 function_index = model->contexts[relation.context_id].function_index;
+            const auto previous_guard = relation.guard;
             normalize_guard(function_index, relation.guard);
+            if (relation.guard != previous_guard)
+                model->relations.replace_guard(relation_index, relation.guard);
         }
         for (auto& context : model->contexts)
             normalize_guard(context.function_index, context.predicate);
@@ -18140,7 +18164,7 @@ public:
             model->semantic_domains, model->semantic_domain_members, model->semantic_domain_rules,
             model->points_to_facts, model->points_to_support_occurrences, model->escape_facts,
             model->pending_dependencies,
-            semantic_table_spill_options_, policy.is_cancelled, &model->fields);
+            semantic_table_spill_options_, policy.is_cancelled, &model->fields, &model->relations);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -18178,7 +18202,7 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_support_occurrences);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->escape_facts);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->pending_dependencies);
-        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->relations);
+        add_saturated(semantic_model_outer_vector_capacity_bytes, model->relations.resident_capacity_bytes());
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->machine_data_reads);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->indirect_call_targets);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->virtual_table_metadata);
@@ -18703,7 +18727,7 @@ public:
                 std::to_underlying(dependency.role) > std::to_underlying(SemanticUseRole::callback_event) ||
                 (dependency.bit_demand && dependency.bit_demand->begin_bit >= dependency.bit_demand->end_bit))
                 return false;
-            const auto& relation = partial_model.relations[dependency.relation_index];
+            const auto relation = partial_model.relations.view(dependency.relation_index);
             const bool forward = relation.source_occurrence == dependency.source_pointer_occurrence &&
                                  relation.destination_occurrence == dependency.destination_occurrence;
             const bool reverse_exact = relation.kind == SemanticRelationKind::exact_bits &&
@@ -18801,7 +18825,7 @@ public:
                 resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
                 resumed->points_to_facts, resumed->points_to_support_occurrences,
                 resumed->escape_facts, resumed->pending_dependencies,
-                semantic_table_spill_options_, {}, &resumed->fields);
+                semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
                 return std::unexpected(query_index_spill.error());
@@ -18985,7 +19009,7 @@ public:
         };
         std::map<std::uint32_t, std::vector<PointerTransfer>> transfers_by_source;
         for (std::uint32_t relation_index = 0U; relation_index < resumed->relations.size(); ++relation_index) {
-            const auto& relation = resumed->relations[relation_index];
+            const auto relation = resumed->relations.view(relation_index);
             if (relation.kind == SemanticRelationKind::address_expression && relation.byte_displacement &&
                 relation.source_occurrence < resumed->occurrences.size() &&
                 relation.destination_occurrence < resumed->occurrences.size() &&
@@ -19095,7 +19119,7 @@ public:
         /// Selects the most specific machine role represented by one relation category.
         /// @param relation Directed relation that will be placed on the worklist.
         /// @return Role preventing unlike interpretations of one value from sharing a dependency key.
-        const auto role_for_transfer = [&](const SemanticRelationFact& relation) {
+        const auto role_for_transfer = [&](const auto& relation) {
             switch (relation.kind) {
             case SemanticRelationKind::address_expression: return SemanticUseRole::memory_address;
             case SemanticRelationKind::call_argument: return SemanticUseRole::call_argument;
@@ -19142,7 +19166,7 @@ public:
         /// @return Context-, role-, range-, session-, and memory-epoch-qualified pending dependency.
         const auto make_dependency = [&](const SemanticPointsToFact& source_fact,
                                          const PointerTransfer& transfer, std::uint64_t ordinal) {
-            const auto& relation = resumed->relations[transfer.relation_index];
+            const auto relation = resumed->relations.view(transfer.relation_index);
             const auto context = source_fact.context_id == std::numeric_limits<std::uint32_t>::max()
                                     ? relation.context_id : source_fact.context_id;
             constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
@@ -19183,7 +19207,7 @@ public:
             for (auto ordinal = first_ordinal;
                  ordinal < static_cast<std::uint64_t>(outgoing->second.size()); ++ordinal) {
                 const auto& transfer = outgoing->second[static_cast<std::size_t>(ordinal)];
-                const auto& relation = resumed->relations[transfer.relation_index];
+                const auto relation = resumed->relations.view(transfer.relation_index);
                 if (source_fact.context_id != no_context && relation.context_id != no_context &&
                     source_fact.context_id != relation.context_id)
                     continue;
@@ -19221,7 +19245,7 @@ public:
             if (dependency.transfer_ordinal &&
                 *dependency.transfer_ordinal < std::numeric_limits<std::uint64_t>::max())
                 schedule_next_source_transfer(source_index->second, *dependency.transfer_ordinal + 1U);
-            const auto& relation = resumed->relations[dependency.relation_index];
+            const auto relation = resumed->relations.view(dependency.relation_index);
             auto displacement = source_fact.byte_displacement;
             if (relation.kind == SemanticRelationKind::address_expression && displacement) {
                 const auto amount = *relation.byte_displacement;
@@ -19551,7 +19575,7 @@ public:
             resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
             resumed->points_to_facts, resumed->points_to_support_occurrences,
             resumed->escape_facts, resumed->pending_dependencies,
-            semantic_table_spill_options_, {}, &resumed->fields);
+            semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -19623,7 +19647,7 @@ public:
         projected->fields.erase_if([](const SemanticFieldObservation& field) {
             return !field.user_hypothesis_id.empty();
         });
-        std::erase_if(projected->relations, [](const SemanticRelationFact& relation) {
+        projected->relations.erase_if([](const SemanticRelationFact& relation) {
             return !relation.user_hypothesis_id.empty();
         });
         for (auto& group : projected->object_groups)
@@ -19747,7 +19771,7 @@ public:
             projected->semantic_domains, projected->semantic_domain_members, projected->semantic_domain_rules,
             projected->points_to_facts, projected->points_to_support_occurrences,
             projected->escape_facts, projected->pending_dependencies,
-            semantic_table_spill_options_, {}, &projected->fields);
+            semantic_table_spill_options_, {}, &projected->fields, &projected->relations);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -19801,7 +19825,7 @@ public:
                                                            occurrence_index)) {
             if (posting.row_index >= model.relations.size())
                 continue;
-            const auto& relation = model.relations[posting.row_index];
+            const auto relation = model.relations.view(posting.row_index);
             if (relation.context_id == std::numeric_limits<std::uint32_t>::max())
                 has_unconditional_evidence = true;
             else
@@ -19836,7 +19860,7 @@ public:
                                                                    root_occurrence)) {
                     if (posting.row_index >= model.relations.size())
                         continue;
-                    const auto& relation = model.relations[posting.row_index];
+                    const auto relation = model.relations.view(posting.row_index);
                     if (relation.destination_occurrence != root_occurrence ||
                         relation.context_id == std::numeric_limits<std::uint32_t>::max() ||
                         (relation.kind != SemanticRelationKind::call_argument &&
@@ -19859,7 +19883,7 @@ public:
         const auto route_strength = [](SemanticEvidenceStrength left, SemanticEvidenceStrength right) {
             return std::max(left, right);
         };
-        const auto is_exact_argument_binding = [](const SemanticRelationFact& relation) {
+        const auto is_exact_argument_binding = [](const auto& relation) {
             return relation.kind == SemanticRelationKind::call_argument &&
                    (relation.strength == SemanticEvidenceStrength::must ||
                     relation.strength == SemanticEvidenceStrength::may) &&
@@ -19907,7 +19931,7 @@ public:
                                                                current_occurrence)) {
                 if (posting.row_index >= model.relations.size())
                     continue;
-                const auto& relation = model.relations[posting.row_index];
+                const auto relation = model.relations.view(posting.row_index);
                 if (relation.kind == SemanticRelationKind::call_argument &&
                     relation.destination_occurrence == current_occurrence)
                     incoming_call_arguments.push_back(posting.row_index);
@@ -19918,7 +19942,7 @@ public:
                     [&](const SemanticOccurrencePosting& posting) {
                         if (posting.row_index >= model.relations.size())
                             return false;
-                        const auto& relation = model.relations[posting.row_index];
+                        const auto relation = model.relations.view(posting.row_index);
                         if (relation.destination_occurrence != current_occurrence ||
                             relation.source_occurrence == current_occurrence)
                             return false;
@@ -19938,7 +19962,7 @@ public:
                     mark_invocation_route_search_incomplete("invocation_route_alternative_budget");
                     return;
                 }
-                const auto& relation = model.relations[relation_index];
+                const auto relation = model.relations.view(relation_index);
                 const auto next_strength = route_strength(strength, relation.strength);
                 reverse_relation_indexes.push_back(relation_index);
                 reverse_context_ids.push_back(relation.context_id);
@@ -20092,7 +20116,7 @@ public:
                                                                occurrence_index)) {
                 if (posting.row_index >= model.relations.size())
                     continue;
-                const auto& relation = model.relations[posting.row_index];
+                const auto relation = model.relations.view(posting.row_index);
                 if (relation.context_id != std::numeric_limits<std::uint32_t>::max() &&
                     !view_contexts.contains(relation.context_id))
                     continue;
@@ -21097,14 +21121,14 @@ public:
                                                                *occurrence)) {
                 if (posting.row_index >= model.relations.size())
                     continue;
-                const auto& relation = model.relations[posting.row_index];
+                const auto relation = model.relations.view(posting.row_index);
                 if (!kind || relation.kind == *kind)
-                    matches.push_back(relation);
+                    matches.push_back(relation.to_value());
             }
         } else {
-            for (const auto& relation : model.relations)
+            for (const auto& relation : model.relations.views())
                 if (!kind || relation.kind == *kind)
-                    matches.push_back(relation);
+                    matches.push_back(relation.to_value());
         }
         auto result = make_fact_page(std::move(matches), page);
         span.attribute("class_recovery.relation_match_count", static_cast<std::int64_t>(result.total_count));
@@ -21135,11 +21159,11 @@ public:
         for (const auto& posting : postings_for_context(model.query_index.call_bindings_by_context, context_id)) {
             if (posting.relation_index >= model.relations.size())
                 continue;
-            const auto& relation = model.relations[posting.relation_index];
+            const auto relation = model.relations.view(posting.relation_index);
             if (relation.context_id == context_id &&
                 (relation.kind == SemanticRelationKind::call_argument ||
                  relation.kind == SemanticRelationKind::call_return))
-                matches.push_back(relation);
+                matches.push_back(relation.to_value());
         }
         auto result = make_fact_page(std::move(matches), page);
         span.attribute("class_recovery.context_call_binding_match_count",
@@ -21440,7 +21464,7 @@ public:
                      model.query_index.relations_by_occurrence, current.occurrence)) {
                 if (posting.row_index >= model.relations.size())
                     continue;
-                const auto& relation = model.relations[posting.row_index];
+                const auto relation = model.relations.view(posting.row_index);
                 const bool same_object = relation.kind == SemanticRelationKind::same_object &&
                                          policy.through_same_object;
                 const bool same_type = relation.kind == SemanticRelationKind::same_type &&
@@ -21605,7 +21629,7 @@ public:
             indexed_model->semantic_domain_rules,
             indexed_model->points_to_facts, indexed_model->points_to_support_occurrences,
             indexed_model->escape_facts, indexed_model->pending_dependencies,
-            semantic_table_spill_options_, tracked_probe, &indexed_model->fields);
+            semantic_table_spill_options_, tracked_probe, &indexed_model->fields, &indexed_model->relations);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());

@@ -68,8 +68,8 @@ namespace telemetry = recode::runtime::telemetry;
 /// @param left First semantic relation row.
 /// @param right Second semantic relation row.
 /// @return True when both rows encode the same endpoints, range, context, certainty, and transformation.
-[[nodiscard]] bool same_relation_identity_for_test(const SemanticRelationFact& left,
-                                                   const SemanticRelationFact& right) {
+template <typename LeftRelation, typename RightRelation>
+[[nodiscard]] bool same_relation_identity_for_test(const LeftRelation& left, const RightRelation& right) {
     return left.kind == right.kind && left.source_occurrence == right.source_occurrence &&
            left.destination_occurrence == right.destination_occurrence && left.source_bits == right.source_bits &&
            left.destination_bits == right.destination_bits && left.boundary_occurrence == right.boundary_occurrence &&
@@ -83,13 +83,15 @@ namespace telemetry = recode::runtime::telemetry;
 /// @param relations Relation rows from the generated immutable model.
 /// @return Number of extra rows that duplicate a previously observed semantic identity.
 /// @note Integration fixtures keep this quadratic audit deliberately small; production canonicalization is sorted.
-[[nodiscard]] std::size_t duplicate_relation_identity_count(std::span<const SemanticRelationFact> relations) {
+[[nodiscard]] std::size_t duplicate_relation_identity_count(const SemanticRelationFactTable& relations) {
     std::size_t duplicates{};
     for (std::size_t index = 0U; index < relations.size(); ++index) {
-        if (std::ranges::any_of(relations.first(index), [&](const SemanticRelationFact& previous) {
-                return same_relation_identity_for_test(previous, relations[index]);
-            }))
-            ++duplicates;
+        const auto current = relations.view(index);
+        for (std::size_t previous = 0U; previous < index; ++previous)
+            if (same_relation_identity_for_test(relations.view(previous), current)) {
+                ++duplicates;
+                break;
+            }
     }
     return duplicates;
 }
@@ -6897,7 +6899,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPosting
     EXPECT_EQ(index.relations_by_occurrence[1U].row_index, 8U);
 }
 
-/// Verifies canonical type, operation-role, field, escape, and resume facts share bounded backing with query postings.
+/// Verifies canonical type, operation-role, field, relation, escape, and resume facts share bounded backing with query postings.
 /// Failed staging must preserve all resident sources, and successful copy-on-write must detach only the mutated copy.
 TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheBoundedMapping) {
     telemetry::SpanCaptureScope spans;
@@ -6985,6 +6987,36 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         packed_field.projection_actual_occurrence = 14U;
         packed_field.projection_byte_displacement = -4;
         fields.push_back(packed_field);
+        SemanticRelationFactTable relations;
+        SemanticRelationFact subobject_relation;
+        subobject_relation.kind = SemanticRelationKind::subobject;
+        subobject_relation.source_occurrence = 4U;
+        subobject_relation.destination_occurrence = 8U;
+        subobject_relation.source_bits = SemanticBitRange{0U, 64U};
+        subobject_relation.destination_bits = SemanticBitRange{0U, 64U};
+        subobject_relation.boundary_occurrence = 11U;
+        subobject_relation.context_id = 5U;
+        subobject_relation.support_occurrences = {4U, 9U, 12U};
+        subobject_relation.strength = SemanticEvidenceStrength::hypothesis;
+        subobject_relation.guard = "owner_type_is_known";
+        subobject_relation.transformation = SemanticTransformationKind::address_calculation;
+        subobject_relation.user_hypothesis_id = "reviewed-subobject";
+        subobject_relation.byte_displacement = -8;
+        relations.push_back(subobject_relation);
+        SemanticRelationFact callback_relation;
+        callback_relation.kind = SemanticRelationKind::external_callback_event;
+        callback_relation.source_occurrence = 6U;
+        callback_relation.destination_occurrence = 10U;
+        callback_relation.source_bits = SemanticBitRange{8U, 24U};
+        callback_relation.destination_bits = SemanticBitRange{0U, 16U};
+        callback_relation.boundary_occurrence = 13U;
+        callback_relation.context_id = 5U;
+        callback_relation.support_occurrences = {6U, 13U};
+        callback_relation.strength = SemanticEvidenceStrength::hypothesis;
+        callback_relation.guard = "callback_registered";
+        callback_relation.transformation = SemanticTransformationKind::exact_identity;
+        callback_relation.environment_contract_id = "provider.callback.v2";
+        relations.push_back(callback_relation);
         const auto posting_capacity = index.type_evidence_by_occurrence.capacity();
         const auto evidence_capacity = type_evidence.capacity();
         const auto use_observation_capacity = use_observations.capacity();
@@ -6998,12 +7030,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         const auto escape_fact_capacity = escape_facts.capacity();
         const auto pending_dependency_capacity = pending_dependencies.capacity();
         const auto field_fact_capacity_bytes = fields.resident_capacity_bytes();
+        const auto relation_fact_capacity_bytes = relations.resident_capacity_bytes();
 
         const auto over_budget = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations);
         ASSERT_FALSE(over_budget);
         EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7019,6 +7052,10 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(escape_facts.is_backed());
         EXPECT_FALSE(pending_dependencies.is_backed());
         EXPECT_FALSE(fields.is_backed());
+        EXPECT_FALSE(relations.is_backed());
+        ASSERT_EQ(relations.size(), 2U);
+        EXPECT_EQ(relations.get(0U).guard, subobject_relation.guard);
+        EXPECT_EQ(relations.get(1U).environment_contract_id, callback_relation.environment_contract_id);
         ASSERT_EQ(fields.size(), 1U);
         EXPECT_EQ(fields.get(0U).guard, packed_field.guard);
         EXPECT_EQ(fields.get(0U).bit_mappings, packed_field.bit_mappings);
@@ -7036,6 +7073,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
         EXPECT_EQ(fields.resident_capacity_bytes(), field_fact_capacity_bytes);
+        EXPECT_EQ(relations.resident_capacity_bytes(), relation_fact_capacity_bytes);
         ASSERT_EQ(type_evidence.size(), 2U);
         EXPECT_EQ(type_evidence[0U].kind, SemanticTypeKind::integer);
         EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
@@ -7046,7 +7084,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options,
-            [] { return true; }, &fields);
+            [] { return true; }, &fields, &relations);
         ASSERT_FALSE(cancelled);
         EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7062,6 +7100,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(escape_facts.is_backed());
         EXPECT_FALSE(pending_dependencies.is_backed());
         EXPECT_FALSE(fields.is_backed());
+        EXPECT_FALSE(relations.is_backed());
         EXPECT_EQ(fields.get(0U).user_hypothesis_id, packed_field.user_hypothesis_id);
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
@@ -7076,12 +7115,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
         EXPECT_EQ(fields.resident_capacity_bytes(), field_fact_capacity_bytes);
+        EXPECT_EQ(relations.resident_capacity_bytes(), relation_fact_capacity_bytes);
 
         const auto spilled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations);
         ASSERT_TRUE(spilled);
         ASSERT_GT(*spilled, 0U);
         EXPECT_TRUE(index.type_evidence_by_occurrence.is_backed());
@@ -7101,6 +7141,10 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_TRUE(fields.bit_mapping_segment().is_backed());
         EXPECT_TRUE(fields.address_term_segment().is_backed());
         EXPECT_TRUE(fields.text_segment().is_backed());
+        EXPECT_TRUE(relations.is_backed());
+        EXPECT_TRUE(relations.row_segment().is_backed());
+        EXPECT_TRUE(relations.support_segment().is_backed());
+        EXPECT_TRUE(relations.text_segment().is_backed());
         EXPECT_EQ(type_evidence.capacity(), 0U);
         EXPECT_EQ(use_observations.capacity(), 0U);
         EXPECT_EQ(exact_value_groups.capacity(), 0U);
@@ -7116,6 +7160,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(fields.bit_mapping_segment().capacity(), 0U);
         EXPECT_EQ(fields.address_term_segment().capacity(), 0U);
         EXPECT_EQ(fields.text_segment().capacity(), 0U);
+        EXPECT_EQ(relations.row_segment().capacity(), 0U);
+        EXPECT_EQ(relations.support_segment().capacity(), 0U);
+        EXPECT_EQ(relations.text_segment().capacity(), 0U);
         EXPECT_EQ(type_evidence.backed_bytes(), 2U * sizeof(SemanticTypeEvidence));
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
         EXPECT_EQ(exact_value_groups.backed_bytes(), sizeof(SemanticExactValueGroupRow));
@@ -7128,6 +7175,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(escape_facts.backed_bytes(), sizeof(SemanticEscapeFact));
         EXPECT_EQ(pending_dependencies.backed_bytes(), sizeof(SemanticPendingDependency));
         EXPECT_EQ(fields.row_segment().backed_bytes(), sizeof(SemanticFieldObservationRow));
+        EXPECT_EQ(relations.row_segment().backed_bytes(), 2U * sizeof(SemanticRelationFactRow));
+        EXPECT_EQ(relations.support_segment().backed_bytes(), 5U * sizeof(std::uint32_t));
+        EXPECT_EQ(relations.backed_bytes(), relations.row_segment().backed_bytes() +
+                                                relations.support_segment().backed_bytes() +
+                                                relations.text_segment().backed_bytes());
         EXPECT_EQ(fields.bit_mapping_segment().backed_bytes(), sizeof(SemanticBitRangeMapping));
         EXPECT_EQ(fields.address_term_segment().backed_bytes(), sizeof(SemanticAddressIndexTerm));
         EXPECT_EQ(fields.backed_bytes(), fields.row_segment().backed_bytes() +
@@ -7172,6 +7224,35 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(field_view.guard, packed_field.guard);
         EXPECT_EQ(field_view.user_hypothesis_id, packed_field.user_hypothesis_id);
         EXPECT_EQ(field_view.projection_byte_displacement, packed_field.projection_byte_displacement);
+        ASSERT_EQ(relations.size(), 2U);
+        const auto subobject_view = relations.view(0U);
+        EXPECT_EQ(subobject_view.kind, subobject_relation.kind);
+        EXPECT_EQ(subobject_view.source_occurrence, subobject_relation.source_occurrence);
+        EXPECT_EQ(subobject_view.destination_occurrence, subobject_relation.destination_occurrence);
+        EXPECT_EQ(subobject_view.source_bits, subobject_relation.source_bits);
+        EXPECT_EQ(subobject_view.destination_bits, subobject_relation.destination_bits);
+        EXPECT_EQ(subobject_view.boundary_occurrence, subobject_relation.boundary_occurrence);
+        EXPECT_EQ(subobject_view.context_id, subobject_relation.context_id);
+        EXPECT_TRUE(std::ranges::equal(subobject_view.support_occurrences,
+                                       subobject_relation.support_occurrences));
+        EXPECT_EQ(subobject_view.guard, subobject_relation.guard);
+        EXPECT_EQ(subobject_view.transformation, subobject_relation.transformation);
+        EXPECT_EQ(subobject_view.user_hypothesis_id, subobject_relation.user_hypothesis_id);
+        EXPECT_EQ(subobject_view.byte_displacement, subobject_relation.byte_displacement);
+        const auto callback_view = relations.view(1U);
+        EXPECT_EQ(callback_view.environment_contract_id, callback_relation.environment_contract_id);
+        EXPECT_TRUE(std::ranges::equal(callback_view.support_occurrences,
+                                       callback_relation.support_occurrences));
+
+        auto copied_relations = relations;
+        auto appended_relation = callback_relation;
+        appended_relation.destination_occurrence = 14U;
+        copied_relations.push_back(appended_relation);
+        EXPECT_FALSE(copied_relations.is_backed());
+        EXPECT_TRUE(relations.is_backed());
+        ASSERT_EQ(copied_relations.size(), 3U);
+        EXPECT_EQ(copied_relations.get(2U).destination_occurrence, 14U);
+        EXPECT_EQ(relations.get(1U).destination_occurrence, callback_relation.destination_occurrence);
 
         auto copied_fields = fields;
         copied_fields.push_back(SemanticFieldObservation{.owner_group = 4U, .guard = "copy"});
@@ -9896,12 +9977,19 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
         return row.byte_displacement.has_value();
     })) << "Older schemas preserve the generic address relation but do not fabricate its later exact delta.";
     auto malformed_relation_model = *before_model;
-    const auto non_address_relation = std::ranges::find_if(
-        malformed_relation_model.relations, [](const SemanticRelationFact& row) {
-            return row.kind == SemanticRelationKind::exact_bits;
-        });
-    ASSERT_NE(non_address_relation, malformed_relation_model.relations.end());
-    non_address_relation->byte_displacement = 4;
+    SemanticRelationFactTable malformed_relations;
+    bool malformed_relation_added{};
+    for (std::size_t relation_index = 0U; relation_index < malformed_relation_model.relations.size();
+         ++relation_index) {
+        auto relation = malformed_relation_model.relations.get(relation_index);
+        if (!malformed_relation_added && relation.kind == SemanticRelationKind::exact_bits) {
+            relation.byte_displacement = 4;
+            malformed_relation_added = true;
+        }
+        malformed_relations.push_back(std::move(relation));
+    }
+    ASSERT_TRUE(malformed_relation_added);
+    malformed_relation_model.relations = std::move(malformed_relations);
     EXPECT_FALSE(service->encode_snapshot(malformed_relation_model))
         << "Exact byte displacements are limited to address calculations and their derived byte-view relations.";
 
@@ -13124,8 +13212,8 @@ TEST(ClassRecoveryInterproceduralIntegration, PropagatesObjectViewsAcrossDistinc
                frontier.reason == "storage_is_not_a_return_register";
     })) << "Partiality must be attached to the unresolved call route, not reported as unexplained global state.";
 
-    std::vector<const SemanticRelationFact*> argument_identity;
-    std::vector<const SemanticRelationFact*> return_identity;
+    std::vector<SemanticRelationFact> argument_identity;
+    std::vector<SemanticRelationFact> return_identity;
     for (const auto& relation : model.relations) {
         if (relation.kind != SemanticRelationKind::same_object || !relation.boundary_occurrence)
             continue;
@@ -13149,7 +13237,7 @@ TEST(ClassRecoveryInterproceduralIntegration, PropagatesObjectViewsAcrossDistinc
                        candidate.destination_occurrence == relation.destination_occurrence;
             });
             if (matching_argument)
-                argument_identity.push_back(&relation);
+                argument_identity.push_back(relation);
             const auto matching_return = std::ranges::any_of(model.relations, [&](
                 const SemanticRelationFact& candidate) {
                 return candidate.kind == SemanticRelationKind::call_return &&
@@ -13158,36 +13246,36 @@ TEST(ClassRecoveryInterproceduralIntegration, PropagatesObjectViewsAcrossDistinc
                        candidate.destination_occurrence == relation.destination_occurrence;
             });
             if (matching_return)
-                return_identity.push_back(&relation);
+                return_identity.push_back(relation);
         }
     }
     std::ostringstream argument_identity_details;
-    for (const auto* relation : argument_identity)
-        argument_identity_details << "source=" << relation->source_occurrence
-                                  << ", destination=" << relation->destination_occurrence
-                                  << ", boundary=" << relation->boundary_occurrence.value_or(0U)
-                                  << ", context=" << relation->context_id << ", guard=" << relation->guard << '\n';
+    for (const auto& relation : argument_identity)
+        argument_identity_details << "source=" << relation.source_occurrence
+                                  << ", destination=" << relation.destination_occurrence
+                                  << ", boundary=" << relation.boundary_occurrence.value_or(0U)
+                                  << ", context=" << relation.context_id << ", guard=" << relation.guard << '\n';
     ASSERT_EQ(argument_identity.size(), 2U)
         << "Each exact RCX argument transfer needs its own object-identity relation. Observed rows:\n"
         << argument_identity_details.str();
     ASSERT_EQ(return_identity.size(), 2U)
         << "Each exact RAX result transfer needs its own object-identity relation.";
-    EXPECT_NE(argument_identity[0]->context_id, argument_identity[1]->context_id);
-    EXPECT_NE(return_identity[0]->context_id, return_identity[1]->context_id);
-    EXPECT_NE(argument_identity[0]->source_occurrence, argument_identity[1]->source_occurrence)
+    EXPECT_NE(argument_identity[0].context_id, argument_identity[1].context_id);
+    EXPECT_NE(return_identity[0].context_id, return_identity[1].context_id);
+    EXPECT_NE(argument_identity[0].source_occurrence, argument_identity[1].source_occurrence)
         << "The distinct RCX values at two callsites must remain separate roots.";
-    EXPECT_EQ(argument_identity[0]->destination_occurrence, argument_identity[1]->destination_occurrence)
+    EXPECT_EQ(argument_identity[0].destination_occurrence, argument_identity[1].destination_occurrence)
         << "The shared callee formal is one static node with two contextual incoming values.";
     EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
         return relation.kind == SemanticRelationKind::same_object && !relation.boundary_occurrence &&
-               ((relation.source_occurrence == argument_identity[0]->source_occurrence &&
-                 relation.destination_occurrence == argument_identity[1]->source_occurrence) ||
-                (relation.source_occurrence == argument_identity[1]->source_occurrence &&
-                 relation.destination_occurrence == argument_identity[0]->source_occurrence));
+               ((relation.source_occurrence == argument_identity[0].source_occurrence &&
+                 relation.destination_occurrence == argument_identity[1].source_occurrence) ||
+                (relation.source_occurrence == argument_identity[1].source_occurrence &&
+                 relation.destination_occurrence == argument_identity[0].source_occurrence));
     })) << "Two alternative actual values must not become unconditionally identical through a shared callee.";
     EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
         return evidence.kind == SemanticTypeKind::data_pointer &&
-               evidence.subject_occurrence == argument_identity.front()->source_occurrence;
+               evidence.subject_occurrence == argument_identity.front().source_occurrence;
     })) << "The callee's pointer use should constrain the callsite-specific actual value.";
     std::ostringstream observed_spans;
     for (const auto& span : spans.spans())

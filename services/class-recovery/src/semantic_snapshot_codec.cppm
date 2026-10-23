@@ -1367,7 +1367,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("relations");
-    for (const auto& relation : cancellable_rows(model.relations, cancellation)) {
+    for (const auto& relation : cancellable_rows(model.relations.views(), cancellation)) {
+        Json supports = Json::array();
+        for (const auto support : cancellable_rows(relation.support_occurrences, cancellation))
+            supports.push_back(support);
         writer.write_array_row(Json{{"kind", std::to_underlying(relation.kind)},
                                     {"source", relation.source_occurrence},
                                     {"destination", relation.destination_occurrence},
@@ -1376,12 +1379,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     {"boundary", relation.boundary_occurrence
                                                       ? Json(*relation.boundary_occurrence) : Json(nullptr)},
                                     {"context", relation.context_id},
-                                    {"supports", relation.support_occurrences},
+                                    {"supports", std::move(supports)},
                                     {"strength", std::to_underlying(relation.strength)},
-                                    {"guard", relation.guard},
+                                    {"guard", std::string{relation.guard}},
                                     {"transformation", std::to_underlying(relation.transformation)},
-                                    {"user_hypothesis_id", relation.user_hypothesis_id},
-                                    {"environment_contract_id", relation.environment_contract_id},
+                                    {"user_hypothesis_id", std::string{relation.user_hypothesis_id}},
+                                    {"environment_contract_id", std::string{relation.environment_contract_id}},
                                     {"byte_displacement", relation.byte_displacement
                                          ? Json(*relation.byte_displacement) : Json(nullptr)}});
     }
@@ -2148,7 +2151,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 DiagnosticCode::invalid_argument,
                 "Pending dependency contains an invalid source, destination, relation, context, or range"));
 
-        const auto& relation = model.relations[dependency.relation_index];
+        const auto relation = model.relations.view(dependency.relation_index);
         // Restrict resumable rows to the exact relation families and full-width contracts the builder can schedule.
         const bool forward_direction = relation.source_occurrence == dependency.source_pointer_occurrence &&
                                        relation.destination_occurrence == dependency.destination_occurrence;
@@ -2589,7 +2592,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         invocation_bindings_valid = false;
                         break;
                     }
-                    const auto& relation = model.relations[relation_index];
+                    const auto relation = model.relations.view(relation_index);
                     if (relation.kind != SemanticRelationKind::call_argument ||
                         relation.boundary_occurrence != route.call_occurrence ||
                         relation.source_occurrence >= model.occurrences.size() ||
@@ -2670,7 +2673,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         const auto relation_index = *binding.object_argument_relation_index;
                         if (relation_index < model.relations.size() &&
                             std::ranges::contains(route.argument_relation_indexes, relation_index)) {
-                            const auto& relation = model.relations[relation_index];
+                            const auto relation = model.relations.view(relation_index);
                             argument_relation_valid = relation.kind == SemanticRelationKind::call_argument &&
                                 relation.boundary_occurrence == route.call_occurrence &&
                                 relation.source_occurrence == binding.object_base_root_occurrence &&
@@ -2786,7 +2789,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic memory-state fact is not indexed exactly once by its owner"));
     }
-    for (const auto& relation : cancellable_rows(model.relations, cancellation)) {
+    for (const auto& relation : cancellable_rows(model.relations.views(), cancellation)) {
         if (relation.source_occurrence >= model.occurrences.size() ||
             relation.destination_occurrence >= model.occurrences.size() ||
             (relation.boundary_occurrence && *relation.boundary_occurrence >= model.occurrences.size()) ||
@@ -3004,7 +3007,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic use observation contains an invalid source or handle"));
         if (use.relation_index) {
-            const auto& relation = model.relations[*use.relation_index];
+            const auto relation = model.relations.view(*use.relation_index);
             const auto expected_kind = [&]() -> std::optional<SemanticRelationKind> {
                 switch (use.role) {
                     case SemanticUseRole::call_argument:
@@ -3269,7 +3272,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 15U: append_semantic_points_to_facts(destination, source); break;
     case 16U: destination.pending_dependencies.append_from(source.pending_dependencies); break;
     case 17U: destination.escape_facts.append_from(source.escape_facts); break;
-    case 18U: append(destination.relations, source.relations); break;
+    case 18U: destination.relations.append_from(source.relations); break;
     case 19U: append(destination.machine_data_reads, source.machine_data_reads); break;
     case 20U: append(destination.indirect_call_targets, source.indirect_call_targets); break;
     case 21U: append(destination.virtual_table_metadata, source.virtual_table_metadata); break;

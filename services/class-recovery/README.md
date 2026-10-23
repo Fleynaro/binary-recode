@@ -78,6 +78,10 @@ which value occupies an operation, memory, control-flow, PHI, or call-boundary r
 exact-value rows retain only groups whose selected full-width machine bits are proven identical, with occurrence handles
 stored in a flat member arena. Semantic-domain rows retain approved same-quantity relationships, with members and
 typed transfer-rule codes stored in separate flat arenas; stable rule spellings remain unchanged in snapshots.
+Field observations use fixed rows with flat bit-map, affine-index, and text arenas. Interprocedural relation rows now
+store exact range mappings, certainty, context, boundary, displacement, and transformation inline, with support
+occurrences and guard/hypothesis/environment-contract text in shared flat arenas. The service's hot scans use
+allocation-free relation views; query pages continue to materialize independent owning relation values.
 Points-to rows record possible region membership, contextual target view, certainty,
 open-target state, and signed displacement. The builder counts exact groups and members before transfer and reserves
 the two destination tables once, avoiding per-group vector blocks and repeated geometric append growth. Points-to
@@ -89,11 +93,12 @@ bit-demand handles; escape facts record region publication, function return, opa
 their boundary, path context, certainty, open-target state, and region-relative displacement. These fact rows remain
 canonical model data rather than being reconstructed from postings. Their combined resident vector capacity uses a
 64 MiB default threshold; one mapping is capped at 2 GiB per model, and a 4 GiB process-wide reservation covers
-concurrent live mappings. Snapshot decode rebuilds postings and remaps canonical fact families plus the exact-group
-and semantic-domain member/rule arenas and the points-to support arena from the snapshot sequence. Query consumers see the same immutable row
-order regardless of backing. The OS manages mapped pages, so this removes those ordinary vector allocations and bounds
-temporary file bytes, but it is not a hard RSS cap or a page-cache budget. Other authoritative facts, contexts,
-provenance payloads, and durable compact generation publication remain open P10 work.
+concurrent live mappings. Snapshot decode rebuilds postings and remaps canonical fact families plus the exact-group,
+semantic-domain, points-to, field, and relation payload arenas from the snapshot sequence. Query consumers see the same
+immutable row order regardless of backing. The OS manages mapped pages, so this removes those ordinary vector
+allocations and bounds temporary file bytes, but it is not a hard RSS cap or a page-cache budget. Memory-state
+alternatives, nested contexts/guard/proof payloads, durable compact generation publication, source-body-eviction
+equivalence, and planning-baseline memory/throughput measurements remain open P10 work.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting

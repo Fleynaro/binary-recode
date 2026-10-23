@@ -2225,6 +2225,537 @@ struct SemanticRelationFact final {
     std::string environment_contract_id;
 };
 
+/// Fixed-layout semantic relation row; variable support and text payloads live in generation arenas.
+/// The row contains no C++ ownership objects, so it can be copied into the bounded model mapping.
+struct SemanticRelationFactRow final {
+    /// Semantic relation category kept separate from exact machine-bit identity.
+    SemanticRelationKind kind{SemanticRelationKind::computed_dependency};
+    /// Source value/operation occurrence in semantic dependency direction.
+    std::uint32_t source_occurrence{};
+    /// Destination value/operation occurrence that depends on the source.
+    std::uint32_t destination_occurrence{};
+    /// Source half-open bit interval, when present.
+    std::uint32_t source_begin_bit{};
+    /// Exclusive end of the source bit interval.
+    std::uint32_t source_end_bit{};
+    /// Destination half-open bit interval, when present.
+    std::uint32_t destination_begin_bit{};
+    /// Exclusive end of the destination bit interval.
+    std::uint32_t destination_end_bit{};
+    /// Static boundary occurrence, or the invalid-index sentinel when absent.
+    std::uint32_t boundary_occurrence{std::numeric_limits<std::uint32_t>::max()};
+    /// Context row, or the invalid-index sentinel when unconditional.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// First support occurrence in the flat support arena.
+    std::uint32_t support_offset{};
+    /// Number of contiguous support occurrences beginning at support_offset.
+    std::uint32_t support_count{};
+    /// First UTF-8 byte of the display guard in the shared relation text arena.
+    std::uint32_t guard_offset{};
+    /// Number of UTF-8 guard bytes.
+    std::uint32_t guard_size{};
+    /// Must/may/hypothesis/unknown strength of this relation instance.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Transformation semantics retained separately from certainty and range precision.
+    SemanticTransformationKind transformation{SemanticTransformationKind::unspecified};
+    /// First UTF-8 byte of the client hypothesis identity.
+    std::uint32_t hypothesis_offset{};
+    /// Number of hypothesis identity bytes.
+    std::uint32_t hypothesis_size{};
+    /// First UTF-8 byte of the external environment contract identity.
+    std::uint32_t environment_contract_offset{};
+    /// Number of environment contract identity bytes.
+    std::uint32_t environment_contract_size{};
+    /// Signed address displacement when the relation describes an adjusted pointer view.
+    std::int64_t byte_displacement{};
+    /// Presence bits for optional ranges, boundary, and byte displacement.
+    std::uint16_t flags{};
+};
+static_assert(std::is_trivially_copyable_v<SemanticRelationFactRow>);
+
+/// Allocation-free read view over one relation row and its support/text arena ranges.
+/// Its spans and string views are valid only while the parent table remains alive and unchanged.
+struct SemanticRelationFactView final {
+    /// Semantic relation category kept separate from exact machine-bit identity.
+    SemanticRelationKind kind{SemanticRelationKind::computed_dependency};
+    /// Source value/operation occurrence in semantic dependency direction.
+    std::uint32_t source_occurrence{};
+    /// Destination value/operation occurrence that depends on the source.
+    std::uint32_t destination_occurrence{};
+    /// Exact source bit interval when this relation maps selected bits.
+    std::optional<SemanticBitRange> source_bits;
+    /// Exact destination bit interval when this relation maps selected bits.
+    std::optional<SemanticBitRange> destination_bits;
+    /// Static callsite occurrence, PHI edge context, or supporting memory operation when applicable.
+    std::optional<std::uint32_t> boundary_occurrence;
+    /// Context row describing this invocation/guard alternative, or UINT32_MAX when unconditional.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Machine or solver support rows; separate rows remain OR alternatives.
+    std::span<const std::uint32_t> support_occurrences;
+    /// Must/may/hypothesis/unknown strength of this relation instance.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Guard rendering retained from Global DFG until typed predicate expressions are exposed there.
+    std::string_view guard{"true"};
+    /// Transformation semantics retained separately from path certainty and range precision.
+    SemanticTransformationKind transformation{SemanticTransformationKind::unspecified};
+    /// Stable client hypothesis identity; empty means machine-derived relation.
+    std::string_view user_hypothesis_id;
+    /// Signed byte displacement for an address expression or rebased subobject view.
+    std::optional<std::int64_t> byte_displacement;
+    /// Stable provider contract authorizing an opaque asynchronous callback edge.
+    std::string_view environment_contract_id;
+
+    /// Reconstructs the owning public relation contract for pages and long-lived client values.
+    /// @return Independent relation value with copied support rows and strings.
+    [[nodiscard]] SemanticRelationFact to_value() const {
+        SemanticRelationFact value;
+        value.kind = kind;
+        value.source_occurrence = source_occurrence;
+        value.destination_occurrence = destination_occurrence;
+        value.source_bits = source_bits;
+        value.destination_bits = destination_bits;
+        value.boundary_occurrence = boundary_occurrence;
+        value.context_id = context_id;
+        value.support_occurrences.assign(support_occurrences.begin(), support_occurrences.end());
+        value.strength = strength;
+        value.guard = std::string{guard};
+        value.transformation = transformation;
+        value.user_hypothesis_id = std::string{user_hypothesis_id};
+        value.byte_displacement = byte_displacement;
+        value.environment_contract_id = std::string{environment_contract_id};
+        return value;
+    }
+};
+
+/// Stores semantic relation facts as fixed rows plus flat support and UTF-8 arenas.
+/// Owning values remain available at query boundaries; hot index and snapshot scans can use non-owning views.
+class SemanticRelationFactTable final {
+private:
+    /// Encodes optional scalar coordinates without embedding std::optional in mapped rows.
+    enum Flag : std::uint16_t {
+        has_source_bits = 1U << 0U,
+        has_destination_bits = 1U << 1U,
+        has_boundary = 1U << 2U,
+        has_byte_displacement = 1U << 3U,
+    };
+
+public:
+    /// Owning public contract materialized by compatibility iteration.
+    using value_type = SemanticRelationFact;
+
+    /// Input iterator that materializes one relation into a cursor-local owner cache.
+    class const_iterator final {
+    public:
+        /// Declares the owning relation yielded by dereference.
+        using value_type = SemanticRelationFact;
+        /// Difference type for standard range algorithms.
+        using difference_type = std::ptrdiff_t;
+        /// Input category reflects that dereference replaces this cursor's cached row.
+        using iterator_concept = std::input_iterator_tag;
+        /// Legacy category avoids promising stable references across dereferences.
+        using iterator_category = std::input_iterator_tag;
+        /// Reference to this cursor's most recently materialized relation.
+        using reference = const value_type&;
+        /// Pointer to this cursor's most recently materialized relation.
+        using pointer = const value_type*;
+
+        /// Creates a default cursor required by C++ iterator concepts.
+        const_iterator() = default;
+
+        /// Creates a cursor at one dense relation row.
+        /// @param table Parent table owning the row and its payload arenas.
+        /// @param index Dense row position, including the one-past-end position.
+        const_iterator(const SemanticRelationFactTable* table, std::size_t index) noexcept
+            : table_{table}, index_{index} {}
+
+        /// Materializes the current row into the cursor-local owner cache.
+        /// @return Full relation value; the reference remains valid until this cursor is dereferenced again.
+        reference operator*() const {
+            cached_row_ = table_->get(index_);
+            return cached_row_;
+        }
+
+        /// Provides pointer-style access to the most recently materialized row.
+        /// @return Pointer valid until this cursor is dereferenced again.
+        pointer operator->() const { return &operator*(); }
+
+        /// Advances to the following dense relation row.
+        /// @return This cursor after advancement.
+        const_iterator& operator++() noexcept {
+            ++index_;
+            return *this;
+        }
+
+        /// Advances while preserving the prior cursor position as a value.
+        /// @return Cursor position from before advancement.
+        const_iterator operator++(int) noexcept {
+            auto previous = *this;
+            ++*this;
+            return previous;
+        }
+
+        /// Compares table identity and dense position.
+        /// @param left Cursor on the left side.
+        /// @param right Cursor on the right side.
+        /// @return True when both cursors denote the same row position.
+        friend bool operator==(const const_iterator& left, const const_iterator& right) noexcept {
+            return left.table_ == right.table_ && left.index_ == right.index_;
+        }
+
+        /// Computes the same-table dense relation row distance.
+        /// @param left Cursor whose index is the minuend.
+        /// @param right Cursor whose index is the subtrahend.
+        /// @return Signed row count between positions.
+        friend difference_type operator-(const const_iterator& left, const const_iterator& right) noexcept {
+            return static_cast<difference_type>(left.index_) - static_cast<difference_type>(right.index_);
+        }
+
+    private:
+        /// Parent table; cursors never extend model-generation lifetime.
+        const SemanticRelationFactTable* table_{};
+        /// Dense row position into the parent table.
+        std::size_t index_{};
+        /// Per-cursor compatibility owner replaced on dereference.
+        mutable value_type cached_row_;
+    };
+
+    /// Creates an empty relation table ready for construction.
+    SemanticRelationFactTable() = default;
+
+    /// Copies resident arenas or shares the source generation's immutable mapping owner.
+    /// @param other Source table whose rows and payload ranges are copied or shared.
+    SemanticRelationFactTable(const SemanticRelationFactTable& other) = default;
+
+    /// Replaces this table with a copy or shared immutable view of another generation.
+    /// @param other Source table replacing this value.
+    /// @return This table after replacement.
+    SemanticRelationFactTable& operator=(const SemanticRelationFactTable& other) = default;
+
+    /// Transfers fixed rows and flat payload arenas without nested per-relation allocations.
+    /// @param other Source table whose storage is transferred.
+    SemanticRelationFactTable(SemanticRelationFactTable&& other) noexcept = default;
+
+    /// Replaces this table by transferring another table's rows and arenas.
+    /// @param other Source table replacing this value.
+    /// @return This table after replacement.
+    SemanticRelationFactTable& operator=(SemanticRelationFactTable&& other) noexcept = default;
+
+    /// Returns the dense relation row count.
+    /// @return Number of canonical relation facts.
+    [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+
+    /// Reports whether the relation table contains no rows.
+    /// @return True when there are no relation facts.
+    [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+
+    /// Reports whether fixed rows are supplied by an external immutable mapping.
+    /// @return True when the fixed-row segment is backed.
+    [[nodiscard]] bool is_backed() const noexcept { return rows_.is_backed(); }
+
+    /// Reports row and payload bytes supplied by the shared spill mapping.
+    /// @return Sum of canonical segment bytes, excluding alignment and file headers.
+    [[nodiscard]] std::uint64_t backed_bytes() const noexcept {
+        return rows_.backed_bytes() + support_occurrences_.backed_bytes() + text_bytes_.backed_bytes();
+    }
+
+    /// Reports resident vector capacity for the fixed rows and both flat arenas.
+    /// @return Capacity bytes excluding allocator metadata.
+    [[nodiscard]] std::uint64_t resident_capacity_bytes() const noexcept {
+        const auto multiply = [](std::size_t count, std::size_t width) {
+            constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+            return count > maximum / width ? maximum : static_cast<std::uint64_t>(count) * width;
+        };
+        const auto add = [](std::uint64_t left, std::uint64_t right) {
+            constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+            return right > maximum - left ? maximum : left + right;
+        };
+        return add(add(multiply(rows_.capacity(), sizeof(SemanticRelationFactRow)),
+                       multiply(support_occurrences_.capacity(), sizeof(std::uint32_t))),
+                   multiply(text_bytes_.capacity(), sizeof(char)));
+    }
+
+    /// Returns an allocation-free range over every relation fact.
+    /// @return Transform view whose row spans remain valid while this table is unchanged.
+    [[nodiscard]] auto views() const {
+        return std::views::iota(std::size_t{0U}, size()) |
+               std::views::transform([this](std::size_t index) { return view(index); });
+    }
+
+    /// Reads one relation through non-owning support and string views.
+    /// @param index Dense relation row index.
+    /// @return Allocation-free view of its fixed row and arena ranges.
+    /// @errors Throws std::out_of_range when index is absent.
+    [[nodiscard]] SemanticRelationFactView view(std::size_t index) const {
+        const auto& row = rows_[index];
+        const auto has = [&](Flag flag) { return (row.flags & static_cast<std::uint16_t>(flag)) != 0U; };
+        return SemanticRelationFactView{
+            .kind = row.kind,
+            .source_occurrence = row.source_occurrence,
+            .destination_occurrence = row.destination_occurrence,
+            .source_bits = has(has_source_bits)
+                               ? std::optional<SemanticBitRange>{{row.source_begin_bit, row.source_end_bit}}
+                               : std::nullopt,
+            .destination_bits = has(has_destination_bits)
+                                   ? std::optional<SemanticBitRange>{{row.destination_begin_bit,
+                                                                      row.destination_end_bit}}
+                                   : std::nullopt,
+            .boundary_occurrence = has(has_boundary) ? std::optional<std::uint32_t>{row.boundary_occurrence}
+                                                     : std::nullopt,
+            .context_id = row.context_id,
+            .support_occurrences = support_range(row.support_offset, row.support_count),
+            .strength = row.strength,
+            .guard = view_text(row.guard_offset, row.guard_size),
+            .transformation = row.transformation,
+            .user_hypothesis_id = view_text(row.hypothesis_offset, row.hypothesis_size),
+            .byte_displacement = has(has_byte_displacement)
+                                     ? std::optional<std::int64_t>{row.byte_displacement}
+                                     : std::nullopt,
+            .environment_contract_id = view_text(row.environment_contract_offset,
+                                                  row.environment_contract_size),
+        };
+    }
+
+    /// Reads one relation through the owning public value contract.
+    /// @param index Dense relation row index.
+    /// @return Complete independent relation value.
+    /// @errors Throws std::out_of_range when index is absent.
+    [[nodiscard]] SemanticRelationFact get(std::size_t index) const { return view(index).to_value(); }
+
+    /// Reads one relation by dense index as an owning value.
+    /// @param index Dense relation row index.
+    /// @return Complete independent relation value.
+    [[nodiscard]] SemanticRelationFact operator[](std::size_t index) const { return get(index); }
+
+    /// Returns a cursor positioned at the first relation row.
+    /// @return Cursor at row zero.
+    [[nodiscard]] const_iterator begin() const noexcept { return const_iterator{this, 0U}; }
+
+    /// Returns a cursor positioned one row past the final relation.
+    /// @return End cursor for this generation.
+    [[nodiscard]] const_iterator end() const noexcept { return const_iterator{this, size()}; }
+
+    /// Reserves fixed-row capacity before a known relation batch.
+    /// @param count Minimum row capacity to reserve.
+    /// @return No value.
+    void reserve(std::size_t count) { rows_.reserve(count); }
+
+    /// Encodes one copied owning relation into fixed and flat storage.
+    /// @param value Source relation whose payloads are copied into compact arenas.
+    /// @return No value; the prior row count is its new dense index.
+    /// @errors Throws std::length_error when a compact 32-bit arena range is exceeded.
+    void push_back(const SemanticRelationFact& value) { append(value); }
+
+    /// Encodes one moved owning relation into fixed and flat storage.
+    /// @param value Source relation whose nested payloads may be consumed.
+    /// @return No value; the prior row count is its new dense index.
+    /// @errors Throws std::length_error when a compact 32-bit arena range is exceeded.
+    void push_back(SemanticRelationFact&& value) { append(value); }
+
+    /// Appends an input range of owning relations in source order.
+    /// @tparam Iterator Input iterator yielding relation-compatible values.
+    /// @tparam Sentinel End marker compatible with Iterator.
+    /// @param first First relation to append.
+    /// @param last One-past-end sentinel.
+    /// @return No value; every appended row retains source order.
+    template <std::input_iterator Iterator, std::sentinel_for<Iterator> Sentinel>
+    void append_range(Iterator first, Sentinel last) {
+        for (; first != last; ++first)
+            push_back(*first);
+    }
+
+    /// Appends a decoded relation batch and rebases its local payload handles.
+    /// @param source Decoded batch whose handles are rebased into this destination.
+    /// @return No value; source is cleared after successful transfer or append.
+    /// @errors Throws std::length_error if combined row or arena lengths exceed 32-bit handles.
+    void append_from(SemanticRelationFactTable& source) {
+        if (this == &source || source.empty())
+            return;
+        if (empty() && support_occurrences_.empty() && text_bytes_.empty()) {
+            *this = std::move(source);
+            return;
+        }
+        const auto support_base = checked_offset(support_occurrences_.size());
+        const auto text_base = checked_offset(text_bytes_.size());
+        ensure_combined_count(checked_count(size()), source.size());
+        ensure_combined_count(support_base, source.support_occurrences_.size());
+        ensure_combined_count(text_base, source.text_bytes_.size());
+        rows_.reserve_for_append(source.size());
+        support_occurrences_.reserve_for_append(source.support_occurrences_.size());
+        text_bytes_.reserve_for_append(source.text_bytes_.size());
+        for (const auto& source_row : source.rows_) {
+            auto row = source_row;
+            row.support_offset += support_base;
+            row.guard_offset += text_base;
+            row.hypothesis_offset += text_base;
+            row.environment_contract_offset += text_base;
+            rows_.push_back(std::move(row));
+        }
+        support_occurrences_.append_range(source.support_occurrences_.begin(), source.support_occurrences_.end());
+        text_bytes_.append_range(source.text_bytes_.begin(), source.text_bytes_.end());
+        source.clear();
+    }
+
+    /// Replaces a guard rendering after register-name normalization.
+    /// @param index Dense relation row to update.
+    /// @param guard New stable display text for the relation guard.
+    /// @return No value; other relation coordinates and payload ranges remain unchanged.
+    /// @errors Throws std::out_of_range for an invalid row and std::length_error for an oversized text arena.
+    void replace_guard(std::size_t index, std::string_view guard) {
+        auto row = rows_[index];
+        append_text(guard, row.guard_offset, row.guard_size);
+        rows_.replace(index, row);
+    }
+
+    /// Removes rows satisfying a predicate and compacts all flat payload ranges.
+    /// @tparam Predicate Callable accepting one const owning relation.
+    /// @param predicate Returns true for rows to discard.
+    /// @return No value; retained relations preserve their prior dense order.
+    /// @sideeffects Builds a replacement table before releasing the old row and arena storage.
+    template <typename Predicate>
+    void erase_if(Predicate predicate) {
+        SemanticRelationFactTable replacement;
+        replacement.reserve(size());
+        for (const auto& relation : *this)
+            if (!predicate(relation))
+                replacement.push_back(relation);
+        *this = std::move(replacement);
+    }
+
+    /// Releases all resident or externally backed relation rows and payload arenas.
+    /// @return No value; the table becomes empty.
+    void clear() noexcept {
+        rows_.clear();
+        support_occurrences_.clear();
+        text_bytes_.clear();
+    }
+
+    /// Releases unused capacity when the relation table is empty.
+    /// @return No value; nonempty rows and backing remain unchanged.
+    void release_empty_resident_capacity() noexcept {
+        rows_.release_empty_resident_capacity();
+        support_occurrences_.release_empty_resident_capacity();
+        text_bytes_.release_empty_resident_capacity();
+    }
+
+    /// Exposes fixed relation rows to an atomic shared spill writer.
+    /// @return Mutable fixed-row segment, bindable only with the associated payload segments.
+    [[nodiscard]] auto& row_segment() noexcept { return rows_; }
+
+    /// Exposes support handles to an atomic shared spill writer.
+    /// @return Mutable flat support segment.
+    [[nodiscard]] auto& support_segment() noexcept { return support_occurrences_; }
+
+    /// Exposes shared guard/hypothesis/environment text to an atomic shared spill writer.
+    /// @return Mutable flat UTF-8 byte segment.
+    [[nodiscard]] auto& text_segment() noexcept { return text_bytes_; }
+
+private:
+    /// Encodes one relation value after checking compact offsets and appending its payloads.
+    /// @param value Source relation whose values are represented by this new row.
+    /// @return No value; the row is published after all arena ranges are recorded.
+    /// @errors Throws std::length_error when any 32-bit arena coordinate is exceeded.
+    void append(const SemanticRelationFact& value) {
+        SemanticRelationFactRow row;
+        row.kind = value.kind;
+        row.source_occurrence = value.source_occurrence;
+        row.destination_occurrence = value.destination_occurrence;
+        if (value.source_bits) {
+            row.flags |= has_source_bits;
+            row.source_begin_bit = value.source_bits->begin_bit;
+            row.source_end_bit = value.source_bits->end_bit;
+        }
+        if (value.destination_bits) {
+            row.flags |= has_destination_bits;
+            row.destination_begin_bit = value.destination_bits->begin_bit;
+            row.destination_end_bit = value.destination_bits->end_bit;
+        }
+        if (value.boundary_occurrence) {
+            row.flags |= has_boundary;
+            row.boundary_occurrence = *value.boundary_occurrence;
+        }
+        row.context_id = value.context_id;
+        row.support_offset = checked_offset(support_occurrences_.size());
+        row.support_count = checked_count(value.support_occurrences.size());
+        support_occurrences_.append_range(value.support_occurrences.begin(), value.support_occurrences.end());
+        append_text(value.guard, row.guard_offset, row.guard_size);
+        row.strength = value.strength;
+        row.transformation = value.transformation;
+        append_text(value.user_hypothesis_id, row.hypothesis_offset, row.hypothesis_size);
+        if (value.byte_displacement) {
+            row.flags |= has_byte_displacement;
+            row.byte_displacement = *value.byte_displacement;
+        }
+        append_text(value.environment_contract_id, row.environment_contract_offset,
+                    row.environment_contract_size);
+        rows_.push_back(std::move(row));
+    }
+
+    /// Converts a payload count or start position into a checked 32-bit handle.
+    /// @param count Size to represent.
+    /// @return Exact 32-bit value when representable.
+    /// @errors Throws std::length_error when count exceeds the row format.
+    [[nodiscard]] static std::uint32_t checked_count(std::size_t count) {
+        if (count > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error{"Semantic relation payload exceeds compact 32-bit handles"};
+        return static_cast<std::uint32_t>(count);
+    }
+
+    /// Converts an arena size to a checked 32-bit start offset.
+    /// @param size Current arena length.
+    /// @return Exact offset when representable.
+    /// @errors Throws std::length_error when size exceeds the row format.
+    [[nodiscard]] static std::uint32_t checked_offset(std::size_t size) { return checked_count(size); }
+
+    /// Verifies that a base offset plus a batch length fits the compact arena domain.
+    /// @param base Existing arena length.
+    /// @param additional Appended payload length.
+    /// @return No value when the combined end offset is representable.
+    /// @errors Throws std::length_error on overflow.
+    static void ensure_combined_count(std::uint32_t base, std::size_t additional) {
+        if (additional > std::numeric_limits<std::uint32_t>::max() - base)
+            throw std::length_error{"Combined semantic relation payload exceeds compact arena handles"};
+    }
+
+    /// Appends one exact UTF-8 string range to the shared text arena.
+    /// @param text Source text to preserve.
+    /// @param offset Receives the first byte position.
+    /// @param count Receives the encoded byte length.
+    /// @return No value; empty text is represented by a zero-length range.
+    /// @errors Throws std::length_error when the shared text arena exceeds 32-bit coordinates.
+    void append_text(std::string_view text, std::uint32_t& offset, std::uint32_t& count) {
+        offset = checked_offset(text_bytes_.size());
+        count = checked_count(text.size());
+        text_bytes_.append_range(text.begin(), text.end());
+    }
+
+    /// Returns a typed support subrange without forming a pointer for an empty range.
+    /// @param offset First support occurrence.
+    /// @param count Number of contiguous support occurrences.
+    /// @return Empty or bounded read-only span into the support arena.
+    [[nodiscard]] std::span<const std::uint32_t> support_range(std::uint32_t offset,
+                                                               std::uint32_t count) const noexcept {
+        if (count == 0U)
+            return {};
+        return {support_occurrences_.data() + offset, static_cast<std::size_t>(count)};
+    }
+
+    /// Returns one text subrange while avoiding pointer arithmetic for empty strings.
+    /// @param offset First UTF-8 byte.
+    /// @param count Encoded byte length.
+    /// @return Exact string view or an empty view.
+    [[nodiscard]] std::string_view view_text(std::uint32_t offset, std::uint32_t count) const noexcept {
+        return count == 0U ? std::string_view{}
+                           : std::string_view{text_bytes_.data() + offset, static_cast<std::size_t>(count)};
+    }
+
+    /// Fixed-size relation coordinates and provenance handles.
+    SemanticRowTable<SemanticRelationFactRow> rows_;
+    /// Flat operation and solver support occurrence handles.
+    SemanticRowTable<std::uint32_t> support_occurrences_;
+    /// Flat guard, hypothesis, and environment-contract UTF-8 bytes.
+    SemanticRowTable<char> text_bytes_;
+};
+
 /// Selects one reversible client assertion that adds an interpretation without editing machine-derived facts.
 enum class SemanticUserHypothesisKind : std::uint8_t {
     /// The two selected value occurrences should be treated as one source type for this model generation.
@@ -2680,8 +3211,8 @@ struct ProgramSemanticModel final {
     std::optional<std::uint32_t> pending_use_observation_relation_index;
     /// True only when draining the relation-use cursor can restore completeness without another known frontier.
     bool pending_use_observation_drain_restores_completeness{};
-    /// Context-qualified argument/return, PHI, memory, and derived object relations.
-    std::vector<SemanticRelationFact> relations;
+    /// Context-qualified argument/return, PHI, memory, and derived object relations in compact row/arena storage.
+    SemanticRelationFactTable relations;
     /// Read-only image facts used to evaluate static indirect-call target expressions; raw bytes are never stored.
     std::vector<SemanticMachineDataReadFact> machine_data_reads;
     /// Candidate target alternatives with exact call and image-read provenance.
@@ -3170,7 +3701,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
             index.object_groups_by_root.push_back(SemanticOccurrencePosting{root, group_index});
 
     for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
-        const auto& relation = model.relations[relation_index];
+        const auto relation = model.relations.view(relation_index);
         if (relation.context_id < model.contexts.size() &&
             (relation.kind == SemanticRelationKind::call_argument ||
              relation.kind == SemanticRelationKind::call_return))
