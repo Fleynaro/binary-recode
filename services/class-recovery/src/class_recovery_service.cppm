@@ -887,7 +887,7 @@ template <typename Relation>
                 // context, and dropping it would make a guarded call route look unconditionally reachable.
                 if (const auto context = callsite_contexts.find(*route.call_occurrence);
                     context != callsite_contexts.end() && context->second < model.contexts.size() &&
-                    model.contexts[context->second].function_index == caller_function)
+                    model.contexts.view(context->second).function_index == caller_function)
                     route.caller_context_id = context->second;
                 if (!route.caller_context_id && route.guard != "true" && route.guard != "unknown") {
                     // Textual resolver guards are useful for display, but cannot substitute for a durable typed path.
@@ -964,12 +964,12 @@ template <typename Relation>
                         route.argument_relation_indexes.push_back(relation_index);
                 }
                 if (route.caller_context_id && exact_memory_range_binding) {
-                    const auto& caller_context = model.contexts[*route.caller_context_id];
+                    const auto caller_context = model.contexts.view(*route.caller_context_id);
                     // Preserve guard provenance as a scoped proof link: the exact caller root-to-memory-base match
                     // ties the field owner to this route, while a materialized ABI row adds corroborating provenance.
                     for (std::uint32_t alternative_index = 0U;
-                         alternative_index < caller_context.guard_alternatives.size(); ++alternative_index) {
-                        const auto& guard_alternative = caller_context.guard_alternatives[alternative_index];
+                         alternative_index < caller_context.guard_routes.size(); ++alternative_index) {
+                        const auto guard_alternative = caller_context.guard_alternative(alternative_index);
                         for (std::uint32_t predicate_index = 0U;
                              predicate_index < guard_alternative.predicates.size(); ++predicate_index) {
                             const auto& predicate = guard_alternative.predicates[predicate_index];
@@ -12164,10 +12164,12 @@ public:
                         SemanticTransformationKind::phi_alternative});
                 }
                 for (const auto& [context, guard] : alternatives) {
-                    auto& fact = model->contexts[context];
+                    std::vector<std::uint32_t> fact_alternatives;
+                    fact_alternatives.reserve(alternative_contexts.size());
                     for (const auto alternative : alternative_contexts)
                         if (alternative != context)
-                            fact.alternative_contexts.push_back(alternative);
+                            fact_alternatives.push_back(alternative);
+                    model->contexts.replace_alternative_contexts(context, fact_alternatives);
                     static_cast<void>(guard);
                 }
             }
@@ -14056,14 +14058,15 @@ public:
                                                       std::uint32_t local_context) {
             if (source_context == no_context)
                 return local_context;
-            const auto& local = model->contexts[local_context];
-            if (local.predicate == "true")
+            const auto local_view = model->contexts.view(local_context);
+            if (local_view.predicate == "true")
                 return source_context;
             const auto cache_key = std::pair{source_context, local_context};
             if (const auto cached = combined_adjustment_contexts.find(cache_key);
                 cached != combined_adjustment_contexts.end())
                 return cached->second;
-            const auto source = model->contexts[source_context];
+            const auto source = model->contexts.get(source_context);
+            const auto local = model->contexts.get(local_context);
             const bool same_scoped_guard = !source.guard_alternatives.empty() &&
                 !local.guard_alternatives.empty() && source.function_index == local.function_index &&
                 source.predicate == local.predicate &&
@@ -14126,11 +14129,18 @@ public:
                     std::to_string(local_context),
                 combined_predicate, subject, strength, local.function_index,
                 std::move(predicates), std::move(combined_routes));
+            auto combined_context_fact = model->contexts.get(combined);
+            bool alternative_contexts_changed{};
             for (const auto alternative : source.alternative_contexts) {
-                auto& alternatives = model->contexts[combined].alternative_contexts;
-                if (std::ranges::find(alternatives, alternative) == alternatives.end())
-                    alternatives.push_back(alternative);
+                if (std::ranges::find(combined_context_fact.alternative_contexts, alternative) ==
+                    combined_context_fact.alternative_contexts.end()) {
+                    combined_context_fact.alternative_contexts.push_back(alternative);
+                    alternative_contexts_changed = true;
+                }
             }
+            if (alternative_contexts_changed)
+                model->contexts.replace_alternative_contexts(combined,
+                                                              combined_context_fact.alternative_contexts);
             combined_adjustment_contexts.emplace(cache_key, combined);
             return combined;
         };
@@ -14149,8 +14159,8 @@ public:
                     destination_states == pointer_states_by_occurrence.end())
                     continue;
                 const auto local_context = local_adjustment_context(owner, adjustment.operation);
-                const auto local_guard = model->contexts[local_context].predicate;
-                const auto& guard_context = model->contexts[local_context];
+                const auto guard_context = model->contexts.view(local_context);
+                const std::string local_guard{guard_context.predicate};
                 const bool guard_is_complete = guard_context.strength != SemanticEvidenceStrength::unknown;
                 // A pointer-valued adjustment result can be identified by a later consumer before the base value
                 // receives any independent pointer use. Retain both directions: source evidence flows forward,
@@ -14187,7 +14197,7 @@ public:
                         adjustment.byte_displacement,
                         source_context == no_context || source_context >= model->contexts.size()
                             ? local_guard
-                            : combine_guard_text(model->contexts[source_context].predicate, local_guard)};
+                            : combine_guard_text(model->contexts.view(source_context).predicate, local_guard)};
                     if (emitted_pointer_adjustments.insert(relation_key).second) {
                         const auto operation_occurrence = owner.operation_occurrences.find(adjustment.operation);
                         std::vector<std::uint32_t> supports{source_occurrence, destination_occurrence};
@@ -18074,15 +18084,20 @@ public:
                                       ? model->occurrences[relation.source_occurrence].function_index
                                       : std::numeric_limits<std::uint32_t>::max();
             if (relation.context_id < model->contexts.size() &&
-                model->contexts[relation.context_id].function_index < model->functions.size())
-                function_index = model->contexts[relation.context_id].function_index;
+                model->contexts.view(relation.context_id).function_index < model->functions.size())
+                function_index = model->contexts.view(relation.context_id).function_index;
             const auto previous_guard = relation.guard;
             normalize_guard(function_index, relation.guard);
             if (relation.guard != previous_guard)
                 model->relations.replace_guard(relation_index, relation.guard);
         }
-        for (auto& context : model->contexts)
-            normalize_guard(context.function_index, context.predicate);
+        for (std::size_t context_index = 0U; context_index < model->contexts.size(); ++context_index) {
+            const auto context = model->contexts.view(context_index);
+            std::string predicate{context.predicate};
+            normalize_guard(context.function_index, predicate);
+            if (predicate != context.predicate)
+                model->contexts.replace_predicate(context_index, predicate);
+        }
         guard_normalization_span->attribute(
             "class_recovery.guard_normalization.guard_text_count",
             bounded_telemetry_count(normalized_guard_text_count));
@@ -18185,7 +18200,7 @@ public:
             model->points_to_facts, model->points_to_support_occurrences, model->escape_facts,
             model->pending_dependencies,
             semantic_table_spill_options_, policy.is_cancelled, &model->fields, &model->relations,
-            &model->memory_state_facts);
+            &model->memory_state_facts, &model->contexts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -18230,7 +18245,7 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->virtual_table_metadata);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->type_evidence);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->use_observations);
-        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->contexts);
+        add_saturated(semantic_model_outer_vector_capacity_bytes, model->contexts.resident_capacity_bytes());
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->frontiers);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->external_lifetime_effect_contracts);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->external_memory_no_write_contracts);
@@ -18848,7 +18863,7 @@ public:
                 resumed->points_to_facts, resumed->points_to_support_occurrences,
                 resumed->escape_facts, resumed->pending_dependencies,
                 semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations,
-                &resumed->memory_state_facts);
+                &resumed->memory_state_facts, &resumed->contexts);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
                 return std::unexpected(query_index_spill.error());
@@ -19599,7 +19614,7 @@ public:
             resumed->points_to_facts, resumed->points_to_support_occurrences,
             resumed->escape_facts, resumed->pending_dependencies,
             semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations,
-            &resumed->memory_state_facts);
+            &resumed->memory_state_facts, &resumed->contexts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -19796,7 +19811,7 @@ public:
             projected->points_to_facts, projected->points_to_support_occurrences,
             projected->escape_facts, projected->pending_dependencies,
             semantic_table_spill_options_, {}, &projected->fields, &projected->relations,
-            &projected->memory_state_facts);
+            &projected->memory_state_facts, &projected->contexts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -21656,7 +21671,7 @@ public:
             indexed_model->points_to_facts, indexed_model->points_to_support_occurrences,
             indexed_model->escape_facts, indexed_model->pending_dependencies,
             semantic_table_spill_options_, tracked_probe, &indexed_model->fields, &indexed_model->relations,
-            &indexed_model->memory_state_facts);
+            &indexed_model->memory_state_facts, &indexed_model->contexts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());

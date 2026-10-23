@@ -38,6 +38,15 @@ as the other canonical fact tables. Public reads materialize owning facts at the
 existing versioned row representation. The row cursor caches one materialized owner until it advances, so references to
 nested alternatives remain valid for the lifetime of that cursor position.
 
+Context facts use `SemanticContextFactTable`, which stores fixed identity/scope rows beside flat UTF-8 predicate text,
+disjunctive caller-context IDs, typed compatibility atoms, DNF route descriptors, and route-conjunctive guard atoms.
+Keeping caller alternatives separate from local guard routes preserves the distinction between OR across invocation
+contexts and AND within each path. `SemanticContextFactView` gives internal scans string/span views without constructing
+one vector per nested range; public compatibility reads still materialize `SemanticContextFact`. All six segments share
+the model's bounded temporary spill mapping, detach through copy-on-write on mutation, and leave the versioned snapshot
+JSON shape unchanged. Predicate-only normalization appends a replacement string range and updates one fixed row, so
+typed guard provenance and caller alternatives remain intact.
+
 The value-only codec provides cancellable deterministic encode/decode operations and can be paired with the injected
 [`ISemanticSnapshotStore`](../../core/contracts/class_recovery.cppm)
 capability to publish immutable content-addressed generations independently of Global DFG body residency. The

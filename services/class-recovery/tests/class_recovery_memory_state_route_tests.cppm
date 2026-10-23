@@ -108,6 +108,95 @@ TEST(ProgramSemanticModelMemoryStateStorage, PreservesNestedAlternativesAndRebas
         << "Replacing a copied row must not alter its source generation.";
 }
 
+/// Verifies caller disjunctions and route conjunctions survive flat-arena rebasing and owner copy-on-write.
+TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcrossBatchRebase) {
+    SemanticGuardPredicate atom;
+    atom.left_occurrence = 3U;
+    atom.right_occurrence = 4U;
+    atom.branch_condition_occurrence = 5U;
+    atom.comparison_operation_occurrence = 6U;
+    atom.alternative_group = 0x77U;
+    atom.controlling_edge = 0x88U;
+    atom.strength = SemanticEvidenceStrength::must;
+    atom.left_width_bits = 32U;
+    atom.right_width_bits = 32U;
+    atom.left_operand_mask = 0xffU;
+
+    SemanticContextFact context;
+    context.id = 4U;
+    context.subject_occurrence = 3U;
+    context.predicate = "entity_type == 1 || entity_type == 2";
+    context.strength = SemanticEvidenceStrength::may;
+    context.alternative_contexts = {1U, 2U};
+    context.function_index = 7U;
+    context.typed_predicates.push_back(atom);
+    context.guard_alternatives.push_back(SemanticGuardAlternative{{atom}, true});
+    context.guard_alternatives.push_back(SemanticGuardAlternative{{atom}, false});
+
+    SemanticContextFactTable source;
+    source.push_back(context);
+    ASSERT_EQ(source.size(), 1U);
+    EXPECT_EQ(source.get(0U).predicate, context.predicate);
+    ASSERT_EQ(source.get(0U).guard_alternatives.size(), 2U);
+    EXPECT_FALSE(source.get(0U).guard_alternatives.back().complete);
+
+    const auto source_generation = source;
+    SemanticContextFactTable assembled;
+    SemanticContextFact prefix;
+    prefix.id = 0U;
+    prefix.predicate = "true";
+    assembled.push_back(prefix);
+    assembled.append_from(source);
+    ASSERT_TRUE(source.empty()) << "Resident decode batches transfer ownership after range rebasing.";
+    ASSERT_EQ(assembled.size(), 2U);
+    const auto rebased = assembled.get(1U);
+    EXPECT_EQ(rebased.id, context.id);
+    EXPECT_EQ(rebased.subject_occurrence, context.subject_occurrence);
+    EXPECT_EQ(rebased.predicate, context.predicate);
+    EXPECT_EQ(rebased.alternative_contexts, context.alternative_contexts);
+    EXPECT_EQ(rebased.function_index, context.function_index);
+    ASSERT_EQ(rebased.typed_predicates.size(), 1U);
+    EXPECT_EQ(rebased.typed_predicates.front().left_occurrence, atom.left_occurrence);
+    EXPECT_EQ(rebased.typed_predicates.front().alternative_group, atom.alternative_group);
+    EXPECT_EQ(rebased.typed_predicates.front().left_operand_mask, atom.left_operand_mask);
+    ASSERT_EQ(rebased.guard_alternatives.size(), 2U);
+    EXPECT_EQ(rebased.guard_alternatives[0U].predicates.front().controlling_edge, atom.controlling_edge);
+    EXPECT_TRUE(rebased.guard_alternatives[0U].complete);
+    EXPECT_FALSE(rebased.guard_alternatives[1U].complete);
+
+    const auto flat_view = assembled.view(1U);
+    EXPECT_EQ(flat_view.predicate, context.predicate);
+    EXPECT_TRUE(std::ranges::equal(flat_view.alternative_contexts, context.alternative_contexts));
+    ASSERT_EQ(flat_view.typed_predicates.size(), 1U);
+    ASSERT_EQ(flat_view.guard_routes.size(), 2U);
+    const auto flat_route = flat_view.guard_alternative(1U);
+    ASSERT_EQ(flat_route.predicates.size(), 1U);
+    EXPECT_EQ(flat_route.predicates.front().right_occurrence, atom.right_occurrence);
+    EXPECT_FALSE(flat_route.complete);
+
+    auto cursor = assembled.begin();
+    ++cursor;
+    const auto& nested_routes = cursor->guard_alternatives;
+    const auto& caller_context_ids = cursor->alternative_contexts;
+    const auto& display_guard = cursor->predicate;
+    ASSERT_EQ(nested_routes.size(), 2U);
+    EXPECT_EQ(nested_routes[1U].predicates.front().right_occurrence, atom.right_occurrence);
+    EXPECT_FALSE(nested_routes[1U].complete);
+    EXPECT_EQ(caller_context_ids, context.alternative_contexts);
+    EXPECT_EQ(display_guard, context.predicate);
+    EXPECT_EQ(source_generation.get(0U).guard_alternatives.size(), 2U);
+
+    auto copied = assembled;
+    copied.replace_predicate(1U, "entity_type in {1,2}");
+    EXPECT_EQ(copied.get(1U).predicate, "entity_type in {1,2}");
+    EXPECT_EQ(assembled.get(1U).predicate, context.predicate)
+        << "Replacing presentation text in a copied generation must not modify the source.";
+
+    copied.replace_alternative_contexts(1U, std::array<std::uint32_t, 1U>{9U});
+    EXPECT_EQ(copied.get(1U).alternative_contexts, (std::vector<std::uint32_t>{9U}));
+    EXPECT_EQ(assembled.get(1U).alternative_contexts, context.alternative_contexts);
+}
+
 /// Finds a graph operation by opcode for machine-only fixture assertions.
 /// @param graph Immutable graph produced from the fixture's Low P-code.
 /// @param opcode Required machine operation kind.

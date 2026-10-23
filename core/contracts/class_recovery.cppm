@@ -2963,6 +2963,579 @@ struct SemanticContextFact final {
     std::vector<SemanticGuardAlternative> guard_alternatives;
 };
 
+/// Fixed descriptor for an interned context and its ranges in flat predicate and caller-context arenas.
+export struct SemanticContextFactRow final {
+    /// Dense context identity shared by every observation with this exact fact set.
+    std::uint32_t id{};
+    /// Subject occurrence, or UINT32_MAX when no value or object field is refined.
+    std::uint32_t subject_occurrence{std::numeric_limits<std::uint32_t>::max()};
+    /// UTF-8 presentation predicate byte range.
+    std::uint32_t predicate_text_offset{};
+    std::uint32_t predicate_text_size{};
+    /// Disjunctive caller-context ID range.
+    std::uint32_t alternative_context_offset{};
+    std::uint32_t alternative_context_count{};
+    /// Function-local namespace for SSA and CFG identities in the guard atoms.
+    std::uint32_t function_index{std::numeric_limits<std::uint32_t>::max()};
+    /// Flattened typed-predicate compatibility range.
+    std::uint32_t typed_predicate_offset{};
+    std::uint32_t typed_predicate_count{};
+    /// Disjunctive guard-route descriptor range.
+    std::uint32_t guard_alternative_offset{};
+    std::uint32_t guard_alternative_count{};
+    /// Certainty of the entire contextual interpretation.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+};
+static_assert(std::is_trivially_copyable_v<SemanticContextFactRow>);
+
+/// Fixed descriptor for one disjunctive route and its conjunctive predicate atoms.
+export struct SemanticGuardAlternativeRow final {
+    /// First route-specific predicate row.
+    std::uint32_t predicate_offset{};
+    /// Number of predicate atoms required together on this route.
+    std::uint32_t predicate_count{};
+    /// Zero when the route may omit paths; one when the route is complete.
+    std::uint8_t complete{1U};
+};
+static_assert(std::is_trivially_copyable_v<SemanticGuardAlternativeRow>);
+
+/// Non-owning route within one DNF context; atoms are conjunctive and routes are disjunctive.
+export struct SemanticGuardAlternativeView final {
+    /// Typed predicate atoms that must all hold on this route.
+    std::span<const SemanticGuardPredicate> predicates;
+    /// Whether the route covers every modeled path represented by its context.
+    bool complete{};
+};
+
+/// Non-owning context read view for allocation-free internal scans over canonical flat arenas.
+export class SemanticContextFactView final {
+public:
+    /// Dense stable context identity.
+    std::uint32_t id{};
+    /// Subject occurrence, or empty when the context is not scoped to one value.
+    std::optional<std::uint32_t> subject_occurrence;
+    /// Human-readable predicate retained for compatibility and reports.
+    std::string_view predicate;
+    /// Certainty of the entire contextual interpretation.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Disjunctive caller-context identities, separate from local guard routes.
+    std::span<const std::uint32_t> alternative_contexts;
+    /// Function-local namespace for every SSA and CFG identity in the guard atoms.
+    std::uint32_t function_index{std::numeric_limits<std::uint32_t>::max()};
+    /// Flattened compatibility projection of all typed predicate atoms.
+    std::span<const SemanticGuardPredicate> typed_predicates;
+    /// Disjunctive route descriptors for the local guard formula.
+    std::span<const SemanticGuardAlternativeRow> guard_routes;
+    /// Full flat arena addressed by route descriptors; retained as a view, not copied per context.
+    std::span<const SemanticGuardPredicate> guard_predicate_arena;
+
+    /// Returns one route and its conjunction without materializing nested vectors.
+    /// @param index Dense route index within this context.
+    /// @return A non-owning predicate span and the route completeness bit.
+    /// @errors Throws std::out_of_range for a missing route or std::logic_error for invalid arena coordinates.
+    [[nodiscard]] SemanticGuardAlternativeView guard_alternative(std::size_t index) const {
+        if (index >= guard_routes.size())
+            throw std::out_of_range{"Semantic guard alternative index is out of range"};
+        const auto& route = guard_routes[index];
+        if (route.predicate_offset > guard_predicate_arena.size() ||
+            route.predicate_count > guard_predicate_arena.size() - route.predicate_offset || route.complete > 1U)
+            throw std::logic_error{"Semantic guard alternative points outside its flat arena"};
+        return SemanticGuardAlternativeView{
+            guard_predicate_arena.subspan(route.predicate_offset, route.predicate_count), route.complete != 0U};
+    }
+};
+
+/// Stores interned contexts in fixed rows with flat caller, predicate, route, and string arenas.
+/// The public owning context remains a compatibility value; immutable model storage avoids one heap allocation per
+/// nested caller list or guard route and can share the service's bounded spill mapping.
+export class SemanticContextFactTable final {
+public:
+    /// Public owning value yielded by indexed reads and compatibility iteration.
+    using value_type = SemanticContextFact;
+
+    /// Creates an empty context table ready for deterministic interning.
+    SemanticContextFactTable() = default;
+
+    /// Input iterator retaining one materialized owner until the cursor advances.
+    class const_iterator final {
+    public:
+        /// Owning value returned by iterator dereference.
+        using value_type = SemanticContextFact;
+        /// Difference type used by standard range algorithms.
+        using difference_type = std::ptrdiff_t;
+        /// Cursor materializes one nested value for the current position.
+        using iterator_concept = std::input_iterator_tag;
+        /// Legacy category avoids promising stable nested references across increments.
+        using iterator_category = std::input_iterator_tag;
+        /// Reference to this cursor's current owner.
+        using reference = const value_type&;
+        /// Pointer to this cursor's current owner.
+        using pointer = const value_type*;
+
+        /// Creates an empty iterator required by standard range concepts.
+        const_iterator() = default;
+
+        /// Creates a cursor at one dense context row.
+        /// @param table Parent table owning the fixed rows and flat arenas.
+        /// @param index Dense row index, including the one-past-end position.
+        const_iterator(const SemanticContextFactTable* table, std::size_t index) noexcept
+            : table_{table}, index_{index} {}
+
+        /// Materializes the current context once for this cursor position.
+        /// @return Owner whose nested ranges remain stable until this cursor advances and is dereferenced again.
+        reference operator*() const {
+            if (!cached_valid_) {
+                cached_row_ = table_->get(index_);
+                cached_valid_ = true;
+            }
+            return cached_row_;
+        }
+
+        /// Provides pointer-style access to the current materialized context.
+        /// @return Pointer valid until this cursor advances and is dereferenced again.
+        pointer operator->() const { return &operator*(); }
+
+        /// Advances to the next dense context row.
+        /// @return This iterator after advancement.
+        const_iterator& operator++() noexcept { ++index_; cached_valid_ = false; return *this; }
+
+        /// Advances while returning the previous position.
+        /// @return Cursor position before advancement.
+        const_iterator operator++(int) noexcept { auto previous = *this; ++*this; return previous; }
+
+        /// Compares parent-table identity and row position.
+        /// @param left First iterator.
+        /// @param right Second iterator.
+        /// @return True when both iterators denote the same row.
+        friend bool operator==(const_iterator left, const_iterator right) noexcept {
+            return left.table_ == right.table_ && left.index_ == right.index_;
+        }
+
+    private:
+        /// Parent table retaining every arena addressed by the current row.
+        const SemanticContextFactTable* table_{};
+        /// Dense row position in the parent table.
+        std::size_t index_{};
+        /// Cursor-owned nested value protecting references across repeated dereferences.
+        mutable value_type cached_row_;
+        /// Indicates that cached_row_ represents index_.
+        mutable bool cached_valid_{};
+    };
+
+    /// Returns the dense context row count.
+    /// @return Number of interned context facts.
+    [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+
+    /// Reports whether this table has no context facts.
+    /// @return True when no context rows are present.
+    [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+
+    /// Reports whether the row segment is backed by the shared immutable spill mapping.
+    /// @return True when fixed rows are externally backed.
+    [[nodiscard]] bool is_backed() const noexcept { return rows_.is_backed(); }
+
+    /// Returns mapped bytes across all nonempty context and guard segments.
+    /// @return Exact externally backed row and arena bytes.
+    [[nodiscard]] std::uint64_t backed_bytes() const noexcept {
+        return static_cast<std::uint64_t>(rows_.backed_bytes()) + predicate_text_.backed_bytes() +
+               alternative_contexts_.backed_bytes() + typed_predicates_.backed_bytes() +
+               guard_alternatives_.backed_bytes() + guard_predicates_.backed_bytes();
+    }
+
+    /// Returns resident vector capacity across the fixed row and flat arena segments.
+    /// @return Capacity bytes, excluding allocator metadata and vector object size.
+    [[nodiscard]] std::uint64_t resident_capacity_bytes() const noexcept {
+        std::uint64_t total{};
+        add_capacity(total, rows_);
+        add_capacity(total, predicate_text_);
+        add_capacity(total, alternative_contexts_);
+        add_capacity(total, typed_predicates_);
+        add_capacity(total, guard_alternatives_);
+        add_capacity(total, guard_predicates_);
+        return total;
+    }
+
+    /// Reads one context as an owning compatibility value.
+    /// @param index Dense context row index.
+    /// @return Full context with ordered alternatives and guard predicates reconstructed.
+    /// @errors Throws std::out_of_range for a missing row or std::logic_error for an invalid arena range.
+    [[nodiscard]] SemanticContextFact get(std::size_t index) const {
+        const auto fact_view = view(index);
+        SemanticContextFact context;
+        context.id = fact_view.id;
+        context.subject_occurrence = fact_view.subject_occurrence;
+        context.predicate.assign(fact_view.predicate);
+        context.strength = fact_view.strength;
+        context.alternative_contexts.assign(fact_view.alternative_contexts.begin(),
+                                            fact_view.alternative_contexts.end());
+        context.function_index = fact_view.function_index;
+        context.typed_predicates.assign(fact_view.typed_predicates.begin(), fact_view.typed_predicates.end());
+        context.guard_alternatives.reserve(fact_view.guard_routes.size());
+        for (std::size_t route_index = 0U; route_index < fact_view.guard_routes.size(); ++route_index) {
+            const auto route_view = fact_view.guard_alternative(route_index);
+            SemanticGuardAlternative route;
+            route.complete = route_view.complete;
+            route.predicates.assign(route_view.predicates.begin(), route_view.predicates.end());
+            context.guard_alternatives.push_back(std::move(route));
+        }
+        return context;
+    }
+
+    /// Reads one context as spans and a string view over the canonical flat arenas.
+    /// @param index Dense context row index.
+    /// @return Non-owning view valid while this table generation remains alive and unchanged.
+    /// @errors Throws std::out_of_range for a missing row or std::logic_error for an invalid arena range.
+    [[nodiscard]] SemanticContextFactView view(std::size_t index) const {
+        const auto& row = rows_[index];
+        const auto predicate = range(predicate_text_, row.predicate_text_offset, row.predicate_text_size);
+        SemanticContextFactView context;
+        context.id = row.id;
+        if (row.subject_occurrence != no_context)
+            context.subject_occurrence = row.subject_occurrence;
+        context.predicate = predicate.empty() ? std::string_view{} : std::string_view{predicate.data(), predicate.size()};
+        context.strength = row.strength;
+        context.alternative_contexts = range(alternative_contexts_, row.alternative_context_offset,
+                                             row.alternative_context_count);
+        context.function_index = row.function_index;
+        context.typed_predicates = range(typed_predicates_, row.typed_predicate_offset,
+                                         row.typed_predicate_count);
+        context.guard_routes = range(guard_alternatives_, row.guard_alternative_offset,
+                                     row.guard_alternative_count);
+        context.guard_predicate_arena = std::span<const SemanticGuardPredicate>{
+            guard_predicates_.data(), guard_predicates_.size()};
+        return context;
+    }
+
+    /// Returns a full owning context by dense row index.
+    /// @param index Dense context row index.
+    /// @return Independent owning context value.
+    [[nodiscard]] SemanticContextFact operator[](std::size_t index) const { return get(index); }
+
+    /// Returns a cursor at the first context row.
+    /// @return Begin iterator.
+    [[nodiscard]] const_iterator begin() const noexcept { return {this, 0U}; }
+
+    /// Returns a cursor one row beyond the final context.
+    /// @return End iterator.
+    [[nodiscard]] const_iterator end() const noexcept { return {this, size()}; }
+
+    /// Reserves fixed descriptor capacity before deterministic context construction.
+    /// @param count Minimum row capacity.
+    /// @return No value.
+    void reserve(std::size_t count) { rows_.reserve(count); }
+
+    /// Appends one copied owner while flattening all nested arrays into table-owned arenas.
+    /// @param context Owning context value to append in its original order.
+    /// @return No value.
+    /// @errors Throws std::length_error when a row or arena exceeds compact 32-bit coordinates.
+    void push_back(const SemanticContextFact& context) { append(context); }
+
+    /// Appends one moved owner while flattening all nested arrays into table-owned arenas.
+    /// @param context Owning context value whose ranges are copied to flat storage.
+    /// @return No value.
+    /// @errors Throws std::length_error when a row or arena exceeds compact 32-bit coordinates.
+    void push_back(SemanticContextFact&& context) { append(context); }
+
+    /// Appends a decoded context batch and rebases every range into this generation.
+    /// @param source Temporary table whose rows and arenas are transferred when resident or copied when mapped.
+    /// @return No value; destination order remains before source order, and source is cleared after transfer.
+    /// @errors Throws std::length_error when combined row or arena coordinates overflow.
+    void append_from(SemanticContextFactTable& source) {
+        if (this == &source || source.empty())
+            return;
+        if (empty() && all_arenas_empty()) {
+            *this = std::move(source);
+            return;
+        }
+        detach_all();
+        ensure_range(checked_count(rows_.size()), source.rows_.size());
+        const auto text_base = checked_count(predicate_text_.size());
+        const auto caller_base = checked_count(alternative_contexts_.size());
+        const auto typed_base = checked_count(typed_predicates_.size());
+        const auto route_base = checked_count(guard_alternatives_.size());
+        const auto route_predicate_base = checked_count(guard_predicates_.size());
+        ensure_range(text_base, source.predicate_text_.size());
+        ensure_range(caller_base, source.alternative_contexts_.size());
+        ensure_range(typed_base, source.typed_predicates_.size());
+        ensure_range(route_base, source.guard_alternatives_.size());
+        ensure_range(route_predicate_base, source.guard_predicates_.size());
+        rows_.reserve_for_append(source.rows_.size());
+        predicate_text_.reserve_for_append(source.predicate_text_.size());
+        alternative_contexts_.reserve_for_append(source.alternative_contexts_.size());
+        typed_predicates_.reserve_for_append(source.typed_predicates_.size());
+        guard_alternatives_.reserve_for_append(source.guard_alternatives_.size());
+        guard_predicates_.reserve_for_append(source.guard_predicates_.size());
+        for (auto row : source.rows_) {
+            row.predicate_text_offset += text_base;
+            row.alternative_context_offset += caller_base;
+            row.typed_predicate_offset += typed_base;
+            row.guard_alternative_offset += route_base;
+            rows_.push_back(row);
+        }
+        for (auto route : source.guard_alternatives_) {
+            route.predicate_offset += route_predicate_base;
+            guard_alternatives_.push_back(route);
+        }
+        predicate_text_.append_range(source.predicate_text_.begin(), source.predicate_text_.end());
+        alternative_contexts_.append_range(source.alternative_contexts_.begin(),
+                                           source.alternative_contexts_.end());
+        typed_predicates_.append_range(source.typed_predicates_.begin(), source.typed_predicates_.end());
+        guard_alternatives_.append_range(source.guard_alternatives_.begin(), source.guard_alternatives_.end());
+        guard_predicates_.append_range(source.guard_predicates_.begin(), source.guard_predicates_.end());
+        source.clear();
+    }
+
+    /// Replaces a context by appending its new flat ranges and publishing its descriptor last.
+    /// @param index Existing dense context row position.
+    /// @param context Replacement owning value.
+    /// @return No value; row identity and ordering remain unchanged.
+    /// @errors Throws std::out_of_range or std::length_error for an invalid row or compact-range overflow.
+    void replace(std::size_t index, const SemanticContextFact& context) {
+        if (index >= size())
+            throw std::out_of_range{"Semantic context index is out of range"};
+        detach_all();
+        const auto row = encode_and_append(context);
+        rows_.replace(index, row);
+    }
+
+    /// Replaces only one rendered predicate, preserving all typed guard ranges.
+    /// @param index Existing dense context row position.
+    /// @param predicate New UTF-8 display text.
+    /// @return No value; typed atoms and caller alternatives remain unchanged.
+    /// @errors Throws std::out_of_range or std::length_error for an invalid row or text range.
+    void replace_predicate(std::size_t index, std::string_view predicate) {
+        if (index >= size())
+            throw std::out_of_range{"Semantic context index is out of range"};
+        detach_all();
+        auto row = rows_[index];
+        row.predicate_text_offset = checked_count(predicate_text_.size());
+        row.predicate_text_size = checked_count(predicate.size());
+        ensure_range(row.predicate_text_offset, predicate.size());
+        predicate_text_.append_range(predicate.begin(), predicate.end());
+        rows_.replace(index, row);
+    }
+
+    /// Replaces caller alternatives without materializing any other context fields.
+    /// @param index Existing dense context row position.
+    /// @param alternatives Disjunctive caller/context identities in source order.
+    /// @return No value; caller alternatives remain separate from path guard formulas.
+    /// @errors Throws std::out_of_range or std::length_error for an invalid row or compact-range overflow.
+    void replace_alternative_contexts(std::size_t index, std::span<const std::uint32_t> alternatives) {
+        if (index >= size())
+            throw std::out_of_range{"Semantic context index is out of range"};
+        detach_all();
+        auto row = rows_[index];
+        row.alternative_context_offset = checked_count(alternative_contexts_.size());
+        row.alternative_context_count = checked_count(alternatives.size());
+        ensure_range(row.alternative_context_offset, alternatives.size());
+        alternative_contexts_.append_range(alternatives.begin(), alternatives.end());
+        rows_.replace(index, row);
+    }
+
+    /// Removes all fixed rows and flat ranges.
+    /// @return No value; shared spill owners are released by the cleared segments.
+    void clear() noexcept {
+        rows_.clear();
+        predicate_text_.clear();
+        alternative_contexts_.clear();
+        typed_predicates_.clear();
+        guard_alternatives_.clear();
+        guard_predicates_.clear();
+    }
+
+    /// Releases unused resident capacity from empty table segments.
+    /// @return No value; nonempty ranges retain stable addresses.
+    void release_empty_resident_capacity() noexcept {
+        rows_.release_empty_resident_capacity();
+        predicate_text_.release_empty_resident_capacity();
+        alternative_contexts_.release_empty_resident_capacity();
+        typed_predicates_.release_empty_resident_capacity();
+        guard_alternatives_.release_empty_resident_capacity();
+        guard_predicates_.release_empty_resident_capacity();
+    }
+
+    /// Exposes fixed context rows to the bounded spill writer.
+    /// @return Row segment bound together with nonempty arena segments.
+    [[nodiscard]] auto& row_segment() noexcept { return rows_; }
+
+    /// Exposes UTF-8 guard renderings to the bounded spill writer.
+    /// @return Flat predicate-text segment.
+    [[nodiscard]] auto& predicate_text_segment() noexcept { return predicate_text_; }
+
+    /// Exposes caller-context IDs to the bounded spill writer.
+    /// @return Flat disjunctive context-ID segment.
+    [[nodiscard]] auto& alternative_context_segment() noexcept { return alternative_contexts_; }
+
+    /// Exposes flattened typed guard atoms to the bounded spill writer.
+    /// @return Fixed typed-predicate segment.
+    [[nodiscard]] auto& typed_predicate_segment() noexcept { return typed_predicates_; }
+
+    /// Exposes route descriptors to the bounded spill writer.
+    /// @return Fixed guard-alternative segment.
+    [[nodiscard]] auto& guard_alternative_segment() noexcept { return guard_alternatives_; }
+
+    /// Exposes route-specific conjunctive guard atoms to the bounded spill writer.
+    /// @return Fixed route-predicate segment.
+    [[nodiscard]] auto& guard_predicate_segment() noexcept { return guard_predicates_; }
+
+private:
+    /// Sentinel representing an absent subject occurrence.
+    static constexpr std::uint32_t no_context = std::numeric_limits<std::uint32_t>::max();
+
+    /// Converts host counts to compact 32-bit arena coordinates.
+    /// @param count Host byte or row count.
+    /// @return Exact compact count.
+    /// @errors Throws std::length_error when count exceeds UINT32_MAX.
+    [[nodiscard]] static std::uint32_t checked_count(std::size_t count) {
+        if (count > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error{"Semantic context table exceeds compact 32-bit coordinates"};
+        return static_cast<std::uint32_t>(count);
+    }
+
+    /// Checks an append against the compact address-space limit.
+    /// @param offset First byte or row coordinate.
+    /// @param count Appended byte or row count.
+    /// @return No value.
+    /// @errors Throws std::length_error when the combined range exceeds UINT32_MAX.
+    static void ensure_range(std::uint32_t offset, std::size_t count) {
+        if (count > std::numeric_limits<std::uint32_t>::max() - offset)
+            throw std::length_error{"Semantic context range exceeds compact 32-bit coordinates"};
+    }
+
+    /// Encodes a complete owning context into its flat arenas and returns its fixed descriptor.
+    /// @param context Context whose exact order and branch disjunctions must be preserved.
+    /// @return Descriptor for the appended presentation and nested ranges.
+    [[nodiscard]] SemanticContextFactRow encode_and_append(const SemanticContextFact& context) {
+        SemanticContextFactRow row;
+        row.id = context.id;
+        row.subject_occurrence = context.subject_occurrence.value_or(no_context);
+        row.predicate_text_offset = checked_count(predicate_text_.size());
+        row.predicate_text_size = checked_count(context.predicate.size());
+        row.alternative_context_offset = checked_count(alternative_contexts_.size());
+        row.alternative_context_count = checked_count(context.alternative_contexts.size());
+        row.function_index = context.function_index;
+        row.typed_predicate_offset = checked_count(typed_predicates_.size());
+        row.typed_predicate_count = checked_count(context.typed_predicates.size());
+        row.guard_alternative_offset = checked_count(guard_alternatives_.size());
+        row.guard_alternative_count = checked_count(context.guard_alternatives.size());
+        row.strength = context.strength;
+        ensure_range(row.predicate_text_offset, context.predicate.size());
+        ensure_range(row.alternative_context_offset, context.alternative_contexts.size());
+        ensure_range(row.typed_predicate_offset, context.typed_predicates.size());
+        ensure_range(row.guard_alternative_offset, context.guard_alternatives.size());
+        std::size_t route_predicate_count{};
+        for (const auto& route : context.guard_alternatives) {
+            if (route.predicates.size() > std::numeric_limits<std::size_t>::max() - route_predicate_count)
+                throw std::length_error{"Semantic context predicate count overflows host size"};
+            route_predicate_count += route.predicates.size();
+        }
+        auto route_predicate_offset = checked_count(guard_predicates_.size());
+        ensure_range(route_predicate_offset, route_predicate_count);
+        predicate_text_.reserve_for_append(context.predicate.size());
+        alternative_contexts_.reserve_for_append(context.alternative_contexts.size());
+        typed_predicates_.reserve_for_append(context.typed_predicates.size());
+        guard_alternatives_.reserve_for_append(context.guard_alternatives.size());
+        guard_predicates_.reserve_for_append(route_predicate_count);
+        predicate_text_.append_range(context.predicate.begin(), context.predicate.end());
+        alternative_contexts_.append_range(context.alternative_contexts.begin(), context.alternative_contexts.end());
+        typed_predicates_.append_range(context.typed_predicates.begin(), context.typed_predicates.end());
+        for (const auto& route : context.guard_alternatives) {
+            const auto predicate_count = checked_count(route.predicates.size());
+            guard_alternatives_.push_back(SemanticGuardAlternativeRow{
+                route_predicate_offset, predicate_count, static_cast<std::uint8_t>(route.complete)});
+            guard_predicates_.append_range(route.predicates.begin(), route.predicates.end());
+            route_predicate_offset += predicate_count;
+        }
+        return row;
+    }
+
+    /// Appends a context and publishes its descriptor after all referenced ranges exist.
+    /// @param context Owning value to flatten.
+    /// @return No value.
+    void append(const SemanticContextFact& context) {
+        detach_all();
+        ensure_range(checked_count(rows_.size()), 1U);
+        rows_.reserve_for_append(1U);
+        const auto row = encode_and_append(context);
+        rows_.push_back(row);
+    }
+
+    /// Materializes every backed arena before a mutation changes any one segment.
+    /// @return No value; all nonempty segment storage becomes resident and independently owned.
+    void detach_all() {
+        rows_.reserve(rows_.size());
+        predicate_text_.reserve(predicate_text_.size());
+        alternative_contexts_.reserve(alternative_contexts_.size());
+        typed_predicates_.reserve(typed_predicates_.size());
+        guard_alternatives_.reserve(guard_alternatives_.size());
+        guard_predicates_.reserve(guard_predicates_.size());
+    }
+
+    /// Adds one segment's capacity bytes to a saturated aggregate.
+    /// @tparam Table Semantic row-table segment type.
+    /// @param total Accumulated capacity.
+    /// @param table Segment whose resident row capacity is counted.
+    /// @return No value; arithmetic overflow saturates at UINT64_MAX.
+    template <typename Table>
+    static void add_capacity(std::uint64_t& total, const Table& table) noexcept {
+        using Row = typename Table::value_type;
+        const auto capacity = static_cast<std::uint64_t>(table.capacity());
+        if (capacity > std::numeric_limits<std::uint64_t>::max() / sizeof(Row)) {
+            total = std::numeric_limits<std::uint64_t>::max();
+            return;
+        }
+        const auto bytes = capacity * sizeof(Row);
+        total = bytes > std::numeric_limits<std::uint64_t>::max() - total
+            ? std::numeric_limits<std::uint64_t>::max() : total + bytes;
+    }
+
+    /// Returns a bounds-checked immutable view into a flat row segment.
+    /// @tparam Value Segment row type.
+    /// @param segment Flat table containing the requested rows.
+    /// @param offset First row coordinate.
+    /// @param count Number of requested rows.
+    /// @return Exact subspan, or an empty span for count zero.
+    /// @errors Throws std::logic_error when the range is outside the segment.
+    template <typename Value>
+    [[nodiscard]] static std::span<const Value> range(const SemanticRowTable<Value>& segment,
+                                                       std::uint32_t offset, std::uint32_t count) {
+        if (offset > segment.size() || count > segment.size() - offset)
+            throw std::logic_error{"Semantic context range is outside its flat arena"};
+        return count == 0U ? std::span<const Value>{}
+                           : std::span<const Value>{segment.data() + offset, count};
+    }
+
+    /// Copies one checked UTF-8 range for the compatibility owner.
+    /// @param offset First text byte.
+    /// @param count Number of text bytes.
+    /// @return Owned predicate text; empty when count is zero.
+    /// @errors Throws std::logic_error when the text range is outside the arena.
+    [[nodiscard]] std::string text_range(std::uint32_t offset, std::uint32_t count) const {
+        const auto text = range(predicate_text_, offset, count);
+        return count == 0U ? std::string{} : std::string{text.data(), text.size()};
+    }
+
+    /// Reports whether all nested arenas are empty for a direct generation transfer.
+    /// @return True when no text, caller IDs, predicates, or route descriptors exist.
+    [[nodiscard]] bool all_arenas_empty() const noexcept {
+        return predicate_text_.empty() && alternative_contexts_.empty() && typed_predicates_.empty() &&
+               guard_alternatives_.empty() && guard_predicates_.empty();
+    }
+
+    /// Dense fixed context descriptors.
+    SemanticRowTable<SemanticContextFactRow> rows_;
+    /// Flat UTF-8 presentation predicates.
+    SemanticRowTable<char> predicate_text_;
+    /// Flat disjunctive caller-context identities.
+    SemanticRowTable<std::uint32_t> alternative_contexts_;
+    /// Flat legacy-compatible typed guard atoms.
+    SemanticRowTable<SemanticGuardPredicate> typed_predicates_;
+    /// Flat disjunctive route descriptors.
+    SemanticRowTable<SemanticGuardAlternativeRow> guard_alternatives_;
+    /// Flat conjunctive route-specific guard atoms.
+    SemanticRowTable<SemanticGuardPredicate> guard_predicates_;
+};
+
 /// Preserves one typed relation instance without conflating callsite alternatives or source support.
 struct SemanticRelationFact final {
     /// Semantic relation category kept separate from exact machine-bit identity.
@@ -3995,7 +4568,7 @@ struct ProgramSemanticModel final {
     /// Explicit operand, memory, control-flow, PHI, and call-boundary roles for indexed source values.
     SemanticRowTable<SemanticUseObservation> use_observations;
     /// Interned path and caller-context facts used by field and type observations.
-    std::vector<SemanticContextFact> contexts;
+    SemanticContextFactTable contexts;
     /// Bounded unresolved dependencies that prevent a stronger claim.
     std::vector<SemanticFrontier> frontiers;
     /// Rebuildable compact query postings; source facts remain authoritative and this index is not serialized.

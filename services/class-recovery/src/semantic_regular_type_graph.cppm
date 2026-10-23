@@ -60,16 +60,17 @@ namespace {
 /// @param left Context row attached to the projected source field.
 /// @param right Context row attached to a source-value type-use fact.
 /// @return True when the same function, caller alternatives, and full guarded path formula are represented.
-[[nodiscard]] bool same_type_graph_guard_formula(const SemanticContextFact& left,
-                                                const SemanticContextFact& right) {
-    if (left.function_index != right.function_index || left.alternative_contexts != right.alternative_contexts ||
-        left.guard_alternatives.size() != right.guard_alternatives.size())
+[[nodiscard]] bool same_type_graph_guard_formula(SemanticContextFactView left,
+                                                SemanticContextFactView right) {
+    if (left.function_index != right.function_index ||
+        !std::ranges::equal(left.alternative_contexts, right.alternative_contexts) ||
+        left.guard_routes.size() != right.guard_routes.size())
         return false;
-    if (left.guard_alternatives.empty())
+    if (left.guard_routes.empty())
         return left.predicate == right.predicate;
-    for (std::size_t route_index = 0U; route_index < left.guard_alternatives.size(); ++route_index) {
-        const auto& left_route = left.guard_alternatives[route_index];
-        const auto& right_route = right.guard_alternatives[route_index];
+    for (std::size_t route_index = 0U; route_index < left.guard_routes.size(); ++route_index) {
+        const auto left_route = left.guard_alternative(route_index);
+        const auto right_route = right.guard_alternative(route_index);
         if (left_route.complete != right_route.complete ||
             left_route.predicates.size() != right_route.predicates.size())
             return false;
@@ -96,7 +97,8 @@ namespace {
     // Context interning can retain separate subject summaries for an identical typed path. Comparing the complete
     // typed formulas is safe here because their occurrence and CFG-edge IDs are function-local and both rows must
     // name the same owning function. Raw predicate text alone is never enough to join two routes.
-    return same_type_graph_guard_formula(model.contexts[source_context], model.contexts[evidence_context]);
+    return same_type_graph_guard_formula(model.contexts.view(source_context),
+                                         model.contexts.view(evidence_context));
 }
 
 /// Marks recursive strongly connected components without recursively expanding their member views.

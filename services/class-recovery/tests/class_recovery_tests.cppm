@@ -114,28 +114,33 @@ template <typename LeftRelation, typename RightRelation>
 /// Counts repeated atoms or complete OR routes inside one model's structured guard contexts.
 /// @param contexts Context rows to audit across every local and interprocedural use.
 /// @return Number of duplicate atoms/routes that would otherwise inflate the public guard index.
-[[nodiscard]] std::size_t duplicate_guard_structure_count(std::span<const SemanticContextFact> contexts) {
+[[nodiscard]] std::size_t duplicate_guard_structure_count(const SemanticContextFactTable& contexts) {
     std::size_t duplicates{};
-    for (const auto& context : contexts) {
+    for (std::size_t context_index = 0U; context_index < contexts.size(); ++context_index) {
+        const auto context = contexts.view(context_index);
         for (std::size_t index = 0U; index < context.typed_predicates.size(); ++index)
             if (std::ranges::any_of(std::span{context.typed_predicates}.first(index), [&](const auto& previous) {
                     return same_guard_atom_for_test(previous, context.typed_predicates[index]);
                 }))
                 ++duplicates;
-        for (const auto& route : context.guard_alternatives) {
+        for (std::size_t route_index = 0U; route_index < context.guard_routes.size(); ++route_index) {
+            const auto route = context.guard_alternative(route_index);
             for (std::size_t index = 0U; index < route.predicates.size(); ++index)
                 if (std::ranges::any_of(std::span{route.predicates}.first(index), [&](const auto& previous) {
                         return same_guard_atom_for_test(previous, route.predicates[index]);
                     }))
                     ++duplicates;
         }
-        for (std::size_t index = 0U; index < context.guard_alternatives.size(); ++index) {
-            const auto& route = context.guard_alternatives[index];
-            if (std::ranges::any_of(std::span{context.guard_alternatives}.first(index), [&](const auto& previous) {
-                    return previous.complete == route.complete && previous.predicates.size() == route.predicates.size() &&
-                        std::ranges::equal(previous.predicates, route.predicates, same_guard_atom_for_test);
-                }))
-                ++duplicates;
+        for (std::size_t index = 0U; index < context.guard_routes.size(); ++index) {
+            const auto route = context.guard_alternative(index);
+            for (std::size_t previous_index = 0U; previous_index < index; ++previous_index) {
+                const auto previous = context.guard_alternative(previous_index);
+                if (previous.complete == route.complete && previous.predicates.size() == route.predicates.size() &&
+                    std::ranges::equal(previous.predicates, route.predicates, same_guard_atom_for_test)) {
+                    ++duplicates;
+                    break;
+                }
+            }
         }
     }
     return duplicates;
@@ -7055,6 +7060,24 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         memory_alternative.invocation_routes_complete = true;
         memory_state_fact.alternatives.push_back(memory_alternative);
         memory_state_facts.push_back(memory_state_fact);
+        SemanticContextFactTable contexts;
+        SemanticContextFact context_fact;
+        context_fact.id = 0U;
+        context_fact.subject_occurrence = 4U;
+        context_fact.predicate = "object_type == 1";
+        context_fact.strength = SemanticEvidenceStrength::must;
+        context_fact.alternative_contexts = {7U, 9U};
+        context_fact.function_index = 2U;
+        SemanticGuardPredicate context_atom;
+        context_atom.left_occurrence = 4U;
+        context_atom.right_occurrence = 5U;
+        context_atom.branch_condition_occurrence = 6U;
+        context_atom.alternative_group = 15U;
+        context_atom.controlling_edge = 16U;
+        context_atom.strength = SemanticEvidenceStrength::must;
+        context_fact.typed_predicates.push_back(context_atom);
+        context_fact.guard_alternatives.push_back(SemanticGuardAlternative{{context_atom}, true});
+        contexts.push_back(context_fact);
         const auto posting_capacity = index.type_evidence_by_occurrence.capacity();
         const auto evidence_capacity = type_evidence.capacity();
         const auto use_observation_capacity = use_observations.capacity();
@@ -7070,12 +7093,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         const auto field_fact_capacity_bytes = fields.resident_capacity_bytes();
         const auto relation_fact_capacity_bytes = relations.resident_capacity_bytes();
         const auto memory_state_fact_capacity_bytes = memory_state_facts.resident_capacity_bytes();
+        const auto context_fact_capacity_bytes = contexts.resident_capacity_bytes();
 
         const auto over_budget = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts, &contexts);
         ASSERT_FALSE(over_budget);
         EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7093,6 +7117,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(fields.is_backed());
         EXPECT_FALSE(relations.is_backed());
         EXPECT_FALSE(memory_state_facts.is_backed());
+        EXPECT_FALSE(contexts.is_backed());
         ASSERT_EQ(relations.size(), 2U);
         EXPECT_EQ(relations.get(0U).guard, subobject_relation.guard);
         EXPECT_EQ(relations.get(1U).environment_contract_id, callback_relation.environment_contract_id);
@@ -7116,6 +7141,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(relations.resident_capacity_bytes(), relation_fact_capacity_bytes);
         EXPECT_EQ(memory_state_facts.resident_capacity_bytes(), memory_state_fact_capacity_bytes);
         EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
+        EXPECT_EQ(contexts.resident_capacity_bytes(), context_fact_capacity_bytes);
+        EXPECT_EQ(contexts.get(0U).predicate, context_fact.predicate);
         ASSERT_EQ(type_evidence.size(), 2U);
         EXPECT_EQ(type_evidence[0U].kind, SemanticTypeKind::integer);
         EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
@@ -7126,7 +7153,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options,
-            [] { return true; }, &fields, &relations, &memory_state_facts);
+            [] { return true; }, &fields, &relations, &memory_state_facts, &contexts);
         ASSERT_FALSE(cancelled);
         EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7144,6 +7171,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(fields.is_backed());
         EXPECT_FALSE(relations.is_backed());
         EXPECT_FALSE(memory_state_facts.is_backed());
+        EXPECT_FALSE(contexts.is_backed());
         EXPECT_EQ(fields.get(0U).user_hypothesis_id, packed_field.user_hypothesis_id);
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
@@ -7161,12 +7189,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(relations.resident_capacity_bytes(), relation_fact_capacity_bytes);
         EXPECT_EQ(memory_state_facts.resident_capacity_bytes(), memory_state_fact_capacity_bytes);
         EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
+        EXPECT_EQ(contexts.resident_capacity_bytes(), context_fact_capacity_bytes);
+        EXPECT_EQ(contexts.get(0U).alternative_contexts, context_fact.alternative_contexts);
 
         const auto spilled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts, &contexts);
         ASSERT_TRUE(spilled);
         ASSERT_GT(*spilled, 0U);
         EXPECT_TRUE(index.type_evidence_by_occurrence.is_backed());
@@ -7193,6 +7223,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_TRUE(memory_state_facts.is_backed());
         EXPECT_TRUE(memory_state_facts.row_segment().is_backed());
         EXPECT_TRUE(memory_state_facts.payload_segment().is_backed());
+        EXPECT_TRUE(contexts.is_backed());
+        EXPECT_TRUE(contexts.row_segment().is_backed());
+        EXPECT_TRUE(contexts.predicate_text_segment().is_backed());
+        EXPECT_TRUE(contexts.alternative_context_segment().is_backed());
+        EXPECT_TRUE(contexts.typed_predicate_segment().is_backed());
+        EXPECT_TRUE(contexts.guard_alternative_segment().is_backed());
+        EXPECT_TRUE(contexts.guard_predicate_segment().is_backed());
         EXPECT_EQ(type_evidence.capacity(), 0U);
         EXPECT_EQ(use_observations.capacity(), 0U);
         EXPECT_EQ(exact_value_groups.capacity(), 0U);
@@ -7213,6 +7250,12 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(relations.text_segment().capacity(), 0U);
         EXPECT_EQ(memory_state_facts.row_segment().capacity(), 0U);
         EXPECT_EQ(memory_state_facts.payload_segment().capacity(), 0U);
+        EXPECT_EQ(contexts.row_segment().capacity(), 0U);
+        EXPECT_EQ(contexts.predicate_text_segment().capacity(), 0U);
+        EXPECT_EQ(contexts.alternative_context_segment().capacity(), 0U);
+        EXPECT_EQ(contexts.typed_predicate_segment().capacity(), 0U);
+        EXPECT_EQ(contexts.guard_alternative_segment().capacity(), 0U);
+        EXPECT_EQ(contexts.guard_predicate_segment().capacity(), 0U);
         EXPECT_EQ(type_evidence.backed_bytes(), 2U * sizeof(SemanticTypeEvidence));
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
         EXPECT_EQ(exact_value_groups.backed_bytes(), sizeof(SemanticExactValueGroupRow));
@@ -7240,6 +7283,19 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(memory_state_facts.payload_segment().backed_bytes(), memory_state_facts.payload_segment().size());
         EXPECT_EQ(memory_state_facts.backed_bytes(), memory_state_facts.row_segment().backed_bytes() +
                                                        memory_state_facts.payload_segment().backed_bytes());
+        EXPECT_EQ(contexts.row_segment().backed_bytes(), sizeof(SemanticContextFactRow));
+        EXPECT_EQ(contexts.predicate_text_segment().backed_bytes(), context_fact.predicate.size());
+        EXPECT_EQ(contexts.alternative_context_segment().backed_bytes(),
+                  context_fact.alternative_contexts.size() * sizeof(std::uint32_t));
+        EXPECT_EQ(contexts.typed_predicate_segment().backed_bytes(), sizeof(SemanticGuardPredicate));
+        EXPECT_EQ(contexts.guard_alternative_segment().backed_bytes(), sizeof(SemanticGuardAlternativeRow));
+        EXPECT_EQ(contexts.guard_predicate_segment().backed_bytes(), sizeof(SemanticGuardPredicate));
+        EXPECT_EQ(contexts.backed_bytes(), contexts.row_segment().backed_bytes() +
+                                              contexts.predicate_text_segment().backed_bytes() +
+                                              contexts.alternative_context_segment().backed_bytes() +
+                                              contexts.typed_predicate_segment().backed_bytes() +
+                                              contexts.guard_alternative_segment().backed_bytes() +
+                                              contexts.guard_predicate_segment().backed_bytes());
         ASSERT_EQ(type_evidence.size(), 2U);
         ASSERT_EQ(use_observations.size(), 1U);
         ASSERT_EQ(exact_value_groups.size(), 1U);
@@ -7298,6 +7354,21 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_TRUE(std::ranges::equal(callback_view.support_occurrences,
                                        callback_relation.support_occurrences));
         EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
+        const auto mapped_context = contexts.get(0U);
+        EXPECT_EQ(mapped_context.predicate, context_fact.predicate);
+        EXPECT_EQ(mapped_context.alternative_contexts, context_fact.alternative_contexts);
+        ASSERT_EQ(mapped_context.typed_predicates.size(), 1U);
+        EXPECT_EQ(mapped_context.typed_predicates.front().controlling_edge, context_atom.controlling_edge);
+        ASSERT_EQ(mapped_context.guard_alternatives.size(), 1U);
+        EXPECT_EQ(mapped_context.guard_alternatives.front().predicates.front().left_occurrence,
+                  context_atom.left_occurrence);
+        EXPECT_TRUE(mapped_context.guard_alternatives.front().complete);
+        auto copied_contexts = contexts;
+        copied_contexts.replace_predicate(0U, "object_type != 1");
+        EXPECT_FALSE(copied_contexts.is_backed());
+        EXPECT_TRUE(contexts.is_backed());
+        EXPECT_EQ(copied_contexts.get(0U).predicate, "object_type != 1");
+        EXPECT_EQ(contexts.get(0U).predicate, context_fact.predicate);
         auto copied_memory_state_facts = memory_state_facts;
         auto changed_memory_state_fact = memory_state_fact;
         changed_memory_state_fact.alternatives.front().invocation_routes.front().guard = "caller_type != 1";
@@ -7504,6 +7575,22 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                        std::get<std::int64_t>(field.value) > 0;
             });
     })) << "The spill span reports the bounded nested memory-state payload size.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_context_fact_row_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span reports canonical context rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_context_route_predicate_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span reports route-scoped guard atoms separately from caller alternatives.";
 }
 
 /// Verifies public model queries and snapshot round trips are identical with resident and file-backed postings.
@@ -9423,9 +9510,11 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
         << "Route formulas and operand masks were introduced after schema 7 and must not be fabricated on migration.";
 
     auto invalid_route_model = model;
-    auto& invalid_route = invalid_route_model.contexts[first_field->context_id].guard_alternatives.front();
+    auto invalid_context = invalid_route_model.contexts.get(first_field->context_id);
+    auto& invalid_route = invalid_context.guard_alternatives.front();
     invalid_route.predicates.front().left_occurrence =
         static_cast<std::uint32_t>(invalid_route_model.occurrences.size());
+    invalid_route_model.contexts.replace(first_field->context_id, invalid_context);
     const auto invalid_route_snapshot = service->encode_snapshot(invalid_route_model);
     EXPECT_FALSE(invalid_route_snapshot)
         << "Nested route predicates use the same checked occurrence handles as the compatibility index.";
@@ -10892,7 +10981,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsInequalityAndUnrelatedObjectSubj
     const auto field_and_context = [&](const GlobalDfgFunctionInput& input,
                                        const std::shared_ptr<const GlobalDfgLocalGraph>& graph,
                                        std::int64_t offset)
-        -> std::optional<std::pair<const SemanticFieldObservation*, const SemanticContextFact*>> {
+        -> std::optional<std::pair<const SemanticFieldObservation*, SemanticContextFactView>> {
         const auto access = std::ranges::find_if(graph->memory_accesses, [&](const auto& row) {
             return !row.is_write && row.normalized_offset == offset;
         });
@@ -10906,15 +10995,16 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsInequalityAndUnrelatedObjectSubj
                                              &SemanticFieldObservation::operation_occurrence);
         if (field == model.fields.end() || field->context_id >= model.contexts.size())
             return std::nullopt;
-        return std::pair{&*field, &model.contexts[field->context_id]};
+        return std::pair{&*field, model.contexts.view(field->context_id)};
     };
     const auto inequality_field = field_and_context(inequality_input, *inequality_graph, 0x10);
     const auto unrelated_field = field_and_context(unrelated_input, *unrelated_graph, 0x30);
     ASSERT_TRUE(inequality_field);
     ASSERT_TRUE(unrelated_field);
-    ASSERT_EQ(inequality_field->second->guard_alternatives.size(), 1U);
-    ASSERT_EQ(inequality_field->second->guard_alternatives.front().predicates.size(), 1U);
-    EXPECT_EQ(inequality_field->second->guard_alternatives.front().predicates.front().predicate,
+    ASSERT_EQ(inequality_field->second.guard_routes.size(), 1U);
+    const auto inequality_route = inequality_field->second.guard_alternative(0U);
+    ASSERT_EQ(inequality_route.predicates.size(), 1U);
+    EXPECT_EQ(inequality_route.predicates.front().predicate,
               GlobalDfgPredicateOperator::not_equal);
 
     const auto q_tag_access = std::ranges::find_if((*unrelated_graph)->memory_accesses, [](const auto& access) {
@@ -10925,9 +11015,10 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsInequalityAndUnrelatedObjectSubj
     const auto q_tag_occurrence = find_model_occurrence(
         model, unrelated_input.function.key, SemanticNodeKind::value, *q_tag_access->content_value);
     ASSERT_TRUE(q_tag_occurrence);
-    ASSERT_EQ(unrelated_field->second->guard_alternatives.size(), 1U);
-    ASSERT_EQ(unrelated_field->second->guard_alternatives.front().predicates.size(), 1U);
-    EXPECT_EQ(unrelated_field->second->guard_alternatives.front().predicates.front().left_occurrence,
+    ASSERT_EQ(unrelated_field->second.guard_routes.size(), 1U);
+    const auto unrelated_route = unrelated_field->second.guard_alternative(0U);
+    ASSERT_EQ(unrelated_route.predicates.size(), 1U);
+    EXPECT_EQ(unrelated_route.predicates.front().left_occurrence,
               *q_tag_occurrence)
         << "The path formula must identify q.kind as its subject even though the guarded LOAD belongs to p.";
 

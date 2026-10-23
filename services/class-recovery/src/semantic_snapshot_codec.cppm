@@ -2482,7 +2482,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     model.occurrences[source.source_operation_occurrence].kind == SemanticNodeKind::operation &&
                     model.occurrences[source.value_occurrence].kind == SemanticNodeKind::value;
                 const bool source_contexts_valid = std::ranges::all_of(source.context_ids, [&](std::uint32_t context) {
-                    return context < model.contexts.size() && model.contexts[context].function_index == source_function;
+                    return context < model.contexts.size() &&
+                           model.contexts.view(context).function_index == source_function;
                 });
                 const bool same_function_source = source_function == access_function &&
                                                   value_function == access_function;
@@ -2627,10 +2628,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                     const auto caller_context_id = *route.caller_context_id;
                     const bool context_is_bound_to_this_call = route.call_occurrence &&
                         caller_context_id < model.contexts.size() &&
-                        model.contexts[caller_context_id].function_index ==
+                        model.contexts.view(caller_context_id).function_index ==
                             model.occurrences[*route.call_occurrence].function_index &&
                         model.occurrences[*route.call_occurrence].function_index < model.functions.size() &&
-                        model.contexts[caller_context_id].predicate ==
+                        model.contexts.view(caller_context_id).predicate ==
                             "callsite(" +
                                 model.functions[model.occurrences[*route.call_occurrence].function_index]
                                     .function_anchor +
@@ -2647,15 +2648,17 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         invocation_bindings_valid = false;
                         break;
                     }
-                    const auto& context = model.contexts[*route.caller_context_id];
-                    if (binding.guard_alternative_index >= context.guard_alternatives.size() ||
-                        binding.predicate_index >= context.guard_alternatives[
-                            binding.guard_alternative_index].predicates.size()) {
+                    const auto context = model.contexts.view(*route.caller_context_id);
+                    if (binding.guard_alternative_index >= context.guard_routes.size()) {
                         invocation_bindings_valid = false;
                         break;
                     }
-                    const auto& predicate = context.guard_alternatives[
-                        binding.guard_alternative_index].predicates[binding.predicate_index];
+                    const auto guard_alternative = context.guard_alternative(binding.guard_alternative_index);
+                    if (binding.predicate_index >= guard_alternative.predicates.size()) {
+                        invocation_bindings_valid = false;
+                        break;
+                    }
+                    const auto& predicate = guard_alternative.predicates[binding.predicate_index];
                     const auto operand = binding.is_left_operand
                         ? std::optional<std::uint32_t>{predicate.left_occurrence}
                         : predicate.right_occurrence;
@@ -3037,10 +3040,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         }
     }
     for (const auto index : cancellable_indexes(model.contexts.size(), cancellation)) {
-        if (model.contexts[index].id != index)
+        const auto context = model.contexts.view(index);
+        if (context.id != index)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Context IDs are not dense"));
-        const auto& context = model.contexts[index];
         if (context.subject_occurrence && *context.subject_occurrence >= model.occurrences.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Context references a missing subject"));
@@ -3074,7 +3077,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Context contains an invalid or mis-scoped typed guard atom"));
         }
-        for (const auto& alternative : cancellable_rows(context.guard_alternatives, cancellation)) {
+        for (const auto route_index : cancellable_indexes(context.guard_routes.size(), cancellation)) {
+            const auto alternative = context.guard_alternative(route_index);
             for (const auto& predicate : cancellable_rows(alternative.predicates, cancellation)) {
                 if (!valid_guard_atom(predicate))
                     return std::unexpected(Error::make(
@@ -3278,7 +3282,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 21U: append(destination.virtual_table_metadata, source.virtual_table_metadata); break;
     case 22U: destination.type_evidence.append_from(source.type_evidence); break;
     case 23U: destination.use_observations.append_from(source.use_observations); break;
-    case 24U: append(destination.contexts, source.contexts); break;
+    case 24U: destination.contexts.append_from(source.contexts); break;
     case 25U: append(destination.frontiers, source.frontiers); break;
     case 26U: append(destination.source_manifest.modules, source.source_manifest.modules); break;
     case 27U: append(destination.data_manifest.regions, source.data_manifest.regions); break;
