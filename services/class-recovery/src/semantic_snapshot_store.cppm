@@ -1,6 +1,20 @@
 // Module purpose: This module stores encoded Program Semantic Model generations independently of resident Global DFG
 // graph bodies. It gives each exact byte sequence a stable SHA-256 locator, bounds record and repository growth, and
 // publishes complete immutable generation directories through one same-filesystem rename boundary.
+module;
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#else
+#error "FileSemanticSnapshotStore currently requires the Windows LockFileEx repository lock."
+#endif
+
 export module recode.service.class_recovery.snapshot_store;
 
 import std;
@@ -21,7 +35,7 @@ public:
     /// Creates a filesystem-backed snapshot repository rooted at the caller-selected directory.
     /// @param root_directory Dedicated repository directory that the caller owns and may retain independently of PSMs.
     /// @param limits Maximum encoded record and aggregate committed/staging bytes; both limits must be nonzero.
-    /// @pre The root must be writable for publication and must not be changed by another process during an operation.
+    /// @pre The root must be writable for publication; operations sharing this root are coordinated across processes.
     /// @post No directory is created until the first successful publication attempt.
     explicit FileSemanticSnapshotStore(std::filesystem::path root_directory,
                                        recode::core::contracts::SemanticSnapshotStoreLimits limits = {})
@@ -106,14 +120,7 @@ public:
 
         const auto locator = make_snapshot_locator(encoded_snapshot);
         span.attribute("class_recovery.snapshot_store.locator_valid", is_valid_locator(locator));
-        std::lock_guard lock{repository_mutex_};
-        auto locked_cancellation = check_cancellation("cancelled_after_repository_lock");
-        if (!locked_cancellation) {
-            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
-                           byte_attribute(cancellation_probe_calls));
-            return std::unexpected(locked_cancellation.error());
-        }
-
+        std::unique_lock lock{repository_mutex_};
         std::error_code filesystem_error;
         std::filesystem::create_directories(root_directory_, filesystem_error);
         if (filesystem_error) {
@@ -122,6 +129,36 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
                                       error);
             return std::unexpected(std::move(error));
+        }
+
+        const auto process_lock_started = std::chrono::steady_clock::now();
+        const auto lock_cancellation_probe = is_cancelled ? cancellation_probe
+                                                          : std::function<recode::core::Result<bool>()>{};
+        auto process_lock = CrossProcessRepositoryLock::acquire(
+            root_directory_ / repository_lock_file_name, true, lock_cancellation_probe);
+        if (!process_lock) {
+            const bool cancelled = process_lock.error().code == DiagnosticCode::cancelled;
+            span.fail(process_lock.error(), cancelled ? "cancelled_waiting_for_repository_lock"
+                                                      : "acquire_repository_lock");
+            span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                           elapsed_milliseconds(process_lock_started));
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            telemetry::log_diagnostic(cancelled ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "snapshot_store_publish", process_lock.error());
+            return std::unexpected(process_lock.error());
+        }
+        span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                       static_cast<std::int64_t>(process_lock->wait_milliseconds()));
+        span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
+                       static_cast<std::int64_t>(process_lock->attempts()));
+        span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+        span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
+        auto locked_cancellation = check_cancellation("cancelled_after_repository_lock");
+        if (!locked_cancellation) {
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            return std::unexpected(locked_cancellation.error());
         }
 
         const auto destination = generation_directory(locator);
@@ -313,7 +350,56 @@ public:
             return std::unexpected(std::move(error));
         }
 
-        std::lock_guard lock{repository_mutex_};
+        std::shared_lock lock{repository_mutex_};
+        std::error_code root_error;
+        const bool root_exists = std::filesystem::exists(root_directory_, root_error);
+        if (root_error) {
+            auto error = storage_error("Semantic snapshot repository could not be inspected");
+            span.fail(error, "inspect_repository");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load", error);
+            return std::unexpected(std::move(error));
+        }
+        if (root_exists) {
+            const auto process_lock_started = std::chrono::steady_clock::now();
+            auto process_lock = CrossProcessRepositoryLock::acquire(
+                root_directory_ / repository_lock_file_name, false, {});
+            if (!process_lock) {
+                span.fail(process_lock.error(), "acquire_repository_lock");
+                span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                               elapsed_milliseconds(process_lock_started));
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
+                                          process_lock.error());
+                return std::unexpected(process_lock.error());
+            }
+            span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                           static_cast<std::int64_t>(process_lock->wait_milliseconds()));
+            span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
+                           static_cast<std::int64_t>(process_lock->attempts()));
+            span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+            span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", false);
+            auto encoded = read_snapshot_file(generation_directory(locator) / snapshot_file_name,
+                                              limits_.maximum_snapshot_bytes);
+            if (!encoded) {
+                span.fail(encoded.error(), "read_snapshot");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
+                                          encoded.error());
+                return std::unexpected(encoded.error());
+            }
+            if (make_snapshot_locator(*encoded) != locator) {
+                auto error = Error::make(DiagnosticCode::parse_failure,
+                                         "Stored semantic snapshot bytes do not match their content locator",
+                                         "Restore the immutable artifact from a verified snapshot backup.");
+                span.fail(error, "snapshot_digest_mismatch");
+                telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_load", error);
+                return std::unexpected(std::move(error));
+            }
+            span.attribute("class_recovery.snapshot_store.snapshot_bytes", byte_attribute(encoded->size()));
+            span.result("ok");
+            telemetry::log(telemetry::Severity::debug, "class_recovery", "Loaded semantic snapshot generation",
+                           std::array{telemetry::Field{"snapshot_bytes", byte_attribute(encoded->size())},
+                                      telemetry::Field{"integrity_verified", true}});
+            return encoded;
+        }
         auto encoded = read_snapshot_file(generation_directory(locator) / snapshot_file_name,
                                           limits_.maximum_snapshot_bytes);
         if (!encoded) {
@@ -359,7 +445,36 @@ public:
             return std::unexpected(std::move(error));
         }
 
-        std::lock_guard lock{repository_mutex_};
+        std::unique_lock lock{repository_mutex_};
+        std::error_code root_error;
+        const bool root_exists = std::filesystem::exists(root_directory_, root_error);
+        if (root_error) {
+            auto error = storage_error("Semantic snapshot repository could not be inspected");
+            span.fail(error, "inspect_repository");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase", error);
+            return std::unexpected(std::move(error));
+        }
+        std::optional<CrossProcessRepositoryLock> process_lock;
+        if (root_exists) {
+            const auto process_lock_started = std::chrono::steady_clock::now();
+            auto acquired_lock = CrossProcessRepositoryLock::acquire(
+                root_directory_ / repository_lock_file_name, true, {});
+            if (!acquired_lock) {
+                span.fail(acquired_lock.error(), "acquire_repository_lock");
+                span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                               elapsed_milliseconds(process_lock_started));
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase",
+                                          acquired_lock.error());
+                return std::unexpected(acquired_lock.error());
+            }
+            process_lock.emplace(std::move(*acquired_lock));
+            span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                           static_cast<std::int64_t>(process_lock->wait_milliseconds()));
+            span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
+                           static_cast<std::int64_t>(process_lock->attempts()));
+            span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+            span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
+        }
         std::error_code filesystem_error;
         std::filesystem::remove_all(generation_directory(locator), filesystem_error);
         if (filesystem_error) {
@@ -379,6 +494,176 @@ private:
     static constexpr std::string_view snapshot_file_name{"snapshot.psm"};
     /// Keeps the configured artifact limit no larger than the codec's current portable JSON bound.
     static constexpr std::size_t maximum_supported_snapshot_bytes{256U * 1024U * 1024U};
+    /// A zero-length lock file gives Windows a stable byte range for kernel-managed cross-process exclusion.
+    static constexpr std::string_view repository_lock_file_name{".semantic-snapshot-store.lock"};
+    /// Waits are bounded so a terminated or wedged peer cannot stall repository callers forever.
+    static constexpr std::chrono::milliseconds maximum_repository_lock_wait{30000};
+    /// Retry spacing bounds cancellation latency while avoiding a hot poll loop under process contention.
+    static constexpr std::chrono::milliseconds repository_lock_retry_interval{5};
+
+    /// Converts a monotonic elapsed duration to the bounded signed representation used by telemetry.
+    /// @param started Time point captured immediately before the measured repository stage.
+    /// @return Nonnegative whole milliseconds, saturated at the largest signed 64-bit value.
+    [[nodiscard]] static std::int64_t elapsed_milliseconds(
+        std::chrono::steady_clock::time_point started) noexcept {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        return static_cast<std::int64_t>(std::clamp<std::int64_t>(
+            static_cast<std::int64_t>(elapsed), 0, std::numeric_limits<std::int64_t>::max()));
+    }
+
+    /// Owns the kernel lock for one repository operation so every process sees a serialized quota/file transition.
+    /// The process releases this byte-range lock automatically if it exits unexpectedly, avoiding stale lock files.
+    class CrossProcessRepositoryLock final {
+    public:
+        /// Releases the operating-system lock and handle after the repository operation leaves its critical section.
+        ~CrossProcessRepositoryLock() {
+            if (handle_ == INVALID_HANDLE_VALUE)
+                return;
+            if (locked_)
+                UnlockFileEx(handle_, 0U, 1U, 0U, &overlapped_);
+            CloseHandle(handle_);
+        }
+
+        /// Disallows a second owner for the same native byte-range lock.
+        CrossProcessRepositoryLock(const CrossProcessRepositoryLock&) = delete;
+        /// Disallows copy assignment because it could unlock a repository region twice.
+        CrossProcessRepositoryLock& operator=(const CrossProcessRepositoryLock&) = delete;
+
+        /// Transfers ownership of the already acquired kernel lock into a Result value.
+        /// @param other Lock guard whose native handle and measured wait must move to the new owner.
+        CrossProcessRepositoryLock(CrossProcessRepositoryLock&& other) noexcept
+            : handle_(std::exchange(other.handle_, INVALID_HANDLE_VALUE)), overlapped_(other.overlapped_),
+              locked_(std::exchange(other.locked_, false)), attempts_(other.attempts_),
+              wait_milliseconds_(other.wait_milliseconds_) {}
+
+        /// Transfers a lock guard after releasing any repository lock already owned by this instance.
+        /// @param other Lock guard whose native handle and measured wait become owned by this instance.
+        /// @return This lock guard after the transfer.
+        CrossProcessRepositoryLock& operator=(CrossProcessRepositoryLock&& other) noexcept {
+            if (this == &other)
+                return *this;
+            release();
+            handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
+            overlapped_ = other.overlapped_;
+            locked_ = std::exchange(other.locked_, false);
+            attempts_ = other.attempts_;
+            wait_milliseconds_ = other.wait_milliseconds_;
+            return *this;
+        }
+
+        /// Acquires shared or exclusive access to one repository lock file with cancellation and a bounded wait.
+        /// @param path Lock file below an already-created repository root; its contents are never interpreted.
+        /// @param exclusive True for publish/erase; false lets independent process readers share the byte range.
+        /// @param cancellation_probe Optional nonblocking probe used only while another process owns the byte range.
+        /// @return A movable guard that keeps the lock until destruction, with wait and retry measurements.
+        /// @errors Returns cancelled for requested cancellation, invalid_argument for a throwing probe, and
+        ///         resource_unavailable for native file/lock failures or the 30-second wait ceiling.
+        [[nodiscard]] static recode::core::Result<CrossProcessRepositoryLock> acquire(
+            const std::filesystem::path& path, bool exclusive,
+            const std::function<recode::core::Result<bool>()>& cancellation_probe) {
+            using recode::core::DiagnosticCode;
+            using recode::core::Error;
+            HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+                return std::unexpected(storage_error("Semantic snapshot repository lock file could not be opened"));
+
+            FILE_ATTRIBUTE_TAG_INFO file_information{};
+            if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &file_information,
+                                              sizeof(file_information)) ||
+                (file_information.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0U) {
+                CloseHandle(handle);
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic snapshot repository lock path is not a regular file"));
+            }
+
+            const auto started = std::chrono::steady_clock::now();
+            std::uint64_t attempts{};
+            OVERLAPPED overlapped{};
+            while (true) {
+                if (attempts != std::numeric_limits<std::uint64_t>::max())
+                    ++attempts;
+                const DWORD lock_flags = LOCKFILE_FAIL_IMMEDIATELY |
+                                         (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0U);
+                if (LockFileEx(handle, lock_flags, 0U, 1U, 0U, &overlapped)) {
+                    return CrossProcessRepositoryLock{handle, overlapped, attempts,
+                                                       elapsed_milliseconds(started)};
+                }
+                const DWORD lock_error = GetLastError();
+                if (lock_error != ERROR_LOCK_VIOLATION) {
+                    CloseHandle(handle);
+                    return std::unexpected(storage_error(
+                        "Semantic snapshot repository cross-process lock could not be acquired"));
+                }
+
+                if (cancellation_probe) {
+                    const auto cancelled = cancellation_probe();
+                    if (!cancelled) {
+                        CloseHandle(handle);
+                        return std::unexpected(cancelled.error());
+                    }
+                    if (*cancelled) {
+                        CloseHandle(handle);
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::cancelled,
+                            "Semantic snapshot operation was cancelled while waiting for the repository lock"));
+                    }
+                }
+                if (std::chrono::steady_clock::now() - started >= maximum_repository_lock_wait) {
+                    CloseHandle(handle);
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::resource_unavailable,
+                        "Semantic snapshot repository lock wait exceeded its bounded deadline",
+                        "Retry after other snapshot-store operations finish or move the repository to responsive local storage."));
+                }
+                std::this_thread::sleep_for(repository_lock_retry_interval);
+            }
+        }
+
+        /// Returns the number of nonblocking native lock attempts made before acquisition.
+        /// @return Bounded unsigned attempt counter for telemetry.
+        [[nodiscard]] std::uint64_t attempts() const noexcept { return attempts_; }
+
+        /// Returns the whole-millisecond delay spent waiting for another process to leave the repository.
+        /// @return Nonnegative wait duration bounded by the repository-lock timeout.
+        [[nodiscard]] std::int64_t wait_milliseconds() const noexcept { return wait_milliseconds_; }
+
+    private:
+        /// Creates a guard only after LockFileEx has acquired the requested byte range.
+        /// @param handle Valid open handle to the lock file.
+        /// @param overlapped Byte range state accepted by the successful LockFileEx call.
+        /// @param attempts Number of acquisition attempts including the successful attempt.
+        /// @param wait_milliseconds Whole-millisecond acquisition duration.
+        CrossProcessRepositoryLock(HANDLE handle, OVERLAPPED overlapped, std::uint64_t attempts,
+                                  std::int64_t wait_milliseconds) noexcept
+            : handle_(handle), overlapped_(overlapped), locked_(true), attempts_(attempts),
+              wait_milliseconds_(wait_milliseconds) {}
+
+        /// Releases native state during move assignment before another process-local owner is transferred in.
+        void release() noexcept {
+            if (handle_ == INVALID_HANDLE_VALUE)
+                return;
+            if (locked_)
+                UnlockFileEx(handle_, 0U, 1U, 0U, &overlapped_);
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+            locked_ = false;
+        }
+
+        /// Open kernel handle retained for the lifetime of the critical section.
+        HANDLE handle_{INVALID_HANDLE_VALUE};
+        /// Native byte-range descriptor paired with handle_ for lock and unlock.
+        OVERLAPPED overlapped_{};
+        /// Distinguishes a successfully locked guard from a handle opened during an error path.
+        bool locked_{};
+        /// Number of acquisition attempts recorded for bounded telemetry.
+        std::uint64_t attempts_{};
+        /// Whole milliseconds spent waiting for the operating-system byte range.
+        std::int64_t wait_milliseconds_{};
+    };
 
     /// Checks that configured limits preserve the codec's bounded snapshot contract.
     /// @return True when the per-generation limit is within the codec maximum and both configured budgets are nonzero.
@@ -601,8 +886,8 @@ private:
     std::filesystem::path root_directory_;
     /// Immutable byte bounds enforced on every repository operation.
     recode::core::contracts::SemanticSnapshotStoreLimits limits_;
-    /// Serializes this store's filesystem and quota operations so readers cannot observe an in-process partial update.
-    inline static std::mutex repository_mutex_;
+    /// Excludes in-process writers while allowing readers to share access to one immutable repository generation.
+    inline static std::shared_mutex repository_mutex_;
     /// Supplies unique staging sequence components when concurrent publications target one repository.
     inline static std::atomic_uint64_t next_temporary_file_{1U};
 };

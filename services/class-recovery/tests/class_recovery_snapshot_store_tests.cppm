@@ -1,7 +1,20 @@
 // Module purpose: This suite verifies immutable, content-addressed PSM snapshot persistence independently of graph
 // construction. It covers atomic generation reuse, byte and repository budgets, reload integrity, safe locators,
-// concurrent publication, and storage telemetry without retaining or rebuilding any Global DFG graph bodies.
+// concurrent publication across threads and processes, and storage telemetry without retaining or rebuilding any
+// Global DFG graph bodies.
 module;
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#else
+#error "Cross-process snapshot-store integration tests currently require the Windows process API."
+#endif
 
 #include <gtest/gtest.h>
 
@@ -46,6 +59,102 @@ private:
     /// Unique temporary directory owned by this test helper.
     std::filesystem::path root_;
 };
+
+/// Owns one test cleanup action so early GoogleTest assertion returns still release child processes and environment.
+/// The helper is deliberately local to these process tests; no application lifetime is coupled to test coordination.
+class ScopedWorkerCleanup final {
+public:
+    /// Stores one cleanup callback whose effects must run on every exit path from a process integration test.
+    /// @param cleanup Callback that releases wait gates, closes process handles, or clears private test variables.
+    explicit ScopedWorkerCleanup(std::function<void()> cleanup) : cleanup_(std::move(cleanup)) {}
+
+    /// Runs the owned cleanup action once at scope exit.
+    ~ScopedWorkerCleanup() {
+        if (cleanup_)
+            cleanup_();
+    }
+
+    /// Disallows duplicating the owned cleanup action, which would release process resources twice.
+    ScopedWorkerCleanup(const ScopedWorkerCleanup&) = delete;
+    /// Disallows replacing a cleanup action after a test has established its lifetime boundary.
+    ScopedWorkerCleanup& operator=(const ScopedWorkerCleanup&) = delete;
+
+private:
+    /// Cleanup action moved into the guard and invoked by its destructor.
+    std::function<void()> cleanup_;
+};
+
+/// Reads one optional process environment value used to configure a filtered child test invocation.
+/// @param key Wide environment-variable name that is private to the snapshot-store test protocol.
+/// @return The complete value when set and representable in the bounded Windows environment buffer.
+[[nodiscard]] std::optional<std::wstring> worker_environment_value(std::wstring_view key) {
+    std::array<wchar_t, 32768U> buffer{};
+    const std::wstring owned_key{key};
+    const DWORD length = GetEnvironmentVariableW(owned_key.c_str(), buffer.data(),
+                                                 static_cast<DWORD>(buffer.size()));
+    if (length == 0U || length >= buffer.size())
+        return std::nullopt;
+    return std::wstring{buffer.data(), length};
+}
+
+/// Publishes a zero-byte marker so the parent can coordinate child processes without touching repository state.
+/// @param path Marker path inside the isolated coordination directory.
+/// @return True when the marker file was created and closed successfully.
+[[nodiscard]] bool write_worker_marker(const std::filesystem::path& path) {
+    std::ofstream marker{path, std::ios::binary | std::ios::out | std::ios::trunc};
+    if (!marker)
+        return false;
+    marker.close();
+    return static_cast<bool>(marker);
+}
+
+/// Waits for one child-process marker without polling indefinitely if the worker failed before reaching a gate.
+/// @param path Marker path expected from a particular point in the worker lifecycle.
+/// @param timeout Maximum time the parent test waits before reporting a failed handoff.
+/// @return True when the marker appears before the bounded timeout.
+[[nodiscard]] bool wait_for_worker_marker(const std::filesystem::path& path,
+                                          std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::error_code filesystem_error;
+        if (std::filesystem::exists(path, filesystem_error) && !filesystem_error)
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return false;
+}
+
+/// Starts this GoogleTest executable again with only the deterministic quota worker case selected.
+/// @return Native process and thread handles, or no value if Windows could not start the child.
+[[nodiscard]] std::optional<PROCESS_INFORMATION> launch_snapshot_store_worker() {
+    std::array<wchar_t, 32768U> executable_buffer{};
+    const DWORD executable_length = GetModuleFileNameW(nullptr, executable_buffer.data(),
+                                                       static_cast<DWORD>(executable_buffer.size()));
+    if (executable_length == 0U || executable_length >= executable_buffer.size())
+        return std::nullopt;
+    const std::wstring executable{executable_buffer.data(), executable_length};
+    std::wstring command_line = L"\"" + executable +
+                                L"\" --gtest_filter=ClassRecoverySnapshotStore.ProcessQuotaWorker --gtest_color=no";
+    STARTUPINFOW startup_info{};
+    startup_info.cb = sizeof(startup_info);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable.c_str(), command_line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &startup_info, &process))
+        return std::nullopt;
+    return process;
+}
+
+/// Reads the bounded single-word result written by one quota worker before its process exits.
+/// @param path Worker-owned result path in the isolated coordination directory.
+/// @return Result token, or no value when the worker did not publish a complete status.
+[[nodiscard]] std::optional<std::string> read_worker_result(const std::filesystem::path& path) {
+    std::ifstream input{path, std::ios::binary | std::ios::in};
+    if (!input)
+        return std::nullopt;
+    std::string result;
+    input >> result;
+    return input ? std::optional<std::string>{std::move(result)} : std::nullopt;
+}
 
 /// Publishes, reloads, and reuses exact bytes across store recreation to prove snapshots are disk-backed artifacts.
 /// The stable content locator is independent of semantic model IDs, so build-provenance variants can coexist.
@@ -97,6 +206,34 @@ TEST(ClassRecoverySnapshotStore, PublishesAndReloadsImmutableContentAddressedGen
     EXPECT_TRUE(std::ranges::any_of(captured, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.snapshot_store.load" && span.outcome == "ok";
     })) << "Disk-backed generation reloads should appear in the trace without logging artifact bytes.";
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const telemetry::CapturedSpanRecord& span) {
+        if ((span.name != "class_recovery.snapshot_store.publish" &&
+             span.name != "class_recovery.snapshot_store.load") || span.outcome != "ok")
+            return false;
+        const auto acquired = std::ranges::find(span.attributes,
+                                                "class_recovery.snapshot_store.cross_process_lock_acquired",
+                                                &telemetry::Field::key);
+        const auto attempts = std::ranges::find(span.attributes,
+                                                "class_recovery.snapshot_store.repository_lock_attempts",
+                                                &telemetry::Field::key);
+        const auto wait = std::ranges::find(span.attributes,
+                                            "class_recovery.snapshot_store.repository_lock_wait_ms",
+                                            &telemetry::Field::key);
+        const auto exclusive = std::ranges::find(span.attributes,
+                                                 "class_recovery.snapshot_store.repository_lock_exclusive",
+                                                 &telemetry::Field::key);
+        const auto* acquired_value = acquired == span.attributes.end()
+                                         ? nullptr : std::get_if<bool>(&acquired->value);
+        const auto* attempt_value = attempts == span.attributes.end()
+                                        ? nullptr : std::get_if<std::int64_t>(&attempts->value);
+        const auto* wait_value = wait == span.attributes.end()
+                                     ? nullptr : std::get_if<std::int64_t>(&wait->value);
+        const auto* exclusive_value = exclusive == span.attributes.end()
+                                          ? nullptr : std::get_if<bool>(&exclusive->value);
+        return acquired_value && *acquired_value && attempt_value && *attempt_value >= 1 &&
+               wait_value && *wait_value >= 0 && exclusive_value &&
+               *exclusive_value == (span.name == "class_recovery.snapshot_store.publish");
+    })) << "Repository spans should expose bounded cross-process lock acquisition measurements.";
 }
 
 /// Rejects path-like locators and detects tampering before corrupted bytes reach the semantic snapshot decoder.
@@ -300,7 +437,7 @@ TEST(ClassRecoverySnapshotStore, EnforcesRecordLimitsAndRejectsInvalidConfigurat
 }
 
 /// Proves concurrent same-byte callers converge on one immutable locator and a single readable generation.
-/// The store's publication lock protects quota measurement and prevents an in-process reader from seeing staging data.
+/// The repository lock protects quota measurement and prevents readers from racing publication within one process.
 TEST(ClassRecoverySnapshotStore, ConcurrentIdenticalPublicationsConverge) {
     ScopedSnapshotStoreDirectory directory{"concurrent"};
     FileSemanticSnapshotStore store{directory.path()};
@@ -323,6 +460,158 @@ TEST(ClassRecoverySnapshotStore, ConcurrentIdenticalPublicationsConverge) {
     const auto reloaded = store.load_snapshot(*common_locator);
     ASSERT_TRUE(reloaded) << reloaded.error().message;
     EXPECT_EQ(*reloaded, encoded_snapshot);
+}
+
+/// Runs the filtered child-process half of the cross-process quota test.
+/// @post Writes a start marker, pauses the first process after lock acquisition, and records whether each publication
+///       committed or was rejected by the shared aggregate byte limit.
+TEST(ClassRecoverySnapshotStore, ProcessQuotaWorker) {
+    constexpr std::wstring_view root_key{L"RECODE_PSM_SNAPSHOT_WORKER_ROOT"};
+    constexpr std::wstring_view role_key{L"RECODE_PSM_SNAPSHOT_WORKER_ROLE"};
+    constexpr std::wstring_view gate_key{L"RECODE_PSM_SNAPSHOT_WORKER_GATE"};
+    constexpr std::wstring_view release_key{L"RECODE_PSM_SNAPSHOT_WORKER_RELEASE"};
+    const auto root = worker_environment_value(root_key);
+    const auto role = worker_environment_value(role_key);
+    const auto gate = worker_environment_value(gate_key);
+    const auto release = worker_environment_value(release_key);
+    if (!root || !role || !gate || !release)
+        GTEST_SKIP() << "This filtered case is only active in the parent-controlled process test.";
+    ASSERT_TRUE(*role == L"first" || *role == L"second");
+
+    const auto gate_directory = std::filesystem::path{*gate};
+    const auto role_name = *role == L"first" ? std::string{"first"} : std::string{"second"};
+    ASSERT_TRUE(write_worker_marker(gate_directory / (role_name + ".started")));
+
+    constexpr std::size_t payload_size = 64U * 1024U;
+    const std::string payload(payload_size, *role == L"first" ? 'A' : 'B');
+    FileSemanticSnapshotStore store{std::filesystem::path{*root},
+                                    SemanticSnapshotStoreLimits{payload_size, payload_size}};
+    std::size_t cancellation_probe_calls{};
+    bool gate_timed_out{};
+    const auto cancellation_probe = [&] {
+        ++cancellation_probe_calls;
+        if (cancellation_probe_calls == 2U) {
+            if (*role == L"first") {
+                if (!write_worker_marker(gate_directory / "first.locked"))
+                    return true;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+                const auto release_path = std::filesystem::path{*release};
+                while (std::chrono::steady_clock::now() < deadline) {
+                    std::error_code filesystem_error;
+                    if (std::filesystem::exists(release_path, filesystem_error) && !filesystem_error)
+                        return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                }
+                gate_timed_out = true;
+                return true;
+            }
+            if (!write_worker_marker(gate_directory / "second.waiting"))
+                return true;
+        }
+        return false;
+    };
+
+    const auto published = store.publish_snapshot(payload, cancellation_probe);
+    EXPECT_FALSE(gate_timed_out) << "The parent process should release the first writer's deterministic lock gate.";
+    std::string outcome{"unexpected"};
+    if (published)
+        outcome = "published";
+    else if (published.error().code == DiagnosticCode::resource_unavailable)
+        outcome = "quota";
+    {
+        std::ofstream status{gate_directory / (role_name + ".result"),
+                             std::ios::binary | std::ios::out | std::ios::trunc};
+        ASSERT_TRUE(status);
+        status << outcome;
+        status.close();
+        ASSERT_TRUE(status);
+    }
+    EXPECT_NE(outcome, "unexpected") << "The worker must either publish or observe the aggregate quota limit.";
+}
+
+/// Forces two distinct processes to contend at the quota boundary and proves one shared store budget is enforced.
+/// The first process pauses after acquiring the native repository lock but before measuring bytes. The second process
+/// signals that it has reached the lock wait and must remain blocked until the first commits, after which its 64 KiB
+/// publication is rejected.
+TEST(ClassRecoverySnapshotStore, ConcurrentProcessesRespectAggregateQuota) {
+    ScopedSnapshotStoreDirectory repository{"cross-process-quota"};
+    ScopedSnapshotStoreDirectory gates{"cross-process-quota-gates"};
+    std::filesystem::create_directories(gates.path());
+
+    constexpr std::wstring_view root_key{L"RECODE_PSM_SNAPSHOT_WORKER_ROOT"};
+    constexpr std::wstring_view role_key{L"RECODE_PSM_SNAPSHOT_WORKER_ROLE"};
+    constexpr std::wstring_view gate_key{L"RECODE_PSM_SNAPSHOT_WORKER_GATE"};
+    constexpr std::wstring_view release_key{L"RECODE_PSM_SNAPSHOT_WORKER_RELEASE"};
+    const std::array<std::wstring_view, 4U> worker_keys{root_key, role_key, gate_key, release_key};
+    ScopedWorkerCleanup clear_worker_environment{[&] {
+        for (const auto key : worker_keys) {
+            const std::wstring owned_key{key};
+            SetEnvironmentVariableW(owned_key.c_str(), nullptr);
+        }
+    }};
+    const auto set_environment = [](std::wstring_view key, const std::filesystem::path& value) {
+        const std::wstring owned_key{key};
+        const auto owned_value = value.native();
+        return SetEnvironmentVariableW(owned_key.c_str(), owned_value.c_str()) != 0;
+    };
+    ASSERT_TRUE(set_environment(root_key, repository.path()));
+    ASSERT_TRUE(set_environment(gate_key, gates.path()));
+    ASSERT_TRUE(set_environment(release_key, gates.path() / "release-first"));
+    ASSERT_TRUE(SetEnvironmentVariableW(std::wstring{role_key}.c_str(), L"first"));
+
+    auto first_process = launch_snapshot_store_worker();
+    ASSERT_TRUE(first_process) << "The test must start its first isolated process.";
+    ScopedWorkerCleanup release_and_close_first{[&] {
+        static_cast<void>(write_worker_marker(gates.path() / "release-first"));
+        if (WaitForSingleObject(first_process->hProcess, 10000U) == WAIT_TIMEOUT)
+            TerminateProcess(first_process->hProcess, 1U);
+        CloseHandle(first_process->hThread);
+        CloseHandle(first_process->hProcess);
+    }};
+    ASSERT_TRUE(wait_for_worker_marker(gates.path() / "first.started", std::chrono::seconds{5}));
+    ASSERT_TRUE(wait_for_worker_marker(gates.path() / "first.locked", std::chrono::seconds{5}));
+
+    ASSERT_TRUE(SetEnvironmentVariableW(std::wstring{role_key}.c_str(), L"second"));
+    auto second_process = launch_snapshot_store_worker();
+    ASSERT_TRUE(second_process) << "The test must start its second isolated process.";
+    ScopedWorkerCleanup close_second{[&] {
+        static_cast<void>(write_worker_marker(gates.path() / "release-first"));
+        if (WaitForSingleObject(second_process->hProcess, 10000U) == WAIT_TIMEOUT)
+            TerminateProcess(second_process->hProcess, 1U);
+        CloseHandle(second_process->hThread);
+        CloseHandle(second_process->hProcess);
+    }};
+    ASSERT_TRUE(wait_for_worker_marker(gates.path() / "second.started", std::chrono::seconds{5}));
+    ASSERT_TRUE(wait_for_worker_marker(gates.path() / "second.waiting", std::chrono::seconds{5}));
+
+    const DWORD second_while_first_holds_lock = WaitForSingleObject(second_process->hProcess, 500U);
+    EXPECT_EQ(second_while_first_holds_lock, WAIT_TIMEOUT)
+        << "A second process must not finish its quota decision while the first owns the repository lock.";
+    EXPECT_FALSE(std::filesystem::exists(gates.path() / "second.result"))
+        << "The second writer must not publish or finish quota rejection before the first leaves its critical section.";
+
+    ASSERT_TRUE(write_worker_marker(gates.path() / "release-first"));
+    EXPECT_EQ(WaitForSingleObject(first_process->hProcess, 10000U), WAIT_OBJECT_0);
+    EXPECT_EQ(WaitForSingleObject(second_process->hProcess, 10000U), WAIT_OBJECT_0);
+    DWORD first_exit_code{1U};
+    DWORD second_exit_code{1U};
+    EXPECT_TRUE(GetExitCodeProcess(first_process->hProcess, &first_exit_code));
+    EXPECT_TRUE(GetExitCodeProcess(second_process->hProcess, &second_exit_code));
+    EXPECT_EQ(first_exit_code, 0U);
+    EXPECT_EQ(second_exit_code, 0U);
+    EXPECT_EQ(read_worker_result(gates.path() / "first.result"), "published");
+    EXPECT_EQ(read_worker_result(gates.path() / "second.result"), "quota");
+
+    FileSemanticSnapshotStore observer{repository.path(), SemanticSnapshotStoreLimits{64U * 1024U, 64U * 1024U}};
+    std::size_t visible_generations{};
+    for (const auto& entry : std::filesystem::directory_iterator{repository.path()}) {
+        if (entry.is_directory() && entry.path().filename().string().starts_with("psm-snapshot-sha256-v1-"))
+            ++visible_generations;
+    }
+    EXPECT_EQ(visible_generations, 1U);
+    const auto second_payload_result = observer.publish_snapshot(std::string(64U * 1024U, 'B'));
+    ASSERT_FALSE(second_payload_result);
+    EXPECT_EQ(second_payload_result.error().code, DiagnosticCode::resource_unavailable);
 }
 
 } // namespace recode::services::class_recovery::snapshot_store_tests

@@ -36,8 +36,12 @@ The value-only codec provides cancellable deterministic encode/decode operations
 capability to publish immutable content-addressed generations independently of Global DFG body residency. The
 file-backed implementation in [`semantic_snapshot_store.cppm`](src/semantic_snapshot_store.cppm) bounds both one
 snapshot and aggregate repository bytes, makes a completed generation visible atomically, and checks its SHA-256
-locator before handing bytes back to the codec. Its optional cancellation probe is checked during large quota scans
-and immediately before publication; cancellation removes staging output and leaves previous generations readable.
+locator before handing bytes back to the codec. A process-local shared mutex and Windows kernel byte-range lock
+coordinate publish/load/erase operations across threads and processes sharing the root directory. Publish and erase
+take exclusive locks; readers share access. Lock waits are capped at 30 seconds and publication cancellation is
+polled during contention, large quota scans, and immediately before atomic publication; cancellation removes staging
+output and leaves previous generations readable. The current quota check still enumerates retained files for each
+new generation, with cost proportional to artifact count; a persistent indexed byte ledger remains open work.
 Semantic schema and cross-table validation still happens in the codec; clients select generations by the locator
 returned from publication.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses

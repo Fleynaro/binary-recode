@@ -2839,8 +2839,9 @@ public:
 
     /// Publishes one bounded encoded snapshot as an immutable generation.
     /// @param encoded_snapshot Versioned bytes returned by IClassRecoveryService::encode_snapshot.
-    /// @param is_cancelled Optional nonblocking cancellation probe; it may be called before storage work, during quota
-    ///                     enumeration, and immediately before atomic publication. It must not reenter this store.
+    /// @param is_cancelled Optional nonblocking cancellation probe; it may be called before storage work, while waiting
+    ///                     for cross-process repository access, during quota enumeration, and immediately before
+    ///                     atomic publication. It must not reenter this store.
     /// @return Stable content-addressed locator that can be used in a later load or erase operation.
     /// @errors Returns invalid_argument for an empty payload, invalid limits, or a throwing cancellation probe;
     ///         cancelled for requested cancellation, resource_unavailable for a byte budget or I/O failure, and

@@ -9,8 +9,10 @@ documentation-only oracles and are never passed to the analyzer.
 - [CMakeLists.txt](CMakeLists.txt) builds and registers class_recovery_tests with CTest.
 - [class_recovery_snapshot_store_tests.cppm](class_recovery_snapshot_store_tests.cppm) verifies content-addressed PSM
   snapshot publication, atomic generation reuse, reload integrity, path-safe locators, concurrent same-byte writers,
-  per-record and aggregate disk budgets, preflight/scan/precommit cancellation, staging cleanup, prior-generation
-  preservation, erasure, and bounded telemetry without rebuilding DFGs.
+  per-record and aggregate disk budgets, cross-process serialization of competing quota decisions, preflight/scan/
+  precommit cancellation, staging cleanup, prior-generation preservation, erasure, and bounded lock/quota telemetry
+  without rebuilding DFGs. Its filtered child-process worker is launched by the parent integration test and is skipped
+  during ordinary standalone discovery.
 - [class_recovery_snapshot_codec_tests.cppm](class_recovery_snapshot_codec_tests.cppm) verifies deterministic
   snapshot bytes, cancellation during large model validation and JSON parser events, typed callback failures,
   bounded row/parser counters, and correlated service/codec span outcomes using a 640-operation Low P-code fixture.
