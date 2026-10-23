@@ -6576,6 +6576,55 @@ TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutD
     ASSERT_NE(std::get_if<std::int64_t>(&logged_string_count->value), nullptr);
     EXPECT_EQ(*std::get_if<std::int64_t>(&logged_string_count->value),
               static_cast<std::int64_t>(expected_string_count));
+
+    // The model's outer-table estimate is intentionally a lower bound, but each dense directory buffer must be exact.
+    const auto build_span = std::ranges::find(captured_spans, "class_recovery.build",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, captured_spans.end());
+    const auto read_integer = [](const std::vector<telemetry::Field>& fields,
+                                 std::string_view key) -> std::optional<std::int64_t> {
+        const auto field = std::ranges::find(fields, key, &telemetry::Field::key);
+        if (field == fields.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&field->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    const auto occurrence_capacity = read_integer(
+        build_span->attributes, "class_recovery.model_storage.occurrence_capacity_bytes");
+    const auto node_index_capacity = read_integer(
+        build_span->attributes, "class_recovery.model_storage.node_index_capacity_bytes");
+    const auto table_capacity = read_integer(
+        build_span->attributes, "class_recovery.model_storage.outer_vector_capacity_bytes");
+    const auto query_index_capacity = read_integer(
+        build_span->attributes, "class_recovery.model_storage.query_index_capacity_bytes");
+    ASSERT_TRUE(occurrence_capacity);
+    ASSERT_TRUE(node_index_capacity);
+    ASSERT_TRUE(table_capacity);
+    ASSERT_TRUE(query_index_capacity);
+    EXPECT_EQ(*occurrence_capacity,
+              static_cast<std::int64_t>((*model)->occurrences.capacity() * sizeof(SemanticOccurrence)));
+    EXPECT_EQ(*node_index_capacity,
+              static_cast<std::int64_t>((*model)->node_index.capacity() * sizeof(SemanticNodeIndexEntry)));
+    EXPECT_GE(*table_capacity, *occurrence_capacity + *node_index_capacity);
+    EXPECT_GE(*query_index_capacity,
+              static_cast<std::int64_t>((*model)->query_index.stable_node_index_rows.capacity() *
+                                        sizeof(std::uint32_t)));
+    const auto estimate_scope = std::ranges::find(
+        build_span->attributes, "class_recovery.model_storage.estimate_scope", &telemetry::Field::key);
+    ASSERT_NE(estimate_scope, build_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&estimate_scope->value), nullptr);
+    EXPECT_EQ(std::get<std::string>(estimate_scope->value),
+              "top_level_vector_capacities_only_excludes_nested_payloads_and_allocator_metadata");
+
+    const auto build_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" && log.message.starts_with("Program Semantic Model build");
+    });
+    ASSERT_NE(build_log, logs.logs().end());
+    const auto logged_occurrence_capacity = read_integer(
+        build_log->fields, "semantic_model_occurrence_capacity_bytes");
+    ASSERT_TRUE(logged_occurrence_capacity);
+    EXPECT_EQ(*logged_occurrence_capacity, *occurrence_capacity)
+        << "The completion log must retain the same low-cost memory lower bound as its build span.";
 }
 
 /// Verifies Class Recovery compacts detached CFG adjacency, instruction coordinates, and operation membership before

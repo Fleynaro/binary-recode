@@ -2053,7 +2053,10 @@ work and do not change the underlying machine facts.
 
 ### P10 — Compact persistence and graph eviction
 
-- [ ] Complete spillable fact/context/proof tables, generation-qualified node indexes and deterministic compaction.
+- [ ] Spill authoritative fact/context/proof tables and their query postings under a bounded working-set policy.
+- [x] Qualify stable node lookup by function content generation and node kind.
+- [x] Rebuild deterministic sorted query postings after build and snapshot reload.
+- [ ] Compact complete generations into a durable table format and release full staging rows before publication.
 - [x] Serialize/reload model independently of source-body residency; implement atomic publication.
 - [x] Validate malformed/stale inputs and memory/disk budget outcomes.
 
@@ -2066,8 +2069,11 @@ same content-qualified provenance references. It also requires canonical encode/
 store tests cover malformed locators/payload corruption, per-record and aggregate disk quotas, migration and crash
 recovery, and cancellation before atomic publication while preserving the prior generation; codec tests cover malformed
 documents, stale handles, conservative row/nesting memory estimates, and bounded cancellation. The P10 phase remains
-open because spillable durable fact/context/proof tables and deterministic compact generation indexes are not yet
-implemented. The parser's row limit is an estimated working-set guard, not a measured RSS guarantee.
+open because spillable durable fact/context/proof tables and compact generation publication are not yet implemented.
+Build telemetry now records a constant-time lower bound for fixed-capacity top-level semantic and query-index vectors,
+including the occurrence and durable-node directories, without claiming to account for nested payloads. This provides
+row-width/capacity evidence for the future layout work; it is not a peak-RSS measurement. The parser's row limit is an
+estimated staging guard, not a measured RSS guarantee.
 
 ### P11 — Complete mandatory stress program and snapshot sequence
 

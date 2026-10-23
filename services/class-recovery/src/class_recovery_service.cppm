@@ -17983,6 +17983,89 @@ public:
         model->complete = model->complete && model->frontiers.empty();
         refresh_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
+        // Record the fixed row-buffer footprint without a second scan over potentially hundreds of millions of rows.
+        // This is a lower bound: nested vectors, dynamic strings, allocator headers, and the model object are excluded.
+        std::uint64_t semantic_model_outer_vector_capacity_bytes{};
+        std::uint64_t semantic_model_query_index_capacity_bytes{};
+        std::uint64_t semantic_model_occurrence_capacity_bytes{};
+        std::uint64_t semantic_model_node_index_capacity_bytes{};
+        const auto add_vector_capacity = [&]<typename Row>(std::uint64_t& total,
+                                                           const std::vector<Row>& rows) {
+            add_capacity_bytes(total, rows.capacity(), sizeof(Row));
+        };
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->source_manifest.modules);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->data_manifest.regions);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->data_manifest.relocations);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->data_manifest.modules);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->functions);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->occurrences);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->node_index);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->cfg_edge_identities);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->global_storage_identities);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->exact_value_groups);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->semantic_domains);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->tag_assignments);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->object_groups);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->abstract_regions);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->observed_layout_shapes);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->fields);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->memory_state_facts);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_facts);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->escape_facts);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->pending_dependencies);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->relations);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->machine_data_reads);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->indirect_call_targets);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->virtual_table_metadata);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->type_evidence);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->use_observations);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->contexts);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->frontiers);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->external_lifetime_effect_contracts);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->external_memory_no_write_contracts);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.relations_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.call_bindings_by_context);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes, model->query_index.fields_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes, model->query_index.fields_by_owner_group);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.memory_state_facts_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.points_to_facts_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.escape_facts_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.type_evidence_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.use_observations_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.frontiers_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes, model->query_index.object_groups_by_root);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.machine_data_reads_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.indirect_call_targets_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.virtual_table_metadata_by_occurrence);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.stable_node_index_rows);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.stable_cfg_edge_index_rows);
+        add_vector_capacity(semantic_model_query_index_capacity_bytes,
+                            model->query_index.stable_global_storage_index_rows);
+        add_vector_capacity(semantic_model_occurrence_capacity_bytes, model->occurrences);
+        add_vector_capacity(semantic_model_node_index_capacity_bytes, model->node_index);
+        span.attribute("class_recovery.model_storage.outer_vector_capacity_bytes",
+                       bounded_telemetry_count(semantic_model_outer_vector_capacity_bytes));
+        span.attribute("class_recovery.model_storage.query_index_capacity_bytes",
+                       bounded_telemetry_count(semantic_model_query_index_capacity_bytes));
+        span.attribute("class_recovery.model_storage.occurrence_capacity_bytes",
+                       bounded_telemetry_count(semantic_model_occurrence_capacity_bytes));
+        span.attribute("class_recovery.model_storage.node_index_capacity_bytes",
+                       bounded_telemetry_count(semantic_model_node_index_capacity_bytes));
+        span.attribute("class_recovery.model_storage.estimate_scope",
+                       "top_level_vector_capacities_only_excludes_nested_payloads_and_allocator_metadata");
         span.attribute("class_recovery.memory_state_epoch.bound", true);
         span.attribute("class_recovery.function_count", static_cast<std::int64_t>(model->statistics.functions_scanned));
         const auto machine_profile_function_count = std::ranges::count_if(
@@ -18187,7 +18270,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 71>{
+            std::array<telemetry::Field, 76>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -18202,6 +18285,16 @@ public:
                                  static_cast<std::int64_t>(source_body_observed_byte_count)},
                 telemetry::Field{"durable_node_identity_count",
                                  static_cast<std::int64_t>(model->node_index.size())},
+                telemetry::Field{"semantic_model_outer_vector_capacity_bytes",
+                                 bounded_telemetry_count(semantic_model_outer_vector_capacity_bytes)},
+                telemetry::Field{"semantic_model_query_index_capacity_bytes",
+                                 bounded_telemetry_count(semantic_model_query_index_capacity_bytes)},
+                telemetry::Field{"semantic_model_occurrence_capacity_bytes",
+                                 bounded_telemetry_count(semantic_model_occurrence_capacity_bytes)},
+                telemetry::Field{"semantic_model_node_index_capacity_bytes",
+                                 bounded_telemetry_count(semantic_model_node_index_capacity_bytes)},
+                telemetry::Field{"semantic_model_capacity_estimate_scope",
+                                 "top_level_vector_capacities_only_excludes_nested_payloads_and_allocator_metadata"},
                 telemetry::Field{"local_fallback_identity_count",
                                  static_cast<std::int64_t>(local_fallback_identity_count)},
                 telemetry::Field{"absolute_fallback_identity_count",
