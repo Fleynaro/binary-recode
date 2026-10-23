@@ -3202,7 +3202,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 20U: append(destination.indirect_call_targets, source.indirect_call_targets); break;
     case 21U: append(destination.virtual_table_metadata, source.virtual_table_metadata); break;
     case 22U: destination.type_evidence.append_from(source.type_evidence); break;
-    case 23U: append(destination.use_observations, source.use_observations); break;
+    case 23U: destination.use_observations.append_from(source.use_observations); break;
     case 24U: append(destination.contexts, source.contexts); break;
     case 25U: append(destination.frontiers, source.frontiers); break;
     case 26U: append(destination.source_manifest.modules, source.source_manifest.modules); break;

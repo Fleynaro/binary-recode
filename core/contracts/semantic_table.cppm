@@ -219,6 +219,15 @@ public:
         std::ranges::sort(rows_, std::move(compare));
     }
 
+    /// Removes adjacent duplicate construction rows after the caller establishes canonical ordering.
+    /// @pre Rows are sorted so every equal row is adjacent.
+    /// @post Row order is preserved and one copy of each adjacent equal run remains.
+    /// @sideeffects Materializes immutable backing first, so mutation cannot change another model generation.
+    void erase_adjacent_duplicates() requires std::equality_comparable<Row> {
+        materialize();
+        rows_.erase(std::unique(rows_.begin(), rows_.end()), rows_.end());
+    }
+
     /// Drops all current rows and releases any external backing owner.
     /// @return No value; the table becomes empty and ready for construction.
     void clear() noexcept {

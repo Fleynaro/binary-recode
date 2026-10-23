@@ -1411,9 +1411,8 @@ struct SemanticUseObservationBuildResult final {
         }
     }
 
-    std::ranges::sort(model.use_observations, semantic_use_observation_less);
-    model.use_observations.erase(std::unique(model.use_observations.begin(), model.use_observations.end()),
-                                 model.use_observations.end());
+    model.use_observations.sort(semantic_use_observation_less);
+    model.use_observations.erase_adjacent_duplicates();
     if (observation_budget_exhausted) {
         model.complete = false;
         model.frontiers.push_back(SemanticFrontier{
@@ -17991,7 +17990,8 @@ public:
         refresh_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
         auto query_index_spill = spill_semantic_model_tables(
-            model->query_index, model->type_evidence, semantic_table_spill_options_, policy.is_cancelled);
+            model->query_index, model->type_evidence, model->use_observations,
+            semantic_table_spill_options_, policy.is_cancelled);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -18628,14 +18628,15 @@ public:
                 });
                 resumed->complete = may_restore_completeness && resumed->frontiers.empty();
             }
-            std::ranges::sort(resumed->use_observations, semantic_use_observation_less);
-            resumed->use_observations.erase(
-                std::unique(resumed->use_observations.begin(), resumed->use_observations.end()),
-                resumed->use_observations.end());
+            if (!resumed->use_observations.is_backed()) {
+                resumed->use_observations.sort(semantic_use_observation_less);
+                resumed->use_observations.erase_adjacent_duplicates();
+            }
             refresh_semantic_model_identity(*resumed);
             rebuild_semantic_query_index(*resumed);
             auto query_index_spill = spill_semantic_model_tables(
-                resumed->query_index, resumed->type_evidence, semantic_table_spill_options_);
+                resumed->query_index, resumed->type_evidence, resumed->use_observations,
+                semantic_table_spill_options_);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
                 return std::unexpected(query_index_spill.error());
@@ -19358,7 +19359,8 @@ public:
         refresh_semantic_model_identity(*resumed);
         rebuild_semantic_query_index(*resumed);
         auto query_index_spill = spill_semantic_model_tables(
-            resumed->query_index, resumed->type_evidence, semantic_table_spill_options_);
+            resumed->query_index, resumed->type_evidence, resumed->use_observations,
+            semantic_table_spill_options_);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -19549,7 +19551,8 @@ public:
         refresh_semantic_model_identity(*projected);
         rebuild_semantic_query_index(*projected);
         auto query_index_spill = spill_semantic_model_tables(
-            projected->query_index, projected->type_evidence, semantic_table_spill_options_);
+            projected->query_index, projected->type_evidence, projected->use_observations,
+            semantic_table_spill_options_);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -20260,7 +20263,7 @@ public:
             for (const auto row_index : row_indexes)
                 matches.push_back(model.use_observations[row_index]);
         } else {
-            matches = model.use_observations;
+            matches.assign(model.use_observations.begin(), model.use_observations.end());
         }
         auto result = make_fact_page(std::move(matches), page);
         span.attribute("class_recovery.use_observation_match_count",
@@ -21397,7 +21400,8 @@ public:
         }
         rebuild_semantic_query_index(*indexed_model);
         auto query_index_spill = spill_semantic_model_tables(
-            indexed_model->query_index, indexed_model->type_evidence, semantic_table_spill_options_, tracked_probe);
+            indexed_model->query_index, indexed_model->type_evidence, indexed_model->use_observations,
+            semantic_table_spill_options_, tracked_probe);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());

@@ -2077,7 +2077,7 @@ row-width/capacity evidence for the future layout work; it is not a peak-RSS mea
 estimated staging guard, not a measured RSS guarantee. Rebuilt query postings and the fixed-layout canonical type-use
 table now use `SemanticRowTable` and share one temporary file-backed mapping after 64 MiB of combined per-model resident
 vector capacity; one model may spill at most 2 GiB, and all live semantic-table mappings within one process share a
-4 GiB reservation. Snapshot reload rebuilds postings and maps the canonical type-use rows using the same policy. The
+4 GiB reservation. Snapshot reload rebuilds postings and maps the canonical type-use and use-role rows using the same policy. The
 OS manages mapped-page residency, so this bounds ordinary vector allocations and temporary disk
 bytes but is not a hard RSS or mapped-page working-set cap. Other authoritative facts and nested context/proof payloads
 remain resident, and compact generation publication remains open.
@@ -2087,10 +2087,19 @@ same bounded temporary mapping as sorted query postings. The 64 MiB resident thr
 vector capacity, while the existing per-model/process mapped-byte limits and cancellation-before-bind behavior still
 apply. Snapshot encoding reads the canonical type-use row order independent of backing; decoding appends bounded
 row batches without retaining a duplicate resident batch, then rebuilds postings and applies the same mapping policy.
-Focused tests cover budget rejection and cancellation without replacing either resident table, mapped row values,
-copy-on-write, mapping cleanup, query equivalence, and snapshot byte equivalence after reload. This reduces residency
-for one high-volume fact family only: field, relation, memory, points-to, context, guard, and proof payload tables
-remain resident, and the mapping is temporary rather than a durable compact generation. P10 remains incomplete.
+Focused tests cover budget rejection and cancellation without replacing any resident source, mapped row values,
+copy-on-write, mapping cleanup, query equivalence, and snapshot byte equivalence after reload. This currently covers
+two high-volume fixed-layout fact families only: field, relation, memory, points-to, context, guard, and proof payload
+tables remain resident, and the mapping is temporary rather than a durable compact generation. P10 remains incomplete.
+
+2026-10-23 continuation: `SemanticUseObservation` now uses the same fixed-layout row abstraction and shares the
+bounded mapping with canonical type evidence and derived postings. These rows retain operation-operand, memory,
+control-flow, PHI, call-boundary, and callback roles plus occurrence, range, context, strength, and relation handles;
+they are semantic facts used by clients, not expendable query accelerators. Snapshot decoding moves resident batches
+into the row table and reapplies the mapping policy after rebuilding use-role postings. Spill tests cover
+budget/cancellation atomicity, row equality and cleanup, copy-on-write, storage-independent queries, and snapshot reload.
+This remains partial P10: nested-payload facts, context/proof tables, generation-aware durable compact storage,
+source-body eviction equivalence, and large-baseline RAM/disk/throughput measurements remain open.
 
 ### P11 — Complete mandatory stress program and snapshot sequence
 

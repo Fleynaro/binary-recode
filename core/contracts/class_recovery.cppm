@@ -1941,7 +1941,7 @@ struct ProgramSemanticModel final {
     /// Machine-use constraints for scalar, pointer, vector, and aggregate interpretations.
     SemanticRowTable<SemanticTypeEvidence> type_evidence;
     /// Explicit operand, memory, control-flow, PHI, and call-boundary roles for indexed source values.
-    std::vector<SemanticUseObservation> use_observations;
+    SemanticRowTable<SemanticUseObservation> use_observations;
     /// Interned path and caller-context facts used by field and type observations.
     std::vector<SemanticContextFact> contexts;
     /// Bounded unresolved dependencies that prevent a stronger claim.

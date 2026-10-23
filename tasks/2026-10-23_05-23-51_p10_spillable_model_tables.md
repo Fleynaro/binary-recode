@@ -110,3 +110,38 @@ This continuation took approximately 30 minutes of wall time, estimated from the
 ### Final Outcome
 
 Canonical type-use facts now spill with rebuildable postings under their combined resident and disk/mapping budgets, survive snapshot encode/decode, and retain copy-on-write mutation semantics. The focused and full Class Recovery checks pass. This is one fixed-layout fact family only: fields, relations, memory state, points-to/escape, contexts, guard/proof payloads, and durable compact generation publication remain open. The P10 gate and overall Program Semantic Model goal are therefore still active and incomplete.
+
+## Canonical Use-Role Spill Continuation (2026-10-23)
+
+### Execution Timeline
+
+- 2026-10-23 10:30 UTC — Began the next bounded P10 row-family increment from clean checkpoint `2dfcd499`; inspected every use-observation mutation, snapshot assembly path, and spill call site.
+- 2026-10-23 10:35–10:40 UTC — Converted use-role observations to `SemanticRowTable`, added them to the shared spill mapping, updated build/resume/projection/decode call sites, and expanded direct spill/storage-equivalence tests. The first focused build failed after about four minutes because the unfiltered use-role query still assigned the row table directly to a vector; changed this to a row-range assignment.
+- 2026-10-23 10:42 UTC — The incremental retry compiled the service and found a test-only vector-equality assertion against the new row-table type; changed it to compare row ranges.
+- 2026-10-23 10:51 UTC — The focused spill filter passed; CTest 2/2, with the selected GoogleTests passing in 0.16 seconds and Mermaid report validation passing in 70.15 seconds.
+- 2026-10-23 10:53 UTC — The full Class Recovery suite passed CTest 2/2 in 80.18 seconds without rebuilding.
+
+### Implementation Details
+
+`SemanticUseObservation` is a fixed-layout canonical fact row: it records a value's operation, memory, control-flow, PHI, call-boundary, or callback role together with occurrence handles, optional bit range, context, certainty, and relation provenance. It now uses `SemanticRowTable` and shares posting/type-evidence mapping and combined resident/disk accounting. Snapshot assembly appends row-table batches without creating a second batch copy; model decode rebuilds use-role postings and then applies the same spill policy. Resume skips sort/dedup when the role table remains immutable and already backed; an appended row detaches it through copy-on-write.
+
+The direct spill test now checks all three mapped table families under budget rejection, cancellation, successful mapping, cleanup, and copy-on-write. The model storage-equivalence test checks resident and mapped query results, canonical snapshot bytes, and decoded role rows. See [class_recovery.cppm](../core/contracts/class_recovery.cppm), [semantic_table.cppm](../core/contracts/semantic_table.cppm), [semantic_query_index_spill.cppm](../services/class-recovery/src/semantic_query_index_spill.cppm), [semantic_snapshot_codec.cppm](../services/class-recovery/src/semantic_snapshot_codec.cppm), and [class_recovery_tests.cppm](../services/class-recovery/tests/class_recovery_tests.cppm).
+
+### Problems and Resolutions
+
+Inspection exposed an immutability edge case: resume invokes canonical sort/dedup even when no new role row was appended, but backed tables correctly reject sorting. Resume now preserves an already sorted backed table and only sorts resident tables. Compilation exposed one service conversion and one vector-specific test assertion; both now use row iterators. Focused and full Class Recovery validations pass.
+
+### Validation
+
+- `git diff --check` — passed before the focused build.
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test --gtest_filter=ClassRecoveryQueryIndexSpillTest.*` — run three times: first failed after about four minutes with C2679 at `class_recovery_service.cppm:20266` (row-table to vector assignment); second failed after about two minutes during test compilation at `class_recovery_tests.cppm:8183` (row-table equality); third passed. CTest 2/2; filtered GoogleTests passed in 0.16 seconds and Mermaid validation in 70.15 seconds (CTest total 70.90 seconds).
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test` — passed on the warm graph; CTest 2/2. The full test executable took 59.07 seconds and Mermaid validation 21.05 seconds (CTest total 80.18 seconds).
+- `git diff --check` — passed after implementation and documentation edits.
+
+### Performance and Process Reflection
+
+This continuation took about 23 minutes wall-clock time from 10:30 to 10:53 UTC. Investigation, editing, and documentation took roughly eight minutes; build/test commands consumed about 15 minutes: the first focused command about four minutes, the second about two minutes, the successful focused rebuild and Mermaid pass about eight minutes, and the final full warm run 80.18 seconds. The focused build command ran three times (two compiler failures, one pass); the full feature command ran once. The full suite was run at the milestone, while the filter gave faster behavioral feedback but still invoked the Mermaid validator. The Core contract change caused a 74-target rebuild. No external setup, agents, worktree conflicts, or duplicated implementation occurred. A future row-family increment can be faster by grouping fixed-layout fact contracts and adding a small conversion audit before triggering the dependent module rebuild.
+
+### Final Outcome
+
+Canonical use-role rows now spill with type-use facts and derived postings under the combined resident and mapping budgets. Snapshot bytes and query behavior remain storage-independent; spill rejection/cancellation preserve resident inputs and copy-on-write keeps prior generations unchanged. Focused and full Class Recovery validation pass. This is still one more fact family within partial P10 coverage: other authoritative facts, nested context/proof payloads, durable compact generations, source-body eviction equivalence, and baseline-scale resource measurements remain open. The overall Program Semantic Model goal is not complete.
