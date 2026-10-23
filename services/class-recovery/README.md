@@ -70,23 +70,27 @@ capacities, split between authoritative rows and derived query postings, with oc
 shown separately. It deliberately excludes nested vector/string payloads, allocator metadata, and the model root, so it
 helps quantify fixed row storage without claiming to be total model memory or adding another scan over all rows.
 After deterministic query-index construction, large fixed-layout postings and the canonical `SemanticTypeEvidence`,
-`SemanticUseObservation`, `SemanticExactValueGroupRow`, `SemanticPointsToFactRow`, `SemanticEscapeFact`, and resumable
-`SemanticPendingDependency` tables are moved from ordinary vectors into one temporary model-owned file mapping.
+`SemanticUseObservation`, `SemanticExactValueGroupRow`, `SemanticDomainRow`, `SemanticPointsToFactRow`,
+`SemanticEscapeFact`, and resumable `SemanticPendingDependency` tables are moved from ordinary vectors into one
+temporary model-owned file mapping.
 Type evidence records machine-supported scalar, pointer, vector, and aggregate interpretations; use observations record
 which value occupies an operation, memory, control-flow, PHI, or call-boundary role, with row-level provenance;
 exact-value rows retain only groups whose selected full-width machine bits are proven identical, with occurrence handles
-stored in a flat member arena. Points-to rows record possible region membership, contextual target view, certainty,
+stored in a flat member arena. Semantic-domain rows retain approved same-quantity relationships, with members and
+typed transfer-rule codes stored in separate flat arenas; stable rule spellings remain unchanged in snapshots.
+Points-to rows record possible region membership, contextual target view, certainty,
 open-target state, and signed displacement. The builder counts exact groups and members before transfer and reserves
 the two destination tables once, avoiding per-group vector blocks and repeated geometric append growth. Points-to
 support-occurrence handles live in a separate flat `uint32_t`
 arena referenced by offset and count, so provenance survives spill and snapshot reload without one heap vector per
-membership. Pending dependencies retain bounded pointer-transfer cursors and their exact relation, context, and
+membership. Semantic-domain members/rules and points-to support handles are serialized as canonical nested JSON arrays,
+then flattened again on decode. Pending dependencies retain bounded pointer-transfer cursors and their exact relation, context, and
 bit-demand handles; escape facts record region publication, function return, opaque-call, and callback routes with
 their boundary, path context, certainty, open-target state, and region-relative displacement. These fact rows remain
 canonical model data rather than being reconstructed from postings. Their combined resident vector capacity uses a
 64 MiB default threshold; one mapping is capped at 2 GiB per model, and a 4 GiB process-wide reservation covers
-concurrent live mappings. Snapshot decode rebuilds postings and remaps all six canonical fact families plus the
-exact-group member and points-to support arenas from the snapshot sequence. Query consumers see the same immutable row
+concurrent live mappings. Snapshot decode rebuilds postings and remaps canonical fact families plus the exact-group
+and semantic-domain member/rule arenas and the points-to support arena from the snapshot sequence. Query consumers see the same immutable row
 order regardless of backing. The OS manages mapped pages, so this removes those ordinary vector allocations and bounds
 temporary file bytes, but it is not a hard RSS cap or a page-cache budget. Other authoritative facts, contexts,
 provenance payloads, and durable compact generation publication remain open P10 work.
@@ -315,9 +319,11 @@ second whole-program vector containing one 32-bit occurrence index per SSA value
 `class_recovery.group_value_occurrences` span and its aggregate log report the scanned rows, avoided index payload,
 emitted group counts, and iteration strategy. The avoided-byte counter measures row payload only and does not pretend
 to estimate allocator slack from the vector that is no longer allocated. After ordered member partitions are built,
-the two occurrence-sized union-find parent vectors are released. Group construction transfers each ordered member
-vector into its durable exact-value or semantic-domain row instead of copying the member IDs. The temporary exact/domain
-partition maps and domain-rule set are then released after their last consumer. The corresponding
+the two occurrence-sized union-find parent vectors are released. Group construction moves each ordered staging vector
+through a flat-arena appender, so its per-group buffer is released immediately after the IDs enter the pre-reserved
+canonical arena. Semantic-domain policy names are represented internally by a closed typed code set while snapshots
+retain their stable string spellings. The temporary exact/domain partition maps and typed domain-rule set are then
+released after their last consumer. The corresponding
 `class_recovery.release_consumed_value_group_parents` and
 `class_recovery.release_consumed_value_group_partitions` spans report transfer/release counts, scoped capacity
 estimates, and zero remaining rows; the estimates exclude tree-node allocator overhead. The focused value-integration

@@ -772,7 +772,39 @@ struct SemanticExactValueGroupRow final {
 
 static_assert(std::is_trivially_copyable_v<SemanticExactValueGroupRow>);
 
+/// Names one policy-approved transfer rule for values in a shared semantic quantity domain.
+/// The stable string spelling remains part of the snapshot and model identity; this compact code avoids storing a
+/// heap-allocated string in every domain.
+enum class SemanticDomainRuleKind : std::uint8_t {
+    /// Same-width COPY transfers preserve the represented quantity.
+    copy_same_width_bits,
+    /// Floating-point addition/subtraction by a constant preserves quantity meaning.
+    float_constant_quantity_update,
+    /// Integer addition/subtraction by a constant preserves quantity meaning.
+    integer_constant_quantity_update,
+};
+
+/// Stores one semantic quantity domain while its members and rule codes live in model-owned flat arenas.
+struct SemanticDomainRow final {
+    /// Dense generation-local domain identity.
+    std::uint32_t id{};
+    /// First value occurrence in ProgramSemanticModel::semantic_domain_members.
+    std::uint64_t member_offset{};
+    /// Number of contiguous value occurrence handles beginning at member_offset.
+    std::uint64_t member_count{};
+    /// First policy rule code in ProgramSemanticModel::semantic_domain_rules.
+    std::uint64_t rule_offset{};
+    /// Number of contiguous policy rule codes beginning at rule_offset.
+    std::uint64_t rule_count{};
+
+    /// Compares identity and both flat arena ranges in the canonical row.
+    friend bool operator==(const SemanticDomainRow&, const SemanticDomainRow&) = default;
+};
+
+static_assert(std::is_trivially_copyable_v<SemanticDomainRow>);
+
 /// Stores values that can represent one semantic quantity while retaining distinct bit-level identities.
+/// This owning form is used at value-oriented boundaries; ProgramSemanticModel keeps compact rows and arenas.
 struct SemanticDomain final {
     /// Dense generation-local domain identity.
     std::uint32_t id{};
@@ -1942,8 +1974,12 @@ struct ProgramSemanticModel final {
     SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
     /// Contiguous sorted occurrence-member ranges referenced by exact_value_groups rows.
     SemanticRowTable<std::uint32_t> exact_value_group_members;
-    /// Policy-defined semantic quantity relations that may include computed updates.
-    std::vector<SemanticDomain> semantic_domains;
+    /// Fixed-layout quantity-domain rows; member and policy-rule handles live in separate flat arenas.
+    SemanticRowTable<SemanticDomainRow> semantic_domains;
+    /// Contiguous sorted value occurrences referenced by semantic-domain rows.
+    SemanticRowTable<std::uint32_t> semantic_domain_members;
+    /// Contiguous sorted policy rule codes referenced by semantic-domain rows.
+    SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
     /// Client-supplied semantic tags stored as a lightweight projection over semantic domains.
     std::vector<SemanticTagAssignment> tag_assignments;
     /// Candidate object and type views with field evidence.
@@ -2104,6 +2140,223 @@ inline void append_semantic_exact_value_groups(ProgramSemanticModel& destination
         auto row = source_row;
         row.member_offset += member_offset;
         destination.exact_value_groups.push_back(row);
+    }
+}
+
+/// Returns the canonical persisted spelling for one built-in semantic-domain policy rule.
+/// @param rule Typed policy rule stored in the compact rule-code arena.
+/// @return Stable ASCII spelling used by snapshots and semantic model identity; empty for an invalid enum value.
+[[nodiscard]] inline std::string_view semantic_domain_rule_name(SemanticDomainRuleKind rule) noexcept {
+    switch (rule) {
+    case SemanticDomainRuleKind::copy_same_width_bits:
+        return "copy.same-width.bits.v1";
+    case SemanticDomainRuleKind::float_constant_quantity_update:
+        return "float.constant.quantity_update.v1";
+    case SemanticDomainRuleKind::integer_constant_quantity_update:
+        return "integer.constant.quantity_update.v1";
+    }
+    return {};
+}
+
+/// Parses one stable snapshot spelling into its compact policy rule code.
+/// @param name Persisted semantic-domain rule spelling.
+/// @return The matching built-in rule, or no value when the spelling is unsupported.
+[[nodiscard]] inline std::optional<SemanticDomainRuleKind> semantic_domain_rule_kind(std::string_view name) noexcept {
+    if (name == semantic_domain_rule_name(SemanticDomainRuleKind::copy_same_width_bits))
+        return SemanticDomainRuleKind::copy_same_width_bits;
+    if (name == semantic_domain_rule_name(SemanticDomainRuleKind::float_constant_quantity_update))
+        return SemanticDomainRuleKind::float_constant_quantity_update;
+    if (name == semantic_domain_rule_name(SemanticDomainRuleKind::integer_constant_quantity_update))
+        return SemanticDomainRuleKind::integer_constant_quantity_update;
+    return std::nullopt;
+}
+
+/// Returns the occurrence-member range belonging to one compact semantic-domain row.
+/// @param model Immutable owner of the flat quantity-domain member arena.
+/// @param row Fixed-layout domain row containing generation-local member coordinates.
+/// @return Read-only member occurrences, or an empty span when the row range is invalid or empty.
+/// @invariants Published models validate contiguous in-bounds ranges; the empty fallback makes diagnostics safe.
+[[nodiscard]] inline std::span<const std::uint32_t> semantic_domain_members(
+    const ProgramSemanticModel& model, const SemanticDomainRow& row) noexcept {
+    const auto member_count = model.semantic_domain_members.size();
+    if (row.member_offset > member_count || row.member_count > member_count - row.member_offset ||
+        row.member_count == 0U)
+        return {};
+    const auto* first = model.semantic_domain_members.data() + static_cast<std::size_t>(row.member_offset);
+    return {first, static_cast<std::size_t>(row.member_count)};
+}
+
+/// Returns the compact policy-rule range belonging to one semantic-domain row.
+/// @param model Immutable owner of the flat quantity-domain rule arena.
+/// @param row Fixed-layout domain row containing generation-local rule coordinates.
+/// @return Read-only rule codes, or an empty span when the row range is invalid or empty.
+/// @invariants Published models validate contiguous in-bounds ranges and supported enum values.
+[[nodiscard]] inline std::span<const SemanticDomainRuleKind> semantic_domain_rule_kinds(
+    const ProgramSemanticModel& model, const SemanticDomainRow& row) noexcept {
+    const auto rule_count = model.semantic_domain_rules.size();
+    if (row.rule_offset > rule_count || row.rule_count > rule_count - row.rule_offset || row.rule_count == 0U)
+        return {};
+    const auto* first = model.semantic_domain_rules.data() + static_cast<std::size_t>(row.rule_offset);
+    return {first, static_cast<std::size_t>(row.rule_count)};
+}
+
+/// Materializes one owning semantic domain for value-oriented callers and snapshot output.
+/// @param model Immutable owner of the compact row and both flat arenas.
+/// @param row Fixed-layout domain row to expand.
+/// @return Domain value with independently owned members and stable rule spellings.
+[[nodiscard]] inline SemanticDomain semantic_domain(const ProgramSemanticModel& model,
+                                                     const SemanticDomainRow& row) {
+    const auto members = semantic_domain_members(model, row);
+    SemanticDomain result{row.id, std::vector<std::uint32_t>{members.begin(), members.end()}, {}};
+    const auto rule_kinds = semantic_domain_rule_kinds(model, row);
+    result.propagation_rules.reserve(rule_kinds.size());
+    for (const auto kind : rule_kinds) {
+        const auto name = semantic_domain_rule_name(kind);
+        if (!name.empty())
+            result.propagation_rules.emplace_back(name);
+    }
+    return result;
+}
+
+/// Appends canonical member and typed-rule ranges to one semantic-domain row.
+/// @param model Mutable whole-model generation receiving the quantity domain.
+/// @param id Dense generation-local identity assigned to this semantic domain.
+/// @param members Sorted unique value-occurrence handles; at least two are required for a nontrivial domain.
+/// @param rules Sorted unique built-in transfer policies; an empty rule range is not meaningful evidence.
+/// @return No value; the fixed row refers to the copied member and typed-rule ranges.
+/// @errors Throws std::invalid_argument for unsupported, unsorted, duplicate, or undersized domain evidence and
+///          std::length_error when a table offset exceeds the host or portable range.
+/// @sideeffects Reserves all destination tables before appending, so no row can refer to a partially copied arena.
+inline void append_semantic_domain(ProgramSemanticModel& model, std::uint32_t id,
+                                   std::span<const std::uint32_t> members,
+                                   std::span<const SemanticDomainRuleKind> rules) {
+    if (members.size() < 2U || rules.empty() || !std::ranges::is_sorted(members) ||
+        std::ranges::adjacent_find(members) != members.end() || !std::ranges::is_sorted(rules) ||
+        std::ranges::adjacent_find(rules) != rules.end() ||
+        std::ranges::any_of(rules, [](SemanticDomainRuleKind rule) { return semantic_domain_rule_name(rule).empty(); }))
+        throw std::invalid_argument{"Semantic domain members and rules must be nonempty canonical sets"};
+
+    const auto member_offset = static_cast<std::uint64_t>(model.semantic_domain_members.size());
+    const auto rule_offset = static_cast<std::uint64_t>(model.semantic_domain_rules.size());
+    if (members.size() > std::numeric_limits<std::uint64_t>::max() - member_offset ||
+        rules.size() > std::numeric_limits<std::uint64_t>::max() - rule_offset ||
+        members.size() > std::numeric_limits<std::size_t>::max() - model.semantic_domain_members.size() ||
+        rules.size() > std::numeric_limits<std::size_t>::max() - model.semantic_domain_rules.size() ||
+        model.semantic_domains.size() == std::numeric_limits<std::size_t>::max())
+        throw std::length_error{"Semantic-domain arenas exceed the supported range"};
+    model.semantic_domain_members.reserve_for_append(members.size());
+    model.semantic_domain_rules.reserve_for_append(rules.size());
+    model.semantic_domains.reserve_for_append(1U);
+    model.semantic_domain_members.append_range(members.begin(), members.end());
+    model.semantic_domain_rules.append_range(rules.begin(), rules.end());
+    model.semantic_domains.push_back(SemanticDomainRow{
+        id, member_offset, static_cast<std::uint64_t>(members.size()), rule_offset,
+        static_cast<std::uint64_t>(rules.size())});
+}
+
+/// Appends a moved staging member buffer without retaining a second per-domain allocation.
+/// @param model Mutable whole-model generation receiving the quantity domain.
+/// @param id Dense generation-local identity assigned to this semantic domain.
+/// @param members Ordered member partition whose buffer transfers to this bounded append operation.
+/// @param rules Sorted unique built-in transfer policies in a caller-owned short-lived span.
+/// @return No value; the canonical model keeps the flattened range and releases the staging buffer on return.
+/// @errors Forwards canonicality and address-range errors from the span-based appender.
+/// @ownership The input vector is passed by value so callers can move their sole staging allocation into this function.
+inline void append_semantic_domain(ProgramSemanticModel& model, std::uint32_t id,
+                                   std::vector<std::uint32_t> members,
+                                   std::span<const SemanticDomainRuleKind> rules) {
+    append_semantic_domain(model, id, std::span<const std::uint32_t>{members}, rules);
+}
+
+/// Appends one owning semantic domain into its fixed row and flat member/rule arenas.
+/// @param model Mutable whole-model generation receiving the quantity domain.
+/// @param domain Value-oriented domain with canonically sorted unique members and known rules.
+/// @return No value; the fixed row refers to the appended member and typed-rule ranges.
+/// @errors Throws std::invalid_argument for unsupported, unsorted, duplicate, or undersized domain evidence.
+/// @sideeffects Converts stable rule spellings to compact codes, then delegates to the span-based canonical appender.
+inline void append_semantic_domain(ProgramSemanticModel& model, SemanticDomain domain) {
+    if (!std::ranges::is_sorted(domain.propagation_rules) ||
+        std::ranges::adjacent_find(domain.propagation_rules) != domain.propagation_rules.end())
+        throw std::invalid_argument{"Semantic domain rules must be sorted and unique"};
+    std::array<SemanticDomainRuleKind, 3U> rule_kinds{};
+    if (domain.propagation_rules.size() > rule_kinds.size())
+        throw std::invalid_argument{"Semantic domain contains more rules than the built-in policy set"};
+    std::size_t rule_count{};
+    for (const auto& name : domain.propagation_rules) {
+        const auto kind = semantic_domain_rule_kind(name);
+        if (!kind)
+            throw std::invalid_argument{"Semantic domain contains an unsupported propagation rule"};
+        rule_kinds[rule_count++] = *kind;
+    }
+    append_semantic_domain(model, domain.id, std::move(domain.members),
+                           std::span<const SemanticDomainRuleKind>{rule_kinds.data(), rule_count});
+}
+
+/// Appends a streamed domain batch and rebases both flat member and rule-code ranges.
+/// @param destination Whole-model generation that owns every row preceding the streamed batch.
+/// @param source Temporary decoded batch whose domain IDs already equal their final generation row positions.
+/// @return No value; each appended row addresses its copied member and rule-code slices.
+/// @precondition Destination rows are canonical and source IDs are dense starting at destination.semantic_domains.size().
+/// @errors Throws std::invalid_argument for noncanonical source ranges, rules, or IDs and std::length_error when either
+///          combined arena exceeds its portable/host addressable range.
+/// @sideeffects Reserves all destination tables after validating the batch, then copies and rebases its flat ranges.
+inline void append_semantic_domains(ProgramSemanticModel& destination, const ProgramSemanticModel& source) {
+    if (&destination == &source)
+        throw std::invalid_argument{"A semantic-domain table cannot append itself"};
+    const auto member_offset = static_cast<std::uint64_t>(destination.semantic_domain_members.size());
+    const auto rule_offset = static_cast<std::uint64_t>(destination.semantic_domain_rules.size());
+    const auto source_member_count = static_cast<std::uint64_t>(source.semantic_domain_members.size());
+    const auto source_rule_count = static_cast<std::uint64_t>(source.semantic_domain_rules.size());
+    if (source_member_count > std::numeric_limits<std::uint64_t>::max() - member_offset ||
+        source_rule_count > std::numeric_limits<std::uint64_t>::max() - rule_offset ||
+        source.semantic_domain_members.size() >
+            std::numeric_limits<std::size_t>::max() - destination.semantic_domain_members.size() ||
+        source.semantic_domain_rules.size() >
+            std::numeric_limits<std::size_t>::max() - destination.semantic_domain_rules.size() ||
+        source.semantic_domains.size() >
+            std::numeric_limits<std::size_t>::max() - destination.semantic_domains.size())
+        throw std::length_error{"Combined semantic-domain tables exceed the supported range"};
+
+    std::uint64_t expected_member_offset{};
+    std::uint64_t expected_rule_offset{};
+    auto expected_domain_id = destination.semantic_domains.size();
+    for (const auto& source_row : source.semantic_domains) {
+        if (source_row.id != expected_domain_id)
+            throw std::invalid_argument{"Source semantic-domain IDs are not contiguous in the destination generation"};
+        ++expected_domain_id;
+        if (source_row.member_offset != expected_member_offset || source_row.member_count < 2U ||
+            source_row.member_offset > source_member_count ||
+            source_row.member_count > source_member_count - source_row.member_offset ||
+            source_row.rule_offset != expected_rule_offset || source_row.rule_count == 0U ||
+            source_row.rule_offset > source_rule_count ||
+            source_row.rule_count > source_rule_count - source_row.rule_offset)
+            throw std::invalid_argument{"Source semantic domain has a noncanonical arena range"};
+        const auto members = semantic_domain_members(source, source_row);
+        const auto rules = semantic_domain_rule_kinds(source, source_row);
+        if (!std::ranges::is_sorted(members) || std::ranges::adjacent_find(members) != members.end() ||
+            !std::ranges::is_sorted(rules) || std::ranges::adjacent_find(rules) != rules.end() ||
+            std::ranges::any_of(rules, [](SemanticDomainRuleKind kind) {
+                return semantic_domain_rule_name(kind).empty();
+            }))
+            throw std::invalid_argument{"Source semantic domain contains noncanonical members or rules"};
+        expected_member_offset += source_row.member_count;
+        expected_rule_offset += source_row.rule_count;
+    }
+    if (expected_member_offset != source_member_count || expected_rule_offset != source_rule_count)
+        throw std::invalid_argument{"Source semantic-domain arenas contain unreferenced rows"};
+
+    destination.semantic_domain_members.reserve_for_append(source.semantic_domain_members.size());
+    destination.semantic_domain_rules.reserve_for_append(source.semantic_domain_rules.size());
+    destination.semantic_domains.reserve_for_append(source.semantic_domains.size());
+    destination.semantic_domain_members.append_range(source.semantic_domain_members.begin(),
+                                                     source.semantic_domain_members.end());
+    destination.semantic_domain_rules.append_range(source.semantic_domain_rules.begin(),
+                                                    source.semantic_domain_rules.end());
+    for (const auto& source_row : source.semantic_domains) {
+        auto row = source_row;
+        row.member_offset += member_offset;
+        row.rule_offset += rule_offset;
+        destination.semantic_domains.push_back(row);
     }
 }
 

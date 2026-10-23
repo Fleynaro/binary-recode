@@ -1386,16 +1386,18 @@ export [[nodiscard]] std::string render_semantic_model_report(
     for (const auto index : domain_indexes) {
         const auto& domain = model.semantic_domains[index];
         output << "| " << domain.id << " | ";
-        for (std::size_t index = 0; index < domain.members.size(); ++index) {
+        const auto members = semantic_domain_members(model, domain);
+        for (std::size_t index = 0; index < members.size(); ++index) {
             if (index != 0U)
                 output << ", ";
-            output << "O" << domain.members[index];
+            output << "O" << members[index];
         }
         output << " | ";
-        for (std::size_t index = 0; index < domain.propagation_rules.size(); ++index) {
+        const auto rules = semantic_domain_rule_kinds(model, domain);
+        for (std::size_t index = 0; index < rules.size(); ++index) {
             if (index != 0U)
                 output << ", ";
-            output << "`" << domain.propagation_rules[index] << "`";
+            output << "`" << semantic_domain_rule_name(rules[index]) << "`";
         }
         output << " |\n";
     }
@@ -6784,6 +6786,77 @@ TEST(ProgramSemanticModelExactValueGroupStorage, FlatMemberRangesRetainOrderWith
         << "A batch with IDs from a different generation must be rejected before destination mutation.";
 }
 
+/// Verifies semantic quantity rows flatten both occurrence membership and bounded transfer-policy codes.
+/// The owning SemanticDomain shape remains reconstructible for value-oriented clients and JSON serialization.
+TEST(ProgramSemanticModelSemanticDomainStorage, FlatMemberAndRuleRangesRetainOrderWithGeometricGrowth) {
+    ProgramSemanticModel model;
+    constexpr std::uint32_t domain_count = 4097U;
+    const std::vector<std::string> rule_names{
+        "copy.same-width.bits.v1", "float.constant.quantity_update.v1",
+        "integer.constant.quantity_update.v1"};
+    for (std::uint32_t index = 0U; index < domain_count; ++index) {
+        append_semantic_domain(model, SemanticDomain{
+            index, {index, index + domain_count}, rule_names});
+    }
+
+    ASSERT_EQ(model.semantic_domains.size(), domain_count);
+    ASSERT_EQ(model.semantic_domain_members.size(), domain_count * 2U);
+    ASSERT_EQ(model.semantic_domain_rules.size(), domain_count * rule_names.size());
+    EXPECT_LE(model.semantic_domains.capacity(), model.semantic_domains.size() * 2U);
+    EXPECT_LE(model.semantic_domain_members.capacity(), model.semantic_domain_members.size() * 2U);
+    EXPECT_LE(model.semantic_domain_rules.capacity(), model.semantic_domain_rules.size() * 2U);
+    const auto& final_domain = model.semantic_domains.back();
+    EXPECT_EQ(final_domain.id, domain_count - 1U);
+    EXPECT_EQ(final_domain.member_offset, (domain_count - 1U) * 2U);
+    EXPECT_EQ(final_domain.rule_offset, (domain_count - 1U) * rule_names.size());
+    EXPECT_TRUE(std::ranges::equal(
+        semantic_domain_members(model, final_domain),
+        std::array<std::uint32_t, 2U>{domain_count - 1U, (domain_count - 1U) + domain_count}));
+    EXPECT_TRUE(std::ranges::equal(
+        semantic_domain_rule_kinds(model, final_domain),
+        std::array<SemanticDomainRuleKind, 3U>{SemanticDomainRuleKind::copy_same_width_bits,
+                                               SemanticDomainRuleKind::float_constant_quantity_update,
+                                               SemanticDomainRuleKind::integer_constant_quantity_update}));
+    const auto reconstructed_final_domain = semantic_domain(model, final_domain);
+    EXPECT_EQ(reconstructed_final_domain.id, domain_count - 1U);
+    EXPECT_EQ(reconstructed_final_domain.members,
+              (std::vector<std::uint32_t>{domain_count - 1U, (domain_count - 1U) + domain_count}));
+    EXPECT_EQ(reconstructed_final_domain.propagation_rules, rule_names);
+
+    ProgramSemanticModel merged;
+    append_semantic_domains(merged, model);
+    ASSERT_EQ(merged.semantic_domains.size(), model.semantic_domains.size());
+    ASSERT_EQ(merged.semantic_domain_members.size(), model.semantic_domain_members.size());
+    ASSERT_EQ(merged.semantic_domain_rules.size(), model.semantic_domain_rules.size());
+    const auto& merged_final_domain = merged.semantic_domains.back();
+    EXPECT_EQ(merged_final_domain.member_offset, final_domain.member_offset);
+    EXPECT_EQ(merged_final_domain.rule_offset, final_domain.rule_offset);
+    EXPECT_TRUE(std::ranges::equal(semantic_domain_members(merged, merged_final_domain),
+                                   semantic_domain_members(model, final_domain)));
+    EXPECT_TRUE(std::ranges::equal(semantic_domain_rule_kinds(merged, merged_final_domain),
+                                   semantic_domain_rule_kinds(model, final_domain)));
+
+    ProgramSemanticModel destination_with_prefix;
+    append_semantic_domain(destination_with_prefix,
+                           SemanticDomain{0U, {90U, 91U}, {"copy.same-width.bits.v1"}});
+    ProgramSemanticModel next_batch;
+    append_semantic_domain(next_batch,
+                           SemanticDomain{1U, {7U, 8U}, {"integer.constant.quantity_update.v1"}});
+    append_semantic_domains(destination_with_prefix, next_batch);
+    ASSERT_EQ(destination_with_prefix.semantic_domains.size(), 2U);
+    EXPECT_EQ(destination_with_prefix.semantic_domains[1U].id, 1U);
+    EXPECT_EQ(destination_with_prefix.semantic_domains[1U].member_offset, 2U);
+    EXPECT_EQ(destination_with_prefix.semantic_domains[1U].rule_offset, 1U);
+    EXPECT_TRUE(std::ranges::equal(semantic_domain_members(
+                                       destination_with_prefix, destination_with_prefix.semantic_domains[1U]),
+                                   std::array<std::uint32_t, 2U>{7U, 8U}));
+
+    const auto rows_before_conflicting_batch = destination_with_prefix.semantic_domains.size();
+    EXPECT_THROW(append_semantic_domains(destination_with_prefix, model), std::invalid_argument);
+    EXPECT_EQ(destination_with_prefix.semantic_domains.size(), rows_before_conflicting_batch)
+        << "A batch with IDs from a different generation must be rejected before destination mutation.";
+}
+
 /// Verifies spill budgets and cancellation fail before replacing resident query rows.
 /// @return No value; each rejected spill must preserve readable and mutable resident postings.
 TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPostingsUnchanged) {
@@ -6851,6 +6924,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         SemanticRowTable<std::uint32_t> exact_value_group_members;
         exact_value_group_members.push_back(4U);
         exact_value_group_members.push_back(9U);
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        semantic_domains.push_back(SemanticDomainRow{0U, 0U, 2U, 0U, 2U});
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        semantic_domain_members.push_back(4U);
+        semantic_domain_members.push_back(9U);
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        semantic_domain_rules.push_back(SemanticDomainRuleKind::copy_same_width_bits);
+        semantic_domain_rules.push_back(SemanticDomainRuleKind::integer_constant_quantity_update);
         SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
         const SemanticPointsToFactRow points_to_fact{
             4U, 2U, std::nullopt, std::numeric_limits<std::uint32_t>::max(), 0U, 2U,
@@ -6878,6 +6959,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         const auto use_observation_capacity = use_observations.capacity();
         const auto exact_group_capacity = exact_value_groups.capacity();
         const auto exact_group_member_capacity = exact_value_group_members.capacity();
+        const auto semantic_domain_capacity = semantic_domains.capacity();
+        const auto semantic_domain_member_capacity = semantic_domain_members.capacity();
+        const auto semantic_domain_rule_capacity = semantic_domain_rules.capacity();
         const auto points_to_capacity = points_to_facts.capacity();
         const auto points_to_support_capacity = points_to_support_occurrences.capacity();
         const auto escape_fact_capacity = escape_facts.capacity();
@@ -6885,6 +6969,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
 
         const auto over_budget = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options);
         ASSERT_FALSE(over_budget);
@@ -6894,6 +6979,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_FALSE(use_observations.is_backed());
         EXPECT_FALSE(exact_value_groups.is_backed());
         EXPECT_FALSE(exact_value_group_members.is_backed());
+        EXPECT_FALSE(semantic_domains.is_backed());
+        EXPECT_FALSE(semantic_domain_members.is_backed());
+        EXPECT_FALSE(semantic_domain_rules.is_backed());
         EXPECT_FALSE(points_to_facts.is_backed());
         EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
@@ -6903,6 +6991,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
         EXPECT_EQ(exact_value_groups.capacity(), exact_group_capacity);
         EXPECT_EQ(exact_value_group_members.capacity(), exact_group_member_capacity);
+        EXPECT_EQ(semantic_domains.capacity(), semantic_domain_capacity);
+        EXPECT_EQ(semantic_domain_members.capacity(), semantic_domain_member_capacity);
+        EXPECT_EQ(semantic_domain_rules.capacity(), semantic_domain_rule_capacity);
         EXPECT_EQ(points_to_facts.capacity(), points_to_capacity);
         EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
@@ -6914,6 +7005,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         options.maximum_spill_bytes = 4096U;
         const auto cancelled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options,
             [] { return true; });
@@ -6924,6 +7016,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_FALSE(use_observations.is_backed());
         EXPECT_FALSE(exact_value_groups.is_backed());
         EXPECT_FALSE(exact_value_group_members.is_backed());
+        EXPECT_FALSE(semantic_domains.is_backed());
+        EXPECT_FALSE(semantic_domain_members.is_backed());
+        EXPECT_FALSE(semantic_domain_rules.is_backed());
         EXPECT_FALSE(points_to_facts.is_backed());
         EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
@@ -6933,6 +7028,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
         EXPECT_EQ(exact_value_groups.capacity(), exact_group_capacity);
         EXPECT_EQ(exact_value_group_members.capacity(), exact_group_member_capacity);
+        EXPECT_EQ(semantic_domains.capacity(), semantic_domain_capacity);
+        EXPECT_EQ(semantic_domain_members.capacity(), semantic_domain_member_capacity);
+        EXPECT_EQ(semantic_domain_rules.capacity(), semantic_domain_rule_capacity);
         EXPECT_EQ(points_to_facts.capacity(), points_to_capacity);
         EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
@@ -6940,6 +7038,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
 
         const auto spilled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options);
         ASSERT_TRUE(spilled);
@@ -6949,6 +7048,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_TRUE(use_observations.is_backed());
         EXPECT_TRUE(exact_value_groups.is_backed());
         EXPECT_TRUE(exact_value_group_members.is_backed());
+        EXPECT_TRUE(semantic_domains.is_backed());
+        EXPECT_TRUE(semantic_domain_members.is_backed());
+        EXPECT_TRUE(semantic_domain_rules.is_backed());
         EXPECT_TRUE(points_to_facts.is_backed());
         EXPECT_TRUE(points_to_support_occurrences.is_backed());
         EXPECT_TRUE(escape_facts.is_backed());
@@ -6957,6 +7059,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(use_observations.capacity(), 0U);
         EXPECT_EQ(exact_value_groups.capacity(), 0U);
         EXPECT_EQ(exact_value_group_members.capacity(), 0U);
+        EXPECT_EQ(semantic_domains.capacity(), 0U);
+        EXPECT_EQ(semantic_domain_members.capacity(), 0U);
+        EXPECT_EQ(semantic_domain_rules.capacity(), 0U);
         EXPECT_EQ(points_to_facts.capacity(), 0U);
         EXPECT_EQ(points_to_support_occurrences.capacity(), 0U);
         EXPECT_EQ(escape_facts.capacity(), 0U);
@@ -6965,6 +7070,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
         EXPECT_EQ(exact_value_groups.backed_bytes(), sizeof(SemanticExactValueGroupRow));
         EXPECT_EQ(exact_value_group_members.backed_bytes(), 2U * sizeof(std::uint32_t));
+        EXPECT_EQ(semantic_domains.backed_bytes(), sizeof(SemanticDomainRow));
+        EXPECT_EQ(semantic_domain_members.backed_bytes(), 2U * sizeof(std::uint32_t));
+        EXPECT_EQ(semantic_domain_rules.backed_bytes(), 2U * sizeof(SemanticDomainRuleKind));
         EXPECT_EQ(points_to_facts.backed_bytes(), sizeof(SemanticPointsToFactRow));
         EXPECT_EQ(points_to_support_occurrences.backed_bytes(), 2U * sizeof(std::uint32_t));
         EXPECT_EQ(escape_facts.backed_bytes(), sizeof(SemanticEscapeFact));
@@ -6973,6 +7081,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         ASSERT_EQ(use_observations.size(), 1U);
         ASSERT_EQ(exact_value_groups.size(), 1U);
         ASSERT_EQ(exact_value_group_members.size(), 2U);
+        ASSERT_EQ(semantic_domains.size(), 1U);
+        ASSERT_EQ(semantic_domain_members.size(), 2U);
+        ASSERT_EQ(semantic_domain_rules.size(), 2U);
         ASSERT_EQ(points_to_facts.size(), 1U);
         ASSERT_EQ(points_to_support_occurrences.size(), 2U);
         ASSERT_EQ(escape_facts.size(), 1U);
@@ -6985,6 +7096,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(exact_value_groups[0U], (SemanticExactValueGroupRow{1U, 0U, 2U}));
         EXPECT_EQ(exact_value_group_members[0U], 4U);
         EXPECT_EQ(exact_value_group_members[1U], 9U);
+        EXPECT_EQ(semantic_domains[0U], (SemanticDomainRow{0U, 0U, 2U, 0U, 2U}));
+        EXPECT_EQ(semantic_domain_members[0U], 4U);
+        EXPECT_EQ(semantic_domain_members[1U], 9U);
+        EXPECT_EQ(semantic_domain_rules[0U], SemanticDomainRuleKind::copy_same_width_bits);
+        EXPECT_EQ(semantic_domain_rules[1U], SemanticDomainRuleKind::integer_constant_quantity_update);
         EXPECT_EQ(points_to_facts[0U], points_to_fact);
         EXPECT_EQ(points_to_support_occurrences[0U], 4U);
         EXPECT_EQ(points_to_support_occurrences[1U], 9U);
@@ -7026,6 +7142,30 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         ASSERT_EQ(copied_exact_group_members.size(), 3U);
         EXPECT_EQ(copied_exact_group_members.back(), 12U);
         EXPECT_EQ(exact_value_group_members.size(), 2U);
+
+        auto copied_semantic_domains = semantic_domains;
+        copied_semantic_domains.push_back(SemanticDomainRow{1U, 2U, 2U, 2U, 1U});
+        EXPECT_FALSE(copied_semantic_domains.is_backed());
+        EXPECT_TRUE(semantic_domains.is_backed());
+        ASSERT_EQ(copied_semantic_domains.size(), 2U);
+        EXPECT_EQ(copied_semantic_domains.back().id, 1U);
+        EXPECT_EQ(semantic_domains.size(), 1U);
+
+        auto copied_semantic_domain_members = semantic_domain_members;
+        copied_semantic_domain_members.push_back(12U);
+        EXPECT_FALSE(copied_semantic_domain_members.is_backed());
+        EXPECT_TRUE(semantic_domain_members.is_backed());
+        ASSERT_EQ(copied_semantic_domain_members.size(), 3U);
+        EXPECT_EQ(copied_semantic_domain_members.back(), 12U);
+        EXPECT_EQ(semantic_domain_members.size(), 2U);
+
+        auto copied_semantic_domain_rules = semantic_domain_rules;
+        copied_semantic_domain_rules.push_back(SemanticDomainRuleKind::float_constant_quantity_update);
+        EXPECT_FALSE(copied_semantic_domain_rules.is_backed());
+        EXPECT_TRUE(semantic_domain_rules.is_backed());
+        ASSERT_EQ(copied_semantic_domain_rules.size(), 3U);
+        EXPECT_EQ(copied_semantic_domain_rules.back(), SemanticDomainRuleKind::float_constant_quantity_update);
+        EXPECT_EQ(semantic_domain_rules.size(), 2U);
 
         auto copied_escape_facts = escape_facts;
         auto additional_escape = escape_fact;
@@ -8209,10 +8349,15 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
     EXPECT_TRUE(std::ranges::find(exact_members, *copy_occurrence) != exact_members.end());
     const auto domain_id = model.occurrences[*entry_occurrence].semantic_domain;
     ASSERT_NE(domain_id, std::numeric_limits<std::uint32_t>::max());
-    const auto domain = std::ranges::find(model.semantic_domains, domain_id, &SemanticDomain::id);
+    const auto domain = std::ranges::find(model.semantic_domains, domain_id, &SemanticDomainRow::id);
     ASSERT_NE(domain, model.semantic_domains.end());
-    EXPECT_TRUE(std::ranges::find(domain->members, *entry_occurrence) != domain->members.end());
-    EXPECT_TRUE(std::ranges::find(domain->members, *output_occurrence) != domain->members.end());
+    const auto domain_members = semantic_domain_members(model, *domain);
+    EXPECT_TRUE(std::ranges::find(domain_members, *entry_occurrence) != domain_members.end());
+    EXPECT_TRUE(std::ranges::find(domain_members, *output_occurrence) != domain_members.end());
+    const auto domain_rules = semantic_domain_rule_kinds(model, *domain);
+    EXPECT_TRUE(std::ranges::find(domain_rules, SemanticDomainRuleKind::copy_same_width_bits) != domain_rules.end());
+    EXPECT_TRUE(std::ranges::find(domain_rules,
+                                  SemanticDomainRuleKind::integer_constant_quantity_update) != domain_rules.end());
     EXPECT_NE(model.occurrences[*entry_occurrence].exact_value_group,
               model.occurrences[*output_occurrence].exact_value_group)
         << "An incremented value must not share a bit-identity component with its unmodified input.";
@@ -8223,6 +8368,21 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
         return relation.destination_occurrence == *output_occurrence &&
                relation.kind == SemanticRelationKind::computed_dependency;
     }));
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("copy.same-width.bits.v1"), std::string::npos);
+    EXPECT_NE(encoded->find("integer.constant.quantity_update.v1"), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->semantic_domains.size(), model.semantic_domains.size());
+    ASSERT_EQ((*decoded)->semantic_domain_members.size(), model.semantic_domain_members.size());
+    ASSERT_EQ((*decoded)->semantic_domain_rules.size(), model.semantic_domain_rules.size());
+    const auto& decoded_domain = (*decoded)->semantic_domains[domain_id];
+    EXPECT_EQ(semantic_domain(**decoded, decoded_domain).id, semantic_domain(model, *domain).id);
+    EXPECT_EQ(semantic_domain(**decoded, decoded_domain).members, semantic_domain(model, *domain).members);
+    EXPECT_EQ(semantic_domain(**decoded, decoded_domain).propagation_rules,
+              semantic_domain(model, *domain).propagation_rules);
 
     // Verify that the temporary union-find and ordered partitions are gone while the same member rows live in the model.
     const auto captured_grouping_spans = spans.spans();
@@ -8263,8 +8423,13 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
     for (const auto& group : model.exact_value_groups)
         exact_member_rows += group.member_count;
     std::uint64_t domain_member_rows{};
-    for (const auto& group : model.semantic_domains)
-        domain_member_rows += static_cast<std::uint64_t>(group.members.size());
+    std::uint64_t domain_rule_rows{};
+    for (const auto& group : model.semantic_domains) {
+        domain_member_rows += group.member_count;
+        domain_rule_rows += group.rule_count;
+    }
+    ASSERT_EQ(domain_member_rows, model.semantic_domain_members.size());
+    ASSERT_EQ(domain_rule_rows, model.semantic_domain_rules.size());
     ASSERT_TRUE(integer_span_metric(*partition_release,
                                     "class_recovery.value_group_partition_release.exact_member_row_count_transferred"));
     EXPECT_EQ(*integer_span_metric(
@@ -8277,6 +8442,53 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
                   *partition_release,
                   "class_recovery.value_group_partition_release.domain_member_row_count_transferred"),
               static_cast<std::int64_t>(domain_member_rows));
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.domain_rule_row_count_transferred"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.domain_rule_row_count_transferred"),
+              static_cast<std::int64_t>(domain_rule_rows));
+    ASSERT_TRUE(integer_span_metric(*partition_release,
+                                    "class_recovery.value_group_partition_release.semantic_domain_count_reserved"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.semantic_domain_count_reserved"),
+              static_cast<std::int64_t>(model.semantic_domains.size()));
+    ASSERT_TRUE(integer_span_metric(
+        *partition_release,
+        "class_recovery.value_group_partition_release.semantic_domain_member_count_reserved"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.semantic_domain_member_count_reserved"),
+              static_cast<std::int64_t>(domain_member_rows));
+    ASSERT_TRUE(integer_span_metric(
+        *partition_release,
+        "class_recovery.value_group_partition_release.semantic_domain_rule_count_reserved"));
+    EXPECT_EQ(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.semantic_domain_rule_count_reserved"),
+              static_cast<std::int64_t>(domain_rule_rows));
+    ASSERT_TRUE(integer_span_metric(
+        *partition_release,
+        "class_recovery.value_group_partition_release.semantic_domain_row_table_capacity_bytes"));
+    EXPECT_GE(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.semantic_domain_row_table_capacity_bytes"),
+              static_cast<std::int64_t>(model.semantic_domains.size() * sizeof(SemanticDomainRow)));
+    ASSERT_TRUE(integer_span_metric(
+        *partition_release,
+        "class_recovery.value_group_partition_release.semantic_domain_member_arena_capacity_bytes"));
+    EXPECT_GE(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.semantic_domain_member_arena_capacity_bytes"),
+              static_cast<std::int64_t>(domain_member_rows * sizeof(std::uint32_t)));
+    ASSERT_TRUE(integer_span_metric(
+        *partition_release,
+        "class_recovery.value_group_partition_release.semantic_domain_rule_arena_capacity_bytes"));
+    EXPECT_GE(*integer_span_metric(
+                  *partition_release,
+                  "class_recovery.value_group_partition_release.semantic_domain_rule_arena_capacity_bytes"),
+              static_cast<std::int64_t>(domain_rule_rows * sizeof(SemanticDomainRuleKind)));
     ASSERT_TRUE(integer_span_metric(*partition_release,
                                     "class_recovery.value_group_partition_release.exact_member_staging_capacity_bytes_consumed"));
     EXPECT_GT(*integer_span_metric(

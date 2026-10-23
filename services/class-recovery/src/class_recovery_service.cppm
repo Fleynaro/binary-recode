@@ -2922,12 +2922,14 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     identity.integer(model.semantic_domains.size());
     for (const auto& domain : model.semantic_domains) {
         identity.integer(domain.id);
-        identity.integer(domain.members.size());
-        for (const auto member : domain.members)
+        const auto members = semantic_domain_members(model, domain);
+        identity.integer(members.size());
+        for (const auto member : members)
             identity.integer(member);
-        identity.integer(domain.propagation_rules.size());
-        for (const auto& rule : domain.propagation_rules)
-            identity.component(rule);
+        const auto rules = semantic_domain_rule_kinds(model, domain);
+        identity.integer(rules.size());
+        for (const auto rule : rules)
+            identity.component(semantic_domain_rule_name(rule));
     }
 
     // The target and image revisions are process-local counters. Their resolved content is represented by the
@@ -8482,7 +8484,7 @@ public:
             if (left_root != right_root)
                 parents[std::max(left_root, right_root)] = std::min(left_root, right_root);
         };
-        std::map<std::size_t, std::set<std::string>> domain_rules;
+        std::map<std::size_t, std::set<SemanticDomainRuleKind>> domain_rules;
         // Function indexes are frozen dense positions, so keep each discovered address set in its sole indexed owner.
         // This avoids one tree-map node per function and prevents copying the just-built set into a second owner.
         std::vector<std::set<GlobalDfgId>> address_values_by_function(work.size());
@@ -8875,7 +8877,7 @@ public:
                             unite(domain_parent, source->second, destination->second);
                             const auto representative =
                                 find_root(find_root, domain_parent, destination->second);
-                            domain_rules[representative].insert("copy.same-width.bits.v1");
+                            domain_rules[representative].insert(SemanticDomainRuleKind::copy_same_width_bits);
                         }
                     }
                     continue;
@@ -8907,8 +8909,8 @@ public:
                 const auto representative = find_root(find_root, domain_parent, destination->second);
                 const auto rule = operation.low_pcode.opcode == PcodeOpcode::float_add ||
                                           operation.low_pcode.opcode == PcodeOpcode::float_sub
-                                      ? "float.constant.quantity_update.v1"
-                                      : "integer.constant.quantity_update.v1";
+                                      ? SemanticDomainRuleKind::float_constant_quantity_update
+                                      : SemanticDomainRuleKind::integer_constant_quantity_update;
                 domain_rules[representative].insert(rule);
             }
         }
@@ -8987,8 +8989,31 @@ public:
             ++exact_group_count_to_materialize;
             exact_member_count_to_materialize += members.size();
         }
+        std::size_t semantic_domain_count_to_materialize{};
+        std::size_t semantic_domain_member_count_to_materialize{};
+        std::size_t semantic_domain_rule_count_to_materialize{};
+        for (const auto& [representative, members] : domain_members) {
+            if (members.size() < 2U)
+                continue;
+            if (semantic_domain_count_to_materialize >= std::numeric_limits<std::uint32_t>::max())
+                throw std::length_error{"Semantic-domain IDs exceed the reserved occurrence-handle range"};
+            const auto rules = domain_rules.find(representative);
+            if (rules == domain_rules.end() || rules->second.empty() || rules->second.size() > 3U)
+                throw std::logic_error{"A nontrivial semantic domain has no supported transfer rule"};
+            if (members.size() > std::numeric_limits<std::size_t>::max() -
+                                     semantic_domain_member_count_to_materialize ||
+                rules->second.size() > std::numeric_limits<std::size_t>::max() -
+                                           semantic_domain_rule_count_to_materialize)
+                throw std::length_error{"Semantic-domain member or rule arena exceeds the host addressable range"};
+            ++semantic_domain_count_to_materialize;
+            semantic_domain_member_count_to_materialize += members.size();
+            semantic_domain_rule_count_to_materialize += rules->second.size();
+        }
         model->exact_value_groups.reserve_for_append(exact_group_count_to_materialize);
         model->exact_value_group_members.reserve_for_append(exact_member_count_to_materialize);
+        model->semantic_domains.reserve_for_append(semantic_domain_count_to_materialize);
+        model->semantic_domain_members.reserve_for_append(semantic_domain_member_count_to_materialize);
+        model->semantic_domain_rules.reserve_for_append(semantic_domain_rule_count_to_materialize);
 
         std::uint64_t exact_member_row_count_transferred{};
         std::uint64_t exact_member_staging_capacity_bytes_consumed{};
@@ -9020,23 +9045,43 @@ public:
                            sizeof(SemanticExactValueGroupRow));
         std::uint64_t domain_member_row_count_transferred{};
         std::uint64_t domain_member_capacity_bytes_transferred{};
+        std::uint64_t domain_rule_row_count_transferred{};
+        std::uint64_t domain_rule_capacity_bytes_transferred{};
+        std::uint64_t semantic_domain_table_capacity_bytes{};
+        std::uint64_t semantic_domain_member_table_capacity_bytes{};
+        std::uint64_t semantic_domain_rule_table_capacity_bytes{};
+        add_capacity_bytes(semantic_domain_table_capacity_bytes, model->semantic_domains.capacity(),
+                           sizeof(SemanticDomainRow));
+        add_capacity_bytes(semantic_domain_member_table_capacity_bytes, model->semantic_domain_members.capacity(),
+                           sizeof(std::uint32_t));
+        add_capacity_bytes(semantic_domain_rule_table_capacity_bytes, model->semantic_domain_rules.capacity(),
+                           sizeof(SemanticDomainRuleKind));
         std::uint64_t domain_singleton_group_count{};
         for (auto& [representative, members] : domain_members) {
             if (members.size() < 2U) {
                 add_saturated(domain_singleton_group_count, 1U);
                 continue;
             }
+            std::ranges::sort(members);
             const auto id = static_cast<std::uint32_t>(model->semantic_domains.size());
-            std::vector<std::string> rules;
-            if (const auto found = domain_rules.find(representative); found != domain_rules.end())
-                rules.assign(found->second.begin(), found->second.end());
+            std::array<SemanticDomainRuleKind, 3U> rule_codes{};
+            std::size_t rule_count{};
+            if (const auto found = domain_rules.find(representative); found != domain_rules.end()) {
+                for (const auto rule : found->second)
+                    rule_codes[rule_count++] = rule;
+            }
             add_saturated(domain_member_row_count_transferred, static_cast<std::uint64_t>(members.size()));
+            add_saturated(domain_rule_row_count_transferred, static_cast<std::uint64_t>(rule_count));
             add_capacity_bytes(domain_member_capacity_bytes_transferred, members.capacity(), sizeof(std::uint32_t));
+            add_capacity_bytes(domain_rule_capacity_bytes_transferred, rule_count,
+                               sizeof(SemanticDomainRuleKind));
             for (const auto member : members)
                 model->occurrences[member].semantic_domain = id;
-            // Quantity domains retain the same ordered rows and stable rule strings, but take over the existing
-            // member buffer so the temporary partition and durable index never own duplicate row arrays.
-            model->semantic_domains.push_back(SemanticDomain{id, std::move(members), std::move(rules)});
+            // Move this ordered partition through the bounded appender so its temporary vector is freed immediately
+            // after its contents enter the model-owned flat arena; the rule codes stay stack allocated.
+            append_semantic_domain(
+                *model, id, std::move(members),
+                std::span<const SemanticDomainRuleKind>{rule_codes.data(), rule_count});
         }
 
         // Group IDs and occurrence back-references are durable now; reclaim the temporary ordered partitions and rule
@@ -9047,7 +9092,7 @@ public:
             telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
         std::uint64_t estimated_released_value_group_partition_bytes{};
         std::uint64_t released_domain_rule_count{};
-        std::uint64_t released_domain_rule_string_capacity_bytes{};
+        std::uint64_t released_domain_rule_code_capacity_bytes{};
         for (const auto& [representative, members] : exact_members) {
             static_cast<void>(representative);
             add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U,
@@ -9065,12 +9110,14 @@ public:
         for (const auto& [representative, rules] : domain_rules) {
             static_cast<void>(representative);
             add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U,
-                               sizeof(std::pair<const std::size_t, std::set<std::string>>));
-            for (const auto& rule : rules) {
+                               sizeof(std::pair<const std::size_t, std::set<SemanticDomainRuleKind>>));
+            for (const auto rule : rules) {
                 add_saturated(released_domain_rule_count, 1U);
-                add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U, sizeof(std::string));
-                add_capacity_bytes(estimated_released_value_group_partition_bytes, rule.capacity(), sizeof(char));
-                add_capacity_bytes(released_domain_rule_string_capacity_bytes, rule.capacity(), sizeof(char));
+                add_capacity_bytes(estimated_released_value_group_partition_bytes, 1U,
+                                   sizeof(SemanticDomainRuleKind));
+                add_capacity_bytes(released_domain_rule_code_capacity_bytes, 1U,
+                                   sizeof(SemanticDomainRuleKind));
+                static_cast<void>(rule);
             }
         }
         const auto released_exact_partition_entry_count = static_cast<std::uint64_t>(exact_members.size());
@@ -9078,7 +9125,7 @@ public:
         const auto released_domain_rule_entry_count = static_cast<std::uint64_t>(domain_rules.size());
         std::map<std::size_t, std::vector<std::uint32_t>>{}.swap(exact_members);
         std::map<std::size_t, std::vector<std::uint32_t>>{}.swap(domain_members);
-        std::map<std::size_t, std::set<std::string>>{}.swap(domain_rules);
+        std::map<std::size_t, std::set<SemanticDomainRuleKind>>{}.swap(domain_rules);
         std::uint64_t remaining_value_group_partition_entry_count{};
         add_saturated(remaining_value_group_partition_entry_count, static_cast<std::uint64_t>(exact_members.size()));
         add_saturated(remaining_value_group_partition_entry_count, static_cast<std::uint64_t>(domain_members.size()));
@@ -9126,8 +9173,32 @@ public:
             "class_recovery.value_group_partition_release.domain_singleton_group_count",
             bounded_telemetry_count(domain_singleton_group_count));
         value_group_partition_release_span->attribute(
-            "class_recovery.value_group_partition_release.domain_rule_string_capacity_bytes_released",
-            bounded_telemetry_count(released_domain_rule_string_capacity_bytes));
+            "class_recovery.value_group_partition_release.domain_rule_code_capacity_bytes_released",
+            bounded_telemetry_count(released_domain_rule_code_capacity_bytes));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_rule_row_count_transferred",
+            bounded_telemetry_count(domain_rule_row_count_transferred));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.domain_rule_table_capacity_bytes_transferred",
+            bounded_telemetry_count(domain_rule_capacity_bytes_transferred));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.semantic_domain_count_reserved",
+            bounded_telemetry_count(semantic_domain_count_to_materialize));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.semantic_domain_member_count_reserved",
+            bounded_telemetry_count(semantic_domain_member_count_to_materialize));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.semantic_domain_rule_count_reserved",
+            bounded_telemetry_count(semantic_domain_rule_count_to_materialize));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.semantic_domain_row_table_capacity_bytes",
+            bounded_telemetry_count(semantic_domain_table_capacity_bytes));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.semantic_domain_member_arena_capacity_bytes",
+            bounded_telemetry_count(semantic_domain_member_table_capacity_bytes));
+        value_group_partition_release_span->attribute(
+            "class_recovery.value_group_partition_release.semantic_domain_rule_arena_capacity_bytes",
+            bounded_telemetry_count(semantic_domain_rule_table_capacity_bytes));
         value_group_partition_release_span->attribute(
             "class_recovery.value_group_partition_release.estimated_temporary_bytes_released",
             bounded_telemetry_count(estimated_released_value_group_partition_bytes));
@@ -9142,7 +9213,7 @@ public:
             "flatten_member_ranges_then_swap_partitions_and_rules");
         value_group_partition_release_span->attribute(
             "class_recovery.value_group_partition_release.estimate_scope",
-            "map_value_objects_remaining_vector_payload_and_rule_strings_excludes_tree_nodes");
+            "map_value_objects_and_vector_payload_excludes_tree_nodes");
         value_group_partition_release_span->result("released");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Transferred and released value-group partitions",
@@ -9169,12 +9240,28 @@ public:
                                         bounded_telemetry_count(exact_member_count_to_materialize)},
                        telemetry::Field{"domain_member_capacity_bytes_transferred",
                                         bounded_telemetry_count(domain_member_capacity_bytes_transferred)},
+                       telemetry::Field{"domain_rule_row_count_transferred",
+                                        bounded_telemetry_count(domain_rule_row_count_transferred)},
+                       telemetry::Field{"domain_rule_capacity_bytes_transferred",
+                                        bounded_telemetry_count(domain_rule_capacity_bytes_transferred)},
+                       telemetry::Field{"semantic_domain_count_reserved",
+                                        bounded_telemetry_count(semantic_domain_count_to_materialize)},
+                       telemetry::Field{"semantic_domain_member_count_reserved",
+                                        bounded_telemetry_count(semantic_domain_member_count_to_materialize)},
+                       telemetry::Field{"semantic_domain_rule_count_reserved",
+                                        bounded_telemetry_count(semantic_domain_rule_count_to_materialize)},
+                       telemetry::Field{"semantic_domain_table_capacity_bytes",
+                                        bounded_telemetry_count(semantic_domain_table_capacity_bytes)},
+                       telemetry::Field{"semantic_domain_member_table_capacity_bytes",
+                                        bounded_telemetry_count(semantic_domain_member_table_capacity_bytes)},
+                       telemetry::Field{"semantic_domain_rule_table_capacity_bytes",
+                                        bounded_telemetry_count(semantic_domain_rule_table_capacity_bytes)},
                        telemetry::Field{"exact_singleton_group_count",
                                         bounded_telemetry_count(exact_singleton_group_count)},
                        telemetry::Field{"domain_singleton_group_count",
                                         bounded_telemetry_count(domain_singleton_group_count)},
-                       telemetry::Field{"domain_rule_string_capacity_bytes_released",
-                                        bounded_telemetry_count(released_domain_rule_string_capacity_bytes)},
+                       telemetry::Field{"domain_rule_code_capacity_bytes_released",
+                                        bounded_telemetry_count(released_domain_rule_code_capacity_bytes)},
                        telemetry::Field{"estimated_temporary_bytes_released",
                                         bounded_telemetry_count(estimated_released_value_group_partition_bytes)},
                        telemetry::Field{"remaining_entry_count",
@@ -18047,6 +18134,7 @@ public:
         auto query_index_spill = spill_semantic_model_tables(
             model->query_index, model->type_evidence, model->use_observations,
             model->exact_value_groups, model->exact_value_group_members,
+            model->semantic_domains, model->semantic_domain_members, model->semantic_domain_rules,
             model->points_to_facts, model->points_to_support_occurrences, model->escape_facts,
             model->pending_dependencies,
             semantic_table_spill_options_, policy.is_cancelled);
@@ -18075,6 +18163,8 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->exact_value_groups);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->exact_value_group_members);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->semantic_domains);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->semantic_domain_members);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->semantic_domain_rules);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->tag_assignments);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->object_groups);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->abstract_regions);
@@ -18697,6 +18787,7 @@ public:
             auto query_index_spill = spill_semantic_model_tables(
                 resumed->query_index, resumed->type_evidence, resumed->use_observations,
                 resumed->exact_value_groups, resumed->exact_value_group_members,
+                resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
                 resumed->points_to_facts, resumed->points_to_support_occurrences,
                 resumed->escape_facts, resumed->pending_dependencies,
                 semantic_table_spill_options_);
@@ -19446,6 +19537,7 @@ public:
         auto query_index_spill = spill_semantic_model_tables(
             resumed->query_index, resumed->type_evidence, resumed->use_observations,
             resumed->exact_value_groups, resumed->exact_value_group_members,
+            resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
             resumed->points_to_facts, resumed->points_to_support_occurrences,
             resumed->escape_facts, resumed->pending_dependencies,
             semantic_table_spill_options_);
@@ -19641,6 +19733,7 @@ public:
         auto query_index_spill = spill_semantic_model_tables(
             projected->query_index, projected->type_evidence, projected->use_observations,
             projected->exact_value_groups, projected->exact_value_group_members,
+            projected->semantic_domains, projected->semantic_domain_members, projected->semantic_domain_rules,
             projected->points_to_facts, projected->points_to_support_occurrences,
             projected->escape_facts, projected->pending_dependencies,
             semantic_table_spill_options_);
@@ -21325,7 +21418,7 @@ public:
             if (policy.through_semantic_domains &&
                 occurrence.semantic_domain != std::numeric_limits<std::uint32_t>::max()) {
                 const auto& domain = model.semantic_domains[occurrence.semantic_domain];
-                for (const auto member : domain.members)
+                for (const auto member : semantic_domain_members(model, domain))
                     push_if_allowed(current, member, current.context_id,
                                     SemanticEvidenceStrength::hypothesis,
                                     SemanticRelationKind::semantic_quantity);
@@ -21495,6 +21588,8 @@ public:
         auto query_index_spill = spill_semantic_model_tables(
             indexed_model->query_index, indexed_model->type_evidence, indexed_model->use_observations,
             indexed_model->exact_value_groups, indexed_model->exact_value_group_members,
+            indexed_model->semantic_domains, indexed_model->semantic_domain_members,
+            indexed_model->semantic_domain_rules,
             indexed_model->points_to_facts, indexed_model->points_to_support_occurrences,
             indexed_model->escape_facts, indexed_model->pending_dependencies,
             semantic_table_spill_options_, tracked_probe);

@@ -1124,9 +1124,20 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("semantic_domains");
-    for (const auto& domain : cancellable_rows(model.semantic_domains, cancellation))
-        writer.write_array_row(Json{{"id", domain.id}, {"members", domain.members},
-                                    {"rules", domain.propagation_rules}});
+    for (const auto& domain : cancellable_rows(model.semantic_domains, cancellation)) {
+        std::vector<std::uint32_t> members;
+        for (const auto member : cancellable_rows(semantic_domain_members(model, domain), cancellation))
+            members.push_back(member);
+        std::vector<std::string> rules;
+        const auto rule_kinds = semantic_domain_rule_kinds(model, domain);
+        rules.reserve(rule_kinds.size());
+        for (const auto kind : cancellable_rows(rule_kinds, cancellation)) {
+            const auto name = semantic_domain_rule_name(kind);
+            rules.emplace_back(name);
+        }
+        writer.write_array_row(Json{{"id", domain.id}, {"members", std::move(members)},
+                                    {"rules", std::move(rules)}});
+    }
     writer.end_array();
 
     writer.begin_array("tag_assignments");
@@ -1941,17 +1952,41 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     if (expected_exact_group_member_offset != exact_group_member_count)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Exact-value member arena contains unreferenced rows"));
+    const auto semantic_domain_member_count = static_cast<std::uint64_t>(model.semantic_domain_members.size());
+    const auto semantic_domain_rule_count = static_cast<std::uint64_t>(model.semantic_domain_rules.size());
+    std::uint64_t expected_semantic_domain_member_offset{};
+    std::uint64_t expected_semantic_domain_rule_offset{};
     for (const auto index : cancellable_indexes(model.semantic_domains.size(), cancellation)) {
         const auto& domain = model.semantic_domains[index];
-        if (domain.id != index)
+        if (domain.id != index || domain.member_offset != expected_semantic_domain_member_offset ||
+            domain.member_count < 2U || domain.member_offset > semantic_domain_member_count ||
+            domain.member_count > semantic_domain_member_count - domain.member_offset ||
+            domain.rule_offset != expected_semantic_domain_rule_offset || domain.rule_count == 0U ||
+            domain.rule_offset > semantic_domain_rule_count ||
+            domain.rule_count > semantic_domain_rule_count - domain.rule_offset)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                               "Semantic-domain IDs are not dense"));
-        for (const auto member : cancellable_rows(domain.members, cancellation)) {
+                                               "Semantic-domain IDs or flat member/rule ranges are not canonical"));
+        const auto members = semantic_domain_members(model, domain);
+        const auto rules = semantic_domain_rule_kinds(model, domain);
+        if (!std::ranges::is_sorted(members) || std::ranges::adjacent_find(members) != members.end() ||
+            !std::ranges::is_sorted(rules) || std::ranges::adjacent_find(rules) != rules.end() ||
+            std::ranges::any_of(rules, [](SemanticDomainRuleKind rule) {
+                return semantic_domain_rule_name(rule).empty();
+            }))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic-domain members or rule codes are not canonical"));
+        for (const auto member : cancellable_rows(members, cancellation)) {
             if (member >= model.occurrences.size() || model.occurrences[member].semantic_domain != domain.id)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic domain contains an invalid member"));
         }
+        expected_semantic_domain_member_offset += domain.member_count;
+        expected_semantic_domain_rule_offset += domain.rule_count;
     }
+    if (expected_semantic_domain_member_offset != semantic_domain_member_count ||
+        expected_semantic_domain_rule_offset != semantic_domain_rule_count)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic-domain member or rule arena contains unreferenced rows"));
     std::set<std::string, std::less<>> abstract_region_identities;
     for (const auto index : cancellable_indexes(model.abstract_regions.size(), cancellation)) {
         const auto& region = model.abstract_regions[index];
@@ -3223,7 +3258,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 5U: append(destination.cfg_edge_identities, source.cfg_edge_identities); break;
     case 6U: append(destination.global_storage_identities, source.global_storage_identities); break;
     case 7U: append_semantic_exact_value_groups(destination, source); break;
-    case 8U: append(destination.semantic_domains, source.semantic_domains); break;
+    case 8U: append_semantic_domains(destination, source); break;
     case 9U: append(destination.tag_assignments, source.tag_assignments); break;
     case 10U: append(destination.object_groups, source.object_groups); break;
     case 11U: append(destination.abstract_regions, source.abstract_regions); break;
@@ -3667,9 +3702,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 model, SemanticExactValueGroup{row.at("id").get<std::uint32_t>(),
                                                row.at("members").get<std::vector<std::uint32_t>>()});
         for (const auto& row : cancellable_rows(root.at("semantic_domains"), cancellation))
-            model.semantic_domains.push_back(SemanticDomain{row.at("id").get<std::uint32_t>(),
-                                                            row.at("members").get<std::vector<std::uint32_t>>(),
-                                                            row.at("rules").get<std::vector<std::string>>()});
+            append_semantic_domain(model, SemanticDomain{row.at("id").get<std::uint32_t>(),
+                                                         row.at("members").get<std::vector<std::uint32_t>>(),
+                                                         row.at("rules").get<std::vector<std::string>>()});
         for (const auto& row : cancellable_rows(root.at("tag_assignments"), cancellation)) {
             const auto strength = row.at("strength").get<std::uint8_t>();
             if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
