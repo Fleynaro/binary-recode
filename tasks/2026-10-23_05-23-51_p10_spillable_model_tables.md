@@ -75,3 +75,38 @@ The spill increment took approximately 18 minutes of wall time from implementati
 ### Final Outcome
 
 Spill for rebuildable query postings is implemented, documented, and fully validated in the class-recovery feature suite. The P10 item is committed separately after this report update. Authoritative fact/context/proof storage and compact durable generation publication remain open, so P10 and the overall Program Semantic Model objective are still incomplete.
+
+## Canonical Type-Evidence Spill Checkpoint Update (2026-10-23)
+
+### Execution Timeline
+
+- About 10:00 UTC — Continued the P10 fact-storage work from the clean `20c25dbb` checkpoint. Inspected the PSM's fixed-layout type-use rows, model copies, snapshot batch assembly, spill policy, and current README/plan descriptions.
+- About 10:05 UTC — Changed `ProgramSemanticModel::type_evidence` to `SemanticRowTable<SemanticTypeEvidence>` and included its resident capacity and rows in the same bounded mapping as rebuildable postings. Updated build, resume, hypothesis projection, and snapshot-reload call sites.
+- About 10:08 UTC — The first filtered build failed after about 102 seconds because the snapshot batch helper accepted only `std::vector`; added row-table append support in the codec path.
+- About 10:17 UTC — The filtered `ClassRecoveryQueryIndexSpillTest.*` build and CTest run passed after the dependent C++ module rebuild. Follow-up refinements made decoded resident batches move into the generation without retaining a duplicate and prevented already mapped type rows from being copied again during a later posting rebuild.
+- 2026-10-23 10:30 UTC — The final full `class_recovery --test` run passed CTest 2/2, including all GoogleTests and Mermaid report validation. The command completed in approximately 5.5 minutes including incremental compilation; CTest itself took 75.22 seconds.
+
+### Implementation Details
+
+`SemanticTypeEvidence` is a canonical model fact table with fixed-layout rows, so it can share `SemanticRowTable`'s immutable mapped view without changing its serialized order or semantic model identity. `spill_semantic_model_tables` now applies one 64 MiB resident-capacity threshold and one per-model/process mapping budget to the postings plus resident type-use facts. If type evidence is already backed by a prior model generation, a later reindex leaves its owner intact rather than transiently duplicating its mapping. Mutations still detach a copied row table through copy-on-write.
+
+Snapshot decoding uses `SemanticRowTable::append_from` to move each resident type-evidence batch into the destination generation, avoiding an extra full resident copy during table assembly. Snapshot encoding remains canonical and storage-independent. The mapping policy is applied after decode just as it is after build. Updated module docs, service/test READMEs, telemetry names/attributes, and the P10 design continuation. See [`semantic_table.cppm`](../core/contracts/semantic_table.cppm), [`class_recovery.cppm`](../core/contracts/class_recovery.cppm), [`semantic_query_index_spill.cppm`](../services/class-recovery/src/semantic_query_index_spill.cppm), [`semantic_snapshot_codec.cppm`](../services/class-recovery/src/semantic_snapshot_codec.cppm), and [`class_recovery_tests.cppm`](../services/class-recovery/tests/class_recovery_tests.cppm).
+
+### Problems and Resolutions
+
+The first compile exposed one vector-specific snapshot helper. The type-evidence batch is now appended through the table abstraction, with a resident move path and an immutable-backed copy path. A later resource review found that reindexing a model with already mapped type evidence could copy those rows into a second mapping while the prior generation remained pinned. The spill now leaves that fact table on its existing owner and maps only newly resident postings. No unresolved build or test failure remains for this checkpoint.
+
+### Validation
+
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL = '1'; .\build.bat class_recovery --test --gtest_filter=ClassRecoveryQueryIndexSpillTest.*` — first attempt failed after approximately 102 seconds with MSVC C3889 in `semantic_snapshot_codec.cppm`; the decoded-table helper had no overload for `SemanticRowTable<SemanticTypeEvidence>`.
+- The same filtered command was rerun after the decoder fix and passed CTest 2/2. The filtered GoogleTest executable passed; Mermaid validation passed in 30.31 seconds.
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL = '1'; .\build.bat class_recovery --test` — passed on the final implementation; CTest 2/2. The class-recovery GoogleTest executable took 48.04 seconds and Mermaid validation took 27.15 seconds; total CTest time was 75.22 seconds.
+- `git diff --check` — passed before this report update.
+
+### Performance and Process Reflection
+
+This continuation took approximately 30 minutes of wall time, estimated from the prior 09:55 UTC checkpoint and the 10:30 UTC final validation. The first focused build took about 1 minute 42 seconds before its codec error. The corrected filtered build took about 9 minutes including dependent module recompilation and Mermaid validation. The final full build/test command took about 5.5 minutes, of which 75.22 seconds were CTest execution. The build command ran three times in this continuation: one failed focused attempt, one passing focused retry, and one passing full feature run. `git diff --check` was run once before this report update. The C++ Core contract change caused recompilation of downstream test modules; the final run reused that completed graph. No agents, extra worktrees, or conflicting changes were involved. Future fact families should first be grouped by fixed versus nested payload representation so they can move through a shared table arena rather than triggering repeated Core contract rebuilds.
+
+### Final Outcome
+
+Canonical type-use facts now spill with rebuildable postings under their combined resident and disk/mapping budgets, survive snapshot encode/decode, and retain copy-on-write mutation semantics. The focused and full Class Recovery checks pass. This is one fixed-layout fact family only: fields, relations, memory state, points-to/escape, contexts, guard/proof payloads, and durable compact generation publication remain open. The P10 gate and overall Program Semantic Model goal are therefore still active and incomplete.

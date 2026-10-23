@@ -213,7 +213,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const
             pending.push_back(destination_state);
         }
     }
-    model.type_evidence.insert(model.type_evidence.end(), derived.begin(), derived.end());
+    for (auto& evidence : derived)
+        model.type_evidence.push_back(std::move(evidence));
     span.attribute("class_recovery.type_transfer_relation_count", static_cast<std::int64_t>(transfer_relation_count));
     span.attribute("class_recovery.type_transfer_seed_count", static_cast<std::int64_t>(depths.size() - derived.size()));
     span.attribute("class_recovery.type_transfer_evidence_added", static_cast<std::int64_t>(derived.size()));

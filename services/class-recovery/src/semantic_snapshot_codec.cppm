@@ -3201,7 +3201,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 19U: append(destination.machine_data_reads, source.machine_data_reads); break;
     case 20U: append(destination.indirect_call_targets, source.indirect_call_targets); break;
     case 21U: append(destination.virtual_table_metadata, source.virtual_table_metadata); break;
-    case 22U: append(destination.type_evidence, source.type_evidence); break;
+    case 22U: destination.type_evidence.append_from(source.type_evidence); break;
     case 23U: append(destination.use_observations, source.use_observations); break;
     case 24U: append(destination.contexts, source.contexts); break;
     case 25U: append(destination.frontiers, source.frontiers); break;
@@ -3217,7 +3217,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 /// @param root Parsed JSON object from the deterministic encoder.
 /// @param cancellation Operation-scoped poller that bounds row reconstruction and validation.
 /// @param validate_handles True for a complete snapshot; false only for one independently decoded table batch.
-/// @return Model whose vectors retain their serialized order and dense identities.
+/// @return Model whose row tables retain their serialized order and dense identities.
 [[nodiscard]] Result<ProgramSemanticModel> decode_model_value(const Json& root,
                                                                SnapshotCodecCancellation& cancellation,
                                                                bool validate_handles = true) {

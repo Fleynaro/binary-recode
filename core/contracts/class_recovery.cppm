@@ -1939,7 +1939,7 @@ struct ProgramSemanticModel final {
     /// Optional, schema-validated table metadata candidates; these never prove a source class by themselves.
     std::vector<SemanticVirtualTableMetadataFact> virtual_table_metadata;
     /// Machine-use constraints for scalar, pointer, vector, and aggregate interpretations.
-    std::vector<SemanticTypeEvidence> type_evidence;
+    SemanticRowTable<SemanticTypeEvidence> type_evidence;
     /// Explicit operand, memory, control-flow, PHI, and call-boundary roles for indexed source values.
     std::vector<SemanticUseObservation> use_observations;
     /// Interned path and caller-context facts used by field and type observations.

@@ -2074,12 +2074,23 @@ open because spillable durable fact/context/proof tables and compact generation 
 Build telemetry now records a constant-time lower bound for fixed-capacity top-level semantic and query-index vectors,
 including the occurrence and durable-node directories, without claiming to account for nested payloads. This provides
 row-width/capacity evidence for the future layout work; it is not a peak-RSS measurement. The parser's row limit is an
-estimated staging guard, not a measured RSS guarantee. Rebuilt query postings now use `SemanticRowTable` and spill to a
-temporary file-backed mapping after 64 MiB of per-model resident vector capacity; one model may spill at most 2 GiB,
-and all live query-index mappings within one process share a 4 GiB reservation. Snapshot reload rebuilds and applies
-the same policy. The OS manages mapped-page residency, so this bounds ordinary vector allocations and temporary disk
-bytes but is not a hard RSS or mapped-page working-set cap. Authoritative facts and nested context/proof payloads
+estimated staging guard, not a measured RSS guarantee. Rebuilt query postings and the fixed-layout canonical type-use
+table now use `SemanticRowTable` and share one temporary file-backed mapping after 64 MiB of combined per-model resident
+vector capacity; one model may spill at most 2 GiB, and all live semantic-table mappings within one process share a
+4 GiB reservation. Snapshot reload rebuilds postings and maps the canonical type-use rows using the same policy. The
+OS manages mapped-page residency, so this bounds ordinary vector allocations and temporary disk
+bytes but is not a hard RSS or mapped-page working-set cap. Other authoritative facts and nested context/proof payloads
 remain resident, and compact generation publication remains open.
+
+2026-10-23 continuation: `SemanticTypeEvidence` is now stored as a fixed-layout canonical fact table and shares the
+same bounded temporary mapping as sorted query postings. The 64 MiB resident threshold applies to their combined
+vector capacity, while the existing per-model/process mapped-byte limits and cancellation-before-bind behavior still
+apply. Snapshot encoding reads the canonical type-use row order independent of backing; decoding appends bounded
+row batches without retaining a duplicate resident batch, then rebuilds postings and applies the same mapping policy.
+Focused tests cover budget rejection and cancellation without replacing either resident table, mapped row values,
+copy-on-write, mapping cleanup, query equivalence, and snapshot byte equivalence after reload. This reduces residency
+for one high-volume fact family only: field, relation, memory, points-to, context, guard, and proof payload tables
+remain resident, and the mapping is temporary rather than a durable compact generation. P10 remains incomplete.
 
 ### P11 — Complete mandatory stress program and snapshot sequence
 

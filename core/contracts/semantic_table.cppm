@@ -56,6 +56,18 @@ public:
     /// @return This table after transfer.
     SemanticRowTable& operator=(SemanticRowTable&& other) noexcept = default;
 
+    /// Replaces the current rows with a resident vector produced by a builder pass.
+    /// @param rows Fully constructed rows that become this table's mutable resident staging data.
+    /// @return This table after replacement.
+    /// @post Any previous external mapping is released and the vector's capacity is retained.
+    SemanticRowTable& operator=(std::vector<Row>&& rows) {
+        backing_owner_.reset();
+        backing_rows_ = nullptr;
+        backing_size_ = 0U;
+        rows_ = std::move(rows);
+        return *this;
+    }
+
     /// Returns the number of rows in either resident or backed storage.
     /// @return Stable row count; backed tables cannot be resized without materialization.
     [[nodiscard]] std::size_t size() const noexcept {
@@ -162,6 +174,27 @@ public:
     void push_back(Row&& row) {
         materialize();
         rows_.push_back(std::move(row));
+    }
+
+    /// Appends another table's construction rows without keeping a duplicate batch in memory.
+    /// @param source Table whose rows are transferred when resident or copied when externally backed.
+    /// @return No value; source becomes empty after resident transfer and remains unchanged after backed copying.
+    /// @post Existing destination rows stay in order before every appended source row.
+    void append_from(SemanticRowTable& source) {
+        if (this == &source || source.empty())
+            return;
+        if (empty() && !backing_owner_ && rows_.empty()) {
+            *this = std::move(source);
+            return;
+        }
+        materialize();
+        if (source.backing_owner_) {
+            rows_.insert(rows_.end(), source.begin(), source.end());
+            return;
+        }
+        rows_.insert(rows_.end(), std::make_move_iterator(source.rows_.begin()),
+                     std::make_move_iterator(source.rows_.end()));
+        source.clear();
     }
 
     /// Constructs one row in resident storage and returns it to the builder.
