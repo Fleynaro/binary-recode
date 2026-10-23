@@ -2825,7 +2825,7 @@ public:
 struct SemanticSnapshotStoreLimits final {
     /// Maximum encoded snapshot size accepted by one publication or load operation.
     std::size_t maximum_snapshot_bytes{256U * 1024U * 1024U};
-    /// Maximum aggregate bytes retained by committed and in-progress snapshot generations.
+    /// Maximum aggregate snapshot payload bytes plus preexisting untracked payload bytes in a file-backed repository.
     std::uint64_t maximum_store_bytes{4ULL * 1024ULL * 1024ULL * 1024ULL};
 };
 
@@ -2840,7 +2840,7 @@ public:
     /// Publishes one bounded encoded snapshot as an immutable generation.
     /// @param encoded_snapshot Versioned bytes returned by IClassRecoveryService::encode_snapshot.
     /// @param is_cancelled Optional nonblocking cancellation probe; it may be called before storage work, while waiting
-    ///                     for cross-process repository access, during quota enumeration, and immediately before
+    ///                     for cross-process repository access, during one-time legacy quota migration, and immediately before
     ///                     atomic publication. It must not reenter this store.
     /// @return Stable content-addressed locator that can be used in a later load or erase operation.
     /// @errors Returns invalid_argument for an empty payload, invalid limits, or a throwing cancellation probe;

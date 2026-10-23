@@ -1,4 +1,5 @@
 find_package(nlohmann_json CONFIG REQUIRED)
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
 
 add_library(recode_class_recovery STATIC)
 add_library(ReCode::ClassRecovery ALIAS recode_class_recovery)
@@ -13,6 +14,7 @@ target_sources(recode_class_recovery
             src/semantic_type_constraints.cppm
             src/semantic_regular_type_graph.cppm
             src/semantic_snapshot_codec.cppm
+            src/semantic_snapshot_quota_ledger.cppm
             src/semantic_snapshot_store.cppm
 )
 target_compile_features(recode_class_recovery PUBLIC cxx_std_23)
@@ -26,6 +28,7 @@ target_link_libraries(recode_class_recovery PUBLIC
     ReCode::GlobalDfg
     ReCode::RuntimeTelemetry
     nlohmann_json::nlohmann_json
+    unofficial::sqlite3::sqlite3
 )
 
 if(BUILD_TESTING)

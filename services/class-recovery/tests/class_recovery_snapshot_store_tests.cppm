@@ -25,6 +25,7 @@ import recode.core.contracts.class_recovery;
 import recode.core.diagnostics;
 import recode.core.hypothesis;
 import recode.runtime.telemetry;
+import recode.service.class_recovery.snapshot_quota_ledger;
 import recode.service.class_recovery.snapshot_store;
 
 namespace recode::services::class_recovery::snapshot_store_tests {
@@ -106,6 +107,52 @@ private:
         return false;
     marker.close();
     return static_cast<bool>(marker);
+}
+
+/// Writes one exact test payload and verifies close errors before a fixture is treated as durable input.
+/// @param path Destination file within a uniquely owned temporary repository.
+/// @param bytes Exact contents used by the quota ledger or recovery scenario.
+/// @return True only when the file opened, flushed, and closed successfully.
+[[nodiscard]] bool write_fixture_file(const std::filesystem::path& path, std::string_view bytes) {
+    std::ofstream output{path, std::ios::binary | std::ios::out | std::ios::trunc};
+    if (!output)
+        return false;
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    output.close();
+    return static_cast<bool>(output);
+}
+
+/// Constructs the stable locator grammar from fixture bytes using the production digest implementation.
+/// @param bytes Exact payload whose address is needed for a legacy or crash-recovery directory.
+/// @return Canonical SHA-256-v1 snapshot locator accepted by the store and quota ledger.
+[[nodiscard]] std::string fixture_snapshot_locator(std::string_view bytes) {
+    return "psm-snapshot-sha256-v1-" + recode::core::hypothesis_digest_hex(bytes);
+}
+
+/// Finds one signed integer telemetry field without depending on vector position or attribute ordering.
+/// @param span Captured lifecycle record inspected by a test assertion.
+/// @param key Stable attribute key emitted by the snapshot-store contract.
+/// @return The integer value when the field exists and has the expected bounded scalar type.
+[[nodiscard]] std::optional<std::int64_t> integer_span_attribute(
+    const telemetry::CapturedSpanRecord& span, std::string_view key) {
+    const auto attribute = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+    if (attribute == span.attributes.end())
+        return std::nullopt;
+    const auto* value = std::get_if<std::int64_t>(&attribute->value);
+    return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+}
+
+/// Finds one string telemetry field used to identify the ledger's bounded recovery action.
+/// @param span Captured lifecycle record inspected by a test assertion.
+/// @param key Stable attribute key emitted by the snapshot-store contract.
+/// @return String value when the field exists with the expected type, otherwise no value.
+[[nodiscard]] std::optional<std::string> string_span_attribute(
+    const telemetry::CapturedSpanRecord& span, std::string_view key) {
+    const auto attribute = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+    if (attribute == span.attributes.end())
+        return std::nullopt;
+    const auto* value = std::get_if<std::string>(&attribute->value);
+    return value ? std::optional<std::string>{*value} : std::nullopt;
 }
 
 /// Waits for one child-process marker without polling indefinitely if the worker failed before reaching a gate.
@@ -322,9 +369,9 @@ TEST(ClassRecoverySnapshotStore, RejectsPreflightCancellationAndProbeExceptions)
     })) << "Cancellation should remain a typed operation outcome at the snapshot publication span.";
 }
 
-/// Stops a large repository quota scan at its first bounded polling point rather than waiting for enumeration to end.
-/// Seeded zero-byte files exercise scan cancellation without consuming the test repository's configured byte budget.
-TEST(ClassRecoverySnapshotStore, CancelsDuringRepositoryBudgetMeasurement) {
+/// Cancels the one-time legacy quota-index migration at a bounded polling point without creating a new generation.
+/// Seeded zero-byte files exercise migration cancellation without consuming the repository's payload byte budget.
+TEST(ClassRecoverySnapshotStore, CancelsDuringLegacyQuotaIndexMigration) {
     telemetry::SpanCaptureScope spans;
     ScopedSnapshotStoreDirectory directory{"cancel-during-scan"};
     std::filesystem::create_directories(directory.path());
@@ -349,9 +396,216 @@ TEST(ClassRecoverySnapshotStore, CancelsDuringRepositoryBudgetMeasurement) {
         return span.name == "class_recovery.snapshot_store.publish" && span.outcome == "error" &&
                std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
                    return field.key == "recode.error.stage" && std::get_if<std::string>(&field.value) &&
-                          *std::get_if<std::string>(&field.value) == "cancelled_during_repository_measurement";
+                          *std::get_if<std::string>(&field.value) == "cancelled_during_quota_migration";
                });
-    })) << "The trace should identify cancellation during aggregate quota enumeration.";
+    })) << "The trace should identify cancellation during the one-time quota-index migration.";
+}
+
+/// Imports old generations and untracked bytes once, then checks that later budget decisions use indexed totals.
+/// The first load triggers migration; failed and successful publications both report zero subsequent directory scans.
+TEST(ClassRecoverySnapshotStore, MigratesLegacyQuotaOnceAndUsesIndexedBudgetTotals) {
+    telemetry::SpanCaptureScope spans;
+    ScopedSnapshotStoreDirectory directory{"legacy-quota-migration"};
+    std::filesystem::create_directories(directory.path());
+    const std::string legacy_snapshot{"legacy snapshot payload"};
+    const std::string legacy_sidecar{"legacy sidecar"};
+    const auto legacy_locator = fixture_snapshot_locator(legacy_snapshot);
+    const auto legacy_directory = directory.path() / legacy_locator;
+    std::filesystem::create_directories(legacy_directory);
+    ASSERT_TRUE(write_fixture_file(legacy_directory / "snapshot.psm", legacy_snapshot));
+    ASSERT_TRUE(write_fixture_file(directory.path() / "legacy-note.bin", legacy_sidecar));
+
+    const std::uint64_t legacy_bytes = legacy_snapshot.size() + legacy_sidecar.size();
+    const std::string over_budget_snapshot{"new"};
+    {
+        FileSemanticSnapshotStore constrained_store{
+            directory.path(), SemanticSnapshotStoreLimits{128U, legacy_bytes + over_budget_snapshot.size() - 1U}};
+        const auto loaded = constrained_store.load_snapshot(legacy_locator);
+        ASSERT_TRUE(loaded) << loaded.error().message;
+        EXPECT_EQ(*loaded, legacy_snapshot);
+        const auto rejected = constrained_store.publish_snapshot(over_budget_snapshot);
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error().code, DiagnosticCode::resource_unavailable);
+    }
+
+    const auto captured = spans.spans();
+    const auto migrated_load = std::ranges::find_if(captured, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.load" && span.outcome == "ok" &&
+               string_span_attribute(span, "class_recovery.snapshot_store.recovery_action") == std::nullopt;
+    });
+    ASSERT_NE(migrated_load, captured.end());
+    EXPECT_GE(integer_span_attribute(*migrated_load,
+                                     "class_recovery.snapshot_store.quota_index_entries_scanned").value_or(0),
+              3);
+    EXPECT_EQ(integer_span_attribute(*migrated_load,
+                                     "class_recovery.snapshot_store.quota_index_generations_indexed").value_or(0),
+              1);
+    EXPECT_EQ(integer_span_attribute(*migrated_load,
+                                     "class_recovery.snapshot_store.quota_index_legacy_untracked_bytes").value_or(0),
+              static_cast<std::int64_t>(legacy_sidecar.size()));
+    const auto rejected_publish = std::ranges::find_if(captured, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.publish" && span.outcome == "error" &&
+               integer_span_attribute(span, "class_recovery.snapshot_store.quota_index_entries_scanned") == 0;
+    });
+    ASSERT_NE(rejected_publish, captured.end())
+        << "A repeated quota decision should read the indexed aggregate without re-enumerating the file tree.";
+
+    const std::string accepted_snapshot{"a later generation"};
+    {
+        FileSemanticSnapshotStore expanded_store{
+            directory.path(), SemanticSnapshotStoreLimits{128U, legacy_bytes + accepted_snapshot.size() + 32U}};
+        const auto published = expanded_store.publish_snapshot(accepted_snapshot);
+        ASSERT_TRUE(published) << published.error().message;
+    }
+    const auto after_migration = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(after_migration, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.publish" && span.outcome == "ok" &&
+               integer_span_attribute(span, "class_recovery.snapshot_store.quota_index_entries_scanned") == 0 &&
+               integer_span_attribute(span, "class_recovery.snapshot_store.repository_bytes_after").has_value();
+    })) << "Successful quota accounting should use O(1) indexed totals after the migration boundary.";
+}
+
+/// Rolls back an interrupted publish when its atomic rename never made the final generation visible.
+/// The next repository mutation removes the recorded staging path, refunds its reservation, and then continues.
+TEST(ClassRecoverySnapshotStore, RecoversAbandonedPublishReservationAndStagingDirectory) {
+    telemetry::SpanCaptureScope spans;
+    ScopedSnapshotStoreDirectory directory{"recover-abandoned-publish"};
+    std::filesystem::create_directories(directory.path());
+    SemanticSnapshotQuotaLedger ledger{directory.path()};
+    ASSERT_TRUE(ledger.initialize_if_needed());
+
+    const std::string interrupted_snapshot{"interrupted publish bytes"};
+    const auto interrupted_locator = fixture_snapshot_locator(interrupted_snapshot);
+    const auto staging_name = ".pending-" + interrupted_locator;
+    ASSERT_TRUE(ledger.reserve_publish(interrupted_locator, interrupted_snapshot.size(), 4096U, staging_name));
+    const auto staging_directory = directory.path() / staging_name;
+    std::filesystem::create_directories(staging_directory);
+    ASSERT_TRUE(write_fixture_file(staging_directory / "snapshot.psm", interrupted_snapshot));
+
+    FileSemanticSnapshotStore store{directory.path()};
+    const std::string next_snapshot{"next generation"};
+    const auto next_locator = store.publish_snapshot(next_snapshot);
+    ASSERT_TRUE(next_locator) << next_locator.error().message;
+    EXPECT_FALSE(std::filesystem::exists(staging_directory));
+    auto interrupted_generation = ledger.find_generation(interrupted_locator);
+    ASSERT_TRUE(interrupted_generation);
+    EXPECT_FALSE(*interrupted_generation);
+    const auto accounted_bytes = ledger.total_bytes();
+    ASSERT_TRUE(accounted_bytes);
+    EXPECT_EQ(*accounted_bytes, next_snapshot.size());
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.publish" && span.outcome == "ok" &&
+               string_span_attribute(span, "class_recovery.snapshot_store.recovery_action") ==
+                   "rollback_unpublished_generation";
+    })) << "Recovery telemetry should distinguish refunding a reservation from completing a visible generation.";
+}
+
+/// Completes the index transition when a process exited after atomic rename but before SQLite marked the row committed.
+/// The existing final file is accepted only when its byte length matches the durable reservation and its digest matches.
+TEST(ClassRecoverySnapshotStore, RecoversRenamedPublishAndCommitsItsQuotaRow) {
+    telemetry::SpanCaptureScope spans;
+    ScopedSnapshotStoreDirectory directory{"recover-renamed-publish"};
+    std::filesystem::create_directories(directory.path());
+    SemanticSnapshotQuotaLedger ledger{directory.path()};
+    ASSERT_TRUE(ledger.initialize_if_needed());
+
+    const std::string committed_snapshot{"renamed before crash"};
+    const auto locator = fixture_snapshot_locator(committed_snapshot);
+    const auto staging_name = ".pending-" + locator;
+    ASSERT_TRUE(ledger.reserve_publish(locator, committed_snapshot.size(), 4096U, staging_name));
+    const auto generation_directory = directory.path() / locator;
+    std::filesystem::create_directories(generation_directory);
+    ASSERT_TRUE(write_fixture_file(generation_directory / "snapshot.psm", committed_snapshot));
+
+    FileSemanticSnapshotStore store{directory.path()};
+    const auto loaded = store.load_snapshot(locator);
+    ASSERT_TRUE(loaded) << loaded.error().message;
+    EXPECT_EQ(*loaded, committed_snapshot);
+    auto indexed = ledger.find_generation(locator);
+    ASSERT_TRUE(indexed);
+    ASSERT_TRUE(*indexed);
+    EXPECT_EQ((**indexed).state, SnapshotQuotaGenerationState::committed);
+    const auto accounted_bytes = ledger.total_bytes();
+    ASSERT_TRUE(accounted_bytes);
+    EXPECT_EQ(*accounted_bytes, committed_snapshot.size());
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.load" && span.outcome == "ok" &&
+               string_span_attribute(span, "class_recovery.snapshot_store.recovery_action") ==
+                   "complete_published_generation";
+    })) << "A renamed generation should become a committed ledger row before load returns.";
+}
+
+/// Finishes a journaled erasure after a process already removed the generation directory but not its ledger row.
+/// The idempotent recovery subtracts the payload exactly once and makes a repeated erase harmless.
+TEST(ClassRecoverySnapshotStore, RecoversInterruptedEraseWithoutDoubleSubtractingQuota) {
+    telemetry::SpanCaptureScope spans;
+    ScopedSnapshotStoreDirectory directory{"recover-interrupted-erase"};
+    FileSemanticSnapshotStore store{directory.path()};
+    const std::string snapshot{"generation selected for crash-safe erase"};
+    const auto locator = store.publish_snapshot(snapshot);
+    ASSERT_TRUE(locator) << locator.error().message;
+
+    SemanticSnapshotQuotaLedger ledger{directory.path()};
+    ASSERT_TRUE(ledger.initialize_if_needed());
+    const auto erase_intent = ledger.begin_erase(*locator);
+    ASSERT_TRUE(erase_intent);
+    ASSERT_TRUE(*erase_intent);
+    EXPECT_EQ(**erase_intent, snapshot.size());
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(directory.path() / *locator, filesystem_error);
+    ASSERT_FALSE(filesystem_error);
+
+    ASSERT_TRUE(store.erase_snapshot(*locator));
+    auto accounted_bytes = ledger.total_bytes();
+    ASSERT_TRUE(accounted_bytes);
+    EXPECT_EQ(*accounted_bytes, 0U);
+    auto absent_generation = ledger.find_generation(*locator);
+    ASSERT_TRUE(absent_generation);
+    EXPECT_FALSE(*absent_generation);
+    EXPECT_TRUE(store.erase_snapshot(*locator));
+    accounted_bytes = ledger.total_bytes();
+    ASSERT_TRUE(accounted_bytes);
+    EXPECT_EQ(*accounted_bytes, 0U);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.erase" && span.outcome == "ok" &&
+               string_span_attribute(span, "class_recovery.snapshot_store.recovery_action") ==
+                   "complete_generation_erasure";
+    })) << "Recovery must release bytes once even when directory unlink already happened before the crash.";
+}
+
+/// Finishes a journaled erasure when a process exited before it began removing the generation directory.
+/// The recovery path must remove the still-present directory and release the committed payload count once.
+TEST(ClassRecoverySnapshotStore, RecoversInterruptedEraseBeforeDirectoryRemoval) {
+    telemetry::SpanCaptureScope spans;
+    ScopedSnapshotStoreDirectory directory{"recover-erase-before-unlink"};
+    FileSemanticSnapshotStore store{directory.path()};
+    const std::string snapshot{"generation left behind before unlink"};
+    const auto locator = store.publish_snapshot(snapshot);
+    ASSERT_TRUE(locator) << locator.error().message;
+
+    SemanticSnapshotQuotaLedger ledger{directory.path()};
+    ASSERT_TRUE(ledger.initialize_if_needed());
+    const auto erase_intent = ledger.begin_erase(*locator);
+    ASSERT_TRUE(erase_intent);
+    ASSERT_TRUE(*erase_intent);
+    EXPECT_TRUE(std::filesystem::exists(directory.path() / *locator));
+    auto accounted_bytes = ledger.total_bytes();
+    ASSERT_TRUE(accounted_bytes);
+    EXPECT_EQ(*accounted_bytes, snapshot.size());
+
+    ASSERT_TRUE(store.erase_snapshot(*locator));
+    EXPECT_FALSE(std::filesystem::exists(directory.path() / *locator));
+    accounted_bytes = ledger.total_bytes();
+    ASSERT_TRUE(accounted_bytes);
+    EXPECT_EQ(*accounted_bytes, 0U);
+    auto absent_generation = ledger.find_generation(*locator);
+    ASSERT_TRUE(absent_generation);
+    EXPECT_FALSE(*absent_generation);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.erase" && span.outcome == "ok" &&
+               string_span_attribute(span, "class_recovery.snapshot_store.recovery_action") ==
+                   "complete_generation_erasure";
+    })) << "An interrupted erasure must remove the generation before returning successfully.";
 }
 
 /// Cancels after the new snapshot file is fully staged but before directory rename makes its locator visible.

@@ -35,15 +35,19 @@ The value-only codec provides cancellable deterministic encode/decode operations
 [`ISemanticSnapshotStore`](../../core/contracts/class_recovery.cppm)
 capability to publish immutable content-addressed generations independently of Global DFG body residency. The
 file-backed implementation in [`semantic_snapshot_store.cppm`](src/semantic_snapshot_store.cppm) bounds both one
-snapshot and aggregate repository bytes, makes a completed generation visible atomically, and checks its SHA-256
-locator before handing bytes back to the codec. A process-local shared mutex and Windows kernel byte-range lock
-coordinate publish/load/erase operations across threads and processes sharing the root directory. Publish and erase
-take exclusive locks; readers share access. Lock waits are capped at 30 seconds and publication cancellation is
-polled during contention, large quota scans, and immediately before atomic publication; cancellation removes staging
-output and leaves previous generations readable. The current quota check still enumerates retained files for each
-new generation, with cost proportional to artifact count; a persistent indexed byte ledger remains open work.
-Semantic schema and cross-table validation still happens in the codec; clients select generations by the locator
-returned from publication.
+snapshot and aggregate payload bytes, makes a completed generation visible atomically, and checks its SHA-256 locator
+before handing bytes back to the codec. [`semantic_snapshot_quota_ledger.cppm`](src/semantic_snapshot_quota_ledger.cppm)
+keeps a SQLite row per generation, an aggregate byte total, and one crash-recovery journal row. It imports legacy
+artifacts in one streaming pass, then quota decisions and locator lookups are O(1) in retained artifact count. The
+payload quota includes preexisting untracked files but excludes SQLite index and transient rollback-journal overhead.
+A process-local shared mutex and Windows kernel byte-range lock coordinate operations across processes; steady-state
+loads stay shared, while migration and recovery take exclusive ownership. At 200,000 retained generations, the
+metadata projection is expected to use tens of megabytes on disk rather than retaining snapshot payloads in RAM;
+SQLite's page cache and migration rollback journal are disk-backed/bounded resources. Publish and erase journal their
+intent before filesystem changes, allowing the next operation to complete or roll back an interrupted transition.
+Lock waits are capped at 30 seconds, and publication cancellation is polled during contention, migration, and before
+atomic publication. Staging bytes are refunded only after cleanup is confirmed. Semantic schema and cross-table
+validation still happens in the codec; clients select generations by the locator returned from publication.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting

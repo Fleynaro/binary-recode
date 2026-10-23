@@ -22,6 +22,7 @@ import recode.core.contracts.class_recovery;
 import recode.core.diagnostics;
 import recode.core.hypothesis;
 import recode.runtime.telemetry;
+import recode.service.class_recovery.snapshot_quota_ledger;
 
 export namespace recode::services::class_recovery {
 
@@ -39,11 +40,11 @@ public:
     /// @post No directory is created until the first successful publication attempt.
     explicit FileSemanticSnapshotStore(std::filesystem::path root_directory,
                                        recode::core::contracts::SemanticSnapshotStoreLimits limits = {})
-        : root_directory_(std::move(root_directory)), limits_(limits) {}
+        : root_directory_(std::move(root_directory)), limits_(limits), quota_ledger_(root_directory_) {}
 
     /// Writes a bounded snapshot into a staging directory and atomically publishes its immutable locator directory.
     /// @param encoded_snapshot Versioned bytes previously returned by IClassRecoveryService::encode_snapshot.
-    /// @param is_cancelled Optional nonblocking probe checked before mutation, during quota enumeration, and before
+    /// @param is_cancelled Optional nonblocking probe checked before mutation, during first-use quota migration, and before
     ///                     rename; it must not reenter this store because publication owns the repository lock.
     /// @return Stable `psm-snapshot-sha256-v1-...` locator for this exact encoded byte sequence.
     /// @errors Returns invalid_argument for empty bytes, invalid limits, or a throwing cancellation probe; cancelled
@@ -161,7 +162,36 @@ public:
             return std::unexpected(locked_cancellation.error());
         }
 
+        auto initialized = initialize_and_recover_locked(cancellation_probe, span);
+        if (!initialized) {
+            const bool cancelled = initialized.error().code == DiagnosticCode::cancelled;
+            span.fail(initialized.error(), cancelled ? "cancelled_during_quota_migration" : "initialize_quota_index");
+            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
+                           byte_attribute(cancellation_probe_calls));
+            telemetry::log_diagnostic(cancelled ? telemetry::Severity::info : telemetry::Severity::warning,
+                                      "class_recovery", "snapshot_store_publish", initialized.error());
+            return std::unexpected(initialized.error());
+        }
+        span.attribute("class_recovery.snapshot_store.quota_index_initialized", true);
+        span.attribute("class_recovery.snapshot_store.quota_index_legacy_migrated",
+                       initialized->migrated_legacy_repository);
+        span.attribute("class_recovery.snapshot_store.quota_index_entries_scanned",
+                       byte_attribute(initialized->entries_scanned));
+        span.attribute("class_recovery.snapshot_store.quota_index_generations_indexed",
+                       byte_attribute(initialized->generations_indexed));
+        span.attribute("class_recovery.snapshot_store.quota_index_legacy_untracked_bytes",
+                       byte_attribute(initialized->legacy_untracked_bytes));
+        span.attribute("class_recovery.snapshot_store.repository_bytes_before",
+                       byte_attribute(initialized->total_bytes));
+
         const auto destination = generation_directory(locator);
+        auto indexed_generation = quota_ledger_.find_generation(locator);
+        if (!indexed_generation) {
+            span.fail(indexed_generation.error(), "lookup_generation_index");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      indexed_generation.error());
+            return std::unexpected(indexed_generation.error());
+        }
         const bool destination_exists = std::filesystem::exists(destination, filesystem_error);
         if (filesystem_error) {
             auto error = storage_error("Semantic snapshot generation could not be inspected");
@@ -171,7 +201,15 @@ public:
             return std::unexpected(std::move(error));
         }
         if (destination_exists) {
-            auto existing = read_snapshot_file(destination / snapshot_file_name, limits_.maximum_snapshot_bytes);
+            if (!*indexed_generation ||
+                (**indexed_generation).state != SnapshotQuotaGenerationState::committed) {
+                auto error = storage_error("Existing semantic snapshot directory is absent from the committed quota index");
+                span.fail(error, "unindexed_generation_directory");
+                telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_publish",
+                                          error);
+                return std::unexpected(std::move(error));
+            }
+            auto existing = read_verified_snapshot_file(locator);
             if (!existing) {
                 span.fail(existing.error(), "read_existing_generation");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
@@ -191,41 +229,38 @@ public:
             span.result("ok");
             return locator;
         }
-
-        auto repository_bytes = measure_repository_bytes(cancellation_probe);
-        if (!repository_bytes) {
-            const bool cancelled = repository_bytes.error().code == DiagnosticCode::cancelled;
-            const auto stage = cancelled ? "cancelled_during_repository_measurement" : "measure_repository";
-            span.fail(repository_bytes.error(), stage);
-            span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
-                           byte_attribute(cancellation_probe_calls));
-            telemetry::log_diagnostic(cancelled ? telemetry::Severity::info : telemetry::Severity::warning,
-                                      "class_recovery", "snapshot_store_publish", repository_bytes.error());
-            return std::unexpected(repository_bytes.error());
-        }
-        span.attribute("class_recovery.snapshot_store.repository_bytes_before", byte_attribute(*repository_bytes));
-        span.attribute("class_recovery.snapshot_store.repository_byte_limit",
-                       byte_attribute(limits_.maximum_store_bytes));
-        if (*repository_bytes > limits_.maximum_store_bytes ||
-            encoded_snapshot.size() > limits_.maximum_store_bytes - *repository_bytes) {
-            auto error = Error::make(DiagnosticCode::resource_unavailable,
-                                     "Semantic snapshot repository exceeds its configured disk budget",
-                                     "Increase the repository limit or erase obsolete immutable snapshot generations.");
-            span.fail(error, "repository_budget_exceeded");
-            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+        if (*indexed_generation) {
+            auto error = storage_error("Committed semantic snapshot quota row has no generation directory");
+            span.fail(error, "missing_indexed_generation_directory");
+            telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_publish",
                                       error);
             return std::unexpected(std::move(error));
         }
 
-        auto budget_cancellation = check_cancellation("cancelled_after_repository_measurement");
+        span.attribute("class_recovery.snapshot_store.repository_byte_limit",
+                       byte_attribute(limits_.maximum_store_bytes));
+        auto budget_cancellation = check_cancellation("cancelled_after_quota_index");
         if (!budget_cancellation) {
             span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
                            byte_attribute(cancellation_probe_calls));
             return std::unexpected(budget_cancellation.error());
         }
 
+        const auto staging_name = staging_directory_name(locator);
+        auto reservation = quota_ledger_.reserve_publish(
+            locator, static_cast<std::uint64_t>(encoded_snapshot.size()), limits_.maximum_store_bytes, staging_name);
+        if (!reservation) {
+            span.fail(reservation.error(), reservation.error().code == DiagnosticCode::resource_unavailable
+                                               ? "repository_budget_or_reservation_failure"
+                                               : "reserve_generation_quota");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
+                                      reservation.error());
+            return std::unexpected(reservation.error());
+        }
+
         auto staging = create_staging_directory(locator);
         if (!staging) {
+            (void)cancel_reserved_publish(locator, std::nullopt, span);
             span.fail(staging.error(), "create_staging_generation");
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
                                       staging.error());
@@ -235,7 +270,7 @@ public:
         {
             std::ofstream output{staging_file, std::ios::binary | std::ios::out | std::ios::trunc};
             if (!output) {
-                discard_staging_directory(*staging);
+                (void)cancel_reserved_publish(locator, *staging, span);
                 auto error = storage_error("Semantic snapshot staging file could not be opened");
                 span.fail(error, "open_staging_snapshot");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
@@ -246,7 +281,7 @@ public:
             output.flush();
             if (!output) {
                 output.close();
-                discard_staging_directory(*staging);
+                (void)cancel_reserved_publish(locator, *staging, span);
                 auto error = storage_error("Semantic snapshot staging file could not be flushed");
                 span.fail(error, "flush_staging_snapshot");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
@@ -255,7 +290,7 @@ public:
             }
             output.close();
             if (!output) {
-                discard_staging_directory(*staging);
+                (void)cancel_reserved_publish(locator, *staging, span);
                 auto error = storage_error("Semantic snapshot staging file could not be closed cleanly");
                 span.fail(error, "close_staging_snapshot");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
@@ -270,15 +305,7 @@ public:
         if (!precommit_cancellation) {
             span.attribute("class_recovery.snapshot_store.staged_snapshot_bytes",
                            byte_attribute(encoded_snapshot.size()));
-            const bool staging_discarded = discard_staging_directory(*staging);
-            span.attribute("class_recovery.snapshot_store.staging_discarded", staging_discarded);
-            if (!staging_discarded) {
-                span.attribute("class_recovery.snapshot_store.staging_cleanup_failed", true);
-                const auto cleanup_error = storage_error(
-                    "Cancelled semantic snapshot staging directory could not be removed");
-                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
-                                          "snapshot_store_cancel_cleanup", cleanup_error);
-            }
+            (void)cancel_reserved_publish(locator, *staging, span);
             span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
                            byte_attribute(cancellation_probe_calls));
             return std::unexpected(precommit_cancellation.error());
@@ -289,14 +316,25 @@ public:
         if (filesystem_error) {
             const bool raced_generation_exists = std::filesystem::exists(destination, filesystem_error);
             if (raced_generation_exists && !filesystem_error) {
-                auto existing = read_snapshot_file(destination / snapshot_file_name,
-                                                   limits_.maximum_snapshot_bytes);
-                discard_staging_directory(*staging);
+                auto existing = read_verified_snapshot_file(locator);
+                const bool staging_removed = discard_staging_directory(*staging);
                 if (existing && *existing == encoded_snapshot) {
+                    if (!staging_removed) {
+                        span.attribute("class_recovery.snapshot_store.ledger_finalization_deferred", true);
+                        span.attribute("class_recovery.snapshot_store.staging_cleanup_failed", true);
+                    } else {
+                        auto finalized = quota_ledger_.commit_publish(locator);
+                        if (!finalized) {
+                            span.attribute("class_recovery.snapshot_store.ledger_finalization_deferred", true);
+                            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                                      "snapshot_store_publish_finalize", finalized.error());
+                        }
+                    }
                     span.attribute("class_recovery.snapshot_store.generation_reused", true);
                     span.result("ok");
                     return locator;
                 }
+                (void)cancel_reserved_publish(locator, std::nullopt, span);
                 if (existing) {
                     auto error = Error::make(DiagnosticCode::conflict,
                                              "A semantic snapshot locator already names different bytes",
@@ -311,13 +349,25 @@ public:
                                           existing.error());
                 return std::unexpected(existing.error());
             }
-            discard_staging_directory(*staging);
+            (void)cancel_reserved_publish(locator, *staging, span);
             auto error = storage_error("Semantic snapshot generation could not be published atomically");
             span.fail(error, "publish_generation");
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_publish",
                                       error);
             return std::unexpected(std::move(error));
         }
+        auto finalized = quota_ledger_.commit_publish(locator);
+        if (!finalized) {
+            // Atomic directory rename is the visibility point, so retain the journal for the next operation to finish.
+            span.attribute("class_recovery.snapshot_store.ledger_finalization_deferred", true);
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "snapshot_store_publish_finalize", finalized.error());
+        } else {
+            span.attribute("class_recovery.snapshot_store.ledger_finalization_deferred", false);
+        }
+        auto total_bytes = quota_ledger_.total_bytes();
+        if (total_bytes)
+            span.attribute("class_recovery.snapshot_store.repository_bytes_after", byte_attribute(*total_bytes));
         span.attribute("class_recovery.snapshot_store.generation_reused", false);
         span.attribute("class_recovery.snapshot_store.cancellation_probe_calls",
                        byte_attribute(cancellation_probe_calls));
@@ -350,7 +400,7 @@ public:
             return std::unexpected(std::move(error));
         }
 
-        std::shared_lock lock{repository_mutex_};
+        std::shared_lock local_lock{repository_mutex_};
         std::error_code root_error;
         const bool root_exists = std::filesystem::exists(root_directory_, root_error);
         if (root_error) {
@@ -359,64 +409,87 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load", error);
             return std::unexpected(std::move(error));
         }
-        if (root_exists) {
-            const auto process_lock_started = std::chrono::steady_clock::now();
-            auto process_lock = CrossProcessRepositoryLock::acquire(
-                root_directory_ / repository_lock_file_name, false, {});
-            if (!process_lock) {
-                span.fail(process_lock.error(), "acquire_repository_lock");
+        if (!root_exists) {
+            auto error = storage_error("Semantic snapshot generation is unavailable");
+            span.fail(error, "missing_repository");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load", error);
+            return std::unexpected(std::move(error));
+        }
+
+        const auto shared_lock_started = std::chrono::steady_clock::now();
+        std::optional<CrossProcessRepositoryLock> process_lock;
+        auto acquired_shared = CrossProcessRepositoryLock::acquire(
+            root_directory_ / repository_lock_file_name, false, {});
+        if (!acquired_shared) {
+            span.fail(acquired_shared.error(), "acquire_repository_lock");
+            span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                           elapsed_milliseconds(shared_lock_started));
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
+                                      acquired_shared.error());
+            return std::unexpected(acquired_shared.error());
+        }
+        process_lock.emplace(std::move(*acquired_shared));
+        span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                       static_cast<std::int64_t>(process_lock->wait_milliseconds()));
+        span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
+                       static_cast<std::int64_t>(process_lock->attempts()));
+        span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+        span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", false);
+
+        auto recovery_required = quota_ledger_.needs_initialization_or_recovery();
+        if (!recovery_required) {
+            span.fail(recovery_required.error(), "inspect_quota_index");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
+                                      recovery_required.error());
+            return std::unexpected(recovery_required.error());
+        }
+        recode::core::Result<std::string> encoded = std::unexpected(
+            storage_error("Semantic snapshot generation could not be loaded"));
+        if (!*recovery_required) {
+            span.attribute("class_recovery.snapshot_store.quota_index_recovery_performed", false);
+            encoded = read_indexed_snapshot(locator);
+        } else {
+            // Release both shared locks before acquiring exclusive ownership for migration or journal repair.
+            process_lock.reset();
+            local_lock.unlock();
+            std::unique_lock exclusive_local_lock{repository_mutex_};
+            const auto exclusive_lock_started = std::chrono::steady_clock::now();
+            auto acquired_exclusive = CrossProcessRepositoryLock::acquire(
+                root_directory_ / repository_lock_file_name, true, {});
+            if (!acquired_exclusive) {
+                span.fail(acquired_exclusive.error(), "acquire_exclusive_repository_lock");
                 span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
-                               elapsed_milliseconds(process_lock_started));
+                               elapsed_milliseconds(exclusive_lock_started));
                 telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
-                                          process_lock.error());
-                return std::unexpected(process_lock.error());
+                                          acquired_exclusive.error());
+                return std::unexpected(acquired_exclusive.error());
             }
+            process_lock.emplace(std::move(*acquired_exclusive));
             span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
                            static_cast<std::int64_t>(process_lock->wait_milliseconds()));
             span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
                            static_cast<std::int64_t>(process_lock->attempts()));
-            span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
-            span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", false);
-            auto encoded = read_snapshot_file(generation_directory(locator) / snapshot_file_name,
-                                              limits_.maximum_snapshot_bytes);
-            if (!encoded) {
-                span.fail(encoded.error(), "read_snapshot");
+            span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
+            auto initialized = initialize_and_recover_locked({}, span);
+            if (!initialized) {
+                span.fail(initialized.error(), "initialize_or_recover_quota_index");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
-                                          encoded.error());
-                return std::unexpected(encoded.error());
+                                          initialized.error());
+                return std::unexpected(initialized.error());
             }
-            if (make_snapshot_locator(*encoded) != locator) {
-                auto error = Error::make(DiagnosticCode::parse_failure,
-                                         "Stored semantic snapshot bytes do not match their content locator",
-                                         "Restore the immutable artifact from a verified snapshot backup.");
-                span.fail(error, "snapshot_digest_mismatch");
-                telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_load", error);
-                return std::unexpected(std::move(error));
-            }
-            span.attribute("class_recovery.snapshot_store.snapshot_bytes", byte_attribute(encoded->size()));
-            span.result("ok");
-            telemetry::log(telemetry::Severity::debug, "class_recovery", "Loaded semantic snapshot generation",
-                           std::array{telemetry::Field{"snapshot_bytes", byte_attribute(encoded->size())},
-                                      telemetry::Field{"integrity_verified", true}});
-            return encoded;
+            encoded = read_indexed_snapshot(locator);
         }
-        auto encoded = read_snapshot_file(generation_directory(locator) / snapshot_file_name,
-                                          limits_.maximum_snapshot_bytes);
         if (!encoded) {
-            span.fail(encoded.error(), "read_snapshot");
-            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_load",
-                                      encoded.error());
+            const auto stage = encoded.error().code == DiagnosticCode::parse_failure
+                                   ? "snapshot_digest_mismatch" : "read_snapshot";
+            span.fail(encoded.error(), stage);
+            telemetry::log_diagnostic(encoded.error().code == DiagnosticCode::parse_failure
+                                          ? telemetry::Severity::error : telemetry::Severity::warning,
+                                      "class_recovery", "snapshot_store_load", encoded.error());
             return std::unexpected(encoded.error());
         }
-        if (make_snapshot_locator(*encoded) != locator) {
-            auto error = Error::make(DiagnosticCode::parse_failure,
-                                     "Stored semantic snapshot bytes do not match their content locator",
-                                     "Restore the immutable artifact from a verified snapshot backup.");
-            span.fail(error, "snapshot_digest_mismatch");
-            telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_load", error);
-            return std::unexpected(std::move(error));
-        }
         span.attribute("class_recovery.snapshot_store.snapshot_bytes", byte_attribute(encoded->size()));
+        span.attribute("class_recovery.snapshot_store.snapshot_integrity_verified", true);
         span.result("ok");
         telemetry::log(telemetry::Severity::debug, "class_recovery", "Loaded semantic snapshot generation",
                        std::array{telemetry::Field{"snapshot_bytes", byte_attribute(encoded->size())},
@@ -454,27 +527,59 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase", error);
             return std::unexpected(std::move(error));
         }
-        std::optional<CrossProcessRepositoryLock> process_lock;
-        if (root_exists) {
-            const auto process_lock_started = std::chrono::steady_clock::now();
-            auto acquired_lock = CrossProcessRepositoryLock::acquire(
-                root_directory_ / repository_lock_file_name, true, {});
-            if (!acquired_lock) {
-                span.fail(acquired_lock.error(), "acquire_repository_lock");
-                span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
-                               elapsed_milliseconds(process_lock_started));
-                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase",
-                                          acquired_lock.error());
-                return std::unexpected(acquired_lock.error());
-            }
-            process_lock.emplace(std::move(*acquired_lock));
-            span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
-                           static_cast<std::int64_t>(process_lock->wait_milliseconds()));
-            span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
-                           static_cast<std::int64_t>(process_lock->attempts()));
-            span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
-            span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
+        if (!root_exists) {
+            span.attribute("class_recovery.snapshot_store.generation_present", false);
+            span.result("ok");
+            return {};
         }
+        const auto process_lock_started = std::chrono::steady_clock::now();
+        auto acquired_lock = CrossProcessRepositoryLock::acquire(
+            root_directory_ / repository_lock_file_name, true, {});
+        if (!acquired_lock) {
+            span.fail(acquired_lock.error(), "acquire_repository_lock");
+            span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                           elapsed_milliseconds(process_lock_started));
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase",
+                                      acquired_lock.error());
+            return std::unexpected(acquired_lock.error());
+        }
+        span.attribute("class_recovery.snapshot_store.repository_lock_wait_ms",
+                       static_cast<std::int64_t>(acquired_lock->wait_milliseconds()));
+        span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
+                       static_cast<std::int64_t>(acquired_lock->attempts()));
+        span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+        span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
+
+        auto initialized = initialize_and_recover_locked({}, span);
+        if (!initialized) {
+            span.fail(initialized.error(), "initialize_or_recover_quota_index");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase",
+                                      initialized.error());
+            return std::unexpected(initialized.error());
+        }
+        auto erase_started = quota_ledger_.begin_erase(locator);
+        if (!erase_started) {
+            span.fail(erase_started.error(), "begin_generation_erasure");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase",
+                                      erase_started.error());
+            return std::unexpected(erase_started.error());
+        }
+        if (!*erase_started) {
+            std::error_code orphan_error;
+            const bool orphan_exists = std::filesystem::exists(generation_directory(locator), orphan_error);
+            if (orphan_error || orphan_exists) {
+                auto error = storage_error("Unindexed semantic snapshot directory cannot be safely erased");
+                span.fail(error, "unindexed_generation_directory");
+                telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery", "snapshot_store_erase",
+                                          error);
+                return std::unexpected(std::move(error));
+            }
+            span.attribute("class_recovery.snapshot_store.generation_present", false);
+            span.result("ok");
+            return {};
+        }
+        span.attribute("class_recovery.snapshot_store.generation_present", true);
+        span.attribute("class_recovery.snapshot_store.erased_snapshot_bytes", byte_attribute(**erase_started));
         std::error_code filesystem_error;
         std::filesystem::remove_all(generation_directory(locator), filesystem_error);
         if (filesystem_error) {
@@ -483,6 +588,14 @@ public:
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "snapshot_store_erase", error);
             return std::unexpected(std::move(error));
         }
+        auto finalized = quota_ledger_.commit_erase(locator);
+        if (!finalized) {
+            span.attribute("class_recovery.snapshot_store.ledger_finalization_deferred", true);
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "snapshot_store_erase_finalize", finalized.error());
+        } else {
+            span.attribute("class_recovery.snapshot_store.ledger_finalization_deferred", false);
+        }
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "class_recovery", "Removed immutable semantic snapshot generation",
                        std::array{telemetry::Field{"locator_scheme", std::string{"sha256-v1"}}});
@@ -490,6 +603,231 @@ public:
     }
 
 private:
+    /// Initializes legacy quota metadata once, then reconciles the journal while the caller owns the exclusive lock.
+    /// @param cancellation_probe Nonblocking cancellation check used during the bounded-memory legacy scan.
+    /// @param span Active lifecycle span that receives migration and recovery counters.
+    /// @return One-time migration details, or current indexed totals when no migration is needed.
+    /// @errors Returns the ledger or filesystem failure without clearing an incomplete recovery intent.
+    [[nodiscard]] recode::core::Result<SnapshotQuotaInitialization> initialize_and_recover_locked(
+        const std::function<recode::core::Result<bool>()>& cancellation_probe, telemetry::Span& span) const {
+        telemetry::Span index_span{"class_recovery.snapshot_store.quota_index.initialize",
+                                   telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                   "class_recovery"};
+        auto initialized = quota_ledger_.initialize_if_needed(cancellation_probe);
+        if (!initialized) {
+            index_span.attribute("class_recovery.snapshot_store.quota_index.initialization_failed", true);
+            index_span.fail(initialized.error(), initialized.error().code == recode::core::DiagnosticCode::cancelled
+                                                    ? "cancelled" : "initialize");
+            return std::unexpected(initialized.error());
+        }
+        index_span.attribute("class_recovery.snapshot_store.quota_index.legacy_migrated",
+                             initialized->migrated_legacy_repository);
+        index_span.attribute("class_recovery.snapshot_store.quota_index.entries_scanned",
+                             byte_attribute(initialized->entries_scanned));
+        index_span.attribute("class_recovery.snapshot_store.quota_index.generations_indexed",
+                             byte_attribute(initialized->generations_indexed));
+        index_span.attribute("class_recovery.snapshot_store.quota_index.total_bytes",
+                             byte_attribute(initialized->total_bytes));
+        index_span.attribute("class_recovery.snapshot_store.quota_index.legacy_untracked_bytes",
+                             byte_attribute(initialized->legacy_untracked_bytes));
+        span.attribute("class_recovery.snapshot_store.quota_index_legacy_migrated",
+                       initialized->migrated_legacy_repository);
+        span.attribute("class_recovery.snapshot_store.quota_index_entries_scanned",
+                       byte_attribute(initialized->entries_scanned));
+        span.attribute("class_recovery.snapshot_store.quota_index_generations_indexed",
+                       byte_attribute(initialized->generations_indexed));
+        span.attribute("class_recovery.snapshot_store.quota_index_total_bytes",
+                       byte_attribute(initialized->total_bytes));
+        span.attribute("class_recovery.snapshot_store.quota_index_legacy_untracked_bytes",
+                       byte_attribute(initialized->legacy_untracked_bytes));
+        if (initialized->migrated_legacy_repository) {
+            telemetry::log(telemetry::Severity::info, "class_recovery",
+                           "Migrated semantic snapshot repository quota metadata",
+                           std::array{telemetry::Field{"entries_scanned", byte_attribute(initialized->entries_scanned)},
+                                      telemetry::Field{"generations_indexed", byte_attribute(initialized->generations_indexed)},
+                                      telemetry::Field{"total_bytes", byte_attribute(initialized->total_bytes)}});
+        }
+        auto recovered = recover_pending_operation(span);
+        if (!recovered) {
+            index_span.fail(recovered.error(), "recover_pending_operation");
+            return std::unexpected(recovered.error());
+        }
+        auto current_total = quota_ledger_.total_bytes();
+        if (!current_total) {
+            index_span.fail(current_total.error(), "read_indexed_total");
+            return std::unexpected(current_total.error());
+        }
+        initialized->total_bytes = *current_total;
+        span.attribute("class_recovery.snapshot_store.quota_index_recovery_performed", *recovered);
+        index_span.attribute("class_recovery.snapshot_store.quota_index.recovery_performed", *recovered);
+        index_span.attribute("class_recovery.snapshot_store.quota_index.final_total_bytes",
+                             byte_attribute(*current_total));
+        index_span.result("ok");
+        return initialized;
+    }
+
+    /// Completes or rolls back the single journaled filesystem transition after a process interruption.
+    /// @param span Active publish/load/erase span that receives one bounded recovery action label.
+    /// @return True when a pending operation was successfully reconciled; false when the repository was settled.
+    /// @errors Returns a storage error and preserves the journal if filesystem state is ambiguous or inaccessible.
+    [[nodiscard]] recode::core::Result<bool> recover_pending_operation(telemetry::Span& span) const {
+        using recode::core::Error;
+        telemetry::Span recovery_span{"class_recovery.snapshot_store.quota_index.recover",
+                                      telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                      "class_recovery"};
+        const auto fail = [&](const Error& error, std::string_view stage) -> recode::core::Result<bool> {
+            recovery_span.fail(error, stage);
+            return std::unexpected(error);
+        };
+        auto pending = quota_ledger_.pending_operation();
+        if (!pending)
+            return fail(pending.error(), "read_journal");
+        if (!*pending) {
+            recovery_span.attribute("class_recovery.snapshot_store.quota_index.pending_operation", false);
+            recovery_span.result("no_pending_operation");
+            return false;
+        }
+
+        const auto& operation = **pending;
+        recovery_span.attribute("class_recovery.snapshot_store.quota_index.pending_operation", true);
+        recovery_span.attribute("class_recovery.snapshot_store.quota_index.operation",
+                                operation.operation == SnapshotQuotaJournalEntry::Operation::publish ? "publish" : "erase");
+        recovery_span.attribute("class_recovery.snapshot_store.quota_index.pending_snapshot_bytes",
+                                byte_attribute(operation.snapshot_bytes));
+        if (!is_valid_locator(operation.locator))
+            return fail(storage_error("Semantic snapshot recovery journal contains an invalid locator"),
+                        "invalid_locator");
+        std::error_code filesystem_error;
+        if (operation.operation == SnapshotQuotaJournalEntry::Operation::publish) {
+            if (operation.staging_directory_name != staging_directory_name(operation.locator))
+                return fail(storage_error("Semantic snapshot recovery journal contains an unsafe staging name"),
+                            "invalid_staging_name");
+            const auto destination = generation_directory(operation.locator);
+            const auto staging = root_directory_ / operation.staging_directory_name;
+            const bool destination_exists = std::filesystem::exists(destination, filesystem_error);
+            if (filesystem_error)
+                return fail(storage_error("Semantic snapshot recovery destination could not be inspected"),
+                            "inspect_publish_destination");
+            if (destination_exists) {
+                const auto destination_status = std::filesystem::symlink_status(destination, filesystem_error);
+                if (filesystem_error || !std::filesystem::is_directory(destination_status))
+                    return fail(storage_error("Published snapshot recovery destination is not a directory"),
+                                "validate_publish_directory");
+                const auto snapshot_path = destination / snapshot_file_name;
+                const auto snapshot_status = std::filesystem::symlink_status(snapshot_path, filesystem_error);
+                if (filesystem_error || !std::filesystem::is_regular_file(snapshot_status))
+                    return fail(storage_error("Published snapshot recovery payload is unavailable"),
+                                "validate_publish_payload");
+                const auto snapshot_bytes = std::filesystem::file_size(snapshot_path, filesystem_error);
+                if (filesystem_error || snapshot_bytes != operation.snapshot_bytes)
+                    return fail(storage_error("Published snapshot recovery payload size is inconsistent"),
+                                "validate_publish_size");
+                std::filesystem::remove_all(staging, filesystem_error);
+                if (filesystem_error)
+                    return fail(storage_error("Stale semantic snapshot staging directory could not be removed"),
+                                "remove_stale_staging");
+                auto committed = quota_ledger_.commit_publish(operation.locator);
+                if (!committed)
+                    return fail(committed.error(), "commit_publish_journal");
+                span.attribute("class_recovery.snapshot_store.recovery_action", "complete_published_generation");
+                recovery_span.attribute("class_recovery.snapshot_store.quota_index.recovery_action",
+                                        "complete_published_generation");
+            } else {
+                std::filesystem::remove_all(staging, filesystem_error);
+                if (filesystem_error)
+                    return fail(storage_error("Abandoned semantic snapshot staging directory could not be removed"),
+                                "remove_abandoned_staging");
+                auto cancelled = quota_ledger_.cancel_publish(operation.locator);
+                if (!cancelled)
+                    return fail(cancelled.error(), "rollback_publish_reservation");
+                span.attribute("class_recovery.snapshot_store.recovery_action", "rollback_unpublished_generation");
+                recovery_span.attribute("class_recovery.snapshot_store.quota_index.recovery_action",
+                                        "rollback_unpublished_generation");
+            }
+        } else {
+            std::filesystem::remove_all(generation_directory(operation.locator), filesystem_error);
+            if (filesystem_error)
+                return fail(storage_error("Interrupted semantic snapshot erasure could not be completed"),
+                            "remove_interrupted_generation");
+            auto erased = quota_ledger_.commit_erase(operation.locator);
+            if (!erased)
+                return fail(erased.error(), "commit_erase_journal");
+            span.attribute("class_recovery.snapshot_store.recovery_action", "complete_generation_erasure");
+            recovery_span.attribute("class_recovery.snapshot_store.quota_index.recovery_action",
+                                    "complete_generation_erasure");
+        }
+        span.attribute("class_recovery.snapshot_store.recovery_performed", true);
+        recovery_span.attribute("class_recovery.snapshot_store.quota_index.recovered_snapshot_bytes",
+                                byte_attribute(operation.snapshot_bytes));
+        recovery_span.result("recovered");
+        telemetry::log(telemetry::Severity::info, "class_recovery",
+                       "Recovered interrupted semantic snapshot repository mutation",
+                       std::array{telemetry::Field{"operation", std::string{
+                           operation.operation == SnapshotQuotaJournalEntry::Operation::publish ? "publish" : "erase"}}});
+        return true;
+    }
+
+    /// Reads an indexed committed generation and checks the content address before returning bytes to a caller.
+    /// @param locator Stable validated content locator selected from the ledger's primary key.
+    /// @return Exact encoded payload after file bounds and SHA-256 validation.
+    /// @errors Returns resource_unavailable for an absent/noncommitted row and the underlying safe read diagnostic.
+    [[nodiscard]] recode::core::Result<std::string> read_indexed_snapshot(std::string_view locator) const {
+        auto generation = quota_ledger_.find_generation(locator);
+        if (!generation)
+            return std::unexpected(generation.error());
+        if (!*generation || (**generation).state != SnapshotQuotaGenerationState::committed)
+            return std::unexpected(storage_error("Semantic snapshot locator is not a committed indexed generation"));
+        return read_verified_snapshot_file(locator);
+    }
+
+    /// Reads one generation payload and verifies its stable locator independently of ledger state.
+    /// @param locator Valid content locator used to resolve the generation directory.
+    /// @return Encoded bytes whose SHA-256-derived locator matches the requested identifier.
+    /// @errors Returns read/size failures or parse_failure when bytes do not match the locator.
+    [[nodiscard]] recode::core::Result<std::string> read_verified_snapshot_file(std::string_view locator) const {
+        using recode::core::DiagnosticCode;
+        using recode::core::Error;
+        auto encoded = read_snapshot_file(generation_directory(locator) / snapshot_file_name,
+                                          limits_.maximum_snapshot_bytes);
+        if (!encoded)
+            return std::unexpected(encoded.error());
+        if (make_snapshot_locator(*encoded) != locator)
+            return std::unexpected(Error::make(DiagnosticCode::parse_failure,
+                                               "Stored semantic snapshot bytes do not match their content locator",
+                                               "Restore the immutable artifact from a verified snapshot backup."));
+        return encoded;
+    }
+
+    /// Removes a failed staging directory and refunds its reservation only after disk cleanup is confirmed.
+    /// @param locator Stable key of the pending publication row and journal intent.
+    /// @param staging_directory Optional staging path; absent when directory creation itself failed.
+    /// @param span Active operation span receiving staging-cleanup outcome attributes.
+    /// @return True after both cleanup and ledger rollback succeed; false leaves journal recovery responsible.
+    [[nodiscard]] bool cancel_reserved_publish(std::string_view locator,
+                                               const std::optional<std::filesystem::path>& staging_directory,
+                                               telemetry::Span& span) const {
+        bool staging_discarded = true;
+        if (staging_directory)
+            staging_discarded = discard_staging_directory(*staging_directory);
+        span.attribute("class_recovery.snapshot_store.staging_discarded", staging_discarded);
+        if (!staging_discarded) {
+            span.attribute("class_recovery.snapshot_store.staging_cleanup_failed", true);
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "snapshot_store_publish_cleanup",
+                                      storage_error("Semantic snapshot staging directory could not be removed"));
+            return false;
+        }
+        auto cancelled = quota_ledger_.cancel_publish(locator);
+        if (!cancelled) {
+            span.attribute("class_recovery.snapshot_store.ledger_rollback_deferred", true);
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "snapshot_store_publish_rollback", cancelled.error());
+            return false;
+        }
+        span.attribute("class_recovery.snapshot_store.ledger_rollback_deferred", false);
+        return true;
+    }
+
     /// Names the canonical payload file that is visible only inside a committed generation directory.
     static constexpr std::string_view snapshot_file_name{"snapshot.psm"};
     /// Keeps the configured artifact limit no larger than the codec's current portable JSON bound.
@@ -670,7 +1008,9 @@ private:
     [[nodiscard]] bool limits_are_valid() const noexcept {
         return limits_.maximum_snapshot_bytes > 0U &&
                limits_.maximum_snapshot_bytes <= maximum_supported_snapshot_bytes &&
-               limits_.maximum_store_bytes > 0U;
+               limits_.maximum_store_bytes > 0U &&
+               limits_.maximum_store_bytes <=
+                   static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     }
 
     /// Validates the fixed locator grammar before using caller data in any filesystem path.
@@ -720,29 +1060,26 @@ private:
         return root_directory_ / std::string{locator};
     }
 
-    /// Creates a unique staging directory beside its final generation so rename stays on one filesystem.
-    /// @param locator Valid locator that distinguishes simultaneous staging attempts for different contents.
-    /// @return A created staging directory, or a typed storage error after bounded collision retries.
-    /// @errors Returns resource_unavailable when the repository cannot create a staging directory.
+    /// Derives a safe, deterministic staging basename that is also persisted in the crash journal.
+    /// @param locator Validated content locator used as the unique operation key under the exclusive store lock.
+    /// @return Repository-relative `.pending-<locator>` directory name with no caller-controlled path separators.
+    [[nodiscard]] static std::string staging_directory_name(std::string_view locator) {
+        return ".pending-" + std::string{locator};
+    }
+
+    /// Creates the journal-named staging directory beside its final generation so recovery can find it after a crash.
+    /// @param locator Valid locator whose repository lock makes its deterministic temporary name exclusive.
+    /// @return A created staging directory or a typed storage error when the path already exists or cannot be created.
+    /// @errors Returns resource_unavailable when the repository cannot create its recorded staging directory.
     [[nodiscard]] recode::core::Result<std::filesystem::path> create_staging_directory(
         std::string_view locator) const {
-        using recode::core::Error;
-        constexpr std::size_t maximum_attempts = 8U;
-        for (std::size_t attempt = 0U; attempt < maximum_attempts; ++attempt) {
-            const auto sequence = next_temporary_file_.fetch_add(1U, std::memory_order_relaxed);
-            const auto ticks = static_cast<std::uint64_t>(
-                std::chrono::steady_clock::now().time_since_epoch().count());
-            const auto name = ".pending-" + std::string{locator} + "-" + std::to_string(process_nonce()) + "-" +
-                              std::to_string(ticks) + "-" + std::to_string(sequence);
-            const auto staging = root_directory_ / name;
-            std::error_code filesystem_error;
-            if (std::filesystem::create_directory(staging, filesystem_error))
-                return staging;
-            if (filesystem_error)
-                return std::unexpected(storage_error("Semantic snapshot staging directory could not be created"));
-        }
-        return std::unexpected(Error::make(recode::core::DiagnosticCode::resource_unavailable,
-                                           "Semantic snapshot staging directory names repeatedly collided"));
+        const auto staging = root_directory_ / staging_directory_name(locator);
+        std::error_code filesystem_error;
+        if (std::filesystem::create_directory(staging, filesystem_error))
+            return staging;
+        return std::unexpected(storage_error(filesystem_error
+                                                 ? "Semantic snapshot staging directory could not be created"
+                                                 : "Journal-named semantic snapshot staging directory already exists"));
     }
 
     /// Removes a failed staging tree without replacing the primary publication diagnostic.
@@ -793,78 +1130,6 @@ private:
         return encoded;
     }
 
-    /// Measures all regular bytes in the dedicated repository, including leftover staging data after interruption.
-    /// @param cancellation_probe Nonblocking wrapper that also counts checks for the publication span.
-    /// @return Checked aggregate file size used to enforce maximum_store_bytes before staging another generation.
-    /// @errors Returns cancelled when requested, invalid_argument for callback failure or symbolic links, and
-    ///         resource_unavailable when enumeration fails or the byte total overflows.
-    [[nodiscard]] recode::core::Result<std::uint64_t> measure_repository_bytes(
-        const std::function<recode::core::Result<bool>()>& cancellation_probe) const {
-        using recode::core::DiagnosticCode;
-        using recode::core::Error;
-        constexpr std::uint64_t cancellation_poll_interval = 256U;
-        std::error_code filesystem_error;
-        if (!std::filesystem::exists(root_directory_, filesystem_error)) {
-            if (filesystem_error)
-                return std::unexpected(storage_error("Semantic snapshot repository could not be inspected"));
-            return 0U;
-        }
-
-        std::uint64_t total{};
-        std::uint64_t entries_visited{};
-        std::filesystem::recursive_directory_iterator entry{
-            root_directory_, std::filesystem::directory_options::none, filesystem_error};
-        const std::filesystem::recursive_directory_iterator end;
-        if (filesystem_error)
-            return std::unexpected(storage_error("Semantic snapshot repository could not be enumerated"));
-        while (entry != end) {
-            if (entries_visited % cancellation_poll_interval == 0U) {
-                const auto cancelled = cancellation_probe();
-                if (!cancelled)
-                    return std::unexpected(cancelled.error());
-                if (*cancelled)
-                    return std::unexpected(Error::make(
-                        DiagnosticCode::cancelled,
-                        "Semantic snapshot publication was cancelled during repository budget measurement"));
-            }
-            const auto status = entry->symlink_status(filesystem_error);
-            if (filesystem_error)
-                return std::unexpected(storage_error("Semantic snapshot repository entry could not be inspected"));
-            if (std::filesystem::is_symlink(status))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic snapshot repository cannot contain symbolic links"));
-            if (std::filesystem::is_regular_file(status)) {
-                const auto size = entry->file_size(filesystem_error);
-                if (filesystem_error || size > std::numeric_limits<std::uint64_t>::max() - total)
-                    return std::unexpected(storage_error("Semantic snapshot repository byte total is unavailable"));
-                total += static_cast<std::uint64_t>(size);
-            }
-            entry.increment(filesystem_error);
-            if (filesystem_error)
-                return std::unexpected(storage_error("Semantic snapshot repository enumeration was interrupted"));
-            if (entries_visited != std::numeric_limits<std::uint64_t>::max())
-                ++entries_visited;
-        }
-        return total;
-    }
-
-    /// Provides a process nonce for staging names without putting machine paths or snapshot bytes into telemetry.
-    /// @return Stable random nonce for this process; a monotonic fallback keeps storage available if entropy fails.
-    [[nodiscard]] static std::uint64_t process_nonce() noexcept {
-        static const std::uint64_t nonce = [] {
-            try {
-                std::random_device entropy;
-                return (static_cast<std::uint64_t>(entropy()) << 32U) ^
-                       static_cast<std::uint64_t>(entropy());
-            } catch (const std::exception&) {
-                const auto ticks = static_cast<std::uint64_t>(
-                    std::chrono::steady_clock::now().time_since_epoch().count());
-                return ticks ^ 0x9e3779b97f4a7c15ULL;
-            }
-        }();
-        return nonce;
-    }
-
     /// Bounds unsigned byte counts before attaching them to OpenTelemetry's signed integer attributes.
     /// @param bytes Exact byte count from a capped file, configured budget, or request.
     /// @return The same count when representable as int64, otherwise the largest nonnegative int64 value.
@@ -886,10 +1151,10 @@ private:
     std::filesystem::path root_directory_;
     /// Immutable byte bounds enforced on every repository operation.
     recode::core::contracts::SemanticSnapshotStoreLimits limits_;
+    /// O(1) persistent quota/accounting and a crash journal for transitions in the generation tree.
+    SemanticSnapshotQuotaLedger quota_ledger_;
     /// Excludes in-process writers while allowing readers to share access to one immutable repository generation.
     inline static std::shared_mutex repository_mutex_;
-    /// Supplies unique staging sequence components when concurrent publications target one repository.
-    inline static std::atomic_uint64_t next_temporary_file_{1U};
 };
 
 } // namespace recode::services::class_recovery
