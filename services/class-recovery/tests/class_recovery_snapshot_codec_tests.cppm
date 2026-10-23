@@ -152,6 +152,24 @@ TEST(ClassRecoverySnapshotCodec, CancelsAtBoundedValidationAndParserIntervalsWit
                                                   "class_recovery.snapshot_codec.parser_events");
     ASSERT_TRUE(parser_events);
     EXPECT_GE(*parser_events, 256);
+    const auto encoded_success_span = std::ranges::find_if(captured, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_codec.encode" && span.outcome == "ok";
+    });
+    ASSERT_NE(encoded_success_span, captured.end());
+    const auto streamed_tables = integer_attribute(
+        *encoded_success_span, "class_recovery.snapshot_codec.streamed_tables");
+    ASSERT_TRUE(streamed_tables);
+    EXPECT_GE(*streamed_tables, 20)
+        << "The encoder should report its top-level model tables without recording table names as attributes.";
+    const auto streamed_rows = integer_attribute(
+        *encoded_success_span, "class_recovery.snapshot_codec.streamed_rows");
+    ASSERT_TRUE(streamed_rows);
+    EXPECT_GE(*streamed_rows, static_cast<std::int64_t>((*model)->occurrences.size()));
+    const auto largest_table = integer_attribute(
+        *encoded_success_span, "class_recovery.snapshot_codec.largest_table_payload_bytes");
+    ASSERT_TRUE(largest_table);
+    EXPECT_GT(*largest_table, 0);
+    EXPECT_LT(*largest_table, static_cast<std::int64_t>(encoded->size()));
     EXPECT_TRUE(std::ranges::any_of(captured, [](const auto& span) {
         return span.name == "class_recovery.encode_snapshot" && span.outcome == "error" &&
                string_attribute(span, "recode.error.code") == "cancelled";

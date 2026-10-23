@@ -48,6 +48,11 @@ intent before filesystem changes, allowing the next operation to complete or rol
 Lock waits are capped at 30 seconds, and publication cancellation is polled during contention, migration, and before
 atomic publication. Staging bytes are refunded only after cleanup is confirmed. Semantic schema and cross-table
 validation still happens in the codec; clients select generations by the locator returned from publication.
+The current JSON encoder writes each top-level fact table row directly to its bounded output stream and reports
+aggregate table/row counts plus the largest serialized table. This avoids holding a second full-model JSON DOM beside
+the immutable PSM and result bytes. Decode still reconstructs from a JSON DOM, and large nested vectors inside a single
+fact row remain row-scoped temporary allocations; the binary/columnar format and 200,000-function memory gate remain
+open P10 work.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting

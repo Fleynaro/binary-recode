@@ -210,8 +210,12 @@ semantic model.
   generations and reads schemas v2-v45 independently of source graph residency. Encode/decode operations accept an
   optional cancellation probe, check it at table and parser intervals of 256 rows/events, and abort compact JSON
   output at 64 KiB boundaries while enforcing the existing 256 MiB limit directly into the final output string.
-  Codec spans/logs report bounded stage, row/event, byte, cancellation and error-category counts; cancellation never
-  changes serialized bytes or publishes a partial result. Schema v45 persists multiple
+  Encoding now emits every top-level relation array one row at a time; it does not retain the full serialized-model JSON
+  DOM alongside the model and final byte string. Each temporary row is released before the next one is built, while
+  nested payloads within a single row remain row-scoped. Codec spans/logs report bounded stage, row/event, byte,
+  streamed-table and largest-table counts; cancellation never returns partial output. Decode still uses a full JSON DOM,
+  and the 256 MiB output cap remains a per-generation limit, so this is an encode-peak reduction rather than the
+  planned binary/columnar persistence format or a 200,000-function scale certification. Schema v45 persists multiple
   STORE source fragments on one current-memory alternative, including each source's value, context, bit mapping, and
   invocation-route provenance. Schema v39 persists caller guard-field proof links scoped to exact memory-base roots.
   Schema v38 persists recursive stack-frame activation ambiguity so alias queries cannot mistake one static function

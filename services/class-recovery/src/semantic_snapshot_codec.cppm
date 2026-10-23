@@ -1,7 +1,8 @@
 // Module purpose: This module serializes the compact Program Semantic Model independently of resident Global DFG
 // graph bodies. Its versioned deterministic representation preserves dense relation handles and stable provenance,
 // validates every cross-table index, and provides bounded cooperative cancellation during model traversal, JSON
-// parsing, and output without changing canonical bytes or exposing partial snapshots.
+// parsing, and output. Encoding emits one top-level table at a time so completed tables do not overlap in memory;
+// partial snapshots are never returned.
 module;
 
 #include <nlohmann/json.hpp>
@@ -217,6 +218,10 @@ public:
     /// @return True when the serialized form would exceed the configured maximum.
     [[nodiscard]] bool exceeded_limit() const noexcept { return exceeded_limit_; }
 
+    /// Reports bytes appended to the final snapshot string without querying or copying its contents.
+    /// @return Number of UTF-8 bytes accepted by this operation's bounded destination.
+    [[nodiscard]] std::size_t bytes_appended() const noexcept { return bytes_appended_; }
+
 protected:
     /// Appends a contiguous serializer chunk after bounded cancellation and size checks.
     /// @param source Pointer to bytes supplied by nlohmann's compact serializer.
@@ -233,6 +238,7 @@ protected:
             return 0;
         }
         destination_.append(source, byte_count);
+        bytes_appended_ += byte_count;
         return count;
     }
 
@@ -249,6 +255,7 @@ protected:
             return traits_type::eof();
         }
         destination_.push_back(traits_type::to_char_type(character));
+        ++bytes_appended_;
         return character;
     }
 
@@ -261,6 +268,148 @@ private:
     std::size_t maximum_bytes_;
     /// True after an append would have exceeded the serialized-size contract.
     bool exceeded_limit_{};
+    /// Exact count of accepted bytes, used for aggregate per-table output telemetry.
+    std::size_t bytes_appended_{};
+};
+
+/// Writes a deterministic JSON object while allowing each large top-level table to be released after emission.
+/// The model codec builds at most one table DOM at a time; this writer preserves the existing compact JSON value
+/// schema while avoiding a second whole-model JSON tree alongside the semantic model and final output string.
+class StreamingJsonObjectWriter final {
+public:
+    /// Binds one writer to the caller's bounded final-output stream.
+    /// @param output Stream backed by the codec's cancellation- and byte-limited string buffer.
+    /// @param buffer Destination counter used to measure completed table payload sizes without copying bytes.
+    StreamingJsonObjectWriter(std::ostream& output, CancellableJsonOutputBuffer& buffer)
+        : output_(output), buffer_(buffer) {}
+
+    /// Opens the single top-level JSON object owned by this writer.
+    /// @return No value; later property writes are appended in their deterministic construction order.
+    void begin() {
+        output_.put('{');
+    }
+
+    /// Streams scalar/header properties currently staged in a small JSON object and releases that object.
+    /// @param properties Temporary header or trailing-property map owned by the encoder.
+    /// @return No value; all properties are serialized and the source map is cleared before returning.
+    void write_properties(Json& properties) {
+        if (!properties.is_object())
+            throw std::logic_error{"Semantic snapshot JSON header is not an object"};
+        for (auto iterator = properties.begin(); iterator != properties.end(); ++iterator)
+            write_property(iterator.key(), iterator.value());
+        properties.clear();
+    }
+
+    /// Starts one top-level array and records its payload boundary for aggregate size telemetry.
+    /// @param name Stable schema key for this table; keys are source-controlled ASCII identifiers.
+    /// @return No value; exactly one array may be open at a time.
+    void begin_array(std::string_view name) {
+        if (array_open_)
+            throw std::logic_error{"Semantic snapshot table arrays cannot be nested at the top level"};
+        begin_property(name);
+        output_.put('[');
+        array_open_ = true;
+        first_array_row_ = true;
+        array_payload_start_ = buffer_.bytes_appended();
+    }
+
+    /// Serializes one temporary row and drops its JSON representation before the next model row is visited.
+    /// @param row Value for one table row; ownership remains with the caller and is released at its scope boundary.
+    /// @return No value; row order is preserved exactly as supplied by the immutable model.
+    void write_array_row(const Json& row) {
+        if (!array_open_)
+            throw std::logic_error{"Semantic snapshot array row has no active table"};
+        if (!first_array_row_)
+            output_.put(',');
+        output_ << row;
+        first_array_row_ = false;
+        if (array_row_count_ != std::numeric_limits<std::uint64_t>::max())
+            ++array_row_count_;
+    }
+
+    /// Closes one table and updates bounded aggregate counters.
+    /// @return No value; table rows have already been serialized in canonical model order.
+    void end_array() {
+        if (!array_open_)
+            throw std::logic_error{"Semantic snapshot table close has no active array"};
+        const auto payload_bytes = buffer_.bytes_appended() - array_payload_start_;
+        largest_table_payload_bytes_ = std::max(largest_table_payload_bytes_, payload_bytes);
+        output_.put(']');
+        if (table_count_ != std::numeric_limits<std::uint64_t>::max())
+            ++table_count_;
+        array_open_ = false;
+    }
+
+    /// Writes one non-array property such as the final model statistics object.
+    /// @param name Stable schema key for this value; keys are source-controlled ASCII identifiers.
+    /// @param value JSON value emitted immediately without retaining another top-level copy.
+    /// @return No value; the property is appended to the final destination stream.
+    void write_property(std::string_view name, const Json& value) {
+        if (array_open_)
+            throw std::logic_error{"Semantic snapshot property cannot interrupt an open table"};
+        begin_property(name);
+        output_ << value;
+    }
+
+    /// Closes the top-level object after all arrays and properties have been emitted.
+    /// @return No value; no further properties are accepted by this instance.
+    void finish() {
+        if (array_open_)
+            throw std::logic_error{"Semantic snapshot object cannot close with an open table"};
+        output_.put('}');
+        finished_ = true;
+    }
+
+    /// Returns the number of streamed top-level array tables.
+    /// @return Aggregate table count suitable for bounded span/log attributes.
+    [[nodiscard]] std::uint64_t table_count() const noexcept { return table_count_; }
+
+    /// Returns the total number of streamed model rows across tables.
+    /// @return Saturating aggregate row count.
+    [[nodiscard]] std::uint64_t array_row_count() const noexcept { return array_row_count_; }
+
+    /// Returns the largest serialized array payload emitted by this model.
+    /// @return Largest array payload bytes, excluding its key and delimiters.
+    [[nodiscard]] std::size_t largest_table_payload_bytes() const noexcept {
+        return largest_table_payload_bytes_;
+    }
+
+private:
+    /// Emits a trusted schema key and delimiter while preserving deterministic append order.
+    /// @param name Source-controlled ASCII JSON key with no quotes or control characters.
+    /// @return No value; a comma is emitted after the first property.
+    void begin_property(std::string_view name) {
+        if (finished_)
+            throw std::logic_error{"Semantic snapshot JSON object is already closed"};
+        if (!first_property_)
+            output_.put(',');
+        // All callers use fixed English schema identifiers, so this avoids constructing an escaped key string.
+        output_.put('"');
+        output_.write(name.data(), static_cast<std::streamsize>(name.size()));
+        output_ << "\":";
+        first_property_ = false;
+    }
+
+    /// Bounded destination stream that owns the only serialized snapshot copy.
+    std::ostream& output_;
+    /// Output byte counter for per-table payload telemetry.
+    CancellableJsonOutputBuffer& buffer_;
+    /// Whether a non-array property has already been written.
+    bool first_property_{true};
+    /// Whether a top-level array is currently open.
+    bool array_open_{};
+    /// Whether the currently open array has emitted a row.
+    bool first_array_row_{true};
+    /// Whether the top-level object has already been closed.
+    bool finished_{};
+    /// Output byte offset at the opening bracket for the current table.
+    std::size_t array_payload_start_{};
+    /// Number of top-level semantic tables emitted.
+    std::uint64_t table_count_{};
+    /// Number of rows emitted across all tables.
+    std::uint64_t array_row_count_{};
+    /// Largest serialized top-level array payload observed.
+    std::size_t largest_table_payload_bytes_{};
 };
 
 /// Iterates a bounded sequence of zero-based table indexes through the same shared row-polling cadence.
@@ -769,12 +918,13 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }) == physical_ranges.end();
 }
 
-/// Encodes one semantic model into a versioned JSON value with deterministic field names.
+/// Streams one semantic model into a versioned JSON object without retaining all table DOMs simultaneously.
 /// @param model Immutable semantic relations and their dense source references.
 /// @param cancellation Operation-scoped poller that bounds visits to large semantic tables.
-/// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
-[[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model,
-                                     SnapshotCodecCancellation& cancellation) {
+/// @param writer Final-output writer that emits each table row and releases temporary JSON values promptly.
+/// @return No value; the complete object is written into the caller's bounded stream.
+void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancellation& cancellation,
+                        StreamingJsonObjectWriter& writer) {
     cancellation.set_stage("model_materialization");
     Json data_manifest{{"manifest_version", model.data_manifest.manifest_version},
                        {"snapshot_version", model.data_manifest.snapshot_version},
@@ -862,19 +1012,24 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                       {"space", module.load_base.space.name()},
                                       {"load_base", module.load_base.offset},
                                       {"image_size", module.image_size}});
-    auto& lifetime_contracts = root["external_lifetime_effect_contracts"] = Json::array();
+    writer.write_properties(root);
+
+    writer.begin_array("external_lifetime_effect_contracts");
     for (const auto& contract : cancellable_rows(model.external_lifetime_effect_contracts, cancellation))
-        lifetime_contracts.push_back(Json{{"id", contract.contract_id},
-                                          {"space", contract.target_entry.space.name()},
-                                          {"entry", contract.target_entry.offset},
-                                          {"may_end_any_object_lifetime",
-                                           contract.may_end_any_object_lifetime}});
-    auto& memory_no_write_contracts = root["external_memory_no_write_contracts"] = Json::array();
+        writer.write_array_row(Json{{"id", contract.contract_id},
+                                    {"space", contract.target_entry.space.name()},
+                                    {"entry", contract.target_entry.offset},
+                                    {"may_end_any_object_lifetime", contract.may_end_any_object_lifetime}});
+    writer.end_array();
+
+    writer.begin_array("external_memory_no_write_contracts");
     for (const auto& contract : cancellable_rows(model.external_memory_no_write_contracts, cancellation))
-        memory_no_write_contracts.push_back(Json{{"id", contract.contract_id},
-                                                  {"space", contract.target_entry.space.name()},
-                                                  {"entry", contract.target_entry.offset}});
-    auto& functions = root["functions"] = Json::array();
+        writer.write_array_row(Json{{"id", contract.contract_id},
+                                    {"space", contract.target_entry.space.name()},
+                                    {"entry", contract.target_entry.offset}});
+    writer.end_array();
+
+    writer.begin_array("functions");
     for (const auto& function : cancellable_rows(model.functions, cancellation)) {
         Json source_body_ranges = Json::array();
         for (const auto& range : cancellable_rows(function.source_body_ranges, cancellation))
@@ -888,88 +1043,96 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                               {"instruction_count", range.instruction_count},
                                               {"content_id", range.content_id},
                                               {"stability", std::to_underlying(range.stability)}});
-        functions.push_back(Json{{"key", encode_function_key(function.function)},
-                                 {"anchor", function.function_anchor},
-                                 {"anchor_material", function.function_anchor_material},
-                                 {"content", function.function_content_id},
-                                 {"source_body_manifest_id", function.source_body_manifest_id},
-                                 {"source_body_content_id", function.source_body_content_id
-                                      ? Json(*function.source_body_content_id) : Json(nullptr)},
-                                 {"source_instruction_count", function.source_instruction_count},
-                                 {"source_exact_instruction_count", function.source_exact_instruction_count},
-                                 {"source_observed_byte_count", function.source_observed_byte_count},
-                                 {"source_body_bytes_complete", function.source_body_bytes_complete},
-                                 {"source_body_ranges", std::move(source_body_ranges)},
-                                 {"module_identity", function.module_identity
-                                                          ? Json(*function.module_identity) : Json(nullptr)},
-                                 {"module_relative_entry", function.module_relative_entry
-                                                                ? Json(*function.module_relative_entry)
-                                                                : Json(nullptr)},
-                                 {"operations", function.operation_count},
-                                 {"values", function.value_count},
-                                 {"calling_convention_profile", function.calling_convention_profile
-                                      ? encode_abi_profile(*function.calling_convention_profile) : Json(nullptr)},
-                                 {"machine_effect_profile", function.machine_effect_profile
-                                      ? encode_effect_profile(*function.machine_effect_profile) : Json(nullptr)},
-                                 {"memory_big_endian", function.memory_big_endian
-                                      ? Json(*function.memory_big_endian) : Json(nullptr)}});
+        writer.write_array_row(Json{{"key", encode_function_key(function.function)},
+                                    {"anchor", function.function_anchor},
+                                    {"anchor_material", function.function_anchor_material},
+                                    {"content", function.function_content_id},
+                                    {"source_body_manifest_id", function.source_body_manifest_id},
+                                    {"source_body_content_id", function.source_body_content_id
+                                         ? Json(*function.source_body_content_id) : Json(nullptr)},
+                                    {"source_instruction_count", function.source_instruction_count},
+                                    {"source_exact_instruction_count", function.source_exact_instruction_count},
+                                    {"source_observed_byte_count", function.source_observed_byte_count},
+                                    {"source_body_bytes_complete", function.source_body_bytes_complete},
+                                    {"source_body_ranges", std::move(source_body_ranges)},
+                                    {"module_identity", function.module_identity
+                                                             ? Json(*function.module_identity) : Json(nullptr)},
+                                    {"module_relative_entry", function.module_relative_entry
+                                                                   ? Json(*function.module_relative_entry)
+                                                                   : Json(nullptr)},
+                                    {"operations", function.operation_count},
+                                    {"values", function.value_count},
+                                    {"calling_convention_profile", function.calling_convention_profile
+                                         ? encode_abi_profile(*function.calling_convention_profile) : Json(nullptr)},
+                                    {"machine_effect_profile", function.machine_effect_profile
+                                         ? encode_effect_profile(*function.machine_effect_profile) : Json(nullptr)},
+                                    {"memory_big_endian", function.memory_big_endian
+                                         ? Json(*function.memory_big_endian) : Json(nullptr)}});
     }
+    writer.end_array();
 
-    auto& occurrences = root["occurrences"] = Json::array();
+    writer.begin_array("occurrences");
     for (const auto& occurrence : cancellable_rows(model.occurrences, cancellation))
-        occurrences.push_back(Json{{"function", occurrence.function_index},
-                                   {"kind", std::to_underlying(occurrence.kind)},
-                                   {"local_id", occurrence.local_id},
-                                   {"exact_group", occurrence.exact_value_group},
-                                   {"semantic_domain", occurrence.semantic_domain}});
+        writer.write_array_row(Json{{"function", occurrence.function_index},
+                                    {"kind", std::to_underlying(occurrence.kind)},
+                                    {"local_id", occurrence.local_id},
+                                    {"exact_group", occurrence.exact_value_group},
+                                    {"semantic_domain", occurrence.semantic_domain}});
+    writer.end_array();
 
-    auto& node_index = root["node_index"] = Json::array();
+    writer.begin_array("node_index");
     for (const auto& entry : cancellable_rows(model.node_index, cancellation))
-        node_index.push_back(Json{{"function", entry.function_index},
-                                  {"kind", std::to_underlying(entry.kind)},
-                                  {"local_id", entry.local_id},
-                                  {"occurrence", entry.occurrence_index},
-                                  {"stable_anchor", entry.stable_anchor},
-                                  {"canonical_identity", entry.canonical_identity},
-                                  {"stability", std::to_underlying(entry.stability)}});
+        writer.write_array_row(Json{{"function", entry.function_index},
+                                    {"kind", std::to_underlying(entry.kind)},
+                                    {"local_id", entry.local_id},
+                                    {"occurrence", entry.occurrence_index},
+                                    {"stable_anchor", entry.stable_anchor},
+                                    {"canonical_identity", entry.canonical_identity},
+                                    {"stability", std::to_underlying(entry.stability)}});
+    writer.end_array();
 
-    auto& cfg_edge_identities = root["cfg_edge_identities"] = Json::array();
+    writer.begin_array("cfg_edge_identities");
     for (const auto& edge : cancellable_rows(model.cfg_edge_identities, cancellation))
-        cfg_edge_identities.push_back(Json{{"function", edge.function_index}, {"local_id", edge.local_id},
-                                           {"stable_anchor", edge.stable_anchor},
-                                           {"canonical_identity", edge.canonical_identity},
-                                           {"stability", std::to_underlying(edge.stability)}});
+        writer.write_array_row(Json{{"function", edge.function_index}, {"local_id", edge.local_id},
+                                    {"stable_anchor", edge.stable_anchor},
+                                    {"canonical_identity", edge.canonical_identity},
+                                    {"stability", std::to_underlying(edge.stability)}});
+    writer.end_array();
 
-    auto& global_storage_identities = root["global_storage_identities"] = Json::array();
+    writer.begin_array("global_storage_identities");
     for (const auto& storage : cancellable_rows(model.global_storage_identities, cancellation))
-        global_storage_identities.push_back(Json{{"stable_anchor", storage.stable_anchor},
-                                                 {"canonical_identity", storage.canonical_identity},
-                                                 {"memory_space", storage.memory_space},
-                                                 {"module_identity", storage.module_identity
-                                                      ? Json(*storage.module_identity) : Json(nullptr)},
-                                                 {"module_relative_start", storage.module_relative_start
-                                                      ? Json(*storage.module_relative_start) : Json(nullptr)},
-                                                 {"absolute_start", storage.absolute_start},
-                                                 {"size_bytes", storage.size_bytes},
-                                                 {"stability", std::to_underlying(storage.stability)},
-                                                 {"access_operation_occurrences",
-                                                  storage.access_operation_occurrences}});
+        writer.write_array_row(Json{{"stable_anchor", storage.stable_anchor},
+                                    {"canonical_identity", storage.canonical_identity},
+                                    {"memory_space", storage.memory_space},
+                                    {"module_identity", storage.module_identity
+                                         ? Json(*storage.module_identity) : Json(nullptr)},
+                                    {"module_relative_start", storage.module_relative_start
+                                         ? Json(*storage.module_relative_start) : Json(nullptr)},
+                                    {"absolute_start", storage.absolute_start},
+                                    {"size_bytes", storage.size_bytes},
+                                    {"stability", std::to_underlying(storage.stability)},
+                                    {"access_operation_occurrences", storage.access_operation_occurrences}});
+    writer.end_array();
 
-    auto& exact_groups = root["exact_value_groups"] = Json::array();
+    writer.begin_array("exact_value_groups");
     for (const auto& group : cancellable_rows(model.exact_value_groups, cancellation))
-        exact_groups.push_back(Json{{"id", group.id}, {"members", group.members}});
+        writer.write_array_row(Json{{"id", group.id}, {"members", group.members}});
+    writer.end_array();
 
-    auto& domains = root["semantic_domains"] = Json::array();
+    writer.begin_array("semantic_domains");
     for (const auto& domain : cancellable_rows(model.semantic_domains, cancellation))
-        domains.push_back(Json{{"id", domain.id}, {"members", domain.members},
-                               {"rules", domain.propagation_rules}});
+        writer.write_array_row(Json{{"id", domain.id}, {"members", domain.members},
+                                    {"rules", domain.propagation_rules}});
+    writer.end_array();
 
-    auto& tags = root["tag_assignments"] = Json::array();
+    writer.begin_array("tag_assignments");
     for (const auto& tag : cancellable_rows(model.tag_assignments, cancellation))
-        tags.push_back(Json{{"tag", tag.tag}, {"domain", tag.semantic_domain},
-                            {"context", tag.context_id}, {"strength", std::to_underlying(tag.strength)}});
+        writer.write_array_row(Json{{"tag", tag.tag}, {"domain", tag.semantic_domain},
+                                    {"context", tag.context_id},
+                                    {"strength", std::to_underlying(tag.strength)}});
+    writer.end_array();
 
-    auto& objects = root["object_groups"] = Json::array();
+    writer.begin_array("object_groups");
     for (const auto& object : cancellable_rows(model.object_groups, cancellation)) {
         Json encoded{{"id", object.id}, {"roots", object.root_occurrences},
                      {"fields", object.field_indexes}, {"related", object.related_object_groups},
@@ -992,24 +1155,26 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                      ? Json(*object.origin->function_scope) : Json(nullptr)},
                 {"strength", std::to_underlying(object.origin->strength)}};
         }
-        objects.push_back(std::move(encoded));
+        writer.write_array_row(encoded);
     }
+    writer.end_array();
 
-    auto& abstract_regions = root["abstract_regions"] = Json::array();
+    writer.begin_array("abstract_regions");
     for (const auto& region : cancellable_rows(model.abstract_regions, cancellation))
-        abstract_regions.push_back(Json{{"id", region.id},
-                                        {"kind", std::to_underlying(region.kind)},
-                                        {"stable_identity", region.stable_identity},
-                                        {"address", region.address
-                                             ? Json{{"space", region.address->space.name()},
-                                                    {"offset", region.address->offset}}
-                                             : Json(nullptr)},
-                                        {"function_scope", region.function_scope
-                                             ? Json(*region.function_scope) : Json(nullptr)},
-                                        {"lifetime_epoch", region.lifetime_epoch},
-                                        {"open_world", region.open_world}});
+        writer.write_array_row(Json{{"id", region.id},
+                                    {"kind", std::to_underlying(region.kind)},
+                                    {"stable_identity", region.stable_identity},
+                                    {"address", region.address
+                                         ? Json{{"space", region.address->space.name()},
+                                                {"offset", region.address->offset}}
+                                         : Json(nullptr)},
+                                    {"function_scope", region.function_scope
+                                         ? Json(*region.function_scope) : Json(nullptr)},
+                                    {"lifetime_epoch", region.lifetime_epoch},
+                                    {"open_world", region.open_world}});
+    writer.end_array();
 
-    auto& layout_shapes = root["observed_layout_shapes"] = Json::array();
+    writer.begin_array("observed_layout_shapes");
     for (const auto& shape : cancellable_rows(model.observed_layout_shapes, cancellation)) {
         Json fields = Json::array();
         for (const auto& field : cancellable_rows(shape.fields, cancellation))
@@ -1027,39 +1192,44 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                    }()},
                                   {"read", field.read_observed},
                                   {"write", field.write_observed}});
-        layout_shapes.push_back(Json{{"id", shape.id},
-                                     {"fields", std::move(fields)},
-                                     {"object_groups", shape.object_groups},
-                                     {"support_fields", shape.support_field_indexes},
-                                     {"all_member_groups_complete", shape.all_member_groups_complete}});
+        writer.write_array_row(Json{{"id", shape.id},
+                                    {"fields", std::move(fields)},
+                                    {"object_groups", shape.object_groups},
+                                    {"support_fields", shape.support_field_indexes},
+                                    {"all_member_groups_complete", shape.all_member_groups_complete}});
     }
+    writer.end_array();
 
-    auto& fields = root["fields"] = Json::array();
+    writer.begin_array("fields");
     for (const auto& field : cancellable_rows(model.fields, cancellation)) {
         Json terms = Json::array();
         for (const auto& term : cancellable_rows(field.address_terms, cancellation))
             terms.push_back(Json{{"index", term.index_occurrence}, {"stride", term.stride_bytes}});
-        fields.push_back(Json{{"owner", field.owner_group}, {"offset", field.byte_offset},
-                              {"width", field.access_width_bytes}, {"bits", encode_bit_range(field.logical_bits)},
-                              {"bit_mappings", encode_bit_mappings(field.bit_mappings)},
-                              {"array_stride", field.array_stride_bytes ? Json(*field.array_stride_bytes) : Json(nullptr)},
-                              {"address_terms", std::move(terms)},
-                              {"operation", field.operation_occurrence},
-                              {"content", field.content_occurrence ? Json(*field.content_occurrence) : Json(nullptr)},
-                              {"guard", field.guard}, {"strength", std::to_underlying(field.strength)},
-                              {"context", field.context_id}, {"write", field.is_write},
-                              {"user_hypothesis_id", field.user_hypothesis_id},
-                              {"projection_source_field", field.projection_source_field
-                                   ? Json(*field.projection_source_field) : Json(nullptr)},
-                              {"projection_call_occurrence", field.projection_call_occurrence
-                                   ? Json(*field.projection_call_occurrence) : Json(nullptr)},
-                              {"projection_actual_occurrence", field.projection_actual_occurrence
-                                   ? Json(*field.projection_actual_occurrence) : Json(nullptr)},
-                              {"projection_byte_displacement", field.projection_byte_displacement
-                                   ? Json(*field.projection_byte_displacement) : Json(nullptr)}});
+        writer.write_array_row(Json{{"owner", field.owner_group}, {"offset", field.byte_offset},
+                                    {"width", field.access_width_bytes},
+                                    {"bits", encode_bit_range(field.logical_bits)},
+                                    {"bit_mappings", encode_bit_mappings(field.bit_mappings)},
+                                    {"array_stride", field.array_stride_bytes
+                                         ? Json(*field.array_stride_bytes) : Json(nullptr)},
+                                    {"address_terms", std::move(terms)},
+                                    {"operation", field.operation_occurrence},
+                                    {"content", field.content_occurrence
+                                         ? Json(*field.content_occurrence) : Json(nullptr)},
+                                    {"guard", field.guard}, {"strength", std::to_underlying(field.strength)},
+                                    {"context", field.context_id}, {"write", field.is_write},
+                                    {"user_hypothesis_id", field.user_hypothesis_id},
+                                    {"projection_source_field", field.projection_source_field
+                                         ? Json(*field.projection_source_field) : Json(nullptr)},
+                                    {"projection_call_occurrence", field.projection_call_occurrence
+                                         ? Json(*field.projection_call_occurrence) : Json(nullptr)},
+                                    {"projection_actual_occurrence", field.projection_actual_occurrence
+                                         ? Json(*field.projection_actual_occurrence) : Json(nullptr)},
+                                    {"projection_byte_displacement", field.projection_byte_displacement
+                                         ? Json(*field.projection_byte_displacement) : Json(nullptr)}});
     }
+    writer.end_array();
 
-    auto& memory_state_facts = root["memory_state_facts"] = Json::array();
+    writer.begin_array("memory_state_facts");
     for (const auto& fact : cancellable_rows(model.memory_state_facts, cancellation)) {
         Json alternatives = Json::array();
         for (const auto& alternative : cancellable_rows(fact.alternatives, cancellation)) {
@@ -1113,55 +1283,58 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                         {"invocation_routes", std::move(invocation_routes)},
                                         {"invocation_routes_complete", alternative.invocation_routes_complete}});
         }
-        memory_state_facts.push_back(Json{{"owner", fact.owner_group},
-                                          {"offset", fact.byte_offset},
-                                          {"width", fact.access_width_bytes},
-                                          {"logical_bits", encode_bit_range(fact.logical_bits)},
-                                          {"bit_mappings", encode_bit_mappings(fact.bit_mappings)},
-                                          {"access_operation", fact.access_operation_occurrence},
-                                          {"context", fact.context_id},
-                                          {"alternatives", std::move(alternatives)},
-                                          {"complete", fact.complete},
-                                          {"strength", std::to_underlying(fact.strength)}});
+        writer.write_array_row(Json{{"owner", fact.owner_group},
+                                    {"offset", fact.byte_offset},
+                                    {"width", fact.access_width_bytes},
+                                    {"logical_bits", encode_bit_range(fact.logical_bits)},
+                                    {"bit_mappings", encode_bit_mappings(fact.bit_mappings)},
+                                    {"access_operation", fact.access_operation_occurrence},
+                                    {"context", fact.context_id},
+                                    {"alternatives", std::move(alternatives)},
+                                    {"complete", fact.complete},
+                                    {"strength", std::to_underlying(fact.strength)}});
     }
+    writer.end_array();
 
-    auto& points_to_facts = root["points_to_facts"] = Json::array();
+    writer.begin_array("points_to_facts");
     for (const auto& fact : cancellable_rows(model.points_to_facts, cancellation))
-        points_to_facts.push_back(Json{{"pointer", fact.pointer_occurrence},
-                                       {"region", fact.region_id},
-                                       {"target_group", fact.target_object_group
-                                            ? Json(*fact.target_object_group) : Json(nullptr)},
-                                       {"context", fact.context_id},
-                                       {"supports", fact.support_occurrences},
-                                       {"strength", std::to_underlying(fact.strength)},
-                                       {"target_set_open", fact.target_set_open},
-                                       {"region_displacement", fact.byte_displacement
-                                            ? Json(*fact.byte_displacement) : Json(nullptr)}});
+        writer.write_array_row(Json{{"pointer", fact.pointer_occurrence},
+                                    {"region", fact.region_id},
+                                    {"target_group", fact.target_object_group
+                                         ? Json(*fact.target_object_group) : Json(nullptr)},
+                                    {"context", fact.context_id},
+                                    {"supports", fact.support_occurrences},
+                                    {"strength", std::to_underlying(fact.strength)},
+                                    {"target_set_open", fact.target_set_open},
+                                    {"region_displacement", fact.byte_displacement
+                                         ? Json(*fact.byte_displacement) : Json(nullptr)}});
+    writer.end_array();
 
-    auto& pending_dependencies = root["pending_dependencies"] = Json::array();
+    writer.begin_array("pending_dependencies");
     for (const auto& dependency : cancellable_rows(model.pending_dependencies, cancellation))
-        pending_dependencies.push_back(Json{{"source_pointer", dependency.source_pointer_occurrence},
-                                            {"source_region", dependency.source_region_id},
-                                            {"source_target_group", dependency.source_target_object_group
-                                                 ? Json(*dependency.source_target_object_group) : Json(nullptr)},
-                                            {"source_context", dependency.source_context_id},
-                                            {"source_strength", std::to_underlying(dependency.source_strength)},
-                                            {"source_target_set_open", dependency.source_target_set_open},
-                                            {"source_byte_displacement", dependency.source_byte_displacement
-                                                 ? Json(*dependency.source_byte_displacement) : Json(nullptr)},
-                                            {"relation", dependency.relation_index},
-                                            {"destination", dependency.destination_occurrence},
-                                            {"bit_demand", encode_bit_range(dependency.bit_demand)},
-                                            {"role", std::to_underlying(dependency.role)},
-                                            {"context", dependency.context_id},
-                                            {"memory_epoch_fact", dependency.memory_epoch_fact_index
-                                                 ? Json(*dependency.memory_epoch_fact_index) : Json(nullptr)},
-                                            {"transfer_ordinal", dependency.transfer_ordinal
-                                                 ? Json(*dependency.transfer_ordinal) : Json(nullptr)}});
+        writer.write_array_row(Json{{"source_pointer", dependency.source_pointer_occurrence},
+                                    {"source_region", dependency.source_region_id},
+                                    {"source_target_group", dependency.source_target_object_group
+                                         ? Json(*dependency.source_target_object_group) : Json(nullptr)},
+                                    {"source_context", dependency.source_context_id},
+                                    {"source_strength", std::to_underlying(dependency.source_strength)},
+                                    {"source_target_set_open", dependency.source_target_set_open},
+                                    {"source_byte_displacement", dependency.source_byte_displacement
+                                         ? Json(*dependency.source_byte_displacement) : Json(nullptr)},
+                                    {"relation", dependency.relation_index},
+                                    {"destination", dependency.destination_occurrence},
+                                    {"bit_demand", encode_bit_range(dependency.bit_demand)},
+                                    {"role", std::to_underlying(dependency.role)},
+                                    {"context", dependency.context_id},
+                                    {"memory_epoch_fact", dependency.memory_epoch_fact_index
+                                         ? Json(*dependency.memory_epoch_fact_index) : Json(nullptr)},
+                                    {"transfer_ordinal", dependency.transfer_ordinal
+                                         ? Json(*dependency.transfer_ordinal) : Json(nullptr)}});
+    writer.end_array();
 
-    auto& escape_facts = root["escape_facts"] = Json::array();
+    writer.begin_array("escape_facts");
     for (const auto& fact : cancellable_rows(model.escape_facts, cancellation))
-        escape_facts.push_back(Json{{"region", fact.region_id},
+        writer.write_array_row(Json{{"region", fact.region_id},
                                     {"pointer", fact.pointer_occurrence},
                                     {"sink", std::to_underlying(fact.sink)},
                                     {"boundary", fact.boundary_occurrence
@@ -1171,32 +1344,32 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                     {"target_set_open", fact.target_set_open},
                                     {"region_displacement", fact.byte_displacement
                                          ? Json(*fact.byte_displacement) : Json(nullptr)}});
+    writer.end_array();
 
-    auto& relations = root["relations"] = Json::array();
+    writer.begin_array("relations");
     for (const auto& relation : cancellable_rows(model.relations, cancellation)) {
-        relations.push_back(Json{{"kind", std::to_underlying(relation.kind)},
-                                 {"source", relation.source_occurrence},
-                                 {"destination", relation.destination_occurrence},
-                                 {"source_bits", encode_bit_range(relation.source_bits)},
-                                 {"destination_bits", encode_bit_range(relation.destination_bits)},
-                                 {"boundary", relation.boundary_occurrence
-                                                   ? Json(*relation.boundary_occurrence)
-                                                   : Json(nullptr)},
-                                 {"context", relation.context_id},
-                                 {"supports", relation.support_occurrences},
-                                 {"strength", std::to_underlying(relation.strength)},
-                                 {"guard", relation.guard},
-                                 {"transformation", std::to_underlying(relation.transformation)},
-                                 {"user_hypothesis_id", relation.user_hypothesis_id},
-                                 {"environment_contract_id", relation.environment_contract_id},
-                                 {"byte_displacement", relation.byte_displacement
-                                                              ? Json(*relation.byte_displacement)
-                                                              : Json(nullptr)}});
+        writer.write_array_row(Json{{"kind", std::to_underlying(relation.kind)},
+                                    {"source", relation.source_occurrence},
+                                    {"destination", relation.destination_occurrence},
+                                    {"source_bits", encode_bit_range(relation.source_bits)},
+                                    {"destination_bits", encode_bit_range(relation.destination_bits)},
+                                    {"boundary", relation.boundary_occurrence
+                                                      ? Json(*relation.boundary_occurrence) : Json(nullptr)},
+                                    {"context", relation.context_id},
+                                    {"supports", relation.support_occurrences},
+                                    {"strength", std::to_underlying(relation.strength)},
+                                    {"guard", relation.guard},
+                                    {"transformation", std::to_underlying(relation.transformation)},
+                                    {"user_hypothesis_id", relation.user_hypothesis_id},
+                                    {"environment_contract_id", relation.environment_contract_id},
+                                    {"byte_displacement", relation.byte_displacement
+                                         ? Json(*relation.byte_displacement) : Json(nullptr)}});
     }
+    writer.end_array();
 
-    auto& machine_data_reads = root["machine_data_reads"] = Json::array();
+    writer.begin_array("machine_data_reads");
     for (const auto& read : cancellable_rows(model.machine_data_reads, cancellation))
-        machine_data_reads.push_back(Json{
+        writer.write_array_row(Json{
             {"load_occurrence", read.load_occurrence},
             {"space", read.address.space.name()},
             {"address", read.address.offset},
@@ -1209,8 +1382,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                      : Json(nullptr)},
             {"resolution", std::to_underlying(read.resolution)},
             {"image_content_id", read.image_content_id ? Json(*read.image_content_id) : Json(nullptr)}});
+    writer.end_array();
 
-    auto& indirect_targets = root["indirect_call_targets"] = Json::array();
+    writer.begin_array("indirect_call_targets");
     for (const auto& target : cancellable_rows(model.indirect_call_targets, cancellation)) {
         Json entries = Json::array();
         for (const auto& entry : cancellable_rows(target.candidate_entries, cancellation))
@@ -1221,16 +1395,17 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                             {"destination", edge.destination_occurrence},
                                             {"kind", std::to_underlying(edge.kind)},
                                             {"strength", std::to_underlying(edge.strength)}});
-        indirect_targets.push_back(Json{{"call_occurrence", target.call_occurrence},
-                                        {"image_reads", target.image_read_indexes},
-                                        {"value_flow_edges", std::move(value_flow_edges)},
-                                        {"candidate_functions", target.candidate_function_indexes},
-                                        {"candidate_entries", std::move(entries)},
-                                        {"residual_unknown", target.residual_unknown},
-                                        {"expression_complete", target.expression_resolution_complete}});
+        writer.write_array_row(Json{{"call_occurrence", target.call_occurrence},
+                                    {"image_reads", target.image_read_indexes},
+                                    {"value_flow_edges", std::move(value_flow_edges)},
+                                    {"candidate_functions", target.candidate_function_indexes},
+                                    {"candidate_entries", std::move(entries)},
+                                    {"residual_unknown", target.residual_unknown},
+                                    {"expression_complete", target.expression_resolution_complete}});
     }
+    writer.end_array();
 
-    auto& virtual_table_metadata = root["virtual_table_metadata"] = Json::array();
+    writer.begin_array("virtual_table_metadata");
     for (const auto& fact : cancellable_rows(model.virtual_table_metadata, cancellation)) {
         Json reads = Json::array();
         for (const auto& read : cancellable_rows(fact.reads, cancellation))
@@ -1242,7 +1417,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                  {"resolution", std::to_underlying(read.resolution)},
                                  {"image_content_id", read.image_content_id
                                       ? Json(*read.image_content_id) : Json(nullptr)}});
-        virtual_table_metadata.push_back(
+        writer.write_array_row(
             Json{{"call_occurrences", fact.call_occurrences},
                  {"table_address_point_space", fact.table_address_point.space.name()},
                  {"table_address_point", fact.table_address_point.offset},
@@ -1260,38 +1435,41 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                  {"base_class_count", fact.base_class_count ? Json(*fact.base_class_count) : Json(nullptr)},
                  {"unresolved_reason", fact.unresolved_reason}, {"reads", std::move(reads)}});
     }
+    writer.end_array();
 
-    auto& types = root["type_evidence"] = Json::array();
+    writer.begin_array("type_evidence");
     for (const auto& evidence : cancellable_rows(model.type_evidence, cancellation))
-        types.push_back(Json{{"subject", evidence.subject_occurrence},
-                             {"kind", std::to_underlying(evidence.kind)},
-                             {"width", evidence.bit_width},
-                             {"provenance", evidence.provenance_occurrence},
-                             {"strength", std::to_underlying(evidence.strength)},
-                             {"context", evidence.context_id},
-                             {"bound", std::to_underlying(evidence.bound_kind)},
-                             {"pointer_capability", std::to_underlying(evidence.pointer_capability)}});
+        writer.write_array_row(Json{{"subject", evidence.subject_occurrence},
+                                    {"kind", std::to_underlying(evidence.kind)},
+                                    {"width", evidence.bit_width},
+                                    {"provenance", evidence.provenance_occurrence},
+                                    {"strength", std::to_underlying(evidence.strength)},
+                                    {"context", evidence.context_id},
+                                    {"bound", std::to_underlying(evidence.bound_kind)},
+                                    {"pointer_capability", std::to_underlying(evidence.pointer_capability)}});
+    writer.end_array();
 
-    auto& uses = root["use_observations"] = Json::array();
+    writer.begin_array("use_observations");
     for (const auto& use : cancellable_rows(model.use_observations, cancellation))
-        uses.push_back(Json{{"subject", use.subject_occurrence},
-                            {"provenance", use.provenance_occurrence},
-                            {"role", std::to_underlying(use.role)},
-                            {"operation_input_ordinal", use.operation_input_ordinal
-                                                              ? Json(*use.operation_input_ordinal) : Json(nullptr)},
-                            {"abi_argument_ordinal", use.abi_argument_ordinal
-                                                          ? Json(*use.abi_argument_ordinal) : Json(nullptr)},
-                            {"related", use.related_occurrence ? Json(*use.related_occurrence) : Json(nullptr)},
-                            {"relation", use.relation_index ? Json(*use.relation_index) : Json(nullptr)},
-                            {"subject_bits", use.subject_bits
-                                                   ? Json{{"begin", use.subject_bits->begin_bit},
-                                                          {"end", use.subject_bits->end_bit}}
-                                                   : Json(nullptr)},
-                            {"width", use.bit_width},
-                            {"context", use.context_id},
-                            {"strength", std::to_underlying(use.strength)}});
+        writer.write_array_row(Json{{"subject", use.subject_occurrence},
+                                    {"provenance", use.provenance_occurrence},
+                                    {"role", std::to_underlying(use.role)},
+                                    {"operation_input_ordinal", use.operation_input_ordinal
+                                         ? Json(*use.operation_input_ordinal) : Json(nullptr)},
+                                    {"abi_argument_ordinal", use.abi_argument_ordinal
+                                         ? Json(*use.abi_argument_ordinal) : Json(nullptr)},
+                                    {"related", use.related_occurrence
+                                         ? Json(*use.related_occurrence) : Json(nullptr)},
+                                    {"relation", use.relation_index ? Json(*use.relation_index) : Json(nullptr)},
+                                    {"subject_bits", use.subject_bits
+                                         ? Json{{"begin", use.subject_bits->begin_bit},
+                                                {"end", use.subject_bits->end_bit}} : Json(nullptr)},
+                                    {"width", use.bit_width},
+                                    {"context", use.context_id},
+                                    {"strength", std::to_underlying(use.strength)}});
+    writer.end_array();
 
-    auto& contexts = root["contexts"] = Json::array();
+    writer.begin_array("contexts");
     for (const auto& context : cancellable_rows(model.contexts, cancellation)) {
         const auto encode_predicate = [](const SemanticGuardPredicate& predicate) {
             return Json{{"left", predicate.left_occurrence},
@@ -1321,38 +1499,40 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             guard_alternatives.push_back(Json{{"complete", alternative.complete},
                                               {"predicates", std::move(predicates)}});
         }
-        contexts.push_back(Json{{"id", context.id},
-                                {"subject", context.subject_occurrence
-                                                ? Json(*context.subject_occurrence)
-                                                : Json(nullptr)},
-                                {"predicate", context.predicate},
-                                {"strength", std::to_underlying(context.strength)},
-                                {"alternatives", context.alternative_contexts},
-                                {"function_index", context.function_index},
-                                {"typed_predicates", std::move(typed_predicates)},
-                                {"guard_alternatives", std::move(guard_alternatives)}});
+        writer.write_array_row(Json{{"id", context.id},
+                                    {"subject", context.subject_occurrence
+                                                    ? Json(*context.subject_occurrence) : Json(nullptr)},
+                                    {"predicate", context.predicate},
+                                    {"strength", std::to_underlying(context.strength)},
+                                    {"alternatives", context.alternative_contexts},
+                                    {"function_index", context.function_index},
+                                    {"typed_predicates", std::move(typed_predicates)},
+                                    {"guard_alternatives", std::move(guard_alternatives)}});
     }
+    writer.end_array();
 
-    auto& frontiers = root["frontiers"] = Json::array();
+    writer.begin_array("frontiers");
     for (const auto& frontier : cancellable_rows(model.frontiers, cancellation))
-        frontiers.push_back(Json{{"reason", frontier.reason},
-                                 {"occurrence", frontier.occurrence ? Json(*frontier.occurrence) : Json(nullptr)},
-                                 {"object", frontier.object_group ? Json(*frontier.object_group) : Json(nullptr)},
-                                 {"explanation", frontier.explanation},
-                                 {"context", frontier.context_id},
-                                 {"bits", encode_bit_range(frontier.bit_range)}});
+        writer.write_array_row(Json{{"reason", frontier.reason},
+                                    {"occurrence", frontier.occurrence
+                                         ? Json(*frontier.occurrence) : Json(nullptr)},
+                                    {"object", frontier.object_group
+                                         ? Json(*frontier.object_group) : Json(nullptr)},
+                                    {"explanation", frontier.explanation},
+                                    {"context", frontier.context_id},
+                                    {"bits", encode_bit_range(frontier.bit_range)}});
+    writer.end_array();
 
     const auto& stats = model.statistics;
-    root["statistics"] = Json{{"functions", stats.functions_scanned},
-                              {"operations", stats.operations_scanned},
-                              {"values", stats.values_scanned},
-                              {"memory_accesses", stats.memory_accesses_scanned},
-                              {"value_flow_transitions", stats.value_flow_transitions},
-                              {"value_flow_queries", stats.value_flow_queries},
-                              {"call_input_queries", stats.call_input_queries},
-                              {"call_output_queries", stats.call_output_queries},
-                              {"pointer_propagation_depth", stats.pointer_propagation_depth}};
-    return root;
+    writer.write_property("statistics", Json{{"functions", stats.functions_scanned},
+                                              {"operations", stats.operations_scanned},
+                                              {"values", stats.values_scanned},
+                                              {"memory_accesses", stats.memory_accesses_scanned},
+                                              {"value_flow_transitions", stats.value_flow_transitions},
+                                              {"value_flow_queries", stats.value_flow_queries},
+                                              {"call_input_queries", stats.call_input_queries},
+                                              {"call_output_queries", stats.call_output_queries},
+                                              {"pointer_propagation_depth", stats.pointer_propagation_depth}});
 }
 
 /// Reads an optional unsigned handle while rejecting negative, fractional, and out-of-range JSON numbers.
@@ -4115,16 +4295,18 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         if (!valid)
             return fail(valid.error(), "model_validation");
 
-        auto value = snapshot_detail::encode_model_value(model, cancellation);
         cancellation.set_stage("json_output");
         cancellation.checkpoint();
         std::string encoded;
         snapshot_detail::CancellableJsonOutputBuffer buffer{encoded, cancellation, maximum_snapshot_bytes};
         std::ostream output{&buffer};
         output.exceptions(std::ios::badbit | std::ios::failbit);
+        snapshot_detail::StreamingJsonObjectWriter writer{output, buffer};
         try {
-            // The JSON stream operator uses the same compact UTF-8, strict-error serializer settings as dump().
-            output << value;
+            // Each table row is serialized immediately, so completed table DOMs never accumulate beside the model.
+            writer.begin();
+            snapshot_detail::encode_model_value(model, cancellation, writer);
+            writer.finish();
             output.flush();
         } catch (const std::ios_base::failure&) {
             if (buffer.exceeded_limit())
@@ -4140,8 +4322,23 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         cancellation.set_stage("serialization_complete");
         cancellation.checkpoint();
         span.attribute("class_recovery.snapshot_codec.snapshot_bytes", static_cast<std::int64_t>(encoded.size()));
+        span.attribute("class_recovery.snapshot_codec.streamed_tables",
+                       static_cast<std::int64_t>(writer.table_count()));
+        span.attribute("class_recovery.snapshot_codec.streamed_rows",
+                       static_cast<std::int64_t>(writer.array_row_count()));
+        span.attribute("class_recovery.snapshot_codec.largest_table_payload_bytes",
+                       static_cast<std::int64_t>(writer.largest_table_payload_bytes()));
         record_progress();
         span.result("ok");
+        telemetry::log(telemetry::Severity::debug, "class_recovery",
+                       "Encoded semantic snapshot with table-scoped JSON staging",
+                       std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded.size())},
+                                  telemetry::Field{"streamed_tables",
+                                                   static_cast<std::int64_t>(writer.table_count())},
+                                  telemetry::Field{"streamed_rows",
+                                                   static_cast<std::int64_t>(writer.array_row_count())},
+                                  telemetry::Field{"largest_table_payload_bytes",
+                                                   static_cast<std::int64_t>(writer.largest_table_payload_bytes())}});
         return encoded;
     } catch (const snapshot_detail::SnapshotCodecAbort&) {
         return fail(cancellation.abort_error(), cancellation.stage());
