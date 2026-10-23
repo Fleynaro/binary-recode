@@ -1297,17 +1297,21 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("points_to_facts");
-    for (const auto& fact : cancellable_rows(model.points_to_facts, cancellation))
+    for (const auto& fact : cancellable_rows(model.points_to_facts, cancellation)) {
+        std::vector<std::uint32_t> supports;
+        for (const auto support : cancellable_rows(semantic_points_to_supports(model, fact), cancellation))
+            supports.push_back(support);
         writer.write_array_row(Json{{"pointer", fact.pointer_occurrence},
                                     {"region", fact.region_id},
                                     {"target_group", fact.target_object_group
                                          ? Json(*fact.target_object_group) : Json(nullptr)},
                                     {"context", fact.context_id},
-                                    {"supports", fact.support_occurrences},
+                                    {"supports", std::move(supports)},
                                     {"strength", std::to_underlying(fact.strength)},
                                     {"target_set_open", fact.target_set_open},
                                     {"region_displacement", fact.byte_displacement
                                          ? Json(*fact.byte_displacement) : Json(nullptr)}});
+    }
     writer.end_array();
 
     writer.begin_array("pending_dependencies");
@@ -2004,7 +2008,16 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 DiagnosticCode::invalid_argument,
                 "Recursive activation ambiguity is valid only for a stack-frame object view"));
     }
+    const auto points_to_support_count = static_cast<std::uint64_t>(model.points_to_support_occurrences.size());
+    std::uint64_t expected_points_to_support_offset{};
     for (const auto& fact : cancellable_rows(model.points_to_facts, cancellation)) {
+        if (fact.support_occurrence_offset != expected_points_to_support_offset ||
+            fact.support_occurrence_offset > points_to_support_count ||
+            fact.support_occurrence_count > points_to_support_count - fact.support_occurrence_offset)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Points-to support ranges must form a contiguous, in-bounds canonical arena"));
+        const auto supports = semantic_points_to_supports(model, fact);
         if (fact.pointer_occurrence >= model.occurrences.size() ||
             model.occurrences[fact.pointer_occurrence].kind != SemanticNodeKind::value ||
             fact.region_id >= model.abstract_regions.size() ||
@@ -2014,16 +2027,22 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             (fact.context_id != std::numeric_limits<std::uint32_t>::max() &&
              fact.context_id >= model.contexts.size()) ||
             std::to_underlying(fact.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
-            !std::ranges::is_sorted(fact.support_occurrences) ||
-            std::ranges::adjacent_find(fact.support_occurrences) != fact.support_occurrences.end() ||
-            std::ranges::any_of(fact.support_occurrences, [&](std::uint32_t support) {
+            fact.support_occurrence_count != supports.size() ||
+            !std::ranges::is_sorted(supports) ||
+            std::ranges::adjacent_find(supports) != supports.end() ||
+            std::ranges::any_of(supports, [&](std::uint32_t support) {
                 return support >= model.occurrences.size();
             }) ||
             (model.abstract_regions[fact.region_id].kind == SemanticAbstractRegionKind::unknown_external &&
              (!fact.target_set_open || fact.strength == SemanticEvidenceStrength::must)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Points-to fact has an invalid pointer, target, context, or certainty"));
+        expected_points_to_support_offset += fact.support_occurrence_count;
     }
+    if (expected_points_to_support_offset != points_to_support_count)
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Points-to support arena contains unreferenced trailing provenance rows"));
     if (model.pending_dependencies.empty()) {
         if (!model.pending_dependency_session_identity.empty() ||
             model.pending_dependency_drain_restores_completeness)
@@ -2098,7 +2117,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                           ? relation.context_id : dependency.source_context_id;
         if ((!forward_direction && !reversed_exact_relation) || (!address_adjustment && !full_value_inclusion) ||
             dependency.bit_demand != relation.source_bits || dependency.context_id != expected_context ||
-            !std::ranges::any_of(model.points_to_facts, [&](const SemanticPointsToFact& fact) {
+            !std::ranges::any_of(model.points_to_facts, [&](const SemanticPointsToFactRow& fact) {
                 return fact.pointer_occurrence == dependency.source_pointer_occurrence &&
                        fact.region_id == dependency.source_region_id &&
                        fact.target_object_group == dependency.source_target_object_group &&
@@ -3194,7 +3213,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 12U: append(destination.observed_layout_shapes, source.observed_layout_shapes); break;
     case 13U: append(destination.fields, source.fields); break;
     case 14U: append(destination.memory_state_facts, source.memory_state_facts); break;
-    case 15U: append(destination.points_to_facts, source.points_to_facts); break;
+    case 15U: append_semantic_points_to_facts(destination, source); break;
     case 16U: destination.pending_dependencies.append_from(source.pending_dependencies); break;
     case 17U: destination.escape_facts.append_from(source.escape_facts); break;
     case 18U: append(destination.relations, source.relations); break;
@@ -3921,7 +3940,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "Points-to fact has an unknown evidence strength"));
-                model.points_to_facts.push_back(SemanticPointsToFact{
+                append_semantic_points_to_fact(model, SemanticPointsToFact{
                     row.at("pointer").get<std::uint32_t>(), row.at("region").get<std::uint32_t>(),
                     *target_group, row.at("context").get<std::uint32_t>(),
                     row.at("supports").get<std::vector<std::uint32_t>>(),

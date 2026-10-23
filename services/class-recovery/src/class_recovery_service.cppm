@@ -1971,10 +1971,13 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
     model.abstract_regions.clear();
     model.points_to_facts.clear();
+    model.points_to_support_occurrences.clear();
     model.escape_facts.clear();
     model.pending_dependencies.clear();
     model.pending_dependency_session_identity.clear();
     model.pending_dependency_drain_restores_completeness = false;
+    // Keep provenance vectors only in this bounded builder phase; publication flattens them into one support arena.
+    std::vector<SemanticPointsToFact> points_to_facts;
     /// Adds signed region coordinates without turning overflow into a wrapped, falsely precise address.
     /// @param left Existing pointer coordinate within its region.
     /// @param right Exact byte adjustment from one normalized address expression.
@@ -2079,7 +2082,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         const PointsToKey key{fact.pointer_occurrence, fact.region_id, fact.target_object_group, fact.context_id,
                               fact.strength, fact.target_set_open, fact.byte_displacement};
         if (const auto existing = points_to_index.find(key); existing != points_to_index.end()) {
-            auto& prior = model.points_to_facts[existing->second];
+            auto& prior = points_to_facts[existing->second];
             prior.support_occurrences.insert(prior.support_occurrences.end(),
                                             fact.support_occurrences.begin(), fact.support_occurrences.end());
             std::ranges::sort(prior.support_occurrences);
@@ -2089,8 +2092,8 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             // Parent occurrences let clients follow derivation chains without copying every ancestor into each row.
             return false;
         }
-        points_to_index.emplace(key, model.points_to_facts.size());
-        model.points_to_facts.push_back(std::move(fact));
+        points_to_index.emplace(key, points_to_facts.size());
+        points_to_facts.push_back(std::move(fact));
         return true;
     };
 
@@ -2256,9 +2259,9 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     ///             processed cursor advances to the next compatible relation while the work budget stays exact.
     const auto schedule_next_source_transfer = [&](std::size_t source_fact_index,
                                                    std::uint64_t first_transfer_ordinal) {
-        if (source_fact_index >= model.points_to_facts.size())
+        if (source_fact_index >= points_to_facts.size())
             return;
-        const auto& source_fact = model.points_to_facts[source_fact_index];
+        const auto& source_fact = points_to_facts[source_fact_index];
         const auto outgoing = transfers_by_source.find(source_fact.pointer_occurrence);
         if (outgoing == transfers_by_source.end())
             return;
@@ -2297,7 +2300,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
 
     // Initial facts seed the same delta queue that later facts use; newly derived support is never handled by a
     // separate recursive traversal. Each fact row is visited once because add_points_to reports only new rows.
-    for (std::size_t source_fact_index = 0U; source_fact_index < model.points_to_facts.size(); ++source_fact_index) {
+    for (std::size_t source_fact_index = 0U; source_fact_index < points_to_facts.size(); ++source_fact_index) {
         schedule_next_source_transfer(source_fact_index, 0U);
     }
     std::set<std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
@@ -2306,7 +2309,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     std::set<std::uint32_t> displacement_overflow_frontiers;
     span.attribute("class_recovery.dependency_worklist.seed_fact_count",
                    static_cast<std::int64_t>(std::min<std::size_t>(
-                       model.points_to_facts.size(), static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+                       points_to_facts.size(), static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
     while (!pending_pointer_dependencies.empty() && !propagation_budget_exhausted) {
         if (propagation_work >= maximum_work_items) {
             propagation_budget_exhausted = true;
@@ -2316,7 +2319,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
         pending_pointer_dependencies.pop_front();
         ++propagation_work;
         // Copy the row before add_points_to can grow the backing vector and invalidate references into it.
-        const auto source_fact = model.points_to_facts[dependency.source_fact_index];
+        const auto source_fact = points_to_facts[dependency.source_fact_index];
         // Advance this membership's cursor before deriving a new fact, so a duplicate or overflowing edge cannot
         // strand the remaining high-fan-out relations behind an early continue.
         if (dependency.transfer_ordinal < std::numeric_limits<std::uint64_t>::max())
@@ -2359,7 +2362,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             source_fact.target_set_open || relation.strength != SemanticEvidenceStrength::must,
             byte_displacement};
         if (add_points_to(propagated))
-            schedule_next_source_transfer(model.points_to_facts.size() - 1U, 0U);
+            schedule_next_source_transfer(points_to_facts.size() - 1U, 0U);
     }
     const auto propagation_incomplete = propagation_budget_exhausted;
     const bool model_was_complete_before_pointer_budget = model.complete;
@@ -2369,9 +2372,9 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             model.pending_dependency_session_identity = std::string{session_identity};
             // Persist the unprocessed dependency deltas after the derived point table is canonicalized below.
             for (const auto& dependency : pending_pointer_dependencies) {
-                if (dependency.source_fact_index >= model.points_to_facts.size())
+                if (dependency.source_fact_index >= points_to_facts.size())
                     continue;
-                const auto& source_fact = model.points_to_facts[dependency.source_fact_index];
+                const auto& source_fact = points_to_facts[dependency.source_fact_index];
                 model.pending_dependencies.push_back(SemanticPendingDependency{
                     source_fact.pointer_occurrence, source_fact.region_id, source_fact.target_object_group,
                     source_fact.context_id, source_fact.strength, source_fact.target_set_open,
@@ -2408,7 +2411,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
                                               std::optional<std::uint32_t> boundary, std::uint32_t context,
                                               SemanticEvidenceStrength strength) {
         bool emitted{};
-        for (const auto& points_to : model.points_to_facts) {
+        for (const auto& points_to : points_to_facts) {
             if (points_to.pointer_occurrence != pointer ||
                 (context != no_context && points_to.context_id != no_context &&
                  context != points_to.context_id))
@@ -2488,15 +2491,18 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             add_escapes_for_pointer(relation.source_occurrence, SemanticEscapeSink::callback_capture,
                                     relation.boundary_occurrence, relation.context_id, relation.strength);
 
-    std::ranges::sort(model.points_to_facts, [](const SemanticPointsToFact& left,
-                                                const SemanticPointsToFact& right) {
+    std::ranges::sort(points_to_facts, [](const SemanticPointsToFact& left,
+                                          const SemanticPointsToFact& right) {
         return std::tie(left.pointer_occurrence, left.region_id, left.target_object_group, left.context_id,
                         left.strength, left.target_set_open, left.byte_displacement, left.support_occurrences) <
                std::tie(right.pointer_occurrence, right.region_id, right.target_object_group, right.context_id,
                         right.strength, right.target_set_open, right.byte_displacement, right.support_occurrences);
     });
-    model.points_to_facts.erase(std::unique(model.points_to_facts.begin(), model.points_to_facts.end()),
-                                model.points_to_facts.end());
+    points_to_facts.erase(std::unique(points_to_facts.begin(), points_to_facts.end()), points_to_facts.end());
+    model.points_to_facts.reserve(points_to_facts.size());
+    for (auto& fact : points_to_facts)
+        append_semantic_points_to_fact(model, std::move(fact));
+    std::vector<SemanticPointsToFact>{}.swap(points_to_facts);
     model.escape_facts.sort([](const SemanticEscapeFact& left, const SemanticEscapeFact& right) {
         return std::tie(left.region_id, left.pointer_occurrence, left.sink, left.boundary_occurrence,
                         left.context_id, left.strength, left.target_set_open, left.byte_displacement) <
@@ -3122,8 +3128,9 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
             identity.integer(fact.target_object_group
                                  ? static_cast<std::uint64_t>(*fact.target_object_group) + 1U : 0U);
             identity.integer(fact.context_id);
-            identity.integer(fact.support_occurrences.size());
-            for (const auto support : fact.support_occurrences)
+            const auto supports = semantic_points_to_supports(model, fact);
+            identity.integer(supports.size());
+            for (const auto support : supports)
                 identity.integer(support);
             identity.integer(std::to_underlying(fact.strength));
             identity.integer(fact.target_set_open);
@@ -17989,7 +17996,8 @@ public:
         refresh_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
         auto query_index_spill = spill_semantic_model_tables(
-            model->query_index, model->type_evidence, model->use_observations, model->escape_facts,
+            model->query_index, model->type_evidence, model->use_observations,
+            model->points_to_facts, model->points_to_support_occurrences, model->escape_facts,
             model->pending_dependencies,
             semantic_table_spill_options_, policy.is_cancelled);
         if (!query_index_spill) {
@@ -18023,6 +18031,7 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->fields);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->memory_state_facts);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_facts);
+        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_support_occurrences);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->escape_facts);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->pending_dependencies);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->relations);
@@ -18212,7 +18221,7 @@ public:
         span.attribute("class_recovery.points_to_fact_count",
                        static_cast<std::int64_t>(model->points_to_facts.size()));
         const auto points_to_coordinate_count = std::ranges::count_if(
-            model->points_to_facts, [](const SemanticPointsToFact& fact) {
+            model->points_to_facts, [](const SemanticPointsToFactRow& fact) {
                 return fact.byte_displacement.has_value();
             });
         span.attribute("class_recovery.points_to_coordinate_count",
@@ -18563,7 +18572,7 @@ public:
                                               ? relation.context_id : dependency.source_context_id;
             if ((!forward && !reverse_exact) || (!address_adjustment && !full_value_inclusion) ||
                 dependency.bit_demand != relation.source_bits || dependency.context_id != expected_context ||
-                !std::ranges::any_of(partial_model.points_to_facts, [&](const SemanticPointsToFact& fact) {
+                !std::ranges::any_of(partial_model.points_to_facts, [&](const SemanticPointsToFactRow& fact) {
                     return fact.pointer_occurrence == dependency.source_pointer_occurrence &&
                            fact.region_id == dependency.source_region_id &&
                            fact.target_object_group == dependency.source_target_object_group &&
@@ -18636,6 +18645,7 @@ public:
             rebuild_semantic_query_index(*resumed);
             auto query_index_spill = spill_semantic_model_tables(
                 resumed->query_index, resumed->type_evidence, resumed->use_observations,
+                resumed->points_to_facts, resumed->points_to_support_occurrences,
                 resumed->escape_facts, resumed->pending_dependencies,
                 semantic_table_spill_options_);
             if (!query_index_spill) {
@@ -18687,6 +18697,14 @@ public:
         }
 
         auto resumed = std::make_shared<ProgramSemanticModel>(partial_model);
+        // Pointer fixed-point processing needs mutable support unions, so only this private generation expands the
+        // compact support arena; the rows are flattened again before publication.
+        std::vector<SemanticPointsToFact> points_to_facts;
+        points_to_facts.reserve(resumed->points_to_facts.size());
+        for (const auto& row : resumed->points_to_facts)
+            points_to_facts.push_back(semantic_points_to_fact(*resumed, row));
+        resumed->points_to_facts.clear();
+        resumed->points_to_support_occurrences.clear();
         const auto session_identity = resumed->pending_dependency_session_identity;
         const bool may_restore_completeness = resumed->pending_dependency_drain_restores_completeness;
         std::deque<SemanticPendingDependency> pending(resumed->pending_dependencies.begin(),
@@ -18780,8 +18798,8 @@ public:
             return PointsToKey{pointer, region, target, context, strength, open, displacement};
         };
         std::map<PointsToKey, std::size_t> points_to_indexes;
-        for (std::size_t index = 0U; index < resumed->points_to_facts.size(); ++index) {
-            const auto& fact = resumed->points_to_facts[index];
+        for (std::size_t index = 0U; index < points_to_facts.size(); ++index) {
+            const auto& fact = points_to_facts[index];
             points_to_indexes.emplace(membership_key(fact.pointer_occurrence, fact.region_id,
                                                       fact.target_object_group, fact.context_id,
                                                       fact.strength, fact.target_set_open,
@@ -18951,15 +18969,15 @@ public:
                                              fact.context_id, fact.strength, fact.target_set_open,
                                              fact.byte_displacement);
             if (const auto prior = points_to_indexes.find(key); prior != points_to_indexes.end()) {
-                auto& supports = resumed->points_to_facts[prior->second].support_occurrences;
+                auto& supports = points_to_facts[prior->second].support_occurrences;
                 supports.insert(supports.end(), fact.support_occurrences.begin(), fact.support_occurrences.end());
                 std::ranges::sort(supports);
                 supports.erase(std::unique(supports.begin(), supports.end()), supports.end());
                 return false;
             }
-            const auto index = resumed->points_to_facts.size();
+            const auto index = points_to_facts.size();
             points_to_indexes.emplace(key, index);
-            resumed->points_to_facts.push_back(std::move(fact));
+            points_to_facts.push_back(std::move(fact));
             return true;
         };
 
@@ -19001,9 +19019,9 @@ public:
         /// @sideeffects Context-incompatible alternatives are skipped without producing a work item.
         const auto schedule_next_source_transfer = [&](std::size_t source_fact_index,
                                                        std::uint64_t first_ordinal) {
-            if (source_fact_index >= resumed->points_to_facts.size())
+            if (source_fact_index >= points_to_facts.size())
                 return;
-            const auto& source_fact = resumed->points_to_facts[source_fact_index];
+            const auto& source_fact = points_to_facts[source_fact_index];
             const auto outgoing = transfers_by_source.find(source_fact.pointer_occurrence);
             if (outgoing == transfers_by_source.end())
                 return;
@@ -19044,7 +19062,7 @@ public:
                 span.fail(error, "resolve_pending_source");
                 return std::unexpected(error);
             }
-            const auto source_fact = resumed->points_to_facts[source_index->second];
+            const auto source_fact = points_to_facts[source_index->second];
             // Advance cursor work even when this edge derives a duplicate or hits the explicit coordinate frontier.
             if (dependency.transfer_ordinal &&
                 *dependency.transfer_ordinal < std::numeric_limits<std::uint64_t>::max())
@@ -19208,7 +19226,7 @@ public:
         // New memberships may widen an existing escape sink, but never remove its earlier conservative alternative.
         auto existing_escapes = resumed->escape_facts;
         for (const auto& escape : existing_escapes)
-            for (const auto& points_to : resumed->points_to_facts) {
+            for (const auto& points_to : points_to_facts) {
                 if (points_to.pointer_occurrence != escape.pointer_occurrence ||
                     (escape.context_id != std::numeric_limits<std::uint32_t>::max() &&
                      points_to.context_id != std::numeric_limits<std::uint32_t>::max() &&
@@ -19348,16 +19366,19 @@ public:
                                         "deque_live_row_payload_only_block_and_map_slack_unavailable"}});
         pending_deque_release_span.reset();
 
-        std::ranges::sort(resumed->points_to_facts, [](const SemanticPointsToFact& left,
-                                                       const SemanticPointsToFact& right) {
+        std::ranges::sort(points_to_facts, [](const SemanticPointsToFact& left,
+                                               const SemanticPointsToFact& right) {
             return std::tie(left.pointer_occurrence, left.region_id, left.target_object_group, left.context_id,
                             left.strength, left.target_set_open, left.byte_displacement, left.support_occurrences) <
                    std::tie(right.pointer_occurrence, right.region_id, right.target_object_group, right.context_id,
                             right.strength, right.target_set_open, right.byte_displacement, right.support_occurrences);
         });
-        resumed->points_to_facts.erase(std::unique(resumed->points_to_facts.begin(),
-                                                    resumed->points_to_facts.end()),
-                                       resumed->points_to_facts.end());
+        points_to_facts.erase(std::unique(points_to_facts.begin(), points_to_facts.end()),
+                              points_to_facts.end());
+        resumed->points_to_facts.reserve(points_to_facts.size());
+        for (auto& fact : points_to_facts)
+            append_semantic_points_to_fact(*resumed, std::move(fact));
+        std::vector<SemanticPointsToFact>{}.swap(points_to_facts);
         if (!resumed->escape_facts.is_backed()) {
             resumed->escape_facts.sort([](const SemanticEscapeFact& left,
                                           const SemanticEscapeFact& right) {
@@ -19372,6 +19393,7 @@ public:
         rebuild_semantic_query_index(*resumed);
         auto query_index_spill = spill_semantic_model_tables(
             resumed->query_index, resumed->type_evidence, resumed->use_observations,
+            resumed->points_to_facts, resumed->points_to_support_occurrences,
             resumed->escape_facts, resumed->pending_dependencies,
             semantic_table_spill_options_);
         if (!query_index_spill) {
@@ -19565,6 +19587,7 @@ public:
         rebuild_semantic_query_index(*projected);
         auto query_index_spill = spill_semantic_model_tables(
             projected->query_index, projected->type_evidence, projected->use_observations,
+            projected->points_to_facts, projected->points_to_support_occurrences,
             projected->escape_facts, projected->pending_dependencies,
             semantic_table_spill_options_);
         if (!query_index_spill) {
@@ -20127,7 +20150,7 @@ public:
         std::vector<SemanticPointsToFact> points_to_facts;
         for (const auto index : points_to_indexes)
             if (index < model.points_to_facts.size())
-                points_to_facts.push_back(model.points_to_facts[index]);
+                points_to_facts.push_back(semantic_points_to_fact(model, model.points_to_facts[index]));
         std::vector<SemanticEscapeFact> escape_facts;
         for (const auto index : escape_indexes)
             if (index < model.escape_facts.size() && group.abstract_region &&
@@ -20823,9 +20846,11 @@ public:
             for (const auto& posting : postings_for_occurrence(
                      model.query_index.points_to_facts_by_occurrence, *occurrence))
                 if (posting.row_index < model.points_to_facts.size() && indexes.insert(posting.row_index).second)
-                    matches.push_back(model.points_to_facts[posting.row_index]);
+                    matches.push_back(semantic_points_to_fact(model, model.points_to_facts[posting.row_index]));
         } else {
-            matches = model.points_to_facts;
+            matches.reserve(model.points_to_facts.size());
+            for (const auto& fact : model.points_to_facts)
+                matches.push_back(semantic_points_to_fact(model, fact));
         }
         auto result = make_fact_page(std::move(matches), page);
         span.attribute("class_recovery.points_to_match_count", static_cast<std::int64_t>(result.total_count));
@@ -21415,6 +21440,7 @@ public:
         rebuild_semantic_query_index(*indexed_model);
         auto query_index_spill = spill_semantic_model_tables(
             indexed_model->query_index, indexed_model->type_evidence, indexed_model->use_observations,
+            indexed_model->points_to_facts, indexed_model->points_to_support_occurrences,
             indexed_model->escape_facts, indexed_model->pending_dependencies,
             semantic_table_spill_options_, tracked_probe);
         if (!query_index_spill) {

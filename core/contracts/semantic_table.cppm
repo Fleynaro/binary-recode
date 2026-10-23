@@ -160,6 +160,26 @@ public:
         rows_.reserve(requested_rows);
     }
 
+    /// Reserves enough resident capacity for an append batch while preserving geometric vector growth.
+    /// @param additional_rows Number of rows that the caller is about to append.
+    /// @return No value; a mapped table is detached before the requested rows are appended.
+    /// @errors Throws std::length_error when the requested row count exceeds the vector's addressable range.
+    /// @sideeffects Capacity grows by at least the requested amount and typically doubles to avoid per-row reallocations.
+    void reserve_for_append(std::size_t additional_rows) {
+        if (additional_rows == 0U)
+            return;
+        materialize();
+        const auto maximum = rows_.max_size();
+        if (additional_rows > maximum - rows_.size())
+            throw std::length_error{"Semantic row-table append exceeds the host addressable range"};
+        const auto required = rows_.size() + additional_rows;
+        if (required <= rows_.capacity())
+            return;
+        const auto grown_capacity = rows_.capacity() == 0U ? std::size_t{1U}
+            : rows_.capacity() > maximum / 2U ? maximum : rows_.capacity() * 2U;
+        rows_.reserve(std::max(required, grown_capacity));
+    }
+
     /// Appends one copied construction row.
     /// @param row Row value to append to this table.
     /// @return No value; backed tables first detach into independent resident storage.
@@ -195,6 +215,20 @@ public:
         rows_.insert(rows_.end(), std::make_move_iterator(source.rows_.begin()),
                      std::make_move_iterator(source.rows_.end()));
         source.clear();
+    }
+
+    /// Appends a contiguous range of rows after reserving mutable resident storage.
+    /// @tparam Iterator Iterator type providing readable Row values.
+    /// @tparam Sentinel End marker compatible with Iterator.
+    /// @param first First row to append.
+    /// @param last End marker for the appended range.
+    /// @return No value; the table detaches immutable backing before appending.
+    /// @pre The input range does not refer to this table's current storage.
+    /// @errors May propagate allocation or row-copy failures; already appended rows remain valid table rows.
+    template <std::input_iterator Iterator, std::sentinel_for<Iterator> Sentinel>
+    void append_range(Iterator first, Sentinel last) {
+        materialize();
+        rows_.insert(rows_.end(), std::move(first), std::move(last));
     }
 
     /// Replaces all rows with a range from a builder-owned queue or another input range.

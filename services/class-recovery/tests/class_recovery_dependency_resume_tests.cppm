@@ -363,7 +363,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         ASSERT_NE(value, local_graph.values.end());
         const auto occurrence = occurrence_for_value(*current, function_index, value->id);
         ASSERT_TRUE(occurrence);
-        if (std::ranges::any_of(current->points_to_facts, [&](const SemanticPointsToFact& fact) {
+        if (std::ranges::any_of(current->points_to_facts, [&](const SemanticPointsToFactRow& fact) {
                 return fact.pointer_occurrence == *occurrence;
             }))
             ++chain_values_with_targets;
@@ -645,11 +645,42 @@ TEST(ProgramSemanticModelDependencyResume, EscapeSnapshotIsReleasedAfterWidening
         << "A global pointer STORE must create escape facts while pointer propagation still has a resumable suffix.";
     ASSERT_TRUE(partial.escape_facts.is_backed())
         << "The canonical escape rows should join the model's mapped fact store before snapshotting.";
+    ASSERT_FALSE(partial.points_to_facts.empty());
+    ASSERT_TRUE(partial.points_to_facts.is_backed())
+        << "Canonical points-to memberships should use the mapped fact store before snapshotting.";
+    ASSERT_TRUE(partial.points_to_support_occurrences.is_backed())
+        << "Points-to provenance should use its own mapped flat arena.";
+    const auto original_points_to_row = std::ranges::find_if(
+        partial.points_to_facts, [](const SemanticPointsToFactRow& fact) {
+            return fact.support_occurrence_count != 0U;
+        });
+    ASSERT_NE(original_points_to_row, partial.points_to_facts.end());
+    const auto original_points_to_fact = semantic_points_to_fact(partial, *original_points_to_row);
+    ASSERT_FALSE(original_points_to_fact.support_occurrences.empty());
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->escape_facts.is_backed());
+    ASSERT_TRUE((*decoded)->points_to_facts.is_backed());
+    ASSERT_TRUE((*decoded)->points_to_support_occurrences.is_backed());
+    const auto decoded_points_to_row = std::ranges::find_if(
+        (*decoded)->points_to_facts, [&](const SemanticPointsToFactRow& fact) {
+            return fact.pointer_occurrence == original_points_to_fact.pointer_occurrence &&
+                   fact.region_id == original_points_to_fact.region_id &&
+                   fact.target_object_group == original_points_to_fact.target_object_group &&
+                   fact.context_id == original_points_to_fact.context_id;
+        });
+    ASSERT_NE(decoded_points_to_row, (*decoded)->points_to_facts.end());
+    EXPECT_TRUE(std::ranges::equal(semantic_points_to_supports(**decoded, *decoded_points_to_row),
+                                   original_points_to_fact.support_occurrences))
+        << "Snapshot reload must preserve the flat support range referenced by each canonical points-to row.";
+    const auto queried_points_to_facts = semantic_service->query_points_to_facts(
+        **decoded, original_points_to_fact.pointer_occurrence);
+    ASSERT_TRUE(queried_points_to_facts) << queried_points_to_facts.error().message;
+    EXPECT_TRUE(std::ranges::find(queried_points_to_facts->rows, original_points_to_fact) !=
+                queried_points_to_facts->rows.end())
+        << "The rebuilt occurrence posting must materialize the same owning points-to query value.";
     const auto original_escape_facts = (*decoded)->escape_facts;
     const auto queried_escape_facts = semantic_service->query_escape_facts(
         **decoded, std::nullopt, original_escape_facts.front().pointer_occurrence);
@@ -671,6 +702,12 @@ TEST(ProgramSemanticModelDependencyResume, EscapeSnapshotIsReleasedAfterWidening
     EXPECT_TRUE(std::ranges::all_of(original_escape_facts, [&](const SemanticEscapeFact& original) {
         return std::ranges::find(current->escape_facts, original) != current->escape_facts.end();
     })) << "Escape widening may append contextual alternatives, but every preexisting escape fact must remain durable.";
+    const auto resumed_points_to_facts = semantic_service->query_points_to_facts(
+        *current, original_points_to_fact.pointer_occurrence);
+    ASSERT_TRUE(resumed_points_to_facts) << resumed_points_to_facts.error().message;
+    EXPECT_TRUE(std::ranges::find(resumed_points_to_facts->rows, original_points_to_fact) !=
+                resumed_points_to_facts->rows.end())
+        << "Resuming and widening pointer facts must preserve each prior membership and its support provenance.";
 
     /// Reads an integer attribute from a captured telemetry record while rejecting missing or mistyped fields.
     /// @param fields Span attributes or structured log fields captured during the resume sequence.
@@ -895,7 +932,7 @@ TEST(ProgramSemanticModelDependencyResume, HighFanoutUsesOneCursorPerSourceMembe
         ASSERT_NE(branch, local_graph.values.end());
         const auto branch_occurrence = occurrence_for_value(*current, function_index, branch->id);
         ASSERT_TRUE(branch_occurrence);
-        EXPECT_TRUE(std::ranges::any_of(current->points_to_facts, [&](const SemanticPointsToFact& fact) {
+        EXPECT_TRUE(std::ranges::any_of(current->points_to_facts, [&](const SemanticPointsToFactRow& fact) {
             return fact.pointer_occurrence == *branch_occurrence;
         })) << "Branch " << index << " must inherit the source's object region after cursor drainage.";
     }

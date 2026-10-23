@@ -1044,6 +1044,33 @@ struct SemanticPointsToFact final {
     friend bool operator==(const SemanticPointsToFact&, const SemanticPointsToFact&) = default;
 };
 
+/// Stores the fixed-layout portion of one points-to fact; support handles live in the model's flat support table.
+struct SemanticPointsToFactRow final {
+    /// Pointer-valued occurrence whose possible target set contains the selected abstract region.
+    std::uint32_t pointer_occurrence{};
+    /// Abstract region selected by this inclusion fact.
+    std::uint32_t region_id{};
+    /// Candidate view that supplied the target interpretation, absent for the shared unknown region.
+    std::optional<std::uint32_t> target_object_group;
+    /// Context qualifying this possible target, or UINT32_MAX for an unconditional route.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// First support occurrence in ProgramSemanticModel::points_to_support_occurrences.
+    std::uint64_t support_occurrence_offset{};
+    /// Number of contiguous support occurrences beginning at support_occurrence_offset.
+    std::uint64_t support_occurrence_count{};
+    /// Certainty of this one target membership, independent of other targets in the set.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// True while the set can contain targets that are not represented by explicit region rows.
+    bool target_set_open{true};
+    /// Signed byte coordinate within the selected region, absent when only region membership is known.
+    std::optional<std::int64_t> byte_displacement;
+
+    /// Compares the target membership and stable support-range coordinates stored in one canonical row.
+    friend bool operator==(const SemanticPointsToFactRow&, const SemanticPointsToFactRow&) = default;
+};
+
+static_assert(std::is_trivially_copyable_v<SemanticPointsToFactRow>);
+
 /// Captures one deferred pointer-inclusion delta without retaining a graph pointer or process-local node ID.
 /// Source membership is repeated as a compact value key so canonical point-table sorting cannot invalidate it.
 struct SemanticPendingDependency final {
@@ -1915,8 +1942,10 @@ struct ProgramSemanticModel final {
     /// Domain-separated identity of the immutable model generation that owns these whole-program memory facts.
     /// It changes whenever the generation changes, so a resumed dependency cannot silently bind to another snapshot.
     std::string memory_state_epoch_identity;
-    /// Inclusion constraints from pointer values to possible memory regions.
-    std::vector<SemanticPointsToFact> points_to_facts;
+    /// Fixed-layout inclusion rows; nested route support occurrences are stored in the adjacent flat table.
+    SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+    /// Contiguous support-occurrence ranges referenced by points_to_facts rows.
+    SemanticRowTable<std::uint32_t> points_to_support_occurrences;
     /// Possible region publication, return, unknown-call, and callback escape routes in canonical row order.
     SemanticRowTable<SemanticEscapeFact> escape_facts;
     /// Typed pointer-inclusion deltas retained when the build work budget stopped before reaching a fixed point.
@@ -1965,6 +1994,97 @@ struct ProgramSemanticModel final {
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
     std::optional<SemanticBuildPolicyManifest> build_policy_manifest;
 };
+
+/// Returns the stable support-occurrence range belonging to a points-to fact row.
+/// @param model Immutable model whose flat points-to support array owns the row's range.
+/// @param row Fixed-layout points-to row containing the generation-local range.
+/// @return Read-only support occurrences, or an empty span if the row range is invalid or empty.
+/// @invariants Published models validate every row range before exposure; the empty fallback keeps diagnostics safe.
+[[nodiscard]] inline std::span<const std::uint32_t> semantic_points_to_supports(
+    const ProgramSemanticModel& model, const SemanticPointsToFactRow& row) noexcept {
+    const auto support_count = model.points_to_support_occurrences.size();
+    if (row.support_occurrence_offset > support_count ||
+        row.support_occurrence_count > support_count - row.support_occurrence_offset ||
+        row.support_occurrence_count == 0U)
+        return {};
+    const auto* first = model.points_to_support_occurrences.data() +
+                        static_cast<std::size_t>(row.support_occurrence_offset);
+    return {first, static_cast<std::size_t>(row.support_occurrence_count)};
+}
+
+/// Materializes one public points-to query value from its compact canonical row and support range.
+/// @param model Immutable model owning the fixed row and its flat support array.
+/// @param row Fixed-layout points-to row to expand for an owning query result.
+/// @return Value-oriented fact with an independently owned support-occurrence vector.
+[[nodiscard]] inline SemanticPointsToFact semantic_points_to_fact(
+    const ProgramSemanticModel& model, const SemanticPointsToFactRow& row) {
+    const auto supports = semantic_points_to_supports(model, row);
+    return SemanticPointsToFact{row.pointer_occurrence, row.region_id, row.target_object_group, row.context_id,
+                                std::vector<std::uint32_t>{supports.begin(), supports.end()}, row.strength,
+                                row.target_set_open, row.byte_displacement};
+}
+
+/// Appends one owning points-to fact as a fixed row plus its contiguous support occurrences.
+/// @param model Mutable destination model being constructed or decoded.
+/// @param fact Value-oriented points-to fact whose support list is already canonicalized.
+/// @return No value; both flat tables preserve the input fact's support order.
+/// @errors Throws std::length_error if row offsets exceed the portable or host range; allocation failures propagate.
+/// @sideeffects Reserves both tables before changing either row sequence, then appends one row and its support range.
+inline void append_semantic_points_to_fact(ProgramSemanticModel& model, SemanticPointsToFact fact) {
+    const auto support_offset = static_cast<std::uint64_t>(model.points_to_support_occurrences.size());
+    if (fact.support_occurrences.size() > std::numeric_limits<std::uint64_t>::max() - support_offset)
+        throw std::length_error{"Points-to support table exceeds its portable offset range"};
+    if (fact.support_occurrences.size() >
+            std::numeric_limits<std::size_t>::max() - model.points_to_support_occurrences.size() ||
+        model.points_to_facts.size() == std::numeric_limits<std::size_t>::max())
+        throw std::length_error{"Points-to fact tables exceed the host addressable range"};
+    model.points_to_support_occurrences.reserve_for_append(fact.support_occurrences.size());
+    model.points_to_facts.reserve_for_append(1U);
+    model.points_to_support_occurrences.append_range(fact.support_occurrences.begin(),
+                                                      fact.support_occurrences.end());
+    model.points_to_facts.push_back(SemanticPointsToFactRow{
+        fact.pointer_occurrence, fact.region_id, fact.target_object_group, fact.context_id, support_offset,
+        static_cast<std::uint64_t>(fact.support_occurrences.size()), fact.strength, fact.target_set_open,
+        fact.byte_displacement});
+}
+
+/// Appends another model's compact points-to ranges while rebasing their flat support offsets.
+/// @param destination Mutable model receiving rows in source order.
+/// @param source Model owning rows and support ranges to append.
+/// @return No value; every copied row addresses the corresponding support occurrences in destination.
+/// @errors Throws std::length_error if the combined arena exceeds the portable/host range, or
+///          std::invalid_argument if a source row references an invalid or nonrepresentable range.
+inline void append_semantic_points_to_facts(ProgramSemanticModel& destination,
+                                            const ProgramSemanticModel& source) {
+    if (&destination == &source)
+        throw std::invalid_argument{"A points-to fact table cannot append itself"};
+    const auto support_offset = static_cast<std::uint64_t>(destination.points_to_support_occurrences.size());
+    if (source.points_to_support_occurrences.size() >
+        std::numeric_limits<std::uint64_t>::max() - support_offset)
+        throw std::length_error{"Points-to support table exceeds its portable offset range"};
+    if (source.points_to_support_occurrences.size() >
+            std::numeric_limits<std::size_t>::max() - destination.points_to_support_occurrences.size() ||
+        source.points_to_facts.size() >
+            std::numeric_limits<std::size_t>::max() - destination.points_to_facts.size())
+        throw std::length_error{"Points-to fact tables exceed the host addressable range"};
+    for (const auto& source_row : source.points_to_facts) {
+        if (source_row.support_occurrence_offset > source.points_to_support_occurrences.size() ||
+            source_row.support_occurrence_count >
+                source.points_to_support_occurrences.size() - source_row.support_occurrence_offset ||
+            source_row.support_occurrence_offset >
+                std::numeric_limits<std::uint64_t>::max() - support_offset)
+            throw std::invalid_argument{"Source points-to fact has an invalid support range"};
+    }
+    destination.points_to_support_occurrences.reserve_for_append(source.points_to_support_occurrences.size());
+    destination.points_to_facts.reserve_for_append(source.points_to_facts.size());
+    destination.points_to_support_occurrences.append_range(source.points_to_support_occurrences.begin(),
+                                                            source.points_to_support_occurrences.end());
+    for (const auto& source_row : source.points_to_facts) {
+        auto row = source_row;
+        row.support_occurrence_offset += support_offset;
+        destination.points_to_facts.push_back(row);
+    }
+}
 
 /// Namespaces the content-addressed model generation as the whole-program memory-state epoch.
 /// @param model_id Stable identity of the immutable semantic generation, including its memory facts and pending work.
@@ -2060,7 +2180,8 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     for (std::uint32_t points_to_index = 0; points_to_index < model.points_to_facts.size(); ++points_to_index) {
         const auto& fact = model.points_to_facts[points_to_index];
         std::set<std::uint32_t> occurrences{fact.pointer_occurrence};
-        occurrences.insert(fact.support_occurrences.begin(), fact.support_occurrences.end());
+        const auto supports = semantic_points_to_supports(model, fact);
+        occurrences.insert(supports.begin(), supports.end());
         for (const auto occurrence : occurrences)
             index.points_to_facts_by_occurrence.push_back(
                 SemanticOccurrencePosting{occurrence, points_to_index});

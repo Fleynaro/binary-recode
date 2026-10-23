@@ -70,19 +70,23 @@ capacities, split between authoritative rows and derived query postings, with oc
 shown separately. It deliberately excludes nested vector/string payloads, allocator metadata, and the model root, so it
 helps quantify fixed row storage without claiming to be total model memory or adding another scan over all rows.
 After deterministic query-index construction, large fixed-layout postings and the canonical `SemanticTypeEvidence`,
-`SemanticUseObservation`, `SemanticEscapeFact`, and resumable `SemanticPendingDependency` tables are moved from ordinary
-vectors into one temporary model-owned file mapping. Type evidence records machine-supported scalar, pointer, vector, and aggregate
-interpretations; use observations record which value occupies an operation, memory, control-flow, PHI, or call-boundary
-role, with row-level provenance; pending dependencies retain bounded pointer-transfer cursors and their exact relation,
-context, and bit-demand handles; escape facts record region publication, function return, opaque-call, and callback
-routes with their boundary, path context, certainty, open-target state, and region-relative displacement. Escape rows
-remain canonical model facts rather than being reconstructed from postings. Their combined resident vector capacity
-uses a 64 MiB default threshold; one mapping is capped at 2 GiB per model, and a 4 GiB process-wide reservation
-covers concurrent live mappings. Snapshot decode rebuilds postings and remaps all four
-canonical fact tables from the snapshot sequence. Query consumers see the same immutable row order regardless of
-backing. The OS manages mapped pages, so this removes those ordinary vector allocations and bounds temporary file
-bytes, but it is not a hard RSS cap or a page-cache budget. Other authoritative facts, contexts, provenance payloads,
-and durable compact generation publication remain open P10 work.
+`SemanticUseObservation`, `SemanticPointsToFactRow`, `SemanticEscapeFact`, and resumable `SemanticPendingDependency`
+tables are moved from ordinary vectors into one temporary model-owned file mapping. Type evidence records
+machine-supported scalar, pointer, vector, and aggregate interpretations; use observations record which value
+occupies an operation, memory, control-flow, PHI, or call-boundary role, with row-level provenance; points-to rows
+record possible region membership, contextual target view, certainty, open-target state, and signed displacement.
+Their sorted support-occurrence handles live in a separate flat `uint32_t` arena referenced by offset and count, so
+provenance survives spill and snapshot reload without one heap vector per membership. Pending dependencies retain
+bounded pointer-transfer cursors and their exact relation, context, and bit-demand handles; escape facts record region
+publication, function return, opaque-call, and callback routes with their boundary, path context, certainty,
+open-target state, and region-relative displacement. These fact rows remain canonical model data rather than being
+reconstructed from postings. Their combined resident vector capacity uses a 64 MiB default threshold; one mapping is
+capped at 2 GiB per model, and a 4 GiB process-wide reservation covers concurrent live mappings. Snapshot decode
+rebuilds postings and remaps all five canonical fact families plus the points-to support arena from the snapshot
+sequence. Query consumers see the same immutable row order regardless of backing. The OS manages mapped pages, so this
+removes those ordinary vector allocations and bounds temporary file bytes, but it is not a hard RSS cap or a page-cache
+budget. Other authoritative facts, contexts, provenance payloads, and durable compact generation publication remain
+open P10 work.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting

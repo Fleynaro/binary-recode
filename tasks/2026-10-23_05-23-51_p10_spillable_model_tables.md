@@ -210,3 +210,38 @@ This continuation took approximately 15 minutes of wall-clock time, estimated fr
 ### Final Outcome
 
 Escape routes now share bounded temporary storage with type-use, use-role, and resumable dependency rows. Spill rejection and cancellation preserve resident sources, mapped snapshot reload preserves canonical rows, public queries still resolve through rebuilt postings, and resume widening keeps prior routes while using copy-on-write. Focused and full Class Recovery checks pass. Payload-rich points-to, field, relation, memory-state, context, guard/proof facts, durable compact-generation publication, source-body-eviction query equivalence, and measured planning-baseline resource checks remain open; P10 and the overall Program Semantic Model goal remain active and incomplete.
+
+## Points-to Membership and Support-Arena Spill Continuation (2026-10-23)
+
+### Task Statement
+
+Continue bounded P10 storage work by moving points-to memberships and their nested provenance handles into compact canonical row tables. Preserve existing owning query results and the snapshot JSON shape, spill both rows and support handles through the model mapping, retain copy-on-write behavior during resume, and validate storage-independent public queries after snapshot reload.
+
+### Execution Timeline
+
+- 2026-10-23 11:30 UTC (estimated) — Began auditing points-to storage, callsites, snapshot codec, resume code, and query materialization after the escape-fact checkpoint.
+- 2026-10-23 11:39 UTC — Identified that exact `reserve(size + 1)` in the new append helper could trigger per-row allocations; changed the row-table API to geometric append reservation and added compact-range and mapped-query coverage. Validation is pending.
+- 2026-10-23 ~11:45 UTC — The focused Class Recovery build and test command passed CTest 2/2, including points-to growth, spill, snapshot/query, resume, and Mermaid validation.
+- 2026-10-23 11:50 UTC — The complete Class Recovery suite passed CTest 2/2 on the warm graph; Mermaid validation passed.
+
+### Implementation Details
+
+`SemanticPointsToFact` remains the owning value returned by public queries. The model now stores fixed-layout `SemanticPointsToFactRow` rows plus a contiguous `uint32_t` support arena; row offset/count coordinates preserve sorted provenance without one vector allocation per fact. Snapshot encoding emits the existing `supports` array, decoding and resume pack/rebase flat ranges, and query materialization recreates the owning result. Spill assigns separate aligned segments to memberships and support handles. Snapshot validation checks that row ranges are contiguous, in-bounds, sorted, unique, and consume the full arena. `SemanticRowTable::reserve_for_append` keeps single-row builders geometrically growing instead of reserving the exact next size. See [class_recovery.cppm](../core/contracts/class_recovery.cppm), [semantic_table.cppm](../core/contracts/semantic_table.cppm), [semantic_query_index_spill.cppm](../services/class-recovery/src/semantic_query_index_spill.cppm), [semantic_snapshot_codec.cppm](../services/class-recovery/src/semantic_snapshot_codec.cppm), [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm), and the points-to storage/resume tests in [class_recovery_tests.cppm](../services/class-recovery/tests/class_recovery_tests.cppm) and [class_recovery_dependency_resume_tests.cppm](../services/class-recovery/tests/class_recovery_dependency_resume_tests.cppm).
+
+### Problems and Resolutions
+
+The first implementation reserved exactly `size + additional` before every row append. Since `std::vector::reserve` need not grow geometrically, that pattern could repeatedly reallocate and copy the entire table. It was replaced with capacity-aware geometric growth in `SemanticRowTable`; batched appends preflight all source ranges before modifying the destination. A snapshot row with an invalid or gapped support offset could otherwise appear to have an empty safe span, so validation now checks direct offsets and requires complete contiguous arena coverage.
+
+### Validation
+
+- `git diff --check` — passed before validation and again after the final report/plan updates.
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test --gtest_filter=ProgramSemanticModelPointsToStorage.*:ProgramSemanticModelDependencyResume.EscapeSnapshotIsReleasedAfterWidening:ClassRecoveryQueryIndexSpillTest.AuthoritativeTypeAndUseRoleFactsShareTheBoundedMapping` — passed, CTest 2/2. GoogleTest process took 0.11 seconds; Mermaid validation took 49.32 seconds; CTest total was 49.89 seconds. The Core contract change caused CMake reconfiguration and a 76-step single-job dependent rebuild; the command occupied about 6 minutes 46 seconds based on tool-reported waits, with no compiler errors.
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test` — passed, CTest 2/2 on the warm build. Full GoogleTest process took 47.37 seconds; Mermaid validation took 21.25 seconds; CTest total was 68.65 seconds. Ninja reported no work to do.
+
+### Performance and Process Reflection
+
+This continuation took roughly 21 minutes wall-clock from the first storage inspection through full validation, estimated from tool timestamps. Investigation and implementation took about 8 minutes; the focused single-job rebuild and CTest pass occupied about 6 minutes 46 seconds, and the warm full feature command took 68.65 seconds. The focused command ran once and the full feature command ran once; neither failed. The selected test executable was fast, while Mermaid validation accounted for nearly all focused-run test time. Reconfiguring the existing build after changing a Core contract rebuilt 76 Ninja steps even though only a narrow filter was requested; this dependency cost was expected and the next row family should be chosen to amortize another Core rebuild. No setup, agents, worktree conflicts, retries, or duplicated implementation occurred.
+
+### Final Outcome
+
+Points-to membership rows and their support provenance now spill as fixed rows plus a flat support arena. Snapshot bytes and public query values retain the prior owning `SemanticPointsToFact` shape; decoded mapped rows, occurrence postings, and resume widening preserve support routes. The focused and full Class Recovery suites pass. This closes only one more P10 storage family: fields, relations, memory alternatives, nested context/proof payloads, durable compact-generation publication, source-body eviction equivalence, and planning-baseline memory/runtime measurements remain open. P10 and the overall Program Semantic Model goal remain active and incomplete.

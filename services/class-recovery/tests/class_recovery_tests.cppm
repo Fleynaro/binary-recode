@@ -6699,6 +6699,40 @@ TEST(ClassRecoveryQueryIndexSpillTest, MovesSortedPostingsToTemporaryBackingAndP
     EXPECT_FALSE(cleanup_error);
 }
 
+/// Verifies compact points-to support ranges remain ordered and amortize append capacity.
+/// Bulk model construction and snapshot decoding append many rows, so exact-size reserves must not make them quadratic.
+TEST(ProgramSemanticModelPointsToStorage, FlatSupportRangesRetainOrderWithGeometricGrowth) {
+    ProgramSemanticModel model;
+    constexpr std::uint32_t fact_count = 4097U;
+    for (std::uint32_t index = 0U; index < fact_count; ++index) {
+        SemanticPointsToFact fact;
+        fact.pointer_occurrence = index;
+        fact.region_id = index % 7U;
+        fact.support_occurrences = {index, index + 1U};
+        append_semantic_points_to_fact(model, std::move(fact));
+    }
+
+    ASSERT_EQ(model.points_to_facts.size(), fact_count);
+    ASSERT_EQ(model.points_to_support_occurrences.size(), fact_count * 2U);
+    EXPECT_LE(model.points_to_facts.capacity(), model.points_to_facts.size() * 2U);
+    EXPECT_LE(model.points_to_support_occurrences.capacity(), model.points_to_support_occurrences.size() * 2U);
+    const auto& final_row = model.points_to_facts.back();
+    EXPECT_EQ(final_row.support_occurrence_offset, (fact_count - 1U) * 2U);
+    EXPECT_TRUE(std::ranges::equal(semantic_points_to_supports(model, final_row),
+                                   std::array<std::uint32_t, 2U>{fact_count - 1U, fact_count}));
+    EXPECT_EQ(semantic_points_to_fact(model, final_row).support_occurrences,
+              (std::vector<std::uint32_t>{fact_count - 1U, fact_count}));
+
+    ProgramSemanticModel merged;
+    append_semantic_points_to_facts(merged, model);
+    ASSERT_EQ(merged.points_to_facts.size(), model.points_to_facts.size());
+    ASSERT_EQ(merged.points_to_support_occurrences.size(), model.points_to_support_occurrences.size());
+    const auto& merged_final_row = merged.points_to_facts.back();
+    EXPECT_EQ(merged_final_row.support_occurrence_offset, final_row.support_occurrence_offset);
+    EXPECT_TRUE(std::ranges::equal(semantic_points_to_supports(merged, merged_final_row),
+                                   semantic_points_to_supports(model, final_row)));
+}
+
 /// Verifies spill budgets and cancellation fail before replacing resident query rows.
 /// @return No value; each rejected spill must preserve readable and mutable resident postings.
 TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPostingsUnchanged) {
@@ -6761,6 +6795,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         operation_role.bit_width = 32U;
         operation_role.strength = SemanticEvidenceStrength::must;
         use_observations.push_back(operation_role);
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        const SemanticPointsToFactRow points_to_fact{
+            4U, 2U, std::nullopt, std::numeric_limits<std::uint32_t>::max(), 0U, 2U,
+            SemanticEvidenceStrength::may, true, 8};
+        points_to_facts.push_back(points_to_fact);
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        points_to_support_occurrences.push_back(4U);
+        points_to_support_occurrences.push_back(9U);
         SemanticRowTable<SemanticEscapeFact> escape_facts;
         const SemanticEscapeFact escape_fact{
             2U, 4U, SemanticEscapeSink::global_storage, 12U,
@@ -6778,21 +6820,28 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         const auto posting_capacity = index.type_evidence_by_occurrence.capacity();
         const auto evidence_capacity = type_evidence.capacity();
         const auto use_observation_capacity = use_observations.capacity();
+        const auto points_to_capacity = points_to_facts.capacity();
+        const auto points_to_support_capacity = points_to_support_occurrences.capacity();
         const auto escape_fact_capacity = escape_facts.capacity();
         const auto pending_dependency_capacity = pending_dependencies.capacity();
 
         const auto over_budget = spill_semantic_model_tables(
-            index, type_evidence, use_observations, escape_facts, pending_dependencies, options);
+            index, type_evidence, use_observations, points_to_facts, points_to_support_occurrences,
+            escape_facts, pending_dependencies, options);
         ASSERT_FALSE(over_budget);
         EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
         EXPECT_FALSE(type_evidence.is_backed());
         EXPECT_FALSE(use_observations.is_backed());
+        EXPECT_FALSE(points_to_facts.is_backed());
+        EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
         EXPECT_FALSE(pending_dependencies.is_backed());
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
+        EXPECT_EQ(points_to_facts.capacity(), points_to_capacity);
+        EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
         ASSERT_EQ(type_evidence.size(), 2U);
@@ -6801,40 +6850,54 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
 
         options.maximum_spill_bytes = 4096U;
         const auto cancelled = spill_semantic_model_tables(
-            index, type_evidence, use_observations, escape_facts, pending_dependencies, options,
+            index, type_evidence, use_observations, points_to_facts, points_to_support_occurrences,
+            escape_facts, pending_dependencies, options,
             [] { return true; });
         ASSERT_FALSE(cancelled);
         EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
         EXPECT_FALSE(type_evidence.is_backed());
         EXPECT_FALSE(use_observations.is_backed());
+        EXPECT_FALSE(points_to_facts.is_backed());
+        EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
         EXPECT_FALSE(pending_dependencies.is_backed());
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
+        EXPECT_EQ(points_to_facts.capacity(), points_to_capacity);
+        EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
 
         const auto spilled = spill_semantic_model_tables(
-            index, type_evidence, use_observations, escape_facts, pending_dependencies, options);
+            index, type_evidence, use_observations, points_to_facts, points_to_support_occurrences,
+            escape_facts, pending_dependencies, options);
         ASSERT_TRUE(spilled);
         ASSERT_GT(*spilled, 0U);
         EXPECT_TRUE(index.type_evidence_by_occurrence.is_backed());
         EXPECT_TRUE(type_evidence.is_backed());
         EXPECT_TRUE(use_observations.is_backed());
+        EXPECT_TRUE(points_to_facts.is_backed());
+        EXPECT_TRUE(points_to_support_occurrences.is_backed());
         EXPECT_TRUE(escape_facts.is_backed());
         EXPECT_TRUE(pending_dependencies.is_backed());
         EXPECT_EQ(type_evidence.capacity(), 0U);
         EXPECT_EQ(use_observations.capacity(), 0U);
+        EXPECT_EQ(points_to_facts.capacity(), 0U);
+        EXPECT_EQ(points_to_support_occurrences.capacity(), 0U);
         EXPECT_EQ(escape_facts.capacity(), 0U);
         EXPECT_EQ(pending_dependencies.capacity(), 0U);
         EXPECT_EQ(type_evidence.backed_bytes(), 2U * sizeof(SemanticTypeEvidence));
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
+        EXPECT_EQ(points_to_facts.backed_bytes(), sizeof(SemanticPointsToFactRow));
+        EXPECT_EQ(points_to_support_occurrences.backed_bytes(), 2U * sizeof(std::uint32_t));
         EXPECT_EQ(escape_facts.backed_bytes(), sizeof(SemanticEscapeFact));
         EXPECT_EQ(pending_dependencies.backed_bytes(), sizeof(SemanticPendingDependency));
         ASSERT_EQ(type_evidence.size(), 2U);
         ASSERT_EQ(use_observations.size(), 1U);
+        ASSERT_EQ(points_to_facts.size(), 1U);
+        ASSERT_EQ(points_to_support_occurrences.size(), 2U);
         ASSERT_EQ(escape_facts.size(), 1U);
         ASSERT_EQ(pending_dependencies.size(), 1U);
         EXPECT_EQ(type_evidence[0U].provenance_occurrence, 9U);
@@ -6842,6 +6905,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(type_evidence[1U].provenance_occurrence, 12U);
         EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
         EXPECT_EQ(use_observations[0U], operation_role);
+        EXPECT_EQ(points_to_facts[0U], points_to_fact);
+        EXPECT_EQ(points_to_support_occurrences[0U], 4U);
+        EXPECT_EQ(points_to_support_occurrences[1U], 9U);
         EXPECT_EQ(escape_facts[0U], escape_fact);
         EXPECT_EQ(pending_dependencies[0U], pending_cursor);
 
@@ -6874,6 +6940,16 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         ASSERT_EQ(copied_escape_facts.size(), 2U);
         EXPECT_EQ(copied_escape_facts.back().sink, SemanticEscapeSink::function_return);
         EXPECT_EQ(escape_facts.size(), 1U);
+
+        auto copied_points_to_facts = points_to_facts;
+        auto additional_points_to_fact = points_to_fact;
+        additional_points_to_fact.region_id = 3U;
+        copied_points_to_facts.push_back(additional_points_to_fact);
+        EXPECT_FALSE(copied_points_to_facts.is_backed());
+        EXPECT_TRUE(points_to_facts.is_backed());
+        ASSERT_EQ(copied_points_to_facts.size(), 2U);
+        EXPECT_EQ(copied_points_to_facts.back().region_id, 3U);
+        EXPECT_EQ(points_to_facts.size(), 1U);
 
         auto copied_pending_dependencies = pending_dependencies;
         auto next_cursor = pending_cursor;
@@ -6924,6 +7000,23 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
                        std::get<std::int64_t>(field.value) == 1;
             });
     })) << "The spill span exposes a bounded aggregate count for canonical escape-route rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_points_to_fact_row_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span reports canonical points-to fact rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key ==
+                           "class_recovery.query_index_spill.authoritative_points_to_support_occurrence_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 2;
+            });
+    })) << "The spill span reports the compact support-provenance payload rows.";
 }
 
 /// Verifies public model queries and snapshot round trips are identical with resident and file-backed postings.

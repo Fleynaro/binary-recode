@@ -705,7 +705,7 @@ TEST(ClassRecoveryRegularTypeGraph, ReportsNodeAndEdgeBudgetFrontiersAndRejectsZ
     points_to.target_object_group = 1U;
     points_to.strength = SemanticEvidenceStrength::must;
     points_to.target_set_open = false;
-    model.points_to_facts.push_back(points_to);
+    append_semantic_points_to_fact(model, std::move(points_to));
     for (std::uint32_t index = 0U; index < 2U; ++index) {
         SemanticFieldObservation field;
         field.owner_group = 0U;
