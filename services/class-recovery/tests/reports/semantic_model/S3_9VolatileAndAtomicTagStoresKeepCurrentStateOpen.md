@@ -7,7 +7,7 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v20-dc9f8a54d7746763d9ee5972af365d950e4228c596c058cc7ae04fa73d06ea52` |
+| Model identity | `psm-model-sha256-v21-ff24616a07f31c3f502655e8eaccc452704660409a7b72fc4a04b298dffe9cb6` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |

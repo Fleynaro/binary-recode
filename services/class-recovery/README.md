@@ -484,7 +484,7 @@ relations. Opaque effects remain incomplete, and no synchronous callback frame i
 `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` accepts provider-owned, versioned facts for exact
 external code addresses. During a build these facts close only memory-write uncertainty for matching absent direct
 calls; installed bodies take precedence, and indirect or residual targets remain open. The contracts are included in
-the durable model identity and schema-v45 snapshots, and `create_memory_region_overlay` exports them for later Global
+the durable model identity and schema-v46 snapshots, and `create_memory_region_overlay` exports them for later Global
 DFG queries. They do not claim register preservation, return values, exceptions, object lifetime, or any other effect.
 
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
@@ -494,10 +494,14 @@ call/guard certainty and provenance, links separate object-view groups for navig
 they share an allocation, and never promotes adjusted addresses to `ExactBits` or `SameObject`.
 
 Before a model is hashed or indexed, structurally identical relation rows are coalesced and their operation-level
-support occurrences are unioned. Distinct callsite, guard, range, or boundary facts remain separate. Guard routes
-remove only repeated copies of the same edge atom, preserving distinct CFG edges as separate alternatives. Semantic
-report graphs include each relation's boundary occurrence in the edge label so two observations between the same
-values remain visually distinguishable.
+support occurrences are unioned. Schema v46 also retains each original relation producer's support-occurrence group
+beside that compatibility union, so equal facts from separate derivations remain distinguishable without copying
+relation operations into another index. Older snapshots retain the union and mark producer grouping unknown; the
+decoder never fabricates a group from that union. These bundles are provenance storage only and do not yet claim a
+rule-aware AND/OR proof interpretation. Distinct callsite, guard, range, or boundary facts remain separate. Guard
+routes remove only repeated copies of the same edge atom, preserving distinct CFG edges as separate alternatives.
+Semantic report graphs include each relation's boundary occurrence in the edge label so two observations between the
+same values remain visually distinguishable.
 
 The immutable result exposes `find_node_views`, `get_group`, `query_fields`, `query_relations`,
 `query_use_observations`, `query_memory_alias`, `query_points_to_facts`, `query_escape_facts`,
@@ -562,8 +566,9 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v45 while
-retaining read compatibility with schemas v2-v44. Schema v41 introduced value-only resumable pointer-dependency rows,
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v46 while
+retaining read compatibility with schemas v2-v45. Schema v46 serializes relation support bundles and an explicit
+coverage flag; the stable model identity includes those groups when present. Schema v41 introduced value-only resumable pointer-dependency rows,
 including source membership, relation and destination handles, demanded bits, use role, context, optional current-memory
 epoch, pinned query-session identity, and the condition under which draining the queue can restore completeness. Schema
 v42 adds a deterministic outgoing-transfer ordinal so each pending source membership retains one adjacency cursor

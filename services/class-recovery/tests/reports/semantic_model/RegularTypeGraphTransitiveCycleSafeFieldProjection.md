@@ -7,7 +7,7 @@ Three functions form the recursive call cycle A -> B -> C -> A. Each reads a loc
 | Item | Value |
 |---|---|
 | Program identity | `field-projection-recursive-cycle-v1` |
-| Model identity | `psm-model-sha256-v20-7484e1c0b06d070507bf791773caaff0bc3819502b744bf5f735c812bcc52927` |
+| Model identity | `psm-model-sha256-v21-519c5fd26a31aebf4ec0b83eef2b3476e6260dd71683885f04204687d6493bcb` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

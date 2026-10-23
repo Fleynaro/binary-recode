@@ -7,7 +7,7 @@ One caller passes the same pointer through a read-only helper and a write helper
 | Item | Value |
 |---|---|
 | Program identity | `pointee-read-write-capabilities-v1` |
-| Model identity | `psm-model-sha256-v20-c1ba029c30f7f27dae5b516b7362b1e8c290ff934bd720975a0954445525d6b9` |
+| Model identity | `psm-model-sha256-v21-9142c3cfa47ead99f95d0bd904be3ef64757249b0134539124c1d579d0a8ba89` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |

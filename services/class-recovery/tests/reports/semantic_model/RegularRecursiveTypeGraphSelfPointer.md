@@ -7,7 +7,7 @@ An input object pointer is stored into its own pointer field, then the resulting
 | Item | Value |
 |---|---|
 | Program identity | `regular-recursive-self-linked-node-v1` |
-| Model identity | `psm-model-sha256-v20-bebb0879baddab9e3c4a068acbe5c165b7846cb447c5718ae8c55f247bf47246` |
+| Model identity | `psm-model-sha256-v21-6a6fdec6aa8524301e4815f7205566722c66f55983f3898f9927342ca9d1cfa4` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

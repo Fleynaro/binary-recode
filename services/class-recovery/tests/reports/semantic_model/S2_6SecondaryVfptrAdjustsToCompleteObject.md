@@ -7,7 +7,7 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Item | Value |
 |---|---|
 | Program identity | `S2.6_secondary_vfptr_rebases_this_to_complete_object` |
-| Model identity | `psm-model-sha256-v20-379cf85b89f877d46a92a7be8113804a1baf7e30169284564a03dad876d0be4b` |
+| Model identity | `psm-model-sha256-v21-e348f978d5646322a0a073dd2be4507e681e183f816463f320d6c94abea2d4f4` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |

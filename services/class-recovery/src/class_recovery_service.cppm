@@ -651,10 +651,11 @@ template <typename Relation>
         relation.byte_displacement.has_value(), relation.byte_displacement.value_or(std::int64_t{0})};
 }
 
-/// Coalesces duplicate semantic facts while unioning their operation-level provenance.
+/// Coalesces duplicate semantic facts while retaining each source relation producer's grouped provenance.
 /// @param model Mutable staging generation whose facts are complete and ready for identity/index publication.
 /// @return Pair of removed relation-fact and type-evidence row counts.
-/// @sideeffects Rewrites duplicate relations/evidence into deterministic first-seen rows and sorted unique supports.
+/// @sideeffects Rewrites duplicate relations/evidence into deterministic rows, sorted support unions, and sorted unique
+///              producer groups; it does not assign proof-rule conjunction semantics to a group.
 [[nodiscard]] std::pair<std::size_t, std::size_t> canonicalize_semantic_facts(ProgramSemanticModel& model) {
     std::vector<std::size_t> relation_order(model.relations.size());
     std::iota(relation_order.begin(), relation_order.end(), 0U);
@@ -689,14 +690,34 @@ template <typename Relation>
     for (const auto& group : relation_groups) {
         auto merged = model.relations.get(relation_order[group.begin]);
         merged.support_occurrences.clear();
+        merged.support_bundles.clear();
+        merged.support_bundles_complete = true;
         for (auto position = group.begin; position < group.end; ++position) {
-            const auto supports = model.relations.view(relation_order[position]).support_occurrences;
+            const auto source = model.relations.view(relation_order[position]);
+            const auto supports = source.support_occurrences;
             merged.support_occurrences.insert(merged.support_occurrences.end(), supports.begin(), supports.end());
+            merged.support_bundles_complete &= source.support_bundles_complete;
+            for (std::size_t bundle_index = 0U; bundle_index < source.support_bundle_rows.size(); ++bundle_index) {
+                const auto bundle = source.support_bundle(bundle_index);
+                merged.support_bundles.push_back(SemanticRelationSupportBundle{
+                    std::vector<std::uint32_t>{bundle.begin(), bundle.end()}});
+            }
         }
         std::ranges::sort(merged.support_occurrences);
         merged.support_occurrences.erase(
             std::unique(merged.support_occurrences.begin(), merged.support_occurrences.end()),
             merged.support_occurrences.end());
+        for (auto& bundle : merged.support_bundles) {
+            std::ranges::sort(bundle.occurrences);
+            bundle.occurrences.erase(std::unique(bundle.occurrences.begin(), bundle.occurrences.end()),
+                                     bundle.occurrences.end());
+        }
+        std::ranges::sort(merged.support_bundles, [](const auto& left, const auto& right) {
+            return left.occurrences < right.occurrences;
+        });
+        merged.support_bundles.erase(
+            std::unique(merged.support_bundles.begin(), merged.support_bundles.end()),
+            merged.support_bundles.end());
         canonical_relations.push_back(std::move(merged));
     }
     model.relations = std::move(canonical_relations);
@@ -2724,11 +2745,17 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     const bool has_source_data_manifest = model.data_manifest.manifest_version >= 1U &&
                                           model.data_manifest.manifest_version <= 3U;
     const bool has_derived_image_set_identity = model.data_manifest.manifest_version == 3U;
+    const bool has_relation_support_bundles = std::ranges::any_of(
+        model.relations.views(), [](const SemanticRelationFactView& relation) {
+            return !relation.support_bundle_rows.empty();
+        });
     const bool has_source_body_manifest = std::ranges::any_of(
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_cursor_dependencies
+    identity.component(has_relation_support_bundles
+                           ? "recode.program_semantic_model.identity.v26"
+                       : has_cursor_dependencies
                            ? "recode.program_semantic_model.identity.v25"
                        : has_resumable_dependencies
                            ? "recode.program_semantic_model.identity.v24"
@@ -3395,6 +3422,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         }
     }
     identity.integer(model.relations.size());
+    if (has_relation_support_bundles)
+        identity.component("semantic-relation-support-bundles.v1");
     for (const auto& relation : model.relations.views()) {
         identity.integer(std::to_underlying(relation.kind));
         identity.integer(relation.source_occurrence);
@@ -3419,6 +3448,16 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         if (!relation.environment_contract_id.empty()) {
             identity.component("environment-relation-contract.v1");
             identity.component(relation.environment_contract_id);
+        }
+        if (has_relation_support_bundles) {
+            identity.integer(relation.support_bundles_complete ? 1U : 0U);
+            identity.integer(relation.support_bundle_rows.size());
+            for (std::size_t bundle_index = 0U; bundle_index < relation.support_bundle_rows.size(); ++bundle_index) {
+                const auto bundle = relation.support_bundle(bundle_index);
+                identity.integer(bundle.size());
+                for (const auto support : bundle)
+                    identity.integer(support);
+            }
         }
     }
     identity.integer(model.type_evidence.size());
@@ -3524,7 +3563,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     identity.integer(model.statistics.call_input_queries);
     identity.integer(model.statistics.call_output_queries);
     identity.integer(model.statistics.pointer_propagation_depth);
-    const auto model_id_prefix = has_pointer_capability_contract ? "psm-model-sha256-v20-"
+    const auto model_id_prefix = has_relation_support_bundles ? "psm-model-sha256-v21-"
+                                : has_pointer_capability_contract ? "psm-model-sha256-v20-"
                                 : has_region_displacement_contract ? "psm-model-sha256-v19-"
                                 : has_abstract_memory_contract ? "psm-model-sha256-v18-"
                                 : has_use_observation_contract

@@ -41,7 +41,7 @@ semantic model.
   address expressions remain incomplete rather than being treated as object identity.
   `ClassRecoveryBuildPolicy::external_memory_no_write_contracts` supplies versioned, exact-address provider facts for
   absent direct callees. The build composes them into its private Global DFG query environment, stores them in the
-  immutable model identity and schema-v45 snapshot, and `create_memory_region_overlay` exports them to later queries.
+  immutable model identity and schema-v46 snapshot, and `create_memory_region_overlay` exports them to later queries.
   The claim affects only memory writes: installed bodies override it, and register, return, exception, lifetime,
   indirect-call, and residual-target effects remain independent and conservative.
   Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and
@@ -206,8 +206,10 @@ semantic model.
   load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v45 value-only model
-  generations and reads schemas v2-v45 independently of source graph residency. Encode/decode operations accept an
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v46 value-only model
+  generations and reads schemas v2-v45 independently of source graph residency. Relation support bundles preserve
+  producer-grouped occurrence provenance; legacy generations keep their flat union and an explicit unknown-grouping
+  marker. This compact grouping does not yet encode rule-aware proof-combination semantics. Encode/decode operations accept an
   optional cancellation probe, check it at table and parser intervals of 256 rows/events, and abort compact JSON
   output at 64 KiB boundaries while enforcing the existing 256 MiB limit directly into the final output string.
   Encoding now emits every top-level relation array one row at a time; it does not retain the full serialized-model JSON

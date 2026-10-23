@@ -7,7 +7,7 @@ The payload read is guarded by a mask comparison over the packed flags field. Th
 | Item | Value |
 |---|---|
 | Program identity | `masked-guard-operand-v1` |
-| Model identity | `psm-model-sha256-v20-98db4880f84e35ad4fed851e55ee375d4383e6186bfe26eda37862c5f35f58d8` |
+| Model identity | `psm-model-sha256-v21-93fabb165b026893445af9d514ac08fd2524115a1581f10017b7aed30f8363cb` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

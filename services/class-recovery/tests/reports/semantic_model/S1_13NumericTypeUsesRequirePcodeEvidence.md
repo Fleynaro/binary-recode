@@ -7,7 +7,7 @@ Scalar type candidates come from typed Low P-code uses. Signed and unsigned comp
 | Item | Value |
 |---|---|
 | Program identity | `S1.13_scalar_type_uses_v1` |
-| Model identity | `psm-model-sha256-v20-ff3f35ff160321d3961baacf154471a4c625cc9a382555b34c9e2ac31c63d225` |
+| Model identity | `psm-model-sha256-v21-9af82d1ce8418e856d046463621c8ad9bc371a4f5defe08dc746a6b45eabf0d5` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |

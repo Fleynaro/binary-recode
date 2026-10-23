@@ -7,7 +7,7 @@ A word is split into exact four-byte lanes, recomposed with PIECE, and written a
 | Item | Value |
 |---|---|
 | Program identity | `pure-subpiece-piece-store-v1` |
-| Model identity | `psm-model-sha256-v20-7643c0f608e7dfce77e31da3fd0be26c1189ed8e0ee59af95c3b6a135f9fe65e` |
+| Model identity | `psm-model-sha256-v21-d7d963095db189d8e196681166c21e074f98cc891ba7c8ec319eab08741ac0cd` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

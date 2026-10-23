@@ -7,7 +7,7 @@ A covariant-return thunk converts a derived pointer to a secondary-base view. Th
 | Item | Value |
 |---|---|
 | Program identity | `covariant-null-preserving-return-v1` |
-| Model identity | `psm-model-sha256-v20-a6dfd807847734b727c9856193edabaf23a8aaff9ab81afe5920fc6850c1fe00` |
+| Model identity | `psm-model-sha256-v21-b0604befad33304de92b3cded6680d985e6d3e1eef2c38aea7af28ca2e69ddbf` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |

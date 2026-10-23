@@ -7,7 +7,7 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-function-relay-v1` |
-| Model identity | `psm-model-sha256-v20-7606aabec7f9bdbe3a1550e583b65241d8d24430b3b6fd58a1b5393bba221b29` |
+| Model identity | `psm-model-sha256-v21-ac2f9e07ece5398eeee1208a81c131e8a62c569afd0e044959867c1cd9a92689` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

@@ -7,7 +7,7 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Item | Value |
 |---|---|
 | Program identity | `s3-11-known-plus-external-vptr-v1` |
-| Model identity | `psm-model-sha256-v20-783e3796cde9d5c85ee0a010766e6290e0cdfc3223dc0e7ac618f8ec46ede6f7` |
+| Model identity | `psm-model-sha256-v21-6f9226c5bab60341160f501742383dc6c91e4167bfaf8ed7b82a1dedb55ebce4` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |

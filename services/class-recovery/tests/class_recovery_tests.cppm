@@ -3527,10 +3527,21 @@ guarded_callee_memory_state_fixture(
 }
 
 /// Removes schema-v32 value-to-memory mappings to recreate the schema-v31 compatibility boundary.
-/// @param snapshot Deterministic schema-v45 JSON emitted by the current encoder, or an older snapshot passed through
+/// @param snapshot Deterministic schema-v46 JSON emitted by the current encoder, or an older snapshot passed through
 ///        by a chained migration helper. This fixture only downgrades models with no memory-state facts or queued work.
 /// @return Schema-v31 bytes without fabricated bit-coordinate mappings or address offsets, or no value for malformed metadata.
 export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std::string snapshot) {
+    constexpr std::string_view schema_v46_marker{"\"schema\":46"};
+    if (const auto current_schema = snapshot.find(schema_v46_marker); current_schema != std::string::npos) {
+        // Schema v46 adds producer grouping. The v45 fixture must retain only the old union and mark its grouping lost.
+        if (!erase_json_property(snapshot, "support_bundles") ||
+            !erase_json_property(snapshot, "support_bundles_complete"))
+            return std::nullopt;
+        const auto marker_after_erasure = snapshot.find(schema_v46_marker);
+        if (marker_after_erasure == std::string::npos)
+            return std::nullopt;
+        snapshot.replace(marker_after_erasure, schema_v46_marker.size(), "\"schema\":45");
+    }
     constexpr std::string_view schema_v45_marker{"\"schema\":45"};
     if (const auto current_schema = snapshot.find(schema_v45_marker); current_schema != std::string::npos) {
         // This legacy fixture has no queued work, so removing the cursor-format layer is lossless.
@@ -4842,7 +4853,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -5449,7 +5460,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -5598,7 +5609,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -5787,7 +5798,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -6067,7 +6078,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -7002,6 +7013,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         subobject_relation.boundary_occurrence = 11U;
         subobject_relation.context_id = 5U;
         subobject_relation.support_occurrences = {4U, 9U, 12U};
+        subobject_relation.support_bundles = {{{4U, 12U}}, {{9U, 12U}}};
         subobject_relation.strength = SemanticEvidenceStrength::hypothesis;
         subobject_relation.guard = "owner_type_is_known";
         subobject_relation.transformation = SemanticTransformationKind::address_calculation;
@@ -7247,6 +7259,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(fields.text_segment().capacity(), 0U);
         EXPECT_EQ(relations.row_segment().capacity(), 0U);
         EXPECT_EQ(relations.support_segment().capacity(), 0U);
+        EXPECT_EQ(relations.support_bundle_segment().capacity(), 0U);
+        EXPECT_EQ(relations.support_bundle_occurrence_segment().capacity(), 0U);
         EXPECT_EQ(relations.text_segment().capacity(), 0U);
         EXPECT_EQ(memory_state_facts.row_segment().capacity(), 0U);
         EXPECT_EQ(memory_state_facts.payload_segment().capacity(), 0U);
@@ -7270,8 +7284,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(fields.row_segment().backed_bytes(), sizeof(SemanticFieldObservationRow));
         EXPECT_EQ(relations.row_segment().backed_bytes(), 2U * sizeof(SemanticRelationFactRow));
         EXPECT_EQ(relations.support_segment().backed_bytes(), 5U * sizeof(std::uint32_t));
+        EXPECT_EQ(relations.support_bundle_segment().backed_bytes(),
+                  3U * sizeof(SemanticRelationSupportBundleRow));
+        EXPECT_EQ(relations.support_bundle_occurrence_segment().backed_bytes(), 6U * sizeof(std::uint32_t));
         EXPECT_EQ(relations.backed_bytes(), relations.row_segment().backed_bytes() +
                                                 relations.support_segment().backed_bytes() +
+                                                relations.support_bundle_segment().backed_bytes() +
+                                                relations.support_bundle_occurrence_segment().backed_bytes() +
                                                 relations.text_segment().backed_bytes());
         EXPECT_EQ(fields.bit_mapping_segment().backed_bytes(), sizeof(SemanticBitRangeMapping));
         EXPECT_EQ(fields.address_term_segment().backed_bytes(), sizeof(SemanticAddressIndexTerm));
@@ -7345,6 +7364,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(subobject_view.context_id, subobject_relation.context_id);
         EXPECT_TRUE(std::ranges::equal(subobject_view.support_occurrences,
                                        subobject_relation.support_occurrences));
+        ASSERT_EQ(subobject_view.support_bundle_rows.size(), 2U);
+        EXPECT_TRUE(std::ranges::equal(subobject_view.support_bundle(0U),
+                                       std::vector<std::uint32_t>{4U, 12U}));
+        EXPECT_TRUE(std::ranges::equal(subobject_view.support_bundle(1U),
+                                       std::vector<std::uint32_t>{9U, 12U}));
         EXPECT_EQ(subobject_view.guard, subobject_relation.guard);
         EXPECT_EQ(subobject_view.transformation, subobject_relation.transformation);
         EXPECT_EQ(subobject_view.user_hypothesis_id, subobject_relation.user_hypothesis_id);
@@ -7353,6 +7377,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(callback_view.environment_contract_id, callback_relation.environment_contract_id);
         EXPECT_TRUE(std::ranges::equal(callback_view.support_occurrences,
                                        callback_relation.support_occurrences));
+        ASSERT_EQ(callback_view.support_bundle_rows.size(), 1U);
+        EXPECT_TRUE(std::ranges::equal(callback_view.support_bundle(0U),
+                                       std::vector<std::uint32_t>{6U, 13U}));
         EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
         const auto mapped_context = contexts.get(0U);
         EXPECT_EQ(mapped_context.predicate, context_fact.predicate);
@@ -7386,6 +7413,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_TRUE(relations.is_backed());
         ASSERT_EQ(copied_relations.size(), 3U);
         EXPECT_EQ(copied_relations.get(2U).destination_occurrence, 14U);
+        ASSERT_EQ(copied_relations.view(2U).support_bundle_rows.size(), 1U);
+        EXPECT_TRUE(std::ranges::equal(copied_relations.view(2U).support_bundle(0U),
+                                       std::vector<std::uint32_t>{6U, 13U}));
         EXPECT_EQ(relations.get(1U).destination_occurrence, callback_relation.destination_occurrence);
 
         auto copied_fields = fields;
@@ -7591,6 +7621,23 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                        std::get<std::int64_t>(field.value) == 1;
             });
     })) << "The spill span reports route-scoped guard atoms separately from caller alternatives.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_relation_support_bundle_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 3;
+            });
+    })) << "The spill span reports compact relation producer groups.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key ==
+                           "class_recovery.query_index_spill.authoritative_relation_support_bundle_occurrence_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 6;
+            });
+    })) << "Bundle occurrence storage remains visible as a bounded aggregate metric.";
 }
 
 /// Verifies public model queries and snapshot round trips are identical with resident and file-backed postings.
@@ -8425,7 +8472,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -8521,7 +8568,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -8605,6 +8652,93 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
                    *std::get_if<std::string>(&attribute.value) == "validate_build_policy_manifest";
         });
     })) << "The encode span identifies policy-manifest validation failures at the snapshot boundary.";
+}
+
+/// Persists grouped relation provenance in schema v46 and refuses to invent old groupings during migration.
+TEST(ClassRecoverySnapshotTest, RoundTripsRelationSupportBundlesAndMarksLegacyGroupingUnknown) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(arithmetic_fixture(0x8d0000U));
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto built = service->build(*global_dfg, "relation-support-bundles-snapshot-v1");
+    ASSERT_TRUE(built) << built.error().message;
+    ASSERT_NE(*built, nullptr);
+    const auto& model = **built;
+    std::optional<SemanticRelationFact> source_relation;
+    for (auto relation : model.relations) {
+        if (!relation.support_occurrences.empty() && !relation.support_bundles.empty()) {
+            source_relation = std::move(relation);
+            break;
+        }
+    }
+    ASSERT_TRUE(source_relation)
+        << "The Low P-code fixture must produce provenance-bearing relation rows.";
+
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"support_bundles\":"), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ((*decoded)->model_id, model.model_id);
+    ASSERT_EQ((*decoded)->relations.size(), model.relations.size());
+    for (std::size_t index = 0U; index < model.relations.size(); ++index) {
+        const auto expected = model.relations.view(index);
+        const auto actual = (*decoded)->relations.view(index);
+        EXPECT_EQ(actual.support_bundles_complete, expected.support_bundles_complete);
+        EXPECT_TRUE(std::ranges::equal(actual.support_occurrences, expected.support_occurrences));
+        ASSERT_EQ(actual.support_bundle_rows.size(), expected.support_bundle_rows.size());
+        for (std::size_t bundle_index = 0U; bundle_index < expected.support_bundle_rows.size(); ++bundle_index)
+            EXPECT_TRUE(std::ranges::equal(actual.support_bundle(bundle_index), expected.support_bundle(bundle_index)));
+    }
+    const auto canonical_round_trip = service->encode_snapshot(**decoded);
+    ASSERT_TRUE(canonical_round_trip) << canonical_round_trip.error().message;
+    EXPECT_EQ(*canonical_round_trip, *encoded);
+
+    auto malformed_v46 = *encoded;
+    ASSERT_TRUE(erase_json_property(malformed_v46, "support_bundles"));
+    EXPECT_FALSE(service->decode_snapshot(malformed_v46))
+        << "Schema v46 cannot silently accept relation rows with absent provenance-group arrays.";
+
+    auto legacy_v45 = *encoded;
+    const auto schema_marker = legacy_v45.find("\"schema\":46");
+    ASSERT_NE(schema_marker, std::string::npos);
+    legacy_v45.replace(schema_marker, std::string_view{"\"schema\":46"}.size(), "\"schema\":45");
+    ASSERT_TRUE(erase_json_property(legacy_v45, "support_bundles"));
+    ASSERT_TRUE(erase_json_property(legacy_v45, "support_bundles_complete"));
+    const auto legacy_decoded = service->decode_snapshot(legacy_v45);
+    ASSERT_TRUE(legacy_decoded) << legacy_decoded.error().message;
+    std::optional<SemanticRelationFact> matching_legacy_relation;
+    for (auto relation : (*legacy_decoded)->relations) {
+        if (relation.kind == source_relation->kind &&
+            relation.source_occurrence == source_relation->source_occurrence &&
+            relation.destination_occurrence == source_relation->destination_occurrence) {
+            matching_legacy_relation = std::move(relation);
+            break;
+        }
+    }
+    ASSERT_TRUE(matching_legacy_relation);
+    EXPECT_FALSE(matching_legacy_relation->support_bundles_complete);
+    EXPECT_TRUE(std::ranges::equal(matching_legacy_relation->support_occurrences,
+                                   source_relation->support_occurrences));
+    EXPECT_TRUE(matching_legacy_relation->support_bundles.empty());
+    const auto migrated_round_trip = service->encode_snapshot(**legacy_decoded);
+    ASSERT_TRUE(migrated_round_trip) << migrated_round_trip.error().message;
+    const auto reloaded_legacy = service->decode_snapshot(*migrated_round_trip);
+    ASSERT_TRUE(reloaded_legacy) << reloaded_legacy.error().message;
+    std::optional<SemanticRelationFact> retained_legacy_relation;
+    for (auto relation : (*reloaded_legacy)->relations) {
+        if (relation.kind == source_relation->kind &&
+            relation.source_occurrence == source_relation->source_occurrence &&
+            relation.destination_occurrence == source_relation->destination_occurrence) {
+            retained_legacy_relation = std::move(relation);
+            break;
+        }
+    }
+    ASSERT_TRUE(retained_legacy_relation);
+    EXPECT_FALSE(retained_legacy_relation->support_bundles_complete)
+        << "Re-encoding a legacy row must keep its uncertainty instead of fabricating one bundle from the union.";
+    EXPECT_TRUE(retained_legacy_relation->support_bundles.empty());
 }
 
 /// Confirms that snapshot decoding rejects malformed external bytes before any model tables are exposed.
@@ -9480,7 +9614,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -9711,7 +9845,7 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
@@ -9990,7 +10124,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -10125,7 +10259,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":46"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -10681,7 +10815,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":46"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -13664,7 +13798,7 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto current_model = service->decode_snapshot(*encoded);
     ASSERT_TRUE(current_model) << current_model.error().message;
     EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {

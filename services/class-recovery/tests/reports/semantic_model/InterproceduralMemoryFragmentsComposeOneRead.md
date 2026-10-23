@@ -7,7 +7,7 @@ The relay writes a dword, and the nested leaf overwrites its middle two bytes. T
 | Item | Value |
 |---|---|
 | Program identity | `interprocedural-memory-fragment-composition-v1` |
-| Model identity | `psm-model-sha256-v20-43fb22514e90ee0f83b83ae7a5f8985672ae78d5a25951fbb8ca4243490eebba` |
+| Model identity | `psm-model-sha256-v21-9a704077af48b2cf97699a70829bd06a4f196bf7afe742dd756888999ef2a22f` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |

@@ -33,6 +33,57 @@ using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 namespace telemetry = recode::runtime::telemetry;
 
+/// Keeps original relation-producer provenance groups in compact arenas across concatenation and copy-on-write.
+TEST(ProgramSemanticModelRelationSupportStorage, PreservesProducerGroupsAndUnknownLegacyCoverage) {
+    SemanticRelationFact source_fact;
+    source_fact.kind = SemanticRelationKind::exact_bits;
+    source_fact.source_occurrence = 3U;
+    source_fact.destination_occurrence = 4U;
+    source_fact.source_bits = SemanticBitRange{0U, 32U};
+    source_fact.destination_bits = SemanticBitRange{0U, 32U};
+    source_fact.support_occurrences = {10U, 11U, 12U};
+    source_fact.support_bundles = {{.occurrences = {10U, 12U}}, {.occurrences = {11U, 12U}}};
+
+    SemanticRelationFactTable source;
+    source.push_back(source_fact);
+    ASSERT_EQ(source.size(), 1U);
+    EXPECT_EQ(source.get(0U).support_occurrences, source_fact.support_occurrences);
+    EXPECT_EQ(source.get(0U).support_bundles, source_fact.support_bundles);
+    ASSERT_EQ(source.view(0U).support_bundle_rows.size(), 2U);
+    EXPECT_TRUE(std::ranges::equal(source.view(0U).support_bundle(0U), std::vector<std::uint32_t>{10U, 12U}));
+    EXPECT_TRUE(std::ranges::equal(source.view(0U).support_bundle(1U), std::vector<std::uint32_t>{11U, 12U}));
+
+    const auto source_generation = source;
+    SemanticRelationFactTable assembled;
+    SemanticRelationFact prefix;
+    prefix.kind = SemanticRelationKind::computed_dependency;
+    prefix.support_occurrences = {5U};
+    assembled.push_back(prefix);
+    assembled.append_from(source);
+    ASSERT_TRUE(source.empty());
+    ASSERT_EQ(assembled.size(), 2U);
+    const auto rebased_view = assembled.view(1U);
+    EXPECT_TRUE(std::ranges::equal(rebased_view.support_occurrences, source_fact.support_occurrences));
+    EXPECT_TRUE(rebased_view.support_bundles_complete);
+    ASSERT_EQ(rebased_view.support_bundle_rows.size(), 2U);
+    EXPECT_TRUE(std::ranges::equal(rebased_view.support_bundle(0U), std::vector<std::uint32_t>{10U, 12U}));
+    EXPECT_TRUE(std::ranges::equal(rebased_view.support_bundle(1U), std::vector<std::uint32_t>{11U, 12U}));
+    EXPECT_EQ(rebased_view.to_value().support_bundles, source_fact.support_bundles);
+    EXPECT_EQ(source_generation.get(0U).support_bundles, source_fact.support_bundles)
+        << "The immutable source generation keeps its arena ranges after the assembled table rebases them.";
+    EXPECT_THROW(static_cast<void>(rebased_view.support_bundle(2U)), std::out_of_range);
+
+    SemanticRelationFact legacy_fact = source_fact;
+    legacy_fact.support_bundles.clear();
+    legacy_fact.support_bundles_complete = false;
+    SemanticRelationFactTable legacy;
+    legacy.push_back(legacy_fact);
+    EXPECT_FALSE(legacy.view(0U).support_bundles_complete);
+    EXPECT_TRUE(legacy.view(0U).support_bundle_rows.empty());
+    EXPECT_EQ(legacy.get(0U).support_occurrences, legacy_fact.support_occurrences)
+        << "Legacy support unions remain available without inventing their historical grouping.";
+}
+
 /// The compact row and payload arena must round-trip path alternatives, packed mappings, and every call-hop binding.
 TEST(ProgramSemanticModelMemoryStateStorage, PreservesNestedAlternativesAndRebasesPayloadRanges) {
     SemanticMemoryStateFact fact;
@@ -1363,7 +1414,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":45"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->memory_state_facts, model.memory_state_facts)
@@ -3971,20 +4022,24 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     EXPECT_EQ((*decoded)->external_memory_no_write_contracts.front(), model.external_memory_no_write_contracts.front());
     EXPECT_EQ((*decoded)->model_id, model.model_id);
 
-    // Schema 44 predates this optional table, so the empty-contract generation must still migrate cleanly.
+    // Schema 44 predates both this optional table and grouped relation provenance. The migration must therefore
+    // rebuild an identity for the older, less informative model instead of reusing the current generation's ID.
     const auto open_encoded = service->encode_snapshot(**open_model_result);
     ASSERT_TRUE(open_encoded) << open_encoded.error().message;
     auto schema_44 = *open_encoded;
-    const auto schema_marker = schema_44.find("\"schema\":45");
+    const auto schema_marker = schema_44.find("\"schema\":46");
     const auto empty_contracts = schema_44.find(",\"external_memory_no_write_contracts\":[]");
     ASSERT_NE(schema_marker, std::string::npos);
     ASSERT_NE(empty_contracts, std::string::npos);
-    schema_44.replace(schema_marker, std::string_view{"\"schema\":45"}.size(), "\"schema\":44");
+    schema_44.replace(schema_marker, std::string_view{"\"schema\":46"}.size(), "\"schema\":44");
     schema_44.erase(empty_contracts, std::string_view{",\"external_memory_no_write_contracts\":[]"}.size());
     const auto migrated = service->decode_snapshot(schema_44);
     ASSERT_TRUE(migrated) << migrated.error().message;
     EXPECT_TRUE((*migrated)->external_memory_no_write_contracts.empty());
-    EXPECT_EQ((*migrated)->model_id, (*open_model_result)->model_id);
+    EXPECT_NE((*migrated)->model_id, (*open_model_result)->model_id);
+    EXPECT_TRUE((*migrated)->model_id.starts_with("psm-model-sha256-v20-"));
+    EXPECT_EQ((*migrated)->memory_state_epoch_identity,
+              semantic_memory_state_epoch_identity((*migrated)->model_id));
 
     const auto exported_overlay = service->create_memory_region_overlay(model, *global_dfg,
                                                                           "external-memory-contract-report-v1");

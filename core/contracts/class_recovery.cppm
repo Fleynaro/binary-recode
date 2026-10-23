@@ -3536,6 +3536,17 @@ private:
     SemanticRowTable<SemanticGuardPredicate> guard_predicates_;
 };
 
+/// Groups relation provenance occurrences that one original relation producer emitted together.
+/// The grouping retains source facts without assigning AND/OR proof semantics before a rule-aware derivation contract
+/// exists.
+struct SemanticRelationSupportBundle final {
+    /// Occurrences emitted together as provenance for one original relation row.
+    std::vector<std::uint32_t> occurrences;
+
+    /// Compares the exact grouped source occurrence sequence.
+    friend bool operator==(const SemanticRelationSupportBundle&, const SemanticRelationSupportBundle&) = default;
+};
+
 /// Preserves one typed relation instance without conflating callsite alternatives or source support.
 struct SemanticRelationFact final {
     /// Semantic relation category kept separate from exact machine-bit identity.
@@ -3567,6 +3578,10 @@ struct SemanticRelationFact final {
     std::optional<std::int64_t> byte_displacement;
     /// Stable provider contract authorizing this opaque asynchronous callback edge; empty for other relations.
     std::string environment_contract_id;
+    /// Original producer support groups retained without assigning proof-combination semantics when available.
+    std::vector<SemanticRelationSupportBundle> support_bundles;
+    /// False when a legacy snapshot retained only the union and the original producer grouping is unknowable.
+    bool support_bundles_complete{true};
 };
 
 /// Fixed-layout semantic relation row; variable support and text payloads live in generation arenas.
@@ -3594,6 +3609,10 @@ struct SemanticRelationFactRow final {
     std::uint32_t support_offset{};
     /// Number of contiguous support occurrences beginning at support_offset.
     std::uint32_t support_count{};
+    /// First descriptor in the flat support-bundle directory.
+    std::uint32_t support_bundle_offset{};
+    /// Number of original producer bundles retained for this canonical relation.
+    std::uint32_t support_bundle_count{};
     /// First UTF-8 byte of the display guard in the shared relation text arena.
     std::uint32_t guard_offset{};
     /// Number of UTF-8 guard bytes.
@@ -3614,8 +3633,19 @@ struct SemanticRelationFactRow final {
     std::int64_t byte_displacement{};
     /// Presence bits for optional ranges, boundary, and byte displacement.
     std::uint16_t flags{};
+    /// Whether bundle grouping fully represents the producer rows that were canonicalized.
+    std::uint8_t support_bundles_complete{1U};
 };
 static_assert(std::is_trivially_copyable_v<SemanticRelationFactRow>);
+
+/// Fixed directory row for one producer-grouped relation support bundle.
+struct SemanticRelationSupportBundleRow final {
+    /// First occurrence handle in the flat bundle-occurrence arena.
+    std::uint32_t occurrence_offset{};
+    /// Number of occurrence handles belonging to this producer bundle.
+    std::uint32_t occurrence_count{};
+};
+static_assert(std::is_trivially_copyable_v<SemanticRelationSupportBundleRow>);
 
 /// Allocation-free read view over one relation row and its support/text arena ranges.
 /// Its spans and string views are valid only while the parent table remains alive and unchanged.
@@ -3636,6 +3666,12 @@ struct SemanticRelationFactView final {
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
     /// Machine or solver support rows; separate rows remain OR alternatives.
     std::span<const std::uint32_t> support_occurrences;
+    /// Original producer bundle directory for exact support-provenance grouping.
+    std::span<const SemanticRelationSupportBundleRow> support_bundle_rows;
+    /// Full flat occurrence arena addressed by support_bundle_rows.
+    std::span<const std::uint32_t> support_bundle_occurrence_arena;
+    /// False when a legacy snapshot retained only the support union, not its original grouping.
+    bool support_bundles_complete{true};
     /// Must/may/hypothesis/unknown strength of this relation instance.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
     /// Guard rendering retained from Global DFG until typed predicate expressions are exposed there.
@@ -3648,6 +3684,20 @@ struct SemanticRelationFactView final {
     std::optional<std::int64_t> byte_displacement;
     /// Stable provider contract authorizing an opaque asynchronous callback edge.
     std::string_view environment_contract_id;
+
+    /// Reads one original producer bundle as a non-owning occurrence span.
+    /// @param index Dense producer-bundle index within this relation.
+    /// @return Source occurrence handles that were emitted together by the original relation producer.
+    /// @errors Throws std::out_of_range when index is absent or std::logic_error for invalid arena coordinates.
+    [[nodiscard]] std::span<const std::uint32_t> support_bundle(std::size_t index) const {
+        if (index >= support_bundle_rows.size())
+            throw std::out_of_range{"Semantic relation support-bundle index is out of range"};
+        const auto& bundle = support_bundle_rows[index];
+        if (bundle.occurrence_offset > support_bundle_occurrence_arena.size() ||
+            bundle.occurrence_count > support_bundle_occurrence_arena.size() - bundle.occurrence_offset)
+            throw std::logic_error{"Semantic relation support bundle points outside its flat arena"};
+        return support_bundle_occurrence_arena.subspan(bundle.occurrence_offset, bundle.occurrence_count);
+    }
 
     /// Reconstructs the owning public relation contract for pages and long-lived client values.
     /// @return Independent relation value with copied support rows and strings.
@@ -3667,11 +3717,18 @@ struct SemanticRelationFactView final {
         value.user_hypothesis_id = std::string{user_hypothesis_id};
         value.byte_displacement = byte_displacement;
         value.environment_contract_id = std::string{environment_contract_id};
+        value.support_bundles_complete = support_bundles_complete;
+        value.support_bundles.reserve(support_bundle_rows.size());
+        for (std::size_t index = 0U; index < support_bundle_rows.size(); ++index) {
+            const auto occurrences = support_bundle(index);
+            value.support_bundles.push_back(SemanticRelationSupportBundle{
+                std::vector<std::uint32_t>{occurrences.begin(), occurrences.end()}});
+        }
         return value;
     }
 };
 
-/// Stores semantic relation facts as fixed rows plus flat support and UTF-8 arenas.
+/// Stores semantic relation facts as fixed rows plus flat support, bundle, and UTF-8 arenas.
 /// Owning values remain available at query boundaries; hot index and snapshot scans can use non-owning views.
 class SemanticRelationFactTable final {
 private:
@@ -3799,7 +3856,8 @@ public:
     /// Reports row and payload bytes supplied by the shared spill mapping.
     /// @return Sum of canonical segment bytes, excluding alignment and file headers.
     [[nodiscard]] std::uint64_t backed_bytes() const noexcept {
-        return rows_.backed_bytes() + support_occurrences_.backed_bytes() + text_bytes_.backed_bytes();
+        return rows_.backed_bytes() + support_occurrences_.backed_bytes() + support_bundle_rows_.backed_bytes() +
+               support_bundle_occurrences_.backed_bytes() + text_bytes_.backed_bytes();
     }
 
     /// Reports resident vector capacity for the fixed rows and both flat arenas.
@@ -3813,9 +3871,11 @@ public:
             constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
             return right > maximum - left ? maximum : left + right;
         };
-        return add(add(multiply(rows_.capacity(), sizeof(SemanticRelationFactRow)),
-                       multiply(support_occurrences_.capacity(), sizeof(std::uint32_t))),
-                   multiply(text_bytes_.capacity(), sizeof(char)));
+        auto total = add(multiply(rows_.capacity(), sizeof(SemanticRelationFactRow)),
+                         multiply(support_occurrences_.capacity(), sizeof(std::uint32_t)));
+        total = add(total, multiply(support_bundle_rows_.capacity(), sizeof(SemanticRelationSupportBundleRow)));
+        total = add(total, multiply(support_bundle_occurrences_.capacity(), sizeof(std::uint32_t)));
+        return add(total, multiply(text_bytes_.capacity(), sizeof(char)));
     }
 
     /// Returns an allocation-free range over every relation fact.
@@ -3847,6 +3907,10 @@ public:
                                                      : std::nullopt,
             .context_id = row.context_id,
             .support_occurrences = support_range(row.support_offset, row.support_count),
+            .support_bundle_rows = support_bundle_range(row.support_bundle_offset, row.support_bundle_count),
+            .support_bundle_occurrence_arena = std::span<const std::uint32_t>{
+                support_bundle_occurrences_.data(), support_bundle_occurrences_.size()},
+            .support_bundles_complete = row.support_bundles_complete != 0U,
             .strength = row.strength,
             .guard = view_text(row.guard_offset, row.guard_size),
             .transformation = row.transformation,
@@ -3914,27 +3978,41 @@ public:
     void append_from(SemanticRelationFactTable& source) {
         if (this == &source || source.empty())
             return;
-        if (empty() && support_occurrences_.empty() && text_bytes_.empty()) {
+        if (empty() && support_occurrences_.empty() && support_bundle_rows_.empty() &&
+            support_bundle_occurrences_.empty() && text_bytes_.empty()) {
             *this = std::move(source);
             return;
         }
         const auto support_base = checked_offset(support_occurrences_.size());
+        const auto bundle_base = checked_offset(support_bundle_rows_.size());
+        const auto bundle_occurrence_base = checked_offset(support_bundle_occurrences_.size());
         const auto text_base = checked_offset(text_bytes_.size());
         ensure_combined_count(checked_count(size()), source.size());
         ensure_combined_count(support_base, source.support_occurrences_.size());
+        ensure_combined_count(bundle_base, source.support_bundle_rows_.size());
+        ensure_combined_count(bundle_occurrence_base, source.support_bundle_occurrences_.size());
         ensure_combined_count(text_base, source.text_bytes_.size());
         rows_.reserve_for_append(source.size());
         support_occurrences_.reserve_for_append(source.support_occurrences_.size());
+        support_bundle_rows_.reserve_for_append(source.support_bundle_rows_.size());
+        support_bundle_occurrences_.reserve_for_append(source.support_bundle_occurrences_.size());
         text_bytes_.reserve_for_append(source.text_bytes_.size());
         for (const auto& source_row : source.rows_) {
             auto row = source_row;
             row.support_offset += support_base;
+            row.support_bundle_offset += bundle_base;
             row.guard_offset += text_base;
             row.hypothesis_offset += text_base;
             row.environment_contract_offset += text_base;
             rows_.push_back(std::move(row));
         }
+        for (auto bundle : source.support_bundle_rows_) {
+            bundle.occurrence_offset += bundle_occurrence_base;
+            support_bundle_rows_.push_back(bundle);
+        }
         support_occurrences_.append_range(source.support_occurrences_.begin(), source.support_occurrences_.end());
+        support_bundle_occurrences_.append_range(source.support_bundle_occurrences_.begin(),
+                                                 source.support_bundle_occurrences_.end());
         text_bytes_.append_range(source.text_bytes_.begin(), source.text_bytes_.end());
         source.clear();
     }
@@ -3970,6 +4048,8 @@ public:
     void clear() noexcept {
         rows_.clear();
         support_occurrences_.clear();
+        support_bundle_rows_.clear();
+        support_bundle_occurrences_.clear();
         text_bytes_.clear();
     }
 
@@ -3978,6 +4058,8 @@ public:
     void release_empty_resident_capacity() noexcept {
         rows_.release_empty_resident_capacity();
         support_occurrences_.release_empty_resident_capacity();
+        support_bundle_rows_.release_empty_resident_capacity();
+        support_bundle_occurrences_.release_empty_resident_capacity();
         text_bytes_.release_empty_resident_capacity();
     }
 
@@ -3988,6 +4070,14 @@ public:
     /// Exposes support handles to an atomic shared spill writer.
     /// @return Mutable flat support segment.
     [[nodiscard]] auto& support_segment() noexcept { return support_occurrences_; }
+
+    /// Exposes producer bundle descriptors to the shared spill writer.
+    /// @return Fixed support-bundle directory segment.
+    [[nodiscard]] auto& support_bundle_segment() noexcept { return support_bundle_rows_; }
+
+    /// Exposes grouped source occurrences to the shared spill writer.
+    /// @return Flat support-bundle occurrence segment.
+    [[nodiscard]] auto& support_bundle_occurrence_segment() noexcept { return support_bundle_occurrences_; }
 
     /// Exposes shared guard/hypothesis/environment text to an atomic shared spill writer.
     /// @return Mutable flat UTF-8 byte segment.
@@ -4020,7 +4110,40 @@ private:
         row.context_id = value.context_id;
         row.support_offset = checked_offset(support_occurrences_.size());
         row.support_count = checked_count(value.support_occurrences.size());
+        row.support_bundle_offset = checked_offset(support_bundle_rows_.size());
+        const bool synthesize_bundle = value.support_bundles_complete && value.support_bundles.empty() &&
+                                       !value.support_occurrences.empty();
+        const auto bundle_count = value.support_bundles.size() + static_cast<std::size_t>(synthesize_bundle);
+        row.support_bundle_count = checked_count(bundle_count);
+        row.support_bundles_complete = static_cast<std::uint8_t>(value.support_bundles_complete);
+        ensure_combined_count(row.support_bundle_offset, bundle_count);
+        std::size_t bundle_occurrence_count{};
+        for (const auto& bundle : value.support_bundles) {
+            if (bundle.occurrences.size() > std::numeric_limits<std::size_t>::max() - bundle_occurrence_count)
+                throw std::length_error{"Semantic relation support-bundle size overflows host size"};
+            bundle_occurrence_count += bundle.occurrences.size();
+        }
+        if (synthesize_bundle) {
+            if (value.support_occurrences.size() >
+                std::numeric_limits<std::size_t>::max() - bundle_occurrence_count)
+                throw std::length_error{"Semantic relation support-bundle size overflows host size"};
+            bundle_occurrence_count += value.support_occurrences.size();
+        }
+        const auto bundle_occurrence_offset = checked_offset(support_bundle_occurrences_.size());
+        ensure_combined_count(bundle_occurrence_offset, bundle_occurrence_count);
+        support_bundle_rows_.reserve_for_append(bundle_count);
+        support_bundle_occurrences_.reserve_for_append(bundle_occurrence_count);
         support_occurrences_.append_range(value.support_occurrences.begin(), value.support_occurrences.end());
+        const auto append_bundle = [&](std::span<const std::uint32_t> occurrences) {
+            const auto offset = checked_offset(support_bundle_occurrences_.size());
+            const auto count = checked_count(occurrences.size());
+            support_bundle_occurrences_.append_range(occurrences.begin(), occurrences.end());
+            support_bundle_rows_.push_back(SemanticRelationSupportBundleRow{offset, count});
+        };
+        for (const auto& bundle : value.support_bundles)
+            append_bundle(bundle.occurrences);
+        if (synthesize_bundle)
+            append_bundle(value.support_occurrences);
         append_text(value.guard, row.guard_offset, row.guard_size);
         row.strength = value.strength;
         row.transformation = value.transformation;
@@ -4083,6 +4206,20 @@ private:
         return {support_occurrences_.data() + offset, static_cast<std::size_t>(count)};
     }
 
+    /// Returns a bounded view over this relation's producer-bundle directory.
+    /// @param offset First bundle row.
+    /// @param count Number of contiguous bundle rows.
+    /// @return Empty or bounded span into the bundle directory.
+    /// @errors Throws std::logic_error when the range exceeds the directory.
+    [[nodiscard]] std::span<const SemanticRelationSupportBundleRow> support_bundle_range(
+        std::uint32_t offset, std::uint32_t count) const {
+        if (offset > support_bundle_rows_.size() || count > support_bundle_rows_.size() - offset)
+            throw std::logic_error{"Semantic relation support-bundle range is outside its directory"};
+        return count == 0U ? std::span<const SemanticRelationSupportBundleRow>{}
+                           : std::span<const SemanticRelationSupportBundleRow>{
+                                 support_bundle_rows_.data() + offset, static_cast<std::size_t>(count)};
+    }
+
     /// Returns one text subrange while avoiding pointer arithmetic for empty strings.
     /// @param offset First UTF-8 byte.
     /// @param count Encoded byte length.
@@ -4096,6 +4233,10 @@ private:
     SemanticRowTable<SemanticRelationFactRow> rows_;
     /// Flat operation and solver support occurrence handles.
     SemanticRowTable<std::uint32_t> support_occurrences_;
+    /// Fixed descriptors for producer-grouped support occurrences.
+    SemanticRowTable<SemanticRelationSupportBundleRow> support_bundle_rows_;
+    /// Flat source occurrence handles grouped by their original relation producer.
+    SemanticRowTable<std::uint32_t> support_bundle_occurrences_;
     /// Flat guard, hypothesis, and environment-contract UTF-8 bytes.
     SemanticRowTable<char> text_bytes_;
 };

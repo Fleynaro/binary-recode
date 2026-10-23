@@ -7,7 +7,7 @@ Two CFG branches each load, mask, insert a different three-bit constant into byt
 | Item | Value |
 |---|---|
 | Program identity | `packed-current-memory-rmw-v1` |
-| Model identity | `psm-model-sha256-v20-55da6418dc9b762d378587446170594e4d783664a2b9a460af42655a36ba252b` |
+| Model identity | `psm-model-sha256-v21-b4cfdfa8941de76b7ba0d05d1c7f6266b8032ac1300a6460fedd541a49620b55` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -391,7 +391,7 @@ flowchart LR
 ### MUST
 
 - The join retains two guarded reaching STORE alternatives with an exact full-byte source mapping.
-- The packed state fact selects container bits [3,6) and survives schema-v45 round-trip.
+- The packed state fact selects container bits [3,6) and survives schema-v46 round-trip.
 - Backward transparent traversal separates INT_OR's exact preserved-bit mappings from its constant-filled bits.
 
 ### MAY

@@ -7,7 +7,7 @@ Two guarded caller branches reach a known writer through one relay, but the rela
 | Item | Value |
 |---|---|
 | Program identity | `guarded-residual-shared-writer-routes-v1` |
-| Model identity | `psm-model-sha256-v20-91f3d559111ba734525e2780865f3e6763b482e6f90ade187fec54a5daef8545` |
+| Model identity | `psm-model-sha256-v21-421a35e1caa07bef09d8ad82da1547d32e8a9a9834f67d57e0c94c27cd3a0722` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |

@@ -7,7 +7,7 @@ Withhold a whole-image-set identity until the provider attests that every module
 | Item | Value |
 |---|---|
 | Program identity | `module-completeness-attestation-v1` |
-| Model identity | `psm-model-sha256-v20-15ac5c88da6fceaeca2a9d4893c83d53efc98489e81c808ef519ff19a6b6ceb7` |
+| Model identity | `psm-model-sha256-v21-3ed531caa0e30b6566be27fe0708529713120bee15033bfcdd6dab00423a57fc` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |

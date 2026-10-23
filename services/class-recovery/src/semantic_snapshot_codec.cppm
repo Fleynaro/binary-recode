@@ -977,7 +977,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 45U},
+    Json root{{"schema", 46U},
               {"model_id", model.model_id},
               {"memory_state_epoch_identity", model.memory_state_epoch_identity},
               {"program_identity", model.program_identity},
@@ -1371,6 +1371,13 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         Json supports = Json::array();
         for (const auto support : cancellable_rows(relation.support_occurrences, cancellation))
             supports.push_back(support);
+        Json support_bundles = Json::array();
+        for (std::size_t bundle_index = 0U; bundle_index < relation.support_bundle_rows.size(); ++bundle_index) {
+            Json bundle = Json::array();
+            for (const auto support : cancellable_rows(relation.support_bundle(bundle_index), cancellation))
+                bundle.push_back(support);
+            support_bundles.push_back(std::move(bundle));
+        }
         writer.write_array_row(Json{{"kind", std::to_underlying(relation.kind)},
                                     {"source", relation.source_occurrence},
                                     {"destination", relation.destination_occurrence},
@@ -1380,6 +1387,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                       ? Json(*relation.boundary_occurrence) : Json(nullptr)},
                                     {"context", relation.context_id},
                                     {"supports", std::move(supports)},
+                                    {"support_bundles", std::move(support_bundles)},
+                                    {"support_bundles_complete", relation.support_bundles_complete},
                                     {"strength", std::to_underlying(relation.strength)},
                                     {"guard", std::string{relation.guard}},
                                     {"transformation", std::to_underlying(relation.transformation)},
@@ -2830,6 +2839,38 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic relation contains an invalid support occurrence"));
         }
+        std::vector<std::uint32_t> bundled_support_union;
+        for (std::size_t bundle_index = 0U; bundle_index < relation.support_bundle_rows.size(); ++bundle_index) {
+            const auto bundle = relation.support_bundle(bundle_index);
+            if (!std::ranges::is_sorted(bundle) || std::ranges::adjacent_find(bundle) != bundle.end())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic relation support bundles must use sorted unique occurrence handles"));
+            for (const auto support : cancellable_rows(bundle, cancellation)) {
+                if (support >= model.occurrences.size())
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic relation bundle contains an invalid support occurrence"));
+                bundled_support_union.push_back(support);
+            }
+        }
+        std::ranges::sort(bundled_support_union);
+        bundled_support_union.erase(std::unique(bundled_support_union.begin(), bundled_support_union.end()),
+                                    bundled_support_union.end());
+        if (relation.support_bundles_complete) {
+            if (!std::ranges::is_sorted(relation.support_occurrences) ||
+                std::ranges::adjacent_find(relation.support_occurrences) != relation.support_occurrences.end() ||
+                !std::ranges::equal(bundled_support_union, relation.support_occurrences))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Complete relation support bundles must exactly cover the canonical support union"));
+        } else if (std::ranges::any_of(bundled_support_union, [&](std::uint32_t support) {
+                       return std::ranges::find(relation.support_occurrences, support) ==
+                              relation.support_occurrences.end();
+                   })) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Known relation support bundles must be contained in the legacy support union"));
+        }
     }
     for (const auto& read : cancellable_rows(model.machine_data_reads, cancellation)) {
         if (read.load_occurrence >= model.occurrences.size() ||
@@ -3322,7 +3363,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                   root.value("schema", 0U) != 38U && root.value("schema", 0U) != 39U &&
                                   root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U &&
                                   root.value("schema", 0U) != 42U && root.value("schema", 0U) != 43U &&
-                                  root.value("schema", 0U) != 44U && root.value("schema", 0U) != 45U))
+                                  root.value("schema", 0U) != 44U && root.value("schema", 0U) != 45U &&
+                                  root.value("schema", 0U) != 46U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -4165,6 +4207,25 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             std::optional<std::int64_t> byte_displacement;
             if (schema >= 10U && !row.at("byte_displacement").is_null())
                 byte_displacement = row.at("byte_displacement").get<std::int64_t>();
+            std::vector<SemanticRelationSupportBundle> support_bundles;
+            bool support_bundles_complete{};
+            if (schema >= 46U) {
+                if (!row.contains("support_bundles") || !row.at("support_bundles").is_array() ||
+                    !row.contains("support_bundles_complete") ||
+                    !row.at("support_bundles_complete").is_boolean())
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v46 semantic relations require grouped support provenance and its completeness flag"));
+                support_bundles_complete = row.at("support_bundles_complete").get<bool>();
+                for (const auto& encoded_bundle : cancellable_rows(row.at("support_bundles"), cancellation)) {
+                    if (!encoded_bundle.is_array())
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic relation support bundle must be an occurrence array"));
+                    support_bundles.push_back(SemanticRelationSupportBundle{
+                        encoded_bundle.get<std::vector<std::uint32_t>>()});
+                }
+            }
             model.relations.push_back(SemanticRelationFact{
                 static_cast<SemanticRelationKind>(kind), row.at("source").get<std::uint32_t>(),
                 row.at("destination").get<std::uint32_t>(), *source_bits, *destination_bits, *boundary,
@@ -4173,7 +4234,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 static_cast<SemanticTransformationKind>(transformation),
                 schema >= 7U ? row.value("user_hypothesis_id", std::string{}) : std::string{},
                 byte_displacement,
-                schema >= 25U ? row.value("environment_contract_id", std::string{}) : std::string{}});
+                schema >= 25U ? row.value("environment_contract_id", std::string{}) : std::string{},
+                std::move(support_bundles), support_bundles_complete});
         }
         if (schema >= 3U) {
             for (const auto& row : cancellable_rows(root.at("machine_data_reads"), cancellation)) {

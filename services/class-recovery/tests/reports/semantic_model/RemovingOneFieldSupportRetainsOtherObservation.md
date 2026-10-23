@@ -7,7 +7,7 @@ The original body had two independent four-byte reads at +0x20. Its replacement 
 | Item | Value |
 |---|---|
 | Program identity | `independent-field-support-v1` |
-| Model identity | `psm-model-sha256-v20-3e2a705b97204f2a3ed06d2af516439a6bb234c4f00b92cdd01d223e3334ef59` |
+| Model identity | `psm-model-sha256-v21-04e43780ed89143e02c8d317f422e002a70d0138078b715cba3eb5caaa5ad9a1` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |

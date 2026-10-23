@@ -7,7 +7,7 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v20-3cf51887677fc273d03a802d433621311dfc3fef4d499eb2fcf3052d2c1ace68` |
+| Model identity | `psm-model-sha256-v21-0da49110f1fc61c1c1400fe92ad440e5ec91db91ec6f649b3a940fe4bfbb0837` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |

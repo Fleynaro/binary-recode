@@ -7,7 +7,7 @@ The caller seeds record+0x10 with zero, skips the loop when the incoming count i
 | Item | Value |
 |---|---|
 | Program identity | `p4-loop-carried-callee-memory-state-v1` |
-| Model identity | `psm-model-sha256-v20-402490efea7bb003edf50ad9964de166ad93f5b71955fddea75a6ffa0a7ce3c1` |
+| Model identity | `psm-model-sha256-v21-0fe9d42a6c0723571d8c65752c46a1be16935229946f55597e2eff2397bd98a2` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |

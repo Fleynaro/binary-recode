@@ -7,7 +7,7 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-03679284e1c2b52d203b32f5786ce15eb5a2b72c4d6d7218f9778c76002c056c` |
+| Model identity | `psm-model-sha256-v21-b03454ceea661f89568abc3a04717742b934266284f15f6180d7b04c5c3bc32c` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

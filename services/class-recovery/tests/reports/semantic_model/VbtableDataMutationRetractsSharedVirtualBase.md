@@ -7,7 +7,7 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-table-mutated-v1` |
-| Model identity | `psm-model-sha256-v20-62927f95f4e46c675ac0fce19b239928acdaf381949fc55363f8d7ac8ec1a373` |
+| Model identity | `psm-model-sha256-v21-ec7f20f46725b0da99cc1837619baf4a421dfa667356a99e9069a818df04707f` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 2 |

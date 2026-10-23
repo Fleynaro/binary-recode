@@ -7,7 +7,7 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v20-931212365e5e123d49a736695dee6b7e343a4626db1f7ae2c13f6a51be5574c6` |
+| Model identity | `psm-model-sha256-v21-02d88c943e38737d0ad6b181b33044aa6611d39c9f59d3325cb9a8160b1dbfcf` |
 | Rule set | `program-semantic-model.rules.v28` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
