@@ -274,12 +274,13 @@ private:
 /// @param is_cancelled Optional nonblocking probe checked before allocation and between bounded copy chunks.
 /// @param fields Optional canonical field facts and their flat mapping/index/text arenas.
 /// @param relations Optional canonical interprocedural facts and their support/text arenas.
+/// @param memory_state_facts Optional current-memory facts with their compact nested-payload segment.
 /// @return Aligned mapped bytes, or zero when all table families are within the resident threshold.
 /// @errors Returns invalid_argument for invalid limits or a throwing probe, cancelled on request, and
 ///         resource_unavailable when spill size or temporary storage cannot satisfy the configured limits.
 /// @sideeffects On success, posting, type-use, use-role, exact-group and semantic-domain membership/policy,
-///              points-to membership/provenance, escape, pending-dependency, field, and relation tables become
-///              immutable backed row tables and resident capacities are freed. Snapshot encoding is storage-independent.
+///              points-to membership/provenance, escape, pending-dependency, field, relation, and memory-state tables
+///              become immutable backed row tables and resident capacities are freed. Snapshot encoding is storage-independent.
 export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     SemanticModelQueryIndex& index, SemanticRowTable<SemanticTypeEvidence>& type_evidence,
     SemanticRowTable<SemanticUseObservation>& use_observations,
@@ -294,7 +295,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     SemanticRowTable<SemanticPendingDependency>& pending_dependencies,
     const SemanticQueryIndexSpillOptions& options,
     const std::function<bool()>& is_cancelled = {}, SemanticFieldObservationTable* fields = nullptr,
-    SemanticRelationFactTable* relations = nullptr) {
+    SemanticRelationFactTable* relations = nullptr, SemanticMemoryStateFactTable* memory_state_facts = nullptr) {
     telemetry::Span span{"class_recovery.query_index.spill", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     span.attribute("class_recovery.query_index_spill.resident_threshold_bytes",
@@ -304,7 +305,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     span.attribute("class_recovery.query_index_spill.process_spill_limit_bytes",
                    detail::telemetry_count(detail::query_index_process_spill_byte_limit));
     span.attribute("class_recovery.query_index_spill.scope",
-                   "query_postings_type_use_roles_exact_groups_semantic_domains_points_to_provenance_escape_facts_resume_cursors_and_field_facts");
+                   "query_postings_type_use_roles_exact_groups_semantic_domains_points_to_provenance_escape_facts_resume_cursors_field_relation_and_memory_state_facts");
     span.attribute("class_recovery.query_index_spill.authoritative_type_evidence_backed_before",
                    type_evidence.is_backed());
     span.attribute("class_recovery.query_index_spill.authoritative_use_observations_backed_before",
@@ -331,6 +332,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    fields && fields->is_backed());
     span.attribute("class_recovery.query_index_spill.authoritative_relation_facts_backed_before",
                    relations && relations->is_backed());
+    span.attribute("class_recovery.query_index_spill.authoritative_memory_state_facts_backed_before",
+                   memory_state_facts && memory_state_facts->is_backed());
     span.attribute("class_recovery.query_index_spill.cancellation_probe_present", static_cast<bool>(is_cancelled));
     const auto fail = [&](const Error& error, std::string_view stage) -> Result<std::uint64_t> {
         span.fail(error, stage);
@@ -348,7 +351,7 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
     std::uint64_t logical_row_bytes{};
     std::uint64_t total_aligned_bytes{};
     std::uint64_t total_rows{};
-    std::array<std::size_t, 35U> table_offsets{};
+    std::array<std::size_t, 37U> table_offsets{};
     bool size_overflow{};
     const auto include_table = [&]<typename Table>(std::size_t slot, const Table& table) {
         using Row = typename Table::value_type;
@@ -448,7 +451,12 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         include_table(33U, relations->support_segment());
         include_table(34U, relations->text_segment());
     }
-    span.attribute("class_recovery.query_index_spill.table_count", std::int64_t{35});
+    const bool memory_state_facts_need_backing = memory_state_facts && !memory_state_facts->is_backed();
+    if (memory_state_facts_need_backing) {
+        include_table(35U, memory_state_facts->row_segment());
+        include_table(36U, memory_state_facts->payload_segment());
+    }
+    span.attribute("class_recovery.query_index_spill.table_count", std::int64_t{37});
     span.attribute("class_recovery.query_index_spill.authoritative_type_evidence_row_count",
                    detail::telemetry_count(type_evidence.size()));
     span.attribute("class_recovery.query_index_spill.authoritative_use_observation_row_count",
@@ -485,6 +493,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    detail::telemetry_count(relations ? relations->support_segment().size() : 0U));
     span.attribute("class_recovery.query_index_spill.authoritative_relation_text_bytes",
                    detail::telemetry_count(relations ? relations->text_segment().size() : 0U));
+    span.attribute("class_recovery.query_index_spill.authoritative_memory_state_fact_row_count",
+                   detail::telemetry_count(memory_state_facts ? memory_state_facts->size() : 0U));
+    span.attribute("class_recovery.query_index_spill.authoritative_memory_state_payload_bytes",
+                   detail::telemetry_count(memory_state_facts ? memory_state_facts->payload_segment().size() : 0U));
     span.attribute("class_recovery.query_index_spill.row_count", detail::telemetry_count(total_rows));
     span.attribute("class_recovery.query_index_spill.resident_capacity_bytes",
                    detail::telemetry_count(resident_capacity_bytes));
@@ -538,6 +550,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
             relations->row_segment().release_empty_resident_capacity();
             relations->support_segment().release_empty_resident_capacity();
             relations->text_segment().release_empty_resident_capacity();
+        }
+        if (memory_state_facts && memory_state_facts_need_backing) {
+            memory_state_facts->row_segment().release_empty_resident_capacity();
+            memory_state_facts->payload_segment().release_empty_resident_capacity();
         }
         span.attribute("class_recovery.query_index_spill.spilled", false);
         span.attribute("class_recovery.query_index_spill.backing", "empty_index_released");
@@ -629,7 +645,9 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         (!field_facts_need_backing || copy_table(31U, fields->text_segment())) &&
         (!relation_facts_need_backing || copy_table(32U, relations->row_segment())) &&
         (!relation_facts_need_backing || copy_table(33U, relations->support_segment())) &&
-        (!relation_facts_need_backing || copy_table(34U, relations->text_segment()));
+        (!relation_facts_need_backing || copy_table(34U, relations->text_segment())) &&
+        (!memory_state_facts_need_backing || copy_table(35U, memory_state_facts->row_segment())) &&
+        (!memory_state_facts_need_backing || copy_table(36U, memory_state_facts->payload_segment()));
     if (!copy_completed) {
         const auto error = copy_error.value_or(
             Error::make(DiagnosticCode::resource_unavailable,
@@ -696,6 +714,10 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
         bind_table(33U, relations->support_segment());
         bind_table(34U, relations->text_segment());
     }
+    if (memory_state_facts_need_backing) {
+        bind_table(35U, memory_state_facts->row_segment());
+        bind_table(36U, memory_state_facts->payload_segment());
+    }
 
     span.attribute("class_recovery.query_index_spill.spilled", true);
     span.attribute("class_recovery.query_index_spill.backing", "temporary_file_mapping_os_paged");
@@ -725,6 +747,8 @@ export [[nodiscard]] Result<std::uint64_t> spill_semantic_model_tables(
                    fields && fields->is_backed());
     span.attribute("class_recovery.query_index_spill.authoritative_relation_facts_backed",
                    relations && relations->is_backed());
+    span.attribute("class_recovery.query_index_spill.authoritative_memory_state_facts_backed",
+                   memory_state_facts && memory_state_facts->is_backed());
     span.attribute("class_recovery.query_index_spill.mapped_bytes",
                    detail::telemetry_count(file.value()->size_bytes()));
     span.attribute("class_recovery.query_index_spill.copied_bytes", detail::telemetry_count(copied_bytes));

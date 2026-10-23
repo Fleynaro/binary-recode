@@ -33,6 +33,81 @@ using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 namespace telemetry = recode::runtime::telemetry;
 
+/// The compact row and payload arena must round-trip path alternatives, packed mappings, and every call-hop binding.
+TEST(ProgramSemanticModelMemoryStateStorage, PreservesNestedAlternativesAndRebasesPayloadRanges) {
+    SemanticMemoryStateFact fact;
+    fact.owner_group = 3U;
+    fact.byte_offset = -0x18;
+    fact.access_width_bytes = 2U;
+    fact.logical_bits = SemanticBitRange{3U, 11U};
+    fact.bit_mappings = {{{0U, 8U}, {3U, 11U}}};
+    fact.access_operation_occurrence = 20U;
+    fact.context_id = 21U;
+    fact.complete = true;
+    fact.strength = SemanticEvidenceStrength::must;
+
+    SemanticMemoryStateAlternative alternative;
+    alternative.constant_value = 0x5aU;
+    alternative.guard = "kind == 2";
+    alternative.strength = SemanticEvidenceStrength::may;
+    SemanticMemoryStateSourceFragment source;
+    source.source_operation_occurrence = 22U;
+    source.value_occurrence = 23U;
+    source.context_ids = {24U, 25U};
+    source.source_bit_mappings = {{{8U, 16U}, {0U, 8U}}};
+    alternative.sources.push_back(source);
+
+    SemanticMemoryInvocationRoute route;
+    route.call_occurrence = 26U;
+    route.guard = "caller-kind == 2";
+    route.caller_context_id = 27U;
+    route.caller_memory_base = StorageLocation{"register", 0x20U, 8U};
+    route.caller_memory_offset = -0x10;
+    route.callee_memory_base = StorageLocation{"register", 0x30U, 8U};
+    route.callee_memory_offset = -0x8;
+    route.argument_relation_indexes = {28U, 29U};
+    route.caller_guard_field_bindings.push_back({0U, 1U, true, 30U, 31U, 32U});
+    route.binding_complete = true;
+    alternative.invocation_routes.push_back(route);
+    alternative.invocation_routes_complete = true;
+    fact.alternatives.push_back(alternative);
+
+    SemanticMemoryStateFactTable first;
+    first.push_back(fact);
+    ASSERT_EQ(first.size(), 1U);
+    EXPECT_EQ(first.get(0U), fact);
+    EXPECT_GT(first.payload_segment().size(), 0U);
+
+    SemanticMemoryStateFactTable second;
+    const auto first_generation = first;
+    SemanticMemoryStateFact prefix;
+    prefix.owner_group = 1U;
+    prefix.access_operation_occurrence = 1U;
+    second.push_back(prefix);
+    second.append_from(first);
+    ASSERT_EQ(second.size(), 2U);
+    EXPECT_EQ(second.get(0U), prefix);
+    EXPECT_EQ(second.get(1U), fact)
+        << "Rebasing a decoded batch must preserve exact nested bit ranges and route provenance.";
+    auto fact_cursor = second.begin();
+    ++fact_cursor;
+    const auto alternative_cursor = std::ranges::find_if(
+        fact_cursor->alternatives, [](const SemanticMemoryStateAlternative& candidate) {
+            return candidate.guard == "kind == 2";
+        });
+    const auto alternative_end = fact_cursor->alternatives.end();
+    ASSERT_NE(alternative_cursor, alternative_end)
+        << "Repeated reads through one row cursor must not invalidate nested alternative references.";
+    EXPECT_EQ(alternative_cursor->invocation_routes.front().call_occurrence, route.call_occurrence);
+
+    auto replacement = second.get(1U);
+    replacement.alternatives.front().invocation_routes.front().guard = "caller-kind != 2";
+    second.replace(1U, replacement);
+    EXPECT_EQ(second.get(1U), replacement);
+    EXPECT_EQ(first_generation.get(0U), fact)
+        << "Replacing a copied row must not alter its source generation.";
+}
+
 /// Finds a graph operation by opcode for machine-only fixture assertions.
 /// @param graph Immutable graph produced from the fixture's Low P-code.
 /// @param opcode Required machine operation kind.

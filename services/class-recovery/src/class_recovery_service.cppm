@@ -818,7 +818,8 @@ template <typename Relation>
             fields_by_content_occurrence[*field.content_occurrence].push_back(field_index);
     }
     std::size_t incomplete_alternative_count{};
-    for (auto& fact : model.memory_state_facts) {
+    for (std::size_t fact_index = 0U; fact_index < model.memory_state_facts.size(); ++fact_index) {
+        auto fact = model.memory_state_facts.get(fact_index);
         if (fact.access_operation_occurrence >= model.occurrences.size())
             continue;
         const auto access_function = model.occurrences[fact.access_operation_occurrence].function_index;
@@ -1055,6 +1056,7 @@ template <typename Relation>
                 fact.owner_group,
                 incomplete_explanation});
         }
+        model.memory_state_facts.replace(fact_index, fact);
     }
     return incomplete_alternative_count;
 }
@@ -14579,7 +14581,7 @@ public:
                             if (written_value != discriminator_owner->value_occurrences.end() &&
                                 store_occurrence != discriminator_owner->operation_occurrences.end()) {
                                 auto& owner_group = model->object_groups[model->fields[*field].owner_group];
-                                auto state_fact = std::ranges::find_if(
+                                auto state_fact_iterator = std::ranges::find_if(
                                     model->memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
                                         return fact.owner_group == owner_group.id &&
                                                fact.byte_offset == *item_evidence.discriminator_offset &&
@@ -14587,9 +14589,9 @@ public:
                                                fact.access_operation_occurrence == field_operation_occurrence &&
                                                fact.context_id == context_id;
                                     });
-                                if (state_fact == model->memory_state_facts.end()) {
-                                    const auto fact_index = static_cast<std::uint32_t>(
-                                        model->memory_state_facts.size());
+                                std::size_t state_fact_index{};
+                                if (state_fact_iterator == model->memory_state_facts.end()) {
+                                    state_fact_index = model->memory_state_facts.size();
                                     SemanticMemoryStateFact fact;
                                     fact.owner_group = owner_group.id;
                                     fact.byte_offset = *item_evidence.discriminator_offset;
@@ -14601,9 +14603,12 @@ public:
                                                         ? SemanticEvidenceStrength::must
                                                         : SemanticEvidenceStrength::may;
                                     model->memory_state_facts.push_back(std::move(fact));
-                                    owner_group.memory_state_fact_indexes.push_back(fact_index);
-                                    state_fact = std::prev(model->memory_state_facts.end());
-                                }
+                                    owner_group.memory_state_fact_indexes.push_back(
+                                        static_cast<std::uint32_t>(state_fact_index));
+                                } else
+                                    state_fact_index = static_cast<std::size_t>(
+                                        state_fact_iterator - model->memory_state_facts.begin());
+                                auto state_fact = model->memory_state_facts.get(state_fact_index);
                                 const auto alternative_guard = item_evidence.state_guard == "unknown"
                                     ? item_evidence.guard : item_evidence.state_guard;
                                 const auto [store_context_begin, store_context_end] =
@@ -14655,21 +14660,22 @@ public:
                                     // match; otherwise later clients could mistake one route for exhaustive coverage.
                                     alternative.invocation_routes = invocation_routes;
                                     const auto existing_alternative = std::ranges::find_if(
-                                        state_fact->alternatives, [&](const SemanticMemoryStateAlternative& current) {
+                                        state_fact.alternatives, [&](const SemanticMemoryStateAlternative& current) {
                                             return current.sources == alternative.sources &&
                                                    current.constant_value == alternative.constant_value &&
                                                    current.guard == alternative.guard &&
                                                    current.strength == alternative.strength &&
                                                    current.invocation_routes == alternative.invocation_routes;
                                         });
-                                    if (existing_alternative == state_fact->alternatives.end())
-                                        state_fact->alternatives.push_back(alternative);
+                                    if (existing_alternative == state_fact.alternatives.end())
+                                        state_fact.alternatives.push_back(alternative);
                                 };
                                 if (store_context_begin == store_context_end)
                                     append_state_alternative(std::numeric_limits<std::uint32_t>::max());
                                 else
                                     for (auto context = store_context_begin; context != store_context_end; ++context)
                                         append_state_alternative(context->context_id);
+                                model->memory_state_facts.replace(state_fact_index, state_fact);
                             }
                         }
                     }
@@ -15642,7 +15648,7 @@ public:
             state_fact.complete = every_route_is_exact;
             state_fact.strength = every_route_is_exact ? SemanticEvidenceStrength::must
                                                         : SemanticEvidenceStrength::may;
-            auto existing_fact = std::ranges::find_if(
+            const auto existing_fact_iterator = std::ranges::find_if(
                 model->memory_state_facts, [&](const SemanticMemoryStateFact& current) {
                     return current.owner_group == state_fact.owner_group &&
                            current.byte_offset == state_fact.byte_offset &&
@@ -15652,18 +15658,22 @@ public:
                            current.access_operation_occurrence == state_fact.access_operation_occurrence &&
                            current.context_id == state_fact.context_id;
                 });
-            if (existing_fact == model->memory_state_facts.end()) {
+            if (existing_fact_iterator == model->memory_state_facts.end()) {
                 const auto fact_index = static_cast<std::uint32_t>(model->memory_state_facts.size());
                 model->memory_state_facts.push_back(std::move(state_fact));
                 model->object_groups[field.owner_group].memory_state_fact_indexes.push_back(fact_index);
                 ++memory_state_fact_count;
             } else {
-                existing_fact->alternatives.insert(existing_fact->alternatives.end(),
-                                                   state_fact.alternatives.begin(),
-                                                   state_fact.alternatives.end());
-                existing_fact->complete = existing_fact->complete && state_fact.complete;
-                existing_fact->strength = existing_fact->complete ? SemanticEvidenceStrength::must
-                                                                   : SemanticEvidenceStrength::may;
+                const auto existing_fact_index = static_cast<std::size_t>(
+                    existing_fact_iterator - model->memory_state_facts.begin());
+                auto existing_fact = model->memory_state_facts.get(existing_fact_index);
+                existing_fact.alternatives.insert(existing_fact.alternatives.end(),
+                                                  state_fact.alternatives.begin(),
+                                                  state_fact.alternatives.end());
+                existing_fact.complete = existing_fact.complete && state_fact.complete;
+                existing_fact.strength = existing_fact.complete ? SemanticEvidenceStrength::must
+                                                                 : SemanticEvidenceStrength::may;
+                model->memory_state_facts.replace(existing_fact_index, existing_fact);
             }
             if (!every_route_is_exact) {
                 ++memory_state_unresolved_count;
@@ -18037,16 +18047,26 @@ public:
                     model->fields.replace_guard(field_index, field.guard);
             }
         }
-        for (auto& fact : model->memory_state_facts) {
+        for (std::size_t fact_index = 0U; fact_index < model->memory_state_facts.size(); ++fact_index) {
+            auto fact = model->memory_state_facts.get(fact_index);
             if (fact.access_operation_occurrence >= model->occurrences.size())
                 continue;
             const auto function_index = model->occurrences[fact.access_operation_occurrence].function_index;
+            bool changed{};
             for (auto& alternative : fact.alternatives) {
+                const auto previous_alternative_guard = alternative.guard;
                 normalize_guard(function_index, alternative.guard);
-                for (auto& route : alternative.invocation_routes)
-                    if (route.call_occurrence && *route.call_occurrence < model->occurrences.size())
+                changed = changed || alternative.guard != previous_alternative_guard;
+                for (auto& route : alternative.invocation_routes) {
+                    if (route.call_occurrence && *route.call_occurrence < model->occurrences.size()) {
+                        const auto previous_route_guard = route.guard;
                         normalize_guard(model->occurrences[*route.call_occurrence].function_index, route.guard);
+                        changed = changed || route.guard != previous_route_guard;
+                    }
+                }
             }
+            if (changed)
+                model->memory_state_facts.replace(fact_index, fact);
         }
         for (std::size_t relation_index = 0U; relation_index < model->relations.size(); ++relation_index) {
             auto relation = model->relations.get(relation_index);
@@ -18164,7 +18184,8 @@ public:
             model->semantic_domains, model->semantic_domain_members, model->semantic_domain_rules,
             model->points_to_facts, model->points_to_support_occurrences, model->escape_facts,
             model->pending_dependencies,
-            semantic_table_spill_options_, policy.is_cancelled, &model->fields, &model->relations);
+            semantic_table_spill_options_, policy.is_cancelled, &model->fields, &model->relations,
+            &model->memory_state_facts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -18197,7 +18218,8 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->abstract_regions);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->observed_layout_shapes);
         add_saturated(semantic_model_outer_vector_capacity_bytes, model->fields.resident_capacity_bytes());
-        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->memory_state_facts);
+        add_saturated(semantic_model_outer_vector_capacity_bytes,
+                      model->memory_state_facts.resident_capacity_bytes());
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_facts);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_support_occurrences);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->escape_facts);
@@ -18825,7 +18847,8 @@ public:
                 resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
                 resumed->points_to_facts, resumed->points_to_support_occurrences,
                 resumed->escape_facts, resumed->pending_dependencies,
-                semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations);
+                semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations,
+                &resumed->memory_state_facts);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
                 return std::unexpected(query_index_spill.error());
@@ -19575,7 +19598,8 @@ public:
             resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
             resumed->points_to_facts, resumed->points_to_support_occurrences,
             resumed->escape_facts, resumed->pending_dependencies,
-            semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations);
+            semantic_table_spill_options_, {}, &resumed->fields, &resumed->relations,
+            &resumed->memory_state_facts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -19771,7 +19795,8 @@ public:
             projected->semantic_domains, projected->semantic_domain_members, projected->semantic_domain_rules,
             projected->points_to_facts, projected->points_to_support_occurrences,
             projected->escape_facts, projected->pending_dependencies,
-            semantic_table_spill_options_, {}, &projected->fields, &projected->relations);
+            semantic_table_spill_options_, {}, &projected->fields, &projected->relations,
+            &projected->memory_state_facts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -20531,7 +20556,8 @@ public:
                 if (fact_index < model.memory_state_facts.size())
                     matches.push_back(model.memory_state_facts[fact_index]);
         } else {
-            matches = model.memory_state_facts;
+            for (const auto& fact : model.memory_state_facts)
+                matches.push_back(fact);
         }
         auto result = make_fact_page(std::move(matches), page);
         span.attribute("class_recovery.memory_state_match_count",
@@ -21629,7 +21655,8 @@ public:
             indexed_model->semantic_domain_rules,
             indexed_model->points_to_facts, indexed_model->points_to_support_occurrences,
             indexed_model->escape_facts, indexed_model->pending_dependencies,
-            semantic_table_spill_options_, tracked_probe, &indexed_model->fields, &indexed_model->relations);
+            semantic_table_spill_options_, tracked_probe, &indexed_model->fields, &indexed_model->relations,
+            &indexed_model->memory_state_facts);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());

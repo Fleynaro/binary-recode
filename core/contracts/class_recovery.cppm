@@ -2135,6 +2135,777 @@ struct SemanticMemoryStateFact final {
     friend bool operator==(const SemanticMemoryStateFact&, const SemanticMemoryStateFact&) = default;
 };
 
+/// Fixed row for one current-memory observation; its nested path data is encoded in a generation-owned byte arena.
+/// The arena is process-local spill data, while the public JSON snapshot remains the versioned portable format.
+export struct SemanticMemoryStateFactRow final {
+    /// Candidate object view whose relative memory is described by this observation.
+    std::uint32_t owner_group{};
+    /// Signed object-relative byte displacement of the observed container.
+    std::int64_t byte_offset{};
+    /// Exact byte width requested from Global DFG.
+    std::uint32_t access_width_bytes{};
+    /// Field access operation occurrence whose pre-operation memory state is described.
+    std::uint32_t access_operation_occurrence{};
+    /// Context retaining the historical branch route and caller binding.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// First byte in the flat nested-payload arena.
+    std::uint32_t payload_offset{};
+    /// Number of bytes in this row's nested payload.
+    std::uint32_t payload_size{};
+    /// Selected packed field bit interval when the query concerns a subrange of its container.
+    SemanticBitRange logical_bits{};
+    /// Aggregate certainty for the complete memory-state value set.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Presence flags for optional logical range and path completeness.
+    std::uint16_t flags{};
+};
+static_assert(std::is_trivially_copyable_v<SemanticMemoryStateFactRow>);
+
+/// Stores complete memory-state observations without one heap allocation per nested alternative, source, or route.
+/// Each row owns one bounded byte range containing exact bit mappings, reaching STORE fragments, path guards, and
+/// caller-to-callee route provenance. Owning public facts are materialized at query boundaries; shared spill mapping
+/// can back both fixed rows and payload bytes without retaining graph objects.
+export class SemanticMemoryStateFactTable final {
+private:
+    /// Marks the optional logical range and value-set completeness in the fixed row.
+    enum Flag : std::uint16_t {
+        has_logical_bits = 1U << 0U,
+        is_complete = 1U << 1U,
+    };
+
+    /// Builds one process-local payload before publishing its row and flat byte range.
+    class PayloadEncoder final {
+    public:
+        /// Appends one trivially copyable scalar in the current process representation.
+        /// @tparam Value Scalar or fixed coordinate type.
+        /// @param value Value to encode.
+        /// @return No value; bytes are appended in order.
+        template <typename Value>
+        void scalar(const Value& value) {
+            static_assert(std::is_trivially_copyable_v<Value>);
+            const auto* begin = reinterpret_cast<const char*>(&value);
+            bytes_.insert(bytes_.end(), begin, begin + sizeof(Value));
+        }
+
+        /// Appends a length-prefixed UTF-8 string.
+        /// @param value Exact string contents.
+        /// @return No value; the string length and bytes are appended.
+        /// @errors Throws std::length_error when the string exceeds compact 32-bit lengths.
+        void string(std::string_view value) {
+            scalar(checked_count(value.size()));
+            bytes_.insert(bytes_.end(), value.begin(), value.end());
+        }
+
+        /// Encodes an optional trivially copyable scalar without a process pointer.
+        /// @tparam Value Optional scalar type.
+        /// @param value Optional value to encode.
+        /// @return No value; a one-byte presence marker precedes present values.
+        template <typename Value>
+        void optional(const std::optional<Value>& value) {
+            scalar(static_cast<std::uint8_t>(value.has_value()));
+            if (value)
+                scalar(*value);
+        }
+
+        /// Encodes a bounded sequence of trivially copyable values.
+        /// @tparam Value Sequence element type.
+        /// @param values Values to encode in source order.
+        /// @return No value; the count and every value are appended.
+        /// @errors Throws std::length_error when the sequence exceeds compact 32-bit lengths.
+        template <typename Value>
+        void sequence(std::span<const Value> values) {
+            scalar(checked_count(values.size()));
+            for (const auto& value : values)
+                scalar(value);
+        }
+
+        /// Returns the bytes accumulated for the complete nested observation.
+        /// @return Encoded payload owned by this encoder.
+        [[nodiscard]] const std::vector<char>& bytes() const noexcept { return bytes_; }
+
+    private:
+        /// Converts a host size into a compact payload coordinate.
+        /// @param size Size to represent.
+        /// @return Exact 32-bit size.
+        /// @errors Throws std::length_error when the size exceeds the compact format.
+        [[nodiscard]] static std::uint32_t checked_count(std::size_t size) {
+            if (size > std::numeric_limits<std::uint32_t>::max())
+                throw std::length_error{"Semantic memory-state payload exceeds compact 32-bit lengths"};
+            return static_cast<std::uint32_t>(size);
+        }
+
+        /// Temporary contiguous payload assembled before a fixed row becomes visible.
+        std::vector<char> bytes_;
+    };
+
+    /// Reads one row's checked process-local payload without trusting offsets or lengths.
+    class PayloadDecoder final {
+    public:
+        /// Creates a decoder over one row's exact arena range.
+        /// @param bytes Bounded payload range owned by the parent fact table.
+        explicit PayloadDecoder(std::span<const char> bytes) noexcept : bytes_{bytes} {}
+
+        /// Reads one trivially copyable scalar from the bounded range.
+        /// @tparam Value Scalar or fixed coordinate type.
+        /// @return Decoded scalar.
+        /// @errors Throws std::logic_error if the internally generated payload is truncated.
+        template <typename Value>
+        [[nodiscard]] Value scalar() {
+            static_assert(std::is_trivially_copyable_v<Value>);
+            require(sizeof(Value));
+            Value value{};
+            std::memcpy(&value, bytes_.data() + position_, sizeof(Value));
+            position_ += sizeof(Value);
+            return value;
+        }
+
+        /// Reads a length-prefixed UTF-8 string.
+        /// @return Exact owned copy of the encoded string.
+        /// @errors Throws std::logic_error if the string range exceeds this row's payload.
+        [[nodiscard]] std::string string() {
+            const auto count = scalar<std::uint32_t>();
+            require(count);
+            if (count == 0U)
+                return {};
+            std::string value{bytes_.data() + position_, static_cast<std::size_t>(count)};
+            position_ += count;
+            return value;
+        }
+
+        /// Reads a sequence of trivially copyable values.
+        /// @tparam Value Sequence element type.
+        /// @return Exact sequence in encoded order.
+        /// @errors Throws std::logic_error for truncated or impossible counts.
+        template <typename Value>
+        [[nodiscard]] std::vector<Value> sequence() {
+            const auto count = scalar<std::uint32_t>();
+            if (count > remaining() / sizeof(Value))
+                throw std::logic_error{"Semantic memory-state sequence exceeds its payload range"};
+            std::vector<Value> values;
+            values.reserve(count);
+            for (std::uint32_t index = 0U; index < count; ++index)
+                values.push_back(scalar<Value>());
+            return values;
+        }
+
+        /// Reads a bounded sequence count whose entries are decoded structurally by the caller.
+        /// @param minimum_bytes Smallest legal encoded entry size.
+        /// @return Number of entries that can fit in the remaining range.
+        /// @errors Throws std::logic_error for an impossible count.
+        [[nodiscard]] std::uint32_t sequence_count(std::size_t minimum_bytes) {
+            const auto count = scalar<std::uint32_t>();
+            if (minimum_bytes == 0U || count > remaining() / minimum_bytes)
+                throw std::logic_error{"Semantic memory-state record count exceeds its payload range"};
+            return count;
+        }
+
+        /// Reads a presence marker for an optional scalar.
+        /// @return True if a following value is encoded.
+        /// @errors Throws std::logic_error for an invalid marker.
+        [[nodiscard]] bool has_optional() {
+            const auto present = scalar<std::uint8_t>();
+            if (present > 1U)
+                throw std::logic_error{"Semantic memory-state optional marker is invalid"};
+            return present != 0U;
+        }
+
+        /// Reports whether the current field sequence consumed the entire payload.
+        /// @return True when no encoded bytes remain.
+        [[nodiscard]] bool exhausted() const noexcept { return position_ == bytes_.size(); }
+
+    private:
+        /// Ensures a requested field remains in this row's local payload.
+        /// @param count Bytes needed for the next encoded value.
+        /// @return No value.
+        /// @errors Throws std::logic_error when the payload is truncated.
+        void require(std::size_t count) const {
+            if (count > remaining())
+                throw std::logic_error{"Semantic memory-state payload is truncated"};
+        }
+
+        /// Returns bytes not yet consumed by this decoder.
+        /// @return Remaining bounded byte count.
+        [[nodiscard]] std::size_t remaining() const noexcept { return bytes_.size() - position_; }
+
+        /// Exact byte range for a single fixed memory-state row.
+        std::span<const char> bytes_;
+        /// Next unread byte within the row-local range.
+        std::size_t position_{};
+    };
+
+public:
+    /// Owning value contract yielded by compatibility iteration.
+    using value_type = SemanticMemoryStateFact;
+
+    /// Creates an empty memory-state table ready for construction.
+    SemanticMemoryStateFactTable() = default;
+
+    /// Input iterator materializing one nested fact into cursor-local storage.
+    class const_iterator final {
+    public:
+        /// Declares the owning value yielded by dereference.
+        using value_type = SemanticMemoryStateFact;
+        /// Difference type for standard range algorithms.
+        using difference_type = std::ptrdiff_t;
+        /// Dereference replaces this cursor's cached nested value.
+        using iterator_concept = std::input_iterator_tag;
+        /// Legacy category avoids promising stable references across dereferences.
+        using iterator_category = std::input_iterator_tag;
+        /// Reference to the latest value materialized by this cursor.
+        using reference = const value_type&;
+        /// Pointer to the latest value materialized by this cursor.
+        using pointer = const value_type*;
+
+        /// Creates a default cursor required by iterator concepts.
+        const_iterator() = default;
+
+        /// Creates a cursor at one dense row position.
+        /// @param table Parent table retaining fixed rows and payload bytes.
+        /// @param index Dense row position, including the one-past-end position.
+        const_iterator(const SemanticMemoryStateFactTable* table, std::size_t index) noexcept
+            : table_{table}, index_{index} {}
+
+        /// Materializes the current nested fact once per cursor position.
+        /// @return Full owning fact, stable across repeated dereferences until this cursor advances and is dereferenced again.
+        reference operator*() const {
+            if (!cached_valid_) {
+                cached_row_ = table_->get(index_);
+                cached_valid_ = true;
+            }
+            return cached_row_;
+        }
+
+        /// Provides pointer-style access to the latest materialized fact.
+        /// @return Pointer stable across repeated field access until this cursor advances and is dereferenced again.
+        pointer operator->() const { return &operator*(); }
+
+        /// Advances to the following dense row.
+        /// @return This cursor after advancement.
+        const_iterator& operator++() noexcept { ++index_; cached_valid_ = false; return *this; }
+
+        /// Advances while preserving the prior position.
+        /// @return Cursor position from before advancement.
+        const_iterator operator++(int) noexcept { auto previous = *this; ++*this; return previous; }
+
+        /// Compares parent table identity and dense row position.
+        /// @param left Cursor on the left side.
+        /// @param right Cursor on the right side.
+        /// @return True when both denote the same table row.
+        friend bool operator==(const const_iterator& left, const const_iterator& right) noexcept {
+            return left.table_ == right.table_ && left.index_ == right.index_;
+        }
+
+        /// Computes the dense row distance between two same-table cursors.
+        /// @param left Cursor whose position is the minuend.
+        /// @param right Cursor whose position is the subtrahend.
+        /// @return Signed difference between row positions.
+        friend difference_type operator-(const const_iterator& left, const const_iterator& right) noexcept {
+            return static_cast<difference_type>(left.index_) - static_cast<difference_type>(right.index_);
+        }
+
+    private:
+        /// Parent table that owns all payload ranges referenced by the row.
+        const SemanticMemoryStateFactTable* table_{};
+        /// Dense row position within the parent table.
+        std::size_t index_{};
+        /// Per-cursor owner replaced once at each newly dereferenced row position.
+        mutable value_type cached_row_;
+        /// Keeps nested vectors stable while clients inspect multiple fields at this cursor position.
+        mutable bool cached_valid_{};
+    };
+
+    /// Copies resident segments or shares their immutable spill-mapping owner.
+    /// @param other Source table whose canonical rows and payload ranges are copied or shared.
+    SemanticMemoryStateFactTable(const SemanticMemoryStateFactTable& other) = default;
+
+    /// Transfers resident or backed segments without per-fact allocations.
+    /// @param other Source table whose segments are transferred.
+    SemanticMemoryStateFactTable(SemanticMemoryStateFactTable&& other) noexcept = default;
+
+    /// Replaces this table with a copy or shared immutable view of another generation.
+    /// @param other Source table replacing this table.
+    /// @return This table after replacement.
+    SemanticMemoryStateFactTable& operator=(const SemanticMemoryStateFactTable& other) = default;
+
+    /// Replaces this table by transferring another generation's fixed and payload segments.
+    /// @param other Source table replacing this table.
+    /// @return This table after transfer.
+    SemanticMemoryStateFactTable& operator=(SemanticMemoryStateFactTable&& other) noexcept = default;
+
+    /// Returns the number of dense memory-state facts.
+    /// @return Row count.
+    [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+
+    /// Reports whether the table has any memory-state facts.
+    /// @return True when no rows exist.
+    [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+
+    /// Reports whether fixed memory-state rows use shared backing.
+    /// @return True when the row segment is mapped.
+    [[nodiscard]] bool is_backed() const noexcept { return rows_.is_backed(); }
+
+    /// Returns the total mapped row and payload bytes.
+    /// @return Exact bytes backed by the shared spill mapping.
+    [[nodiscard]] std::uint64_t backed_bytes() const noexcept {
+        return static_cast<std::uint64_t>(rows_.backed_bytes()) + payload_bytes_.backed_bytes();
+    }
+
+    /// Returns resident capacity consumed by fixed rows and the nested payload arena.
+    /// @return Capacity bytes excluding allocator metadata.
+    [[nodiscard]] std::uint64_t resident_capacity_bytes() const noexcept {
+        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+        const auto row_capacity = rows_.capacity();
+        if (row_capacity > maximum / sizeof(SemanticMemoryStateFactRow))
+            return maximum;
+        const auto row_bytes = static_cast<std::uint64_t>(row_capacity) * sizeof(SemanticMemoryStateFactRow);
+        return payload_bytes_.capacity() > maximum - row_bytes
+                   ? maximum
+                   : row_bytes + static_cast<std::uint64_t>(payload_bytes_.capacity());
+    }
+
+    /// Reads one canonical fact by dense row position.
+    /// @param index Dense row index.
+    /// @return Independent owning fact reconstructed from the row payload.
+    /// @errors Throws std::out_of_range for a missing row and std::logic_error for malformed internal bytes.
+    [[nodiscard]] SemanticMemoryStateFact get(std::size_t index) const {
+        const auto& row = rows_[index];
+        const auto has = [&](Flag flag) { return (row.flags & static_cast<std::uint16_t>(flag)) != 0U; };
+        SemanticMemoryStateFact fact;
+        fact.owner_group = row.owner_group;
+        fact.byte_offset = row.byte_offset;
+        fact.access_width_bytes = row.access_width_bytes;
+        if (has(has_logical_bits))
+            fact.logical_bits = row.logical_bits;
+        fact.access_operation_occurrence = row.access_operation_occurrence;
+        fact.context_id = row.context_id;
+        fact.complete = has(is_complete);
+        fact.strength = row.strength;
+        const auto payload = payload_range(row.payload_offset, row.payload_size);
+        PayloadDecoder decoder{payload};
+        if (decoder.scalar<std::uint8_t>() != 1U)
+            throw std::logic_error{"Semantic memory-state payload version is unsupported"};
+        fact.bit_mappings = read_field_mappings(decoder);
+        const auto alternative_count = decoder.sequence_count(15U);
+        fact.alternatives.reserve(alternative_count);
+        for (std::uint32_t alternative_index = 0U; alternative_index < alternative_count;
+             ++alternative_index)
+            fact.alternatives.push_back(read_alternative(decoder));
+        if (!decoder.exhausted())
+            throw std::logic_error{"Semantic memory-state payload has trailing bytes"};
+        return fact;
+    }
+
+    /// Reads one fact by dense index as an owning public value.
+    /// @param index Dense row index.
+    /// @return Full memory-state fact.
+    [[nodiscard]] SemanticMemoryStateFact operator[](std::size_t index) const { return get(index); }
+
+    /// Returns a cursor at the first memory-state row.
+    /// @return Begin cursor.
+    [[nodiscard]] const_iterator begin() const noexcept { return const_iterator{this, 0U}; }
+
+    /// Returns a cursor one row past the final memory-state row.
+    /// @return End cursor.
+    [[nodiscard]] const_iterator end() const noexcept { return const_iterator{this, size()}; }
+
+    /// Reserves fixed-row capacity before known construction batches.
+    /// @param count Minimum row capacity.
+    /// @return No value.
+    void reserve(std::size_t count) { rows_.reserve(count); }
+
+    /// Appends one owning fact by encoding every nested route into the shared byte arena.
+    /// @param fact Source fact whose nested vectors and strings are encoded without retaining them.
+    /// @return No value; the input row order is preserved.
+    /// @errors Throws std::length_error if a compact payload offset exceeds its supported range.
+    void push_back(const SemanticMemoryStateFact& fact) { append(fact); }
+
+    /// Appends one movable owning fact using the same canonical encoding.
+    /// @param fact Source fact whose nested data is encoded.
+    /// @return No value; the input row order is preserved.
+    /// @errors Throws std::length_error if a compact payload offset exceeds its supported range.
+    void push_back(SemanticMemoryStateFact&& fact) { append(fact); }
+
+    /// Appends a decoded batch and rebases its payload ranges into this generation.
+    /// @param source Temporary table whose row ranges are local to its payload segment.
+    /// @return No value; source is cleared after transfer.
+    /// @errors Throws std::length_error when the combined compact payload exceeds 32-bit offsets.
+    void append_from(SemanticMemoryStateFactTable& source) {
+        if (this == &source || source.empty())
+            return;
+        if (empty() && payload_bytes_.empty()) {
+            *this = std::move(source);
+            return;
+        }
+        const auto row_base = checked_count(size());
+        ensure_combined_count(row_base, source.size());
+        const auto payload_base = checked_count(payload_bytes_.size());
+        ensure_combined_count(payload_base, source.payload_bytes_.size());
+        rows_.reserve_for_append(source.size());
+        payload_bytes_.reserve_for_append(source.payload_bytes_.size());
+        for (const auto& source_row : source.rows_) {
+            auto row = source_row;
+            row.payload_offset += payload_base;
+            rows_.push_back(row);
+        }
+        payload_bytes_.append_range(source.payload_bytes_.begin(), source.payload_bytes_.end());
+        source.clear();
+    }
+
+    /// Replaces one fact while preserving its dense public row identity.
+    /// @param index Dense row position to replace.
+    /// @param fact New canonical fact.
+    /// @return No value; prior payload bytes remain unreachable until the generation is rebuilt.
+    /// @errors Throws std::out_of_range or std::length_error on invalid rows or arena overflow.
+    void replace(std::size_t index, const SemanticMemoryStateFact& fact) {
+        if (index >= size())
+            throw std::out_of_range{"Semantic memory-state fact index is out of range"};
+        auto row = encode_row(fact);
+        row.payload_offset = checked_count(payload_bytes_.size());
+        const auto encoded = encode_payload(fact);
+        row.payload_size = checked_count(encoded.size());
+        ensure_combined_count(row.payload_offset, encoded.size());
+        payload_bytes_.reserve_for_append(encoded.size());
+        append_payload(encoded);
+        rows_.replace(index, row);
+    }
+
+    /// Removes all rows and payload bytes.
+    /// @return No value; mapped backing ownership is released.
+    void clear() noexcept { rows_.clear(); payload_bytes_.clear(); }
+
+    /// Releases unused resident capacity only when the table is empty.
+    /// @return No value; nonempty ranges keep their stable ownership.
+    void release_empty_resident_capacity() noexcept {
+        rows_.release_empty_resident_capacity();
+        payload_bytes_.release_empty_resident_capacity();
+    }
+
+    /// Exposes fixed rows to the shared atomic spill writer.
+    /// @return Mutable segment that the writer binds only with the payload segment.
+    [[nodiscard]] auto& row_segment() noexcept { return rows_; }
+
+    /// Exposes nested payload bytes to the shared atomic spill writer.
+    /// @return Flat byte segment containing exact encoded path alternatives and provenance.
+    [[nodiscard]] auto& payload_segment() noexcept { return payload_bytes_; }
+
+    /// Compares canonical owning facts rather than allocator state or payload encoding offsets.
+    /// @param left First fact table.
+    /// @param right Second fact table.
+    /// @return True when both contain the same ordered public facts.
+    friend bool operator==(const SemanticMemoryStateFactTable& left,
+                           const SemanticMemoryStateFactTable& right) {
+        if (left.size() != right.size())
+            return false;
+        for (std::size_t index = 0U; index < left.size(); ++index)
+            if (left.get(index) != right.get(index))
+                return false;
+        return true;
+    }
+
+private:
+    /// Encodes one fact into its compact row header and one contiguous nested payload.
+    /// @param fact Owning fact to encode.
+    /// @return Fixed row whose payload offsets are filled when appended.
+    [[nodiscard]] static SemanticMemoryStateFactRow encode_row(const SemanticMemoryStateFact& fact) {
+        SemanticMemoryStateFactRow row;
+        row.owner_group = fact.owner_group;
+        row.byte_offset = fact.byte_offset;
+        row.access_width_bytes = fact.access_width_bytes;
+        row.access_operation_occurrence = fact.access_operation_occurrence;
+        row.context_id = fact.context_id;
+        row.strength = fact.strength;
+        if (fact.logical_bits) {
+            row.flags |= has_logical_bits;
+            row.logical_bits = *fact.logical_bits;
+        }
+        if (fact.complete)
+            row.flags |= is_complete;
+        return row;
+    }
+
+    /// Encodes a complete fact payload before mutating resident table segments.
+    /// @param fact Fact whose mappings, reaching alternatives, and invocation routes are preserved.
+    /// @return Contiguous pointer-free payload bytes.
+    [[nodiscard]] static std::vector<char> encode_payload(const SemanticMemoryStateFact& fact) {
+        PayloadEncoder encoder;
+        encoder.scalar(std::uint8_t{1U});
+        write_field_mappings(encoder, fact.bit_mappings);
+        encoder.scalar(checked_count(fact.alternatives.size()));
+        for (const auto& alternative : fact.alternatives)
+            write_alternative(encoder, alternative);
+        return encoder.bytes();
+    }
+
+    /// Appends one encoded owning fact after reserving both rows and payload bytes.
+    /// @param fact Fact whose nested data is appended.
+    /// @return No value; the row becomes visible after its payload range has been stored.
+    void append(const SemanticMemoryStateFact& fact) {
+        auto row = encode_row(fact);
+        row.payload_offset = checked_count(payload_bytes_.size());
+        auto encoded = encode_payload(fact);
+        row.payload_size = checked_count(encoded.size());
+        ensure_combined_count(row.payload_offset, encoded.size());
+        rows_.reserve_for_append(1U);
+        payload_bytes_.reserve_for_append(encoded.size());
+        append_payload(encoded);
+        rows_.push_back(row);
+    }
+
+    /// Appends a prepared payload to the flat byte segment.
+    /// @param bytes Complete payload range for one fact.
+    /// @return No value; byte order remains canonical.
+    void append_payload(std::span<const char> bytes) {
+        payload_bytes_.append_range(bytes.begin(), bytes.end());
+    }
+
+    /// Converts a host size into an exact 32-bit arena coordinate.
+    /// @param size Size to represent.
+    /// @return Exact compact coordinate.
+    /// @errors Throws std::length_error when the size exceeds 32-bit handles.
+    [[nodiscard]] static std::uint32_t checked_count(std::size_t size) {
+        if (size > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error{"Semantic memory-state payload exceeds compact 32-bit handles"};
+        return static_cast<std::uint32_t>(size);
+    }
+
+    /// Verifies that existing and appended payload lengths fit one compact range.
+    /// @param base Existing arena length.
+    /// @param additional Appended byte count.
+    /// @return No value when the combined range is representable.
+    /// @errors Throws std::length_error on compact-offset overflow.
+    static void ensure_combined_count(std::uint32_t base, std::size_t additional) {
+        if (additional > std::numeric_limits<std::uint32_t>::max() - base)
+            throw std::length_error{"Combined semantic memory-state payload exceeds compact handles"};
+    }
+
+    /// Returns an exact row-local payload span without forming a pointer for an empty range.
+    /// @param offset First byte of the row payload.
+    /// @param count Payload byte count.
+    /// @return Bounded read-only byte range.
+    [[nodiscard]] std::span<const char> payload_range(std::uint32_t offset, std::uint32_t count) const {
+        if (static_cast<std::uint64_t>(offset) + count > payload_bytes_.size())
+            throw std::logic_error{"Semantic memory-state payload handle exceeds its backing arena"};
+        if (count == 0U)
+            return {};
+        return {payload_bytes_.data() + offset, static_cast<std::size_t>(count)};
+    }
+
+    /// Writes each packed field mapping as its four exact half-open coordinates.
+    /// @param encoder Payload builder.
+    /// @param mappings Value-to-memory mappings to retain in source order.
+    /// @return No value.
+    static void write_field_mappings(PayloadEncoder& encoder,
+                                     std::span<const SemanticBitRangeMapping> mappings) {
+        encoder.scalar(checked_count(mappings.size()));
+        for (const auto& mapping : mappings) {
+            encoder.scalar(mapping.value_bits.begin_bit);
+            encoder.scalar(mapping.value_bits.end_bit);
+            encoder.scalar(mapping.memory_bits.begin_bit);
+            encoder.scalar(mapping.memory_bits.end_bit);
+        }
+    }
+
+    /// Reads packed field mappings while preserving exact value and container coordinates.
+    /// @param decoder Bounded row-payload decoder.
+    /// @return Mapping rows in their original order.
+    [[nodiscard]] static std::vector<SemanticBitRangeMapping> read_field_mappings(PayloadDecoder& decoder) {
+        const auto count = decoder.sequence_count(sizeof(std::uint32_t) * 4U);
+        std::vector<SemanticBitRangeMapping> mappings;
+        mappings.reserve(count);
+        for (std::uint32_t index = 0U; index < count; ++index)
+            mappings.push_back({{decoder.scalar<std::uint32_t>(), decoder.scalar<std::uint32_t>()},
+                                {decoder.scalar<std::uint32_t>(), decoder.scalar<std::uint32_t>()}});
+        return mappings;
+    }
+
+    /// Writes a memory value mapping as source-value and destination-container bit coordinates.
+    /// @param encoder Payload builder.
+    /// @param mapping Exact mapping to preserve.
+    /// @return No value.
+    static void write_memory_mapping(PayloadEncoder& encoder, const SemanticMemoryValueBitMapping& mapping) {
+        encoder.scalar(mapping.source_value_bits.begin_bit);
+        encoder.scalar(mapping.source_value_bits.end_bit);
+        encoder.scalar(mapping.memory_bits.begin_bit);
+        encoder.scalar(mapping.memory_bits.end_bit);
+    }
+
+    /// Reads one exact STORE-source bit mapping.
+    /// @param decoder Bounded row-payload decoder.
+    /// @return Exact source-to-memory mapping.
+    [[nodiscard]] static SemanticMemoryValueBitMapping read_memory_mapping(PayloadDecoder& decoder) {
+        return {{decoder.scalar<std::uint32_t>(), decoder.scalar<std::uint32_t>()},
+                {decoder.scalar<std::uint32_t>(), decoder.scalar<std::uint32_t>()}};
+    }
+
+    /// Writes one reaching STORE fragment and its source-side CFG contexts.
+    /// @param encoder Payload builder.
+    /// @param source STORE fragment retaining the value and exact bit mappings.
+    /// @return No value.
+    static void write_source(PayloadEncoder& encoder, const SemanticMemoryStateSourceFragment& source) {
+        encoder.scalar(source.source_operation_occurrence);
+        encoder.scalar(source.value_occurrence);
+        encoder.sequence<std::uint32_t>(source.context_ids);
+        encoder.scalar(checked_count(source.source_bit_mappings.size()));
+        for (const auto& mapping : source.source_bit_mappings)
+            write_memory_mapping(encoder, mapping);
+    }
+
+    /// Reads one reaching STORE fragment without merging its context with the LOAD path.
+    /// @param decoder Bounded row-payload decoder.
+    /// @return Reconstructed source fragment.
+    [[nodiscard]] static SemanticMemoryStateSourceFragment read_source(PayloadDecoder& decoder) {
+        SemanticMemoryStateSourceFragment source;
+        source.source_operation_occurrence = decoder.scalar<std::uint32_t>();
+        source.value_occurrence = decoder.scalar<std::uint32_t>();
+        source.context_ids = decoder.sequence<std::uint32_t>();
+        const auto mapping_count = decoder.sequence_count(sizeof(std::uint32_t) * 4U);
+        source.source_bit_mappings.reserve(mapping_count);
+        for (std::uint32_t index = 0U; index < mapping_count; ++index)
+            source.source_bit_mappings.push_back(read_memory_mapping(decoder));
+        return source;
+    }
+
+    /// Writes a storage location using its stable address-space name, offset, and byte width.
+    /// @param encoder Payload builder.
+    /// @param location Storage location to preserve.
+    /// @return No value.
+    static void write_storage(PayloadEncoder& encoder, const recode::core::StorageLocation& location) {
+        encoder.string(location.space.name());
+        encoder.scalar(location.offset);
+        encoder.scalar(location.size);
+    }
+
+    /// Reads an optional address-space storage location.
+    /// @param decoder Bounded row-payload decoder.
+    /// @return Exact storage location when present.
+    [[nodiscard]] static std::optional<recode::core::StorageLocation> read_storage(PayloadDecoder& decoder) {
+        if (!decoder.has_optional())
+            return std::nullopt;
+        auto space = decoder.string();
+        const auto offset = decoder.scalar<std::uint64_t>();
+        const auto size = decoder.scalar<std::uint32_t>();
+        return recode::core::StorageLocation{std::move(space), offset, size};
+    }
+
+    /// Writes one caller-side memory invocation hop and its exact field-guard bindings.
+    /// @param encoder Payload builder.
+    /// @param route Caller-to-callee address and predicate provenance.
+    /// @return No value.
+    static void write_route(PayloadEncoder& encoder, const SemanticMemoryInvocationRoute& route) {
+        encoder.optional(route.call_occurrence);
+        encoder.string(route.guard);
+        encoder.optional(route.caller_context_id);
+        encoder.scalar(static_cast<std::uint8_t>(route.caller_memory_base.has_value()));
+        if (route.caller_memory_base)
+            write_storage(encoder, *route.caller_memory_base);
+        encoder.optional(route.caller_memory_offset);
+        encoder.scalar(static_cast<std::uint8_t>(route.callee_memory_base.has_value()));
+        if (route.callee_memory_base)
+            write_storage(encoder, *route.callee_memory_base);
+        encoder.optional(route.callee_memory_offset);
+        encoder.sequence<std::uint32_t>(route.argument_relation_indexes);
+        encoder.scalar(checked_count(route.caller_guard_field_bindings.size()));
+        for (const auto& binding : route.caller_guard_field_bindings) {
+            encoder.scalar(binding.guard_alternative_index);
+            encoder.scalar(binding.predicate_index);
+            encoder.scalar(static_cast<std::uint8_t>(binding.is_left_operand));
+            encoder.scalar(binding.field_observation_index);
+            encoder.scalar(binding.object_base_root_occurrence);
+            encoder.optional(binding.object_argument_relation_index);
+        }
+        encoder.scalar(static_cast<std::uint8_t>(route.binding_complete));
+    }
+
+    /// Reads one caller-to-callee route, keeping caller guard and address bindings independent.
+    /// @param decoder Bounded row-payload decoder.
+    /// @return Reconstructed route hop.
+    [[nodiscard]] static SemanticMemoryInvocationRoute read_route(PayloadDecoder& decoder) {
+        SemanticMemoryInvocationRoute route;
+        if (decoder.has_optional())
+            route.call_occurrence = decoder.scalar<std::uint32_t>();
+        route.guard = decoder.string();
+        if (decoder.has_optional())
+            route.caller_context_id = decoder.scalar<std::uint32_t>();
+        route.caller_memory_base = read_storage(decoder);
+        if (decoder.has_optional())
+            route.caller_memory_offset = decoder.scalar<std::int64_t>();
+        route.callee_memory_base = read_storage(decoder);
+        if (decoder.has_optional())
+            route.callee_memory_offset = decoder.scalar<std::int64_t>();
+        route.argument_relation_indexes = decoder.sequence<std::uint32_t>();
+        const auto binding_count = decoder.sequence_count(sizeof(std::uint32_t) * 5U + 2U);
+        route.caller_guard_field_bindings.reserve(binding_count);
+        for (std::uint32_t index = 0U; index < binding_count; ++index) {
+            SemanticMemoryGuardFieldBinding binding;
+            binding.guard_alternative_index = decoder.scalar<std::uint32_t>();
+            binding.predicate_index = decoder.scalar<std::uint32_t>();
+            const auto is_left = decoder.scalar<std::uint8_t>();
+            if (is_left > 1U)
+                throw std::logic_error{"Semantic memory-state guard binding marker is invalid"};
+            binding.is_left_operand = is_left != 0U;
+            binding.field_observation_index = decoder.scalar<std::uint32_t>();
+            binding.object_base_root_occurrence = decoder.scalar<std::uint32_t>();
+            if (decoder.has_optional())
+                binding.object_argument_relation_index = decoder.scalar<std::uint32_t>();
+            route.caller_guard_field_bindings.push_back(binding);
+        }
+        const auto complete = decoder.scalar<std::uint8_t>();
+        if (complete > 1U)
+            throw std::logic_error{"Semantic memory-state route completeness marker is invalid"};
+        route.binding_complete = complete != 0U;
+        return route;
+    }
+
+    /// Writes one complete reaching-path alternative without collapsing disjunctive routes.
+    /// @param encoder Payload builder.
+    /// @param alternative One independent memory path.
+    /// @return No value.
+    static void write_alternative(PayloadEncoder& encoder, const SemanticMemoryStateAlternative& alternative) {
+        encoder.optional(alternative.constant_value);
+        encoder.string(alternative.guard);
+        encoder.scalar(std::to_underlying(alternative.strength));
+        encoder.scalar(checked_count(alternative.sources.size()));
+        for (const auto& source : alternative.sources)
+            write_source(encoder, source);
+        encoder.scalar(checked_count(alternative.invocation_routes.size()));
+        for (const auto& route : alternative.invocation_routes)
+            write_route(encoder, route);
+        encoder.scalar(static_cast<std::uint8_t>(alternative.invocation_routes_complete));
+    }
+
+    /// Reads one complete reaching-path alternative, including all source fragments and call hops.
+    /// @param decoder Bounded row-payload decoder.
+    /// @return Reconstructed path alternative.
+    [[nodiscard]] static SemanticMemoryStateAlternative read_alternative(PayloadDecoder& decoder) {
+        SemanticMemoryStateAlternative alternative;
+        if (decoder.has_optional())
+            alternative.constant_value = decoder.scalar<std::uint64_t>();
+        alternative.guard = decoder.string();
+        const auto strength = decoder.scalar<std::underlying_type_t<SemanticEvidenceStrength>>();
+        if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+            throw std::logic_error{"Semantic memory-state strength code is invalid"};
+        alternative.strength = static_cast<SemanticEvidenceStrength>(strength);
+        const auto source_count = decoder.sequence_count(sizeof(std::uint32_t) * 2U + sizeof(std::uint32_t));
+        alternative.sources.reserve(source_count);
+        for (std::uint32_t index = 0U; index < source_count; ++index)
+            alternative.sources.push_back(read_source(decoder));
+        const auto route_count = decoder.sequence_count(sizeof(std::uint8_t));
+        alternative.invocation_routes.reserve(route_count);
+        for (std::uint32_t index = 0U; index < route_count; ++index)
+            alternative.invocation_routes.push_back(read_route(decoder));
+        const auto complete = decoder.scalar<std::uint8_t>();
+        if (complete > 1U)
+            throw std::logic_error{"Semantic memory-state route-set completeness marker is invalid"};
+        alternative.invocation_routes_complete = complete != 0U;
+        return alternative;
+    }
+
+    /// Fixed-layout memory-state identity and payload-range handles.
+    SemanticRowTable<SemanticMemoryStateFactRow> rows_;
+    /// Flat process-local payload bytes for bit maps, alternatives, STOREs, guards, and call routes.
+    SemanticRowTable<char> payload_bytes_;
+};
+
 /// Stores one branch-edge predicate atom after its operands have been mapped to durable model occurrences.
 struct SemanticGuardPredicate final {
     /// Left operand occurrence, or the directly tested value for zero/nonzero predicates.
@@ -3189,8 +3960,8 @@ struct ProgramSemanticModel final {
     std::vector<SemanticObservedLayoutShape> observed_layout_shapes;
     /// Machine-grounded field and packed-range observations in fixed rows with flat variable-payload arenas.
     SemanticFieldObservationTable fields;
-    /// Current memory values at selected access points, with separate reaching STORE alternatives.
-    std::vector<SemanticMemoryStateFact> memory_state_facts;
+    /// Current memory values in fixed rows plus one flat payload, preserving separate reaching STORE alternatives.
+    SemanticMemoryStateFactTable memory_state_facts;
     /// Domain-separated identity of the immutable model generation that owns these whole-program memory facts.
     /// It changes whenever the generation changes, so a resumed dependency cannot silently bind to another snapshot.
     std::string memory_state_epoch_identity;

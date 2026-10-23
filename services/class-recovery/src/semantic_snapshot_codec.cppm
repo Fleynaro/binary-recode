@@ -3268,7 +3268,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 11U: append(destination.abstract_regions, source.abstract_regions); break;
     case 12U: append(destination.observed_layout_shapes, source.observed_layout_shapes); break;
     case 13U: destination.fields.append_from(source.fields); break;
-    case 14U: append(destination.memory_state_facts, source.memory_state_facts); break;
+    case 14U: destination.memory_state_facts.append_from(source.memory_state_facts); break;
     case 15U: append_semantic_points_to_facts(destination, source); break;
     case 16U: destination.pending_dependencies.append_from(source.pending_dependencies); break;
     case 17U: destination.escape_facts.append_from(source.escape_facts); break;

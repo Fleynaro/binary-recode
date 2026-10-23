@@ -6899,7 +6899,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPosting
     EXPECT_EQ(index.relations_by_occurrence[1U].row_index, 8U);
 }
 
-/// Verifies canonical type, operation-role, field, relation, escape, and resume facts share bounded backing with query postings.
+/// Verifies canonical type, operation-role, field, relation, memory-state, escape, and resume facts share bounded backing with query postings.
 /// Failed staging must preserve all resident sources, and successful copy-on-write must detach only the mutated copy.
 TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheBoundedMapping) {
     telemetry::SpanCaptureScope spans;
@@ -7017,6 +7017,44 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         callback_relation.transformation = SemanticTransformationKind::exact_identity;
         callback_relation.environment_contract_id = "provider.callback.v2";
         relations.push_back(callback_relation);
+        SemanticMemoryStateFactTable memory_state_facts;
+        SemanticMemoryStateFact memory_state_fact;
+        memory_state_fact.owner_group = 3U;
+        memory_state_fact.byte_offset = -8;
+        memory_state_fact.access_width_bytes = 8U;
+        memory_state_fact.logical_bits = SemanticBitRange{3U, 10U};
+        memory_state_fact.bit_mappings.push_back(
+            SemanticBitRangeMapping{SemanticBitRange{0U, 7U}, SemanticBitRange{3U, 10U}});
+        memory_state_fact.access_operation_occurrence = 11U;
+        memory_state_fact.context_id = 5U;
+        memory_state_fact.complete = true;
+        memory_state_fact.strength = SemanticEvidenceStrength::must;
+        SemanticMemoryStateAlternative memory_alternative;
+        memory_alternative.constant_value = 0x2aU;
+        memory_alternative.guard = "typed_guard";
+        memory_alternative.strength = SemanticEvidenceStrength::must;
+        SemanticMemoryStateSourceFragment memory_source;
+        memory_source.source_operation_occurrence = 12U;
+        memory_source.value_occurrence = 14U;
+        memory_source.context_ids = {5U, 7U};
+        memory_source.source_bit_mappings.push_back(
+            SemanticMemoryValueBitMapping{SemanticBitRange{8U, 15U}, SemanticBitRange{3U, 10U}});
+        memory_alternative.sources.push_back(memory_source);
+        SemanticMemoryInvocationRoute memory_route;
+        memory_route.call_occurrence = 13U;
+        memory_route.guard = "caller_type == 1";
+        memory_route.caller_context_id = 6U;
+        memory_route.caller_memory_base = recode::core::StorageLocation{"register", 0x20U, 8U};
+        memory_route.caller_memory_offset = -0x10;
+        memory_route.callee_memory_base = recode::core::StorageLocation{"register", 0x30U, 8U};
+        memory_route.callee_memory_offset = -0x8;
+        memory_route.argument_relation_indexes = {17U, 19U};
+        memory_route.caller_guard_field_bindings.push_back({0U, 1U, true, 21U, 22U, 23U});
+        memory_route.binding_complete = true;
+        memory_alternative.invocation_routes.push_back(memory_route);
+        memory_alternative.invocation_routes_complete = true;
+        memory_state_fact.alternatives.push_back(memory_alternative);
+        memory_state_facts.push_back(memory_state_fact);
         const auto posting_capacity = index.type_evidence_by_occurrence.capacity();
         const auto evidence_capacity = type_evidence.capacity();
         const auto use_observation_capacity = use_observations.capacity();
@@ -7031,12 +7069,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         const auto pending_dependency_capacity = pending_dependencies.capacity();
         const auto field_fact_capacity_bytes = fields.resident_capacity_bytes();
         const auto relation_fact_capacity_bytes = relations.resident_capacity_bytes();
+        const auto memory_state_fact_capacity_bytes = memory_state_facts.resident_capacity_bytes();
 
         const auto over_budget = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields, &relations);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts);
         ASSERT_FALSE(over_budget);
         EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7053,6 +7092,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(pending_dependencies.is_backed());
         EXPECT_FALSE(fields.is_backed());
         EXPECT_FALSE(relations.is_backed());
+        EXPECT_FALSE(memory_state_facts.is_backed());
         ASSERT_EQ(relations.size(), 2U);
         EXPECT_EQ(relations.get(0U).guard, subobject_relation.guard);
         EXPECT_EQ(relations.get(1U).environment_contract_id, callback_relation.environment_contract_id);
@@ -7074,6 +7114,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
         EXPECT_EQ(fields.resident_capacity_bytes(), field_fact_capacity_bytes);
         EXPECT_EQ(relations.resident_capacity_bytes(), relation_fact_capacity_bytes);
+        EXPECT_EQ(memory_state_facts.resident_capacity_bytes(), memory_state_fact_capacity_bytes);
+        EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
         ASSERT_EQ(type_evidence.size(), 2U);
         EXPECT_EQ(type_evidence[0U].kind, SemanticTypeKind::integer);
         EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
@@ -7084,7 +7126,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options,
-            [] { return true; }, &fields, &relations);
+            [] { return true; }, &fields, &relations, &memory_state_facts);
         ASSERT_FALSE(cancelled);
         EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7101,6 +7143,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(pending_dependencies.is_backed());
         EXPECT_FALSE(fields.is_backed());
         EXPECT_FALSE(relations.is_backed());
+        EXPECT_FALSE(memory_state_facts.is_backed());
         EXPECT_EQ(fields.get(0U).user_hypothesis_id, packed_field.user_hypothesis_id);
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
@@ -7116,12 +7159,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
         EXPECT_EQ(fields.resident_capacity_bytes(), field_fact_capacity_bytes);
         EXPECT_EQ(relations.resident_capacity_bytes(), relation_fact_capacity_bytes);
+        EXPECT_EQ(memory_state_facts.resident_capacity_bytes(), memory_state_fact_capacity_bytes);
+        EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
 
         const auto spilled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields, &relations);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts);
         ASSERT_TRUE(spilled);
         ASSERT_GT(*spilled, 0U);
         EXPECT_TRUE(index.type_evidence_by_occurrence.is_backed());
@@ -7145,6 +7190,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_TRUE(relations.row_segment().is_backed());
         EXPECT_TRUE(relations.support_segment().is_backed());
         EXPECT_TRUE(relations.text_segment().is_backed());
+        EXPECT_TRUE(memory_state_facts.is_backed());
+        EXPECT_TRUE(memory_state_facts.row_segment().is_backed());
+        EXPECT_TRUE(memory_state_facts.payload_segment().is_backed());
         EXPECT_EQ(type_evidence.capacity(), 0U);
         EXPECT_EQ(use_observations.capacity(), 0U);
         EXPECT_EQ(exact_value_groups.capacity(), 0U);
@@ -7163,6 +7211,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(relations.row_segment().capacity(), 0U);
         EXPECT_EQ(relations.support_segment().capacity(), 0U);
         EXPECT_EQ(relations.text_segment().capacity(), 0U);
+        EXPECT_EQ(memory_state_facts.row_segment().capacity(), 0U);
+        EXPECT_EQ(memory_state_facts.payload_segment().capacity(), 0U);
         EXPECT_EQ(type_evidence.backed_bytes(), 2U * sizeof(SemanticTypeEvidence));
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
         EXPECT_EQ(exact_value_groups.backed_bytes(), sizeof(SemanticExactValueGroupRow));
@@ -7186,6 +7236,10 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                                             fields.bit_mapping_segment().backed_bytes() +
                                             fields.address_term_segment().backed_bytes() +
                                             fields.text_segment().backed_bytes());
+        EXPECT_EQ(memory_state_facts.row_segment().backed_bytes(), sizeof(SemanticMemoryStateFactRow));
+        EXPECT_EQ(memory_state_facts.payload_segment().backed_bytes(), memory_state_facts.payload_segment().size());
+        EXPECT_EQ(memory_state_facts.backed_bytes(), memory_state_facts.row_segment().backed_bytes() +
+                                                       memory_state_facts.payload_segment().backed_bytes());
         ASSERT_EQ(type_evidence.size(), 2U);
         ASSERT_EQ(use_observations.size(), 1U);
         ASSERT_EQ(exact_value_groups.size(), 1U);
@@ -7243,6 +7297,15 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(callback_view.environment_contract_id, callback_relation.environment_contract_id);
         EXPECT_TRUE(std::ranges::equal(callback_view.support_occurrences,
                                        callback_relation.support_occurrences));
+        EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
+        auto copied_memory_state_facts = memory_state_facts;
+        auto changed_memory_state_fact = memory_state_fact;
+        changed_memory_state_fact.alternatives.front().invocation_routes.front().guard = "caller_type != 1";
+        copied_memory_state_facts.replace(0U, changed_memory_state_fact);
+        EXPECT_FALSE(copied_memory_state_facts.is_backed());
+        EXPECT_TRUE(memory_state_facts.is_backed());
+        EXPECT_EQ(copied_memory_state_facts.get(0U), changed_memory_state_fact);
+        EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
 
         auto copied_relations = relations;
         auto appended_relation = callback_relation;
@@ -7425,6 +7488,22 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                        std::get<std::int64_t>(field.value) == 2;
             });
     })) << "The spill span reports the compact support-provenance payload rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_memory_state_fact_row_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span reports compact current-memory observation rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_memory_state_payload_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "The spill span reports the bounded nested memory-state payload size.";
 }
 
 /// Verifies public model queries and snapshot round trips are identical with resident and file-backed postings.

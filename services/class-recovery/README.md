@@ -31,6 +31,13 @@ cover the complete query. Rule set v28 adds this multi-source projection while r
 endianness, and packed-field behavior. General alias-driven strong/weak updates, activation-qualified stack memory,
 and complete byte/bit epoch modeling remain open.
 
+The authoritative memory-state collection uses `SemanticMemoryStateFactTable`: fixed observation rows point into one flat
+payload arena containing packed bit mappings, guarded reaching alternatives, STORE source fragments, and invocation-route
+provenance. Spill stages both segments in the shared generation mapping under the same resident and mapped-byte limits
+as the other canonical fact tables. Public reads materialize owning facts at the API boundary; snapshot JSON retains its
+existing versioned row representation. The row cursor caches one materialized owner until it advances, so references to
+nested alternatives remain valid for the lifetime of that cursor position.
+
 The value-only codec provides cancellable deterministic encode/decode operations and can be paired with the injected
 [`ISemanticSnapshotStore`](../../core/contracts/class_recovery.cppm)
 capability to publish immutable content-addressed generations independently of Global DFG body residency. The

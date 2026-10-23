@@ -430,8 +430,12 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
                    fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
         });
     ASSERT_NE(split_fact, split_source_mapping.memory_state_facts.end());
-    for (auto& alternative : split_fact->alternatives)
+    const auto split_fact_index = static_cast<std::size_t>(
+        split_fact - split_source_mapping.memory_state_facts.begin());
+    auto split_fact_value = split_source_mapping.memory_state_facts.get(split_fact_index);
+    for (auto& alternative : split_fact_value.alternatives)
         alternative.sources.front().source_bit_mappings = {{{0U, 4U}, {0U, 4U}}, {{4U, 8U}, {4U, 8U}}};
+    split_source_mapping.memory_state_facts.replace(split_fact_index, split_fact_value);
     const auto split_snapshot = semantic_service->encode_snapshot(split_source_mapping);
     ASSERT_TRUE(split_snapshot) << split_snapshot.error().message;
     EXPECT_TRUE(semantic_service->decode_snapshot(*split_snapshot))
@@ -443,7 +447,11 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
                    fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
         });
     ASSERT_NE(invalid_range_fact, invalid_packed_range.memory_state_facts.end());
-    invalid_range_fact->logical_bits = SemanticBitRange{6U, 9U};
+    const auto invalid_range_fact_index = static_cast<std::size_t>(
+        invalid_range_fact - invalid_packed_range.memory_state_facts.begin());
+    auto invalid_range_fact_value = invalid_packed_range.memory_state_facts.get(invalid_range_fact_index);
+    invalid_range_fact_value.logical_bits = SemanticBitRange{6U, 9U};
+    invalid_packed_range.memory_state_facts.replace(invalid_range_fact_index, invalid_range_fact_value);
     EXPECT_FALSE(semantic_service->encode_snapshot(invalid_packed_range))
         << "The durable contract must reject a selected packed range beyond its one-byte memory container.";
     auto missing_source_mapping = model;
@@ -453,7 +461,11 @@ TEST(ClassRecoveryStress, PackedCurrentMemoryAlternativesRetainBitRanges) {
                    fact.logical_bits == std::optional<SemanticBitRange>{SemanticBitRange{3U, 6U}};
         });
     ASSERT_NE(unmapped_fact, missing_source_mapping.memory_state_facts.end());
-    unmapped_fact->alternatives.front().sources.front().source_bit_mappings.clear();
+    const auto unmapped_fact_index = static_cast<std::size_t>(
+        unmapped_fact - missing_source_mapping.memory_state_facts.begin());
+    auto unmapped_fact_value = missing_source_mapping.memory_state_facts.get(unmapped_fact_index);
+    unmapped_fact_value.alternatives.front().sources.front().source_bit_mappings.clear();
+    missing_source_mapping.memory_state_facts.replace(unmapped_fact_index, unmapped_fact_value);
     EXPECT_FALSE(semantic_service->encode_snapshot(missing_source_mapping))
         << "A complete packed memory-state route must cover every selected destination bit.";
 
@@ -642,7 +654,11 @@ TEST(ClassRecoveryStress, OrdinaryFieldReadRetainsExactComputedStoreSource) {
             return fact.access_operation_occurrence == load_occurrence_index && !fact.logical_bits;
         });
     ASSERT_NE(invalid_fact, missing_exact_source_mapping.memory_state_facts.end());
-    invalid_fact->alternatives.front().sources.front().source_bit_mappings.clear();
+    const auto invalid_fact_index = static_cast<std::size_t>(
+        invalid_fact - missing_exact_source_mapping.memory_state_facts.begin());
+    auto invalid_fact_value = missing_exact_source_mapping.memory_state_facts.get(invalid_fact_index);
+    invalid_fact_value.alternatives.front().sources.front().source_bit_mappings.clear();
+    missing_exact_source_mapping.memory_state_facts.replace(invalid_fact_index, invalid_fact_value);
     EXPECT_FALSE(semantic_service->encode_snapshot(missing_exact_source_mapping))
         << "A complete ordinary-byte fact without exact source-bit coverage must fail durable validation.";
 
