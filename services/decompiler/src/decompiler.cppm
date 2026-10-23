@@ -175,6 +175,18 @@ struct SymbolDescription {
     std::uint64_t alias_identity = 0;
 };
 
+/// Describes an inclusive P-code access or an address constant that may lead to a global access.
+struct DataAccessDescription {
+    /// Address space containing the observed access; empty only when the final P-code access space is unresolved.
+    std::string space;
+    /// First byte touched, or the exact candidate address when the access space is unresolved.
+    std::uint64_t first = 0;
+    /// Last byte touched by the access, inclusive; equal to `first` for an unresolved address candidate.
+    std::uint64_t last = 0;
+    /// True when this is an address constant whose eventual access space is computed indirectly by P-code.
+    bool address_space_unresolved = false;
+};
+
 /// Supplies symbols independently of the loader or database implementation.
 class SymbolProvider {
 public:
@@ -188,6 +200,16 @@ public:
     /// Providers that only support address lookup may retain the default empty result.
     [[nodiscard]] virtual std::vector<SymbolDescription> symbols() const {
         return {};
+    }
+
+    /// Selects symbols needed for a function's already-decoded memory accesses.
+    /// Existing providers keep their established installation behavior unless they can safely narrow data symbols.
+    /// @param accesses Inclusive P-code storage and fixed-address memory ranges for this function body.
+    /// @return Function symbols plus relevant data symbols, or all symbols by default for compatibility.
+    [[nodiscard]] virtual std::vector<SymbolDescription>
+    symbols_for_data_accesses(std::span<const DataAccessDescription> accesses) const {
+        static_cast<void>(accesses);
+        return symbols();
     }
 };
 

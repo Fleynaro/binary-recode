@@ -75,15 +75,15 @@ TEST(RuntimeCacheBudget, TransfersAndReleasesReservationsWithLeaseOwnership) {
                     .has_value());
 }
 
-/// Confirms four decompilation-sized listing leases and a same-sized interactive read fit without raising the process cap.
-TEST(RuntimeCacheBudget, LeavesInteractiveListingHeadroomBesideFourConcurrentScans) {
+/// Confirms retained and active scan scopes leave room for a same-sized interactive read under the fixed process cap.
+TEST(RuntimeCacheBudget, LeavesInteractiveListingHeadroomBesideRetainedScanScopes) {
     storage::CacheBudgetManager manager;
-    constexpr std::uint64_t scope_resident_bytes{30ULL * 1024ULL * 1024ULL};
+    constexpr std::uint64_t scope_resident_bytes{31'372'708ULL};
     std::vector<storage::CacheBudgetLease> decompilation_scopes;
-    decompilation_scopes.reserve(4U);
+    decompilation_scopes.reserve(6U);
 
-    // Each worker temporarily owns one decoded scope; retaining the small vector makes all four leases overlap.
-    for (std::size_t worker = 0U; worker < 4U; ++worker) {
+    // Six overlapping ~31.4 MB scopes match the measured active work plus retained groups during report generation.
+    for (std::size_t worker = 0U; worker < 6U; ++worker) {
         auto lease = manager.try_reserve(storage::CacheCategory::listing_chunks,
                                          {scope_resident_bytes, 0U, 0U},
                                          storage::CacheAccessPattern::sequential_scan);
@@ -91,15 +91,18 @@ TEST(RuntimeCacheBudget, LeavesInteractiveListingHeadroomBesideFourConcurrentSca
         decompilation_scopes.push_back(std::move(*lease));
     }
 
-    // The interactive range stays admissible beside four active scopes under the unchanged 256 MiB total cap.
+    // The same-size interactive range stays admissible beside retained scans under the unchanged 256 MiB total cap.
     auto interactive_page = manager.try_reserve(storage::CacheCategory::listing_chunks,
                                                 {scope_resident_bytes, 0U, 0U},
                                                 storage::CacheAccessPattern::interactive);
     ASSERT_TRUE(interactive_page.has_value());
     EXPECT_EQ(manager.limits().total_resident_bytes, 256ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(manager.limits().category_limits[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)]
+                  .resident_bytes,
+              224ULL * 1024ULL * 1024ULL);
     EXPECT_EQ(manager.snapshot().by_category[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)]
                   .resident_bytes,
-              150ULL * 1024ULL * 1024ULL);
+              scope_resident_bytes * 7U);
 }
 
 } // namespace recode::runtime::tests

@@ -608,10 +608,10 @@ TEST(ProjectRuntimeTest, FreshOnboardingDefersAutomaticAnalysisUntilExplicitProf
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies a 16-worker shared pool admits eight decompilers while reserving the other half for project work.
-TEST(ProjectRuntimeTest, DurableDecompilationQueueScalesWithSharedWorkerBudget) {
+/// Verifies a 16-worker shared pool admits twelve decompilers while reserving three workers for project work.
+TEST(ProjectRuntimeTest, DurableDecompilationQueueReservesInteractiveWorkerCapacity) {
     ProjectConfig config;
-    config.id = core::ProjectId{"durable-decompilation-eight-worker-project"};
+    config.id = core::ProjectId{"durable-decompilation-interactive-reserve-project"};
     config.directory = std::filesystem::temp_directory_path() /
                        ("recode-decompilation-eight-worker-" +
                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -628,7 +628,7 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueScalesWithSharedWorkerBudget) 
 
     const auto configuration = session->runtime_task_configuration();
     ASSERT_TRUE(configuration) << (configuration ? "" : configuration.error().message);
-    EXPECT_EQ(configuration->concurrency_limit, 8U);
+    EXPECT_EQ(configuration->concurrency_limit, 12U);
 
     session->close();
     session.reset();
@@ -654,6 +654,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     config.sleigh_specification = specification;
     config.automatic_analysis_enabled = false;
     config.defer_task_dispatch_until_callbacks_registered = true;
+    config.publish_decompilation_source_files = true;
 
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);
@@ -671,6 +672,26 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     const auto local_function_count = static_cast<std::uint64_t>(std::ranges::count_if(
         functions, [](const auto& function) { return !function.external; }));
     ASSERT_GT(local_function_count, 0U);
+    std::atomic_uint32_t project_header_callback_count{};
+    std::atomic_bool project_headers_published{};
+    std::atomic_bool function_published_before_headers{};
+    std::atomic_bool function_published_before_initial_backfill{};
+    std::atomic_uint32_t function_publication_count{};
+    auto* const session_observer = session.get();
+    session->set_generated_project_headers_publisher([&] {
+        project_header_callback_count.fetch_add(1U, std::memory_order_relaxed);
+        project_headers_published.store(true, std::memory_order_release);
+        return core::Result<void>{};
+    });
+    session->set_generated_source_task_publisher([&](const auto&, const auto&) {
+        if (!project_headers_published.load(std::memory_order_acquire))
+            function_published_before_headers.store(true, std::memory_order_release);
+        const auto progress = session_observer->runtime_dependency_backfill_progress();
+        if (!progress || !progress->has_value() || !progress->value().enumeration_complete)
+            function_published_before_initial_backfill.store(true, std::memory_order_release);
+        function_publication_count.fetch_add(1U, std::memory_order_release);
+        return core::Result<void>{};
+    });
     // Queue state counts generations across every lifecycle state, matching the task history total shown in the UI.
     const auto task_total = [](const auto& counts) {
         return counts.pending + counts.running + counts.retry_wait + counts.completed + counts.failed +
@@ -695,6 +716,15 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     }
     EXPECT_EQ(observed_task_total, local_function_count)
         << "A stable initial scan should produce one durable decompilation generation per local function";
+    EXPECT_EQ(project_header_callback_count.load(std::memory_order_acquire), 1U);
+    EXPECT_FALSE(function_published_before_headers.load(std::memory_order_acquire));
+    const auto publication_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (function_publication_count.load(std::memory_order_acquire) == 0U &&
+           std::chrono::steady_clock::now() < publication_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    EXPECT_GT(function_publication_count.load(std::memory_order_acquire), 0U)
+        << "The stable initial scan must eventually release a decompilation worker";
+    EXPECT_FALSE(function_published_before_initial_backfill.load(std::memory_order_acquire));
 
     session->close();
     session.reset();

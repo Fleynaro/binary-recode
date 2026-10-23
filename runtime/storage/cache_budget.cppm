@@ -10,7 +10,7 @@ export namespace recode::runtime::storage {
 /// Names one retained runtime-cache pool so independent providers share a single process budget.
 /// The values are internal accounting categories and are not persisted or exposed on the RPC protocol.
 enum class CacheCategory : std::size_t {
-    /// Immutable instruction chunk groups retained by revision-pinned listing readers.
+    /// Immutable instruction chunk groups and digest-verified plaintext retained by listing/decompiler readers.
     listing_chunks,
     /// Decoded listing instructions and backend instruction P-code responses retained in memory.
     decoded_instructions,
@@ -237,7 +237,7 @@ void subtract(CacheFootprint& current, CacheFootprint released) noexcept {
 CacheBudgetLimits::CacheBudgetLimits()
     : total_resident_bytes(256ULL * 1024ULL * 1024ULL), total_compressed_bytes(128ULL * 1024ULL * 1024ULL),
       total_mapped_bytes(512ULL * 1024ULL * 1024ULL), interactive_reserve_bytes(64ULL * 1024ULL * 1024ULL),
-      category_limits{{{160ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
+      category_limits{{{224ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {96ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},

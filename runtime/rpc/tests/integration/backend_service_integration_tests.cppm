@@ -486,10 +486,20 @@ protected:
 
     /// Returns a valid instruction listing entry for marker and navigation tests.
     [[nodiscard]] static JsonValue first_instruction_entry() {
-        const auto page = service().handle(
-            "listing/range",
-            object({{"imageId", image_id()}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{32}}}));
-        return first_instruction(page);
+        const auto image = image_id();
+        const auto info = service().handle("listing/info", object({{"imageId", image}}));
+        const auto total_count = static_cast<std::size_t>(info.at("entryCount").integer());
+        constexpr std::size_t page_size{512U};
+        // The logical Listing starts with PE headers and padding; search bounded pages until the first code row.
+        for (std::size_t offset{}; offset < total_count; offset += page_size) {
+            const auto page = service().handle(
+                "listing/range", object({{"imageId", image}, {"startPosition", static_cast<std::int64_t>(offset)},
+                                         {"count", static_cast<std::int64_t>(page_size)}}));
+            for (const auto& entry : page.at("entries").array())
+                if (entry.at("kind").string() == "instruction")
+                    return entry;
+        }
+        throw std::runtime_error("Listing contains no instruction row in its bounded pages");
     }
 
     /// Creates a complete structure descriptor used by type mutation tests.

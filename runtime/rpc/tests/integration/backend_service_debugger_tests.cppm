@@ -53,10 +53,24 @@ TEST_F(BackendServiceIntegrationTest, DebuggerSupportsConcurrentLaunchAttachAndB
                        }};
     HttpRpcTestClient backend{http_server};
     const auto workspace = backend.handle("workspace/load", object({}));
-    const auto listing_page = backend.handle("listing/range", object({{"imageId", workspace.at("image").at("imageId")},
-                                                                      {"startPosition", std::int64_t{0}},
-                                                                      {"count", std::int64_t{8}}}));
-    const auto& listing_instruction = first_instruction(listing_page);
+    const auto image_id = workspace.at("image").at("imageId");
+    const auto listing_info = backend.handle("listing/info", object({{"imageId", image_id}}));
+    const auto listing_count = static_cast<std::size_t>(listing_info.at("entryCount").integer());
+    std::optional<JsonValue> listing_instruction_value;
+    constexpr std::size_t listing_page_size{512U};
+    // The first logical rows cover mapped headers; locate code with bounded pages before installing a breakpoint.
+    for (std::size_t offset{}; offset < listing_count && !listing_instruction_value; offset += listing_page_size) {
+        const auto page = backend.handle(
+            "listing/range", object({{"imageId", image_id}, {"startPosition", static_cast<std::int64_t>(offset)},
+                                     {"count", static_cast<std::int64_t>(listing_page_size)}}));
+        for (const auto& entry : page.at("entries").array())
+            if (entry.at("kind").string() == "instruction") {
+                listing_instruction_value = entry;
+                break;
+            }
+    }
+    ASSERT_TRUE(listing_instruction_value) << "No instruction row was found in the bounded Listing pages";
+    const auto& listing_instruction = *listing_instruction_value;
     const auto listing_entry_id = listing_instruction.at("id").string();
     const auto listing_address = listing_instruction.at("address").string();
     for (const auto& existing : backend.handle("listing/breakpoints", object({})).array())

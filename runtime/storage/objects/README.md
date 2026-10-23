@@ -23,9 +23,15 @@ The current on-disk format is `REOBJPK1`, format version 1.0, with codec revisio
 decoded or converted. A pack carries a validated namespace, positive payload schema version, codec ID/version, bounded segment size, uncompressed length, segment index, canonical SHA-256, header
 CRC-32, index CRC-32, and per-segment plaintext CRC-32. Object paths are namespace/version scoped and digest-sharded.
 Raw storage is the default; LZ4 and Zstandard are optional benchmarked codecs. `read_range` decodes only intersecting
-segments and validates their CRCs; `verify` scans every segment and checks the whole-object digest. Both object length
-and range allocations have explicit limits. Atomic rename publishes only a completely written and verified pack.
-Stream flush and rename are not a device power-loss guarantee.
+segments and validates their CRCs; a full-range read also computes the whole-object digest during that same segment
+pass, while `verify` scans every segment and checks the same identity without returning the payload. Callers that need
+the complete bytes therefore avoid a redundant verification pass. After a successful full-range read, each store may
+retain the verified plaintext in a 32 MiB local LRU. Admission is also charged to the shared process listing-chunk
+cache budget (with sequential scans leaving its interactive reserve available); a hit checks the immutable pack's
+length and write time, and a changed stamp falls back to disk validation. The local cap is independent of project size,
+and process-wide leases bound aggregate retained bytes across multiple stores. Both object length and range allocations
+have explicit limits. Atomic rename publishes only a completely written and verified pack. Stream flush and rename
+are not a device power-loss guarantee.
 
 The store does not garbage-collect objects. A published object whose referencing event or manifest did not commit is
 an unreferenced immutable orphan; cleanup waits for the T25 reachability and branch-retention design. The

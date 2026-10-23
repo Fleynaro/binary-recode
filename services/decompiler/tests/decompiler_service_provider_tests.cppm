@@ -260,7 +260,7 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     const std::array symbols{pdb_global, user_global, generated_default, non_primary, secondary_fallback,
                              secondary_default, named_export, function_symbol, foreign_space};
     const std::array data_objects{data_object, secondary_data_object};
-    const std::array<core::DataTypeDescriptor, 0> data_types{};
+    const ProjectTypeSnapshot data_types{};
 
     const auto descriptions = project_data_symbol_descriptions(symbols, data_types, data_objects, ram);
 
@@ -275,6 +275,67 @@ TEST(DecompilerServiceSymbolProvider, PreservesPrimaryNamedProjectDataSymbols) {
     EXPECT_EQ(descriptions[1].name, "secondary_fallback_global");
     EXPECT_EQ(descriptions[2].address, named_export.address->offset);
     EXPECT_EQ(descriptions[2].name, "engine_state_export");
+}
+
+/// Keeps offcut globals available while excluding unrelated globals from one native request's symbol installation.
+TEST(DecompilerServiceSymbolProvider, ScopesProjectGlobalsToOverlappingPcodeAccesses) {
+    const core::AddressSpaceId ram{"ram"};
+    auto catalog = std::make_shared<ProjectSymbolCatalogSnapshot>();
+    catalog->named_data_symbols = {
+        recode::decompiler::SymbolDescription{.address = 0x1000U,
+                                             .name = "engine_state",
+                                             .kind = recode::decompiler::SymbolKind::data,
+                                             .size = 8U,
+                                             .space = "ram"},
+        recode::decompiler::SymbolDescription{.address = 0x1000U,
+                                             .name = "overlay_state",
+                                             .kind = recode::decompiler::SymbolKind::data,
+                                             .size = 8U,
+                                             .space = "overlay"},
+        recode::decompiler::SymbolDescription{.address = 0x2000U,
+                                             .name = "unrelated_state",
+                                             .kind = recode::decompiler::SymbolKind::data,
+                                             .size = 4U,
+                                             .space = "ram"},
+    };
+    catalog->named_data_symbol_prefix_max_end = {0x1007U, 0x1007U, 0x2003U};
+    core::Symbol child_function;
+    child_function.id = core::EntityId{"access-scoped-child-function"};
+    child_function.address = core::Address{ram, 0x3000U};
+    child_function.name = "engine_child";
+    child_function.namespace_name = "engine";
+    child_function.kind = core::SymbolKind::function;
+    catalog->symbols.push_back(child_function);
+    catalog->named_function_symbol_indices_by_address.push_back(0U);
+    auto query = std::make_shared<recode::runtime::projections::SoftwareModelProjection>(
+        core::ProjectId{"access-scoped-symbols"});
+    core::FunctionSnapshot root;
+    root.key.entity = core::EntityId{"access-scoped-symbols-root"};
+    root.key.entry = core::Address{ram, 0x3000U};
+    std::string exception_stage;
+    QueryImportedTailCallProvider provider{query, catalog, nullptr, ram, root, exception_stage};
+    const std::array offcut_access{recode::decompiler::DataAccessDescription{"ram", 0x1006U, 0x1006U}};
+
+    const auto selected = provider.symbols_for_data_accesses(offcut_access);
+    ASSERT_EQ(selected.size(), 1U);
+    EXPECT_EQ(selected.front().name, "engine_state");
+    EXPECT_EQ(provider.symbols().size(), 3U);
+
+    // The pointer base can survive only as a const-space input after address arithmetic, not as a RAM varnode.
+    const std::array unresolved_address_candidate{
+        recode::decompiler::DataAccessDescription{"", 0x1000U, 0x1000U, true}};
+    const auto unresolved_selected = provider.symbols_for_data_accesses(unresolved_address_candidate);
+    ASSERT_EQ(unresolved_selected.size(), 1U);
+    EXPECT_EQ(unresolved_selected.front().name, "engine_state");
+
+    // Child bodies are not represented by the root's direct-callee edge list; the revision index supplies their names.
+    const auto child_symbol = provider.symbol_at(0x3000U);
+    ASSERT_TRUE(child_symbol);
+    EXPECT_EQ(child_symbol->name, "engine_child");
+    EXPECT_EQ(child_symbol->namespace_name, "engine");
+
+    const std::array one_past_access{recode::decompiler::DataAccessDescription{"ram", 0x1008U, 0x1008U}};
+    EXPECT_TRUE(provider.symbols_for_data_accesses(one_past_access).empty());
 }
 
 /// Preserves all ABI inputs represented by a root signature and records a separate miss without a project query.

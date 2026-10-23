@@ -4,8 +4,8 @@
 
 - Executable: `services/analyzers/tests/data/test_analyzers_integration.exe`
 - Architecture: `x86-64`
-- Image base: `0x140001000`
-- Image end: `0x14001B138`
+- Image base: `0x140000000`
+- Image end: `0x14001D7FF`
 - Backend version: `recode-cpp23/1.0`
 - Analysis status: `completed`
 - Local functions in project: `356`

@@ -273,6 +273,9 @@ namespace decompilation_index = recode::runtime::decompilation_index;
 using GeneratedSourceTaskPublisher = std::function<core::Result<void>(
     const core::FunctionSnapshot&, const decompilation_index::FunctionArtifactEnvelope&)>;
 
+/// Publishes project-wide type/global headers after startup analysis settles and before function workers are released.
+using GeneratedProjectHeadersPublisher = std::function<core::Result<void>()>;
+
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
 /// Bounds retained payload bytes so a burst of large analysis events cannot exhaust session memory.
@@ -385,14 +388,16 @@ public:
         auto runtime_queue = task_queue::SqliteTaskQueue::open(runtime_sidecar_path);
         if (!runtime_queue)
             return fail_open("runtime_task_queue_open", runtime_queue.error());
-        // A decompilation pins a SQLite listing scope, so keep half of the shared pool available for other project
-        // work and cap this lane at eight snapshots. The fixed cap bounds concurrent cache pressure while allowing
-        // 16-logical-processor hosts to use eight decompilers; smaller explicit pools remain authoritative.
+        // Each active decompiler pins a SQLite listing scope and a bounded instruction snapshot. Reserve up to
+        // three shared workers for interactive project work, then use the remaining capacity up to twelve workers;
+        // on the default 16-logical-processor host this raises the decompilation lane from eight to twelve while
+        // adding only four MiB to its documented per-request instruction-snapshot budget.
         const auto shared_worker_count = std::max<std::size_t>(1U, workers->worker_count());
-        constexpr std::size_t maximum_decompilation_workers{8U};
-        const auto requested_decompilation_workers = std::max<std::size_t>(1U, (shared_worker_count + 1U) / 2U);
-        const auto decompilation_workers =
-            std::min(requested_decompilation_workers, maximum_decompilation_workers);
+        constexpr std::size_t maximum_decompilation_workers{12U};
+        const auto reserved_project_workers = std::min<std::size_t>(3U, shared_worker_count - 1U);
+        const auto requested_decompilation_workers = shared_worker_count - reserved_project_workers;
+        const auto decompilation_workers = std::max<std::size_t>(
+            1U, std::min(requested_decompilation_workers, maximum_decompilation_workers));
         if (const auto configured = (*runtime_queue)->configure_queue(
                 "decompilation", static_cast<std::uint32_t>(decompilation_workers)); !configured)
             return fail_open("runtime_task_queue_configure", configured.error());
@@ -661,15 +666,23 @@ public:
         }
     }
 
+    /// Registers the source-layer prerequisite that materializes shared headers before queued functions can include them.
+    /// @param publisher Backend source service that writes current type headers and `globals/default.h` from SQLite.
+    /// @post The initial decompilation pass cannot begin before this callback has completed successfully.
+    void set_generated_project_headers_publisher(GeneratedProjectHeadersPublisher publisher) {
+        std::scoped_lock lock{generated_source_task_publisher_mutex_};
+        generated_project_headers_publisher_ = std::move(publisher);
+    }
+
     /// Releases deferred decompilation only after the composing backend finishes initial analysis and installs output.
     /// @return Success when the activation request is retained, or a lifecycle/output configuration diagnostic.
     [[nodiscard]] core::Result<void> enable_decompilation_processing() {
         if (config_.publish_decompilation_source_files) {
             std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
-            if (!generated_source_task_publisher_)
+            if (!generated_source_task_publisher_ || !generated_project_headers_publisher_)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::resource_unavailable,
-                    "Generated source publisher must be installed before decompilation starts"));
+                    "Generated function and project-header publishers must be installed before decompilation starts"));
         }
         {
             std::scoped_lock session_lock{mutex_};
@@ -709,6 +722,16 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Project runtime task queue is unavailable"));
         return task_queue_->counts("decompilation");
+    }
+
+    /// Reads the resumable dependency scanner cursor so observers can distinguish an empty queue from unfinished admission.
+    /// @return Persistent backfill progress or a storage diagnostic when the dependency index is unavailable.
+    [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
+    runtime_dependency_backfill_progress() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project dependency index is unavailable"));
+        return dependency_index_->backfill_progress();
     }
 
     /// Returns the effective decompilation lane policy used by the local dispatcher.
@@ -932,8 +955,8 @@ private:
         return {};
     }
 
-    /// Opens the durable lane after startup has no remaining analysis inputs that could immediately stale its first pass.
-    /// @return Whether backfill may proceed, after enabling dispatch exactly once for deferred compositions.
+    /// Publishes shared headers and opens dependency enumeration after startup analysis has drained.
+    /// @return Whether the resumable backfill may proceed; deferred function workers remain gated until its stable end.
     [[nodiscard]] bool activate_decompilation_runtime_if_ready() {
         if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
             return true;
@@ -954,18 +977,99 @@ private:
         }
         if (config_.publish_decompilation_source_files) {
             std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
-            if (!generated_source_task_publisher_)
+            if (!generated_source_task_publisher_ || !generated_project_headers_publisher_)
                 return false;
         }
 
-        if (!decompilation_dispatch_enabled_.exchange(true, std::memory_order_acq_rel)) {
-            // Recovered tasks and the first indexed page must wait for the same stable startup boundary.
-            if (task_dispatcher_)
-                task_dispatcher_->enable_dispatch();
-            telemetry::log(telemetry::Severity::info, "task_queue",
-                           "Initial decompilation backfill activated after project analysis stabilized",
-                           std::array{telemetry::Field{"recode.program.id", config_.id.value()}});
+        if (config_.publish_decompilation_source_files &&
+            !generated_project_headers_published_.load(std::memory_order_acquire)) {
+            GeneratedProjectHeadersPublisher publisher;
+            {
+                std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+                publisher = generated_project_headers_publisher_;
+            }
+            if (!publisher)
+                return false;
+            try {
+                const auto published = publisher();
+                if (!published) {
+                    if (!generated_project_headers_failure_reported_.exchange(true, std::memory_order_acq_rel))
+                        telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                                  "Initial generated project headers could not be published",
+                                                  published.error());
+                    return false;
+                }
+                generated_project_headers_failure_reported_.store(false, std::memory_order_release);
+                generated_project_headers_published_.store(true, std::memory_order_release);
+            } catch (const std::exception& error) {
+                if (!generated_project_headers_failure_reported_.exchange(true, std::memory_order_acq_rel)) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::io_failure, "Initial generated project headers could not be published",
+                        error.what());
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                              "Initial generated project headers could not be published", diagnostic);
+                }
+                return false;
+            } catch (...) {
+                if (!generated_project_headers_failure_reported_.exchange(true, std::memory_order_acq_rel)) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::io_failure, "Initial generated project headers could not be published",
+                        "The source publisher raised an unknown exception.");
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                              "Initial generated project headers could not be published", diagnostic);
+                }
+                return false;
+            }
         }
+        // Mutation hooks can now enqueue current work, but the durable lane stays paused until the scanner has
+        // admitted every function from this stable project revision. This avoids running stale startup generations.
+        initial_decompilation_backfill_ready_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    /// Opens deferred workers only after every function in the current stable revision has been admitted.
+    /// @return Whether the backfill cursor is complete at the same revision that is still visible under the session lock.
+    [[nodiscard]] bool enable_decompilation_dispatch_after_backfill_if_ready() {
+        if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
+            return true;
+        if (!initial_decompilation_backfill_ready_.load(std::memory_order_acquire) || !dependency_index_ ||
+            !projection_ || !task_dispatcher_)
+            return false;
+        if (config_.publish_decompilation_source_files &&
+            !generated_project_headers_published_.load(std::memory_order_acquire))
+            return false;
+
+        const auto progress = dependency_index_->backfill_progress();
+        if (!progress || !progress->has_value() || !progress->value().registry_initialized ||
+            progress->value().extractor_version != 1U || !progress->value().enumeration_complete)
+            return false;
+        const auto completed_revision = progress->value().project_revision;
+
+        bool enabled{};
+        {
+            // Serialize the stable-revision check with commits so a mutation cannot slip between validation and open.
+            std::scoped_lock session_lock{mutex_};
+            if (analysis_running_ || state_.status == ProjectStatus::analyzing ||
+                state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
+                return false;
+            std::scoped_lock trigger_lock{automatic_analysis_mutex_};
+            if (automatic_analysis_worker_scheduled_ || !automatic_analysis_pending_events_.empty() ||
+                automatic_analysis_full_refresh_required_)
+                return false;
+            const auto snapshot = projection_->pinned_snapshot();
+            if (!snapshot || snapshot->current_revision().value != completed_revision)
+                return false;
+            enabled = !decompilation_dispatch_enabled_.exchange(true, std::memory_order_acq_rel);
+        }
+        if (!enabled)
+            return true;
+
+        task_dispatcher_->enable_dispatch();
+        telemetry::log(telemetry::Severity::info, "task_queue",
+                       "Initial decompilation workers activated after stable dependency backfill",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.project.revision",
+                                                   static_cast<std::int64_t>(completed_revision)}});
         return true;
     }
 
@@ -1043,6 +1147,7 @@ private:
                     const auto reconciled = reconcile_dependency_coverage_if_idle();
                     if (!reconciled)
                         report_error("idle_coverage_reconcile", reconciled.error());
+                    static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
                     wait_briefly();
                     continue;
                 }
@@ -1077,6 +1182,7 @@ private:
                         const auto reconciled = reconcile_dependency_coverage_if_idle();
                         if (!reconciled)
                             report_error("coverage_reconcile", reconciled.error());
+                        static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
                         owns_lease = false;
                         break;
                     }
@@ -1154,6 +1260,7 @@ private:
                                         static_cast<std::int64_t>(requests.size()));
                     page_span.result(enumeration_complete ? "enumeration_complete" : "advanced");
                     if (enumeration_complete) {
+                        static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
                         owns_lease = false;
                         const auto reconciled = reconcile_dependency_coverage_if_idle();
                         if (!reconciled)
@@ -2386,6 +2493,14 @@ private:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable, "Project runtime task storage is unavailable",
                 "Reopen the project after restoring write access to its runtime.sqlite sidecar."));
+        if (config_.defer_task_dispatch_until_callbacks_registered &&
+            !initial_decompilation_backfill_ready_.load(std::memory_order_acquire)) {
+            // Startup analyzer commits are already represented by the final-state backfill; queuing each transient
+            // revision would create stale generations before the deferred dispatcher is allowed to claim work.
+            span.attribute("recode.mutation.refresh.deferred_until_initial_backfill", true);
+            span.result("deferred_to_initial_backfill");
+            return {};
+        }
         constexpr auto sqlite_maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         if (drafts.size() > sqlite_maximum - current_revision.value)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
@@ -3275,8 +3390,14 @@ private:
     std::shared_ptr<workers::OperationControl> active_analysis_operation_;
     /// Records that backend composition has requested initial decompilation after initialization.
     std::atomic_bool decompilation_activation_requested_{false};
+    /// Opens mutation refresh admission after startup analysis and shared-header publication are ready.
+    std::atomic_bool initial_decompilation_backfill_ready_{false};
     /// Records whether recovered work and first-pass backfill are released from the initialization barrier.
     std::atomic_bool decompilation_dispatch_enabled_{false};
+    /// Prevents queued C++ files from being published before their project-wide include dependencies exist.
+    std::atomic_bool generated_project_headers_published_{false};
+    /// Avoids repeating the same prerequisite-publication warning while the startup dispatcher retries admission.
+    std::atomic_bool generated_project_headers_failure_reported_{false};
     /// Mutable project state updated as events are committed.
     ProjectState state_;
     /// Worker pool that runs analysis and decompilation work for the project.
@@ -3321,6 +3442,8 @@ private:
     mutable std::mutex generated_source_task_publisher_mutex_;
     /// Source-layer callback retained only by the active project composition root.
     GeneratedSourceTaskPublisher generated_source_task_publisher_;
+    /// Source-layer callback that materializes project-wide headers before any decompilation task can run.
+    GeneratedProjectHeadersPublisher generated_project_headers_publisher_;
     /// Runtime-owned lane that claims durable work only after startup recovery reaches the project-visible boundary.
     std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
     /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.

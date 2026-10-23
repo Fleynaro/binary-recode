@@ -1296,7 +1296,15 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
             *existing = std::move(field);
             return;
         }
-        if (span.captured_attributes.size() >= 64U)
+        // Preserve the completion category even when setup contributes more diagnostics than the in-memory test
+        // capture can retain; production span attributes use the SDK's independent limits.
+        constexpr std::size_t maximum_captured_span_attributes = 64U;
+        constexpr std::size_t reserved_result_attribute_count = 1U;
+        const bool is_result_attribute = field.key.starts_with("recode.result");
+        const auto maximum_non_result_attributes =
+            maximum_captured_span_attributes - reserved_result_attribute_count;
+        if (span.captured_attributes.size() >= maximum_captured_span_attributes ||
+            (!is_result_attribute && span.captured_attributes.size() >= maximum_non_result_attributes))
             return;
         span.captured_attributes.push_back(std::move(field));
     } catch (...) {

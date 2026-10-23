@@ -1352,9 +1352,7 @@ private:
             if (cancellation.stop_requested())
                 return std::unexpected(sqlite_listing_query_detail::cancelled_error());
             const auto& metadata = manifest[index];
-            const auto verified = object_store_->verify(metadata.object);
-            if (!verified)
-                return std::unexpected(verified.error());
+            // Full-range reads verify the SHA-256 while decoding each checksummed segment, avoiding a second disk pass.
             const auto bytes = object_store_->read_range(metadata.object, 0U, metadata.object.byte_length);
             if (!bytes)
                 return std::unexpected(bytes.error());

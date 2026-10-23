@@ -1071,8 +1071,7 @@ private:
                                                              "Listing chunk cleanup found an invalid object reference"));
                 const storage_objects::ObjectReference object{
                     storage_objects::ObjectId{row[1]}, row[2], static_cast<std::uint32_t>(object_schema), object_length};
-                if (const auto verified = object_store_->verify(object); !verified)
-                    return std::unexpected(verified.error());
+                // The full-range read performs the complete digest check as it decodes the checksummed segments.
                 const auto bytes = object_store_->read_range(object, 0U, object.byte_length);
                 if (!bytes)
                     return std::unexpected(bytes.error());
@@ -1512,8 +1511,7 @@ private:
                                                      "Instruction overlay base object metadata is malformed"));
         const objects::ObjectReference reference{objects::ObjectId{objects->front()[0]}, objects->front()[1],
                                                   static_cast<std::uint32_t>(schema), byte_length};
-        if (const auto verified = object_store_->verify(reference); !verified)
-            return std::unexpected(verified.error());
+        // Verify content identity during the full read instead of scanning the immutable object twice.
         const auto bytes = object_store_->read_range(reference, 0U, byte_length);
         if (!bytes)
             return std::unexpected(bytes.error());

@@ -275,9 +275,8 @@ load_instruction_chunk(objects::ObjectStore& store, const core::events::EventEnv
     if (!metadata->object)
         return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Listing chunk invalidation has no object to load"));
-    const auto verified = store.verify(*metadata->object);
-    if (!verified)
-        return std::unexpected(verified.error());
+    // The full-range read verifies the complete content digest during segment decoding, so a separate verify pass
+    // would reread and decode every immutable byte before the caller immediately reads the same object again.
     auto bytes = store.read_range(*metadata->object, 0U, metadata->object->byte_length);
     if (!bytes)
         return std::unexpected(bytes.error());

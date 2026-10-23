@@ -13,12 +13,14 @@ export module recode.runtime.storage.objects.store;
 import std;
 import recode.core;
 import recode.observability.telemetry;
+import recode.runtime.storage.cache_budget;
 import recode.runtime.storage.objects.identity;
 import recode.runtime.storage.format_versions;
 
 export namespace recode::runtime::storage::objects {
 
 namespace core = recode::core;
+namespace cache = recode::runtime::storage;
 namespace telemetry = recode::observability::telemetry;
 namespace format_versions = recode::runtime::storage::format_versions;
 
@@ -547,7 +549,10 @@ public:
             return fail_read("validate_range", core::Error::make(
                 core::DiagnosticCode::invalid_argument,
                 "Object range exceeds the verified object length or configured read bound"));
-        const auto parsed = parse_file(object_path(reference), reference);
+        const auto path = object_path(reference);
+        if (const auto cached = try_read_cached_object(reference, path, offset, length, span))
+            return std::move(*cached);
+        const auto parsed = parse_file(path, reference);
         if (!parsed)
             return fail_read("read_index", parsed.error());
         std::string output(static_cast<std::size_t>(length), '\0');
@@ -555,7 +560,15 @@ public:
             span.result("verified_empty_range");
             return output;
         }
-        std::ifstream input(object_path(reference), std::ios::binary);
+        const bool verify_complete_identity = offset == 0U && length == reference.byte_length;
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest{nullptr, EVP_MD_CTX_free};
+        if (verify_complete_identity) {
+            auto initialized = detail::create_sha256_context();
+            if (!initialized)
+                return fail_read("initialize_identity", initialized.error());
+            digest = std::move(*initialized);
+        }
+        std::ifstream input(path, std::ios::binary);
         if (!input)
             return fail_read("open_object", missing_object_error());
         const auto range_end = offset + length;
@@ -566,6 +579,10 @@ public:
             const auto plain_segment = read_plain_segment(input, parsed->header, *entry);
             if (!plain_segment)
                 return fail_read("verify_segment", plain_segment.error());
+            if (verify_complete_identity) {
+                if (const auto updated = detail::update_sha256(digest.get(), *plain_segment); !updated)
+                    return fail_read("update_identity", updated.error());
+            }
             const auto copy_begin = std::max(offset, entry->plain_offset) - entry->plain_offset;
             const auto copy_end = std::min(range_end, entry->plain_offset + entry->plain_length) - entry->plain_offset;
             const auto destination_offset = std::max(offset, entry->plain_offset) - offset;
@@ -573,6 +590,17 @@ public:
             std::ranges::copy(std::span{*plain_segment}.subspan(static_cast<std::size_t>(copy_begin),
                                                                static_cast<std::size_t>(copy_length)),
                               reinterpret_cast<std::byte*>(output.data()) + destination_offset);
+        }
+        if (verify_complete_identity) {
+            const auto observed_id = detail::finish_sha256(digest.get());
+            if (!observed_id)
+                return fail_read("finish_identity", observed_id.error());
+            if (*observed_id != reference.object_id)
+                return fail_read("verify_identity", core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "An immutable object failed its full SHA-256 identity check"));
+            span.attribute("recode.storage.object.full_identity_verified", true);
+            remember_verified_object(reference, path, output);
         }
         span.attribute("recode.storage.object.codec", detail::codec_name(parsed->header.codec));
         span.attribute("recode.storage.object.segment_count", bounded_metric(parsed->header.segment_count));
@@ -629,6 +657,26 @@ public:
     }
 
 private:
+    /// Pins one complete plaintext object whose whole-content digest was verified before cache admission.
+    struct VerifiedObjectCacheEntry final {
+        /// Immutable canonical bytes shared by callers while copying requested ranges.
+        std::string bytes;
+        /// Physical pack length checked before a cached range is reused.
+        std::uintmax_t file_size{};
+        /// Physical pack write time checked with the length to reject stale cache entries after external changes.
+        std::filesystem::file_time_type file_write_time;
+        /// Shared listing-cache reservation held through LRU retention and any active reader pin.
+        cache::CacheBudgetLease budget;
+    };
+
+    /// Associates a shared immutable object with its position in the local LRU.
+    struct VerifiedObjectCacheSlot final {
+        /// Entry retained by the cache or by an in-flight reader after eviction.
+        std::shared_ptr<const VerifiedObjectCacheEntry> entry;
+        /// Iterator promoted on a hit and erased on eviction.
+        std::list<std::string>::iterator lru_position;
+    };
+
     /// Holds verified metadata returned by a full integrity scan so public and staging writers share one contract.
     struct VerifiedFile final {
         /// Parsed object properties backed by valid segment CRCs and the matching whole-object SHA-256 digest.
@@ -641,6 +689,109 @@ private:
     /// @param fault_injector Deterministic test-only publication observer.
     ObjectStore(std::filesystem::path root, ObjectStoreOptions options, ObjectStoreFaultInjector fault_injector)
         : root_(std::move(root)), options_(options), fault_injector_(std::move(fault_injector)) {}
+
+    /// Reads a slice from a cached full object only while its physical pack still matches the verified stamp.
+    /// @param reference Expected namespace, schema, digest, and plaintext size.
+    /// @param path Content-addressed pack path whose physical identity is rechecked before reuse.
+    /// @param offset Zero-based plaintext offset, already validated by `read_range`.
+    /// @param length Requested slice length, already bounded by the configured range limit.
+    /// @param span Active read span that records verified cache hits.
+    /// @return Cached bytes on a hit, including an empty slice, or no value when disk validation must run.
+    [[nodiscard]] std::optional<std::string> try_read_cached_object(const ObjectReference& reference,
+                                                                     const std::filesystem::path& path,
+                                                                     std::uint64_t offset, std::uint64_t length,
+                                                                     telemetry::Span& span) const {
+        const auto key = verified_object_cache_key(reference);
+        std::error_code error;
+        const auto physical_size = std::filesystem::file_size(path, error);
+        if (error)
+            return std::nullopt;
+        const auto write_time = std::filesystem::last_write_time(path, error);
+        if (error)
+            return std::nullopt;
+
+        std::shared_ptr<const VerifiedObjectCacheEntry> entry;
+        {
+            std::scoped_lock lock{verified_object_cache_mutex_};
+            const auto found = verified_object_cache_.find(key);
+            if (found == verified_object_cache_.end())
+                return std::nullopt;
+            if (found->second.entry->file_size != physical_size ||
+                found->second.entry->file_write_time != write_time) {
+                verified_object_cache_bytes_ -= found->second.entry->bytes.size();
+                verified_object_cache_lru_.erase(found->second.lru_position);
+                verified_object_cache_.erase(found);
+                return std::nullopt;
+            }
+            verified_object_cache_lru_.splice(verified_object_cache_lru_.begin(), verified_object_cache_lru_,
+                                               found->second.lru_position);
+            entry = found->second.entry;
+        }
+        if (offset > entry->bytes.size() || length > entry->bytes.size() - offset)
+            return std::nullopt;
+        const auto* first = entry->bytes.data() + static_cast<std::size_t>(offset);
+        span.attribute("recode.storage.object.cache.hit", true);
+        span.attribute("recode.storage.object.full_identity_verified", true);
+        span.attribute("recode.storage.object.codec", "verified_cache");
+        span.result("verified_cache_hit");
+        return std::string{first, static_cast<std::size_t>(length)};
+    }
+
+    /// Retains one fully verified object when local and process-wide budgets both admit the immutable bytes.
+    /// @param reference Content-addressed namespace and schema identity of the verified bytes.
+    /// @param path Pack path whose current size and write time invalidate the entry if external changes occur.
+    /// @param bytes Complete canonical plaintext returned by the successful full-range read.
+    /// @sideeffect May evict least-recent local entries; a denied cache admission leaves the read successful.
+    void remember_verified_object(const ObjectReference& reference, const std::filesystem::path& path,
+                                  const std::string& bytes) const {
+        constexpr std::uint64_t maximum_cached_verified_object_bytes{32ULL * 1024ULL * 1024ULL};
+        if (bytes.empty() || bytes.size() > maximum_cached_verified_object_bytes)
+            return;
+        std::error_code error;
+        const auto physical_size = std::filesystem::file_size(path, error);
+        if (error)
+            return;
+        const auto write_time = std::filesystem::last_write_time(path, error);
+        if (error)
+            return;
+
+        const auto key = verified_object_cache_key(reference);
+        const auto shared_budget = cache::shared_runtime_cache_budget();
+        auto budget = shared_budget->try_reserve(
+            cache::CacheCategory::listing_chunks,
+            cache::CacheFootprint{static_cast<std::uint64_t>(bytes.size()), 0U, 0U},
+            cache::CacheAccessPattern::sequential_scan);
+        if (!budget)
+            return;
+        auto entry = std::make_shared<VerifiedObjectCacheEntry>(
+            VerifiedObjectCacheEntry{bytes, physical_size, write_time, std::move(*budget)});
+
+        std::scoped_lock lock{verified_object_cache_mutex_};
+        if (verified_object_cache_.contains(key))
+            return;
+        while (!verified_object_cache_lru_.empty() &&
+               verified_object_cache_bytes_ > maximum_cached_verified_object_bytes - entry->bytes.size()) {
+            const auto evicted_key = verified_object_cache_lru_.back();
+            const auto evicted = verified_object_cache_.find(evicted_key);
+            if (evicted != verified_object_cache_.end()) {
+                verified_object_cache_bytes_ -= evicted->second.entry->bytes.size();
+                verified_object_cache_.erase(evicted);
+            }
+            verified_object_cache_lru_.pop_back();
+        }
+        verified_object_cache_lru_.push_front(key);
+        verified_object_cache_bytes_ += entry->bytes.size();
+        verified_object_cache_.emplace(
+            key, VerifiedObjectCacheSlot{std::move(entry), verified_object_cache_lru_.begin()});
+    }
+
+    /// Builds a bounded key from every content-addressed namespace identity used on disk.
+    /// @param reference Validated immutable object identity.
+    /// @return Process-local key that cannot alias a different namespace or schema.
+    [[nodiscard]] static std::string verified_object_cache_key(const ObjectReference& reference) {
+        return reference.object_namespace + ":v" + std::to_string(reference.schema_version) + ":" +
+               reference.object_id.value();
+    }
 
     /// Creates one indexed staging-file directory beneath the destination filesystem for atomic publication.
     /// @return Unique directory path or a sanitized storage error; the returned directory is removed after the write.
@@ -1198,6 +1349,14 @@ private:
     ObjectStoreOptions options_;
     /// Optional deterministic fault observer used only by object publication tests.
     ObjectStoreFaultInjector fault_injector_;
+    /// Protects the byte-capped verified-object LRU shared by concurrent listing and decompiler readers.
+    mutable std::mutex verified_object_cache_mutex_;
+    /// Verified plaintext entries retained under the process-shared listing cache budget.
+    mutable std::unordered_map<std::string, VerifiedObjectCacheSlot> verified_object_cache_;
+    /// Least-recently-used order; entries held by active readers survive map eviction through shared ownership.
+    mutable std::list<std::string> verified_object_cache_lru_;
+    /// Local cap of cached verified bytes, independent of the project's function count.
+    mutable std::uint64_t verified_object_cache_bytes_{};
     /// Serializes only the final same-process check-and-rename window across independent store instances.
     inline static std::mutex publication_mutex_;
 };

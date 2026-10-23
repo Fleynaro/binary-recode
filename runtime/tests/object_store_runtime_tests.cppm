@@ -234,6 +234,59 @@ TEST(RuntimeInfrastructureTest, ImmutableObjectStoreStreamsLargeObjectsAndServes
     std::filesystem::remove_all(root, cleanup_error);
 }
 
+/// Reuses only complete digest-verified objects while charging retained plaintext to the shared listing cache.
+TEST(RuntimeInfrastructureTest, ImmutableObjectStoreCachesVerifiedFullReadsWithinTheSharedBudget) {
+    const auto root = temporary_project_path("object-verified-read-cache");
+    objects::ObjectStoreOptions options;
+    options.segment_size_bytes = objects::minimum_object_segment_bytes;
+    auto opened = objects::ObjectStore::open(root, options);
+    ASSERT_TRUE(opened);
+    const std::string payload(objects::minimum_object_segment_bytes, 'V');
+    std::istringstream input{payload, std::ios::binary};
+    const auto written = (*opened)->write_stream("listing", 1U, input);
+    ASSERT_TRUE(written);
+
+    const auto budget = storage::shared_runtime_cache_budget();
+    const auto listing_category = static_cast<std::size_t>(storage::CacheCategory::listing_chunks);
+    const auto before = budget->snapshot().by_category[listing_category].resident_bytes;
+    const auto first = (*opened)->read_range(written->reference, 0U, written->reference.byte_length);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(*first, payload);
+    const auto after_admission = budget->snapshot().by_category[listing_category].resident_bytes;
+    ASSERT_GE(after_admission, before);
+    EXPECT_GE(after_admission - before, payload.size());
+
+    const auto second = (*opened)->read_range(written->reference, 5U, 37U);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(*second, payload.substr(5U, 37U));
+    EXPECT_EQ(budget->snapshot().by_category[listing_category].resident_bytes, after_admission)
+        << "A cached range must share the existing verified-object lease instead of admitting another copy";
+
+    const auto path = test_object_path(root, written->reference);
+    std::error_code time_error;
+    const auto original_write_time = std::filesystem::last_write_time(path, time_error);
+    ASSERT_FALSE(time_error);
+    {
+        std::fstream object(path, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(object);
+        object.seekg(static_cast<std::streamoff>(88U + written->reference.object_namespace.size()));
+        char value{};
+        object.read(&value, 1U);
+        ASSERT_EQ(object.gcount(), 1);
+        value = static_cast<char>(value ^ 0x01);
+        object.seekp(static_cast<std::streamoff>(88U + written->reference.object_namespace.size()));
+        object.write(&value, 1U);
+        ASSERT_TRUE(object);
+    }
+    std::filesystem::last_write_time(path, original_write_time + std::chrono::seconds{2}, time_error);
+    ASSERT_FALSE(time_error);
+    const auto corrupted = (*opened)->read_range(written->reference, 0U, written->reference.byte_length);
+    EXPECT_FALSE(corrupted) << "A changed immutable pack must invalidate cached bytes and recheck its segment CRC";
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
 /// Corrupts one raw segment and verifies CRC checking catches damage before returning that range to a caller.
 TEST(RuntimeInfrastructureTest, ImmutableObjectStoreRejectsWrongSegmentChecksum) {
     const auto root = temporary_project_path("object-wrong-crc");

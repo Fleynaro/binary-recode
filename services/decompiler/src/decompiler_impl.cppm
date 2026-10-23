@@ -5451,34 +5451,6 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::vector<SymbolDescription> enumerated_symbols;
     std::size_t provider_data_symbol_count{};
     std::size_t provider_function_symbol_count{};
-    if (state_->context.symbols) {
-        for (const SymbolDescription& symbol : state_->context.symbols->symbols()) {
-            enumerated_symbols.push_back(symbol);
-            if (symbol.kind == SymbolKind::data) {
-                ++provider_data_symbol_count;
-            } else if (symbol.kind == SymbolKind::function) {
-                ++provider_function_symbol_count;
-            }
-        }
-    }
-    if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
-        telemetry::log(
-            telemetry::Severity::trace, "decompiler", "Provider symbol inventory captured",
-            std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
-                       telemetry::Field{"recode.decompiler.symbol_count",
-                                        static_cast<std::int64_t>(enumerated_symbols.size())},
-                       telemetry::Field{"recode.decompiler.data_symbol_count",
-                                        static_cast<std::int64_t>(provider_data_symbol_count)},
-                       telemetry::Field{"recode.decompiler.function_symbol_count",
-                                        static_cast<std::int64_t>(provider_function_symbol_count)}});
-    }
-    const auto find_enumerated_symbol = [&](std::uint64_t address, SymbolKind kind) -> const SymbolDescription* {
-        const auto found =
-            std::find_if(enumerated_symbols.begin(), enumerated_symbols.end(), [&](const SymbolDescription& candidate) {
-                return candidate.address == address && candidate.kind == kind;
-            });
-        return found == enumerated_symbols.end() ? nullptr : &*found;
-    };
     std::uint64_t data_symbol_installed_count{};
     std::uint64_t data_symbol_aliased_count{};
     std::uint64_t data_symbol_collision_renamed_count{};
@@ -5490,6 +5462,49 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     std::uint64_t function_symbol_collision_renamed_count{};
     std::uint64_t function_symbol_rejected_count{};
     std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> observed_data_access_sizes;
+    std::set<std::uint64_t> unresolved_data_address_constants;
+    // Address constants are often split between an image-base register and an RVA before a dynamic array index is
+    // added. Retain only each value's exact constant or its constant base so access-scoped global lookup can recover
+    // the addressed object without materializing the project-wide symbol set in every native decompilation.
+    struct PcodeAddressExpression final {
+        std::optional<std::uint64_t> exact;
+        std::optional<std::uint64_t> base;
+    };
+    using PcodeLocationKey = std::tuple<std::string, std::uint64_t, std::uint32_t>;
+    std::map<PcodeLocationKey, PcodeAddressExpression> pcode_address_values;
+    const auto pcode_location_key = [](const Storage& storage) {
+        return PcodeLocationKey{storage.space.name(), storage.offset, storage.size};
+    };
+    const auto address_expression_for = [&](const Storage& storage) {
+        if (storage.space.name() == "const")
+            return PcodeAddressExpression{storage.offset, storage.offset};
+        const auto value = pcode_address_values.find(pcode_location_key(storage));
+        return value == pcode_address_values.end() ? PcodeAddressExpression{} : value->second;
+    };
+    const auto add_address_expressions = [](const PcodeAddressExpression& left,
+                                            const PcodeAddressExpression& right) {
+        if (left.exact && right.exact) {
+            const std::uint64_t value = *left.exact + *right.exact;
+            return PcodeAddressExpression{value, value};
+        }
+        if (left.exact)
+            return PcodeAddressExpression{std::nullopt, right.base ? *right.base + *left.exact : *left.exact};
+        if (right.exact)
+            return PcodeAddressExpression{std::nullopt, left.base ? *left.base + *right.exact : *right.exact};
+        return PcodeAddressExpression{std::nullopt, left.base ? left.base : right.base};
+    };
+    const auto subtract_address_expressions = [](const PcodeAddressExpression& left,
+                                                 const PcodeAddressExpression& right) {
+        if (left.exact && right.exact) {
+            const std::uint64_t value = *left.exact - *right.exact;
+            return PcodeAddressExpression{value, value};
+        }
+        if (right.exact)
+            return PcodeAddressExpression{
+                std::nullopt,
+                left.base ? std::optional<std::uint64_t>{*left.base - *right.exact} : std::nullopt};
+        return PcodeAddressExpression{std::nullopt, left.exact ? left.exact : left.base};
+    };
     const auto record_data_access_size = [&](std::string_view space, std::uint64_t address, std::uint32_t size) {
         if (size == 0U)
             return;
@@ -5498,29 +5513,150 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     };
     for (const auto& [body_entry, body] : decoded_bodies) {
         static_cast<void>(body_entry);
+        // P-code storage is local to a decoded body; clearing it prevents register values from leaking across
+        // discontiguous fragments while still allowing constants to flow through every operation in this body.
+        pcode_address_values.clear();
         for (const Instruction& instruction : body) {
             for (const PcodeOperation& operation : instruction.pcode) {
+                if (operation.memory_space && !operation.inputs.empty() &&
+                    (operation.opcode == PcodeOpcode::load || operation.opcode == PcodeOpcode::store)) {
+                    const PcodeAddressExpression address = address_expression_for(operation.inputs.front());
+                    const std::uint32_t access_size = operation.opcode == PcodeOpcode::load
+                                                          ? (operation.output ? operation.output->size : 0U)
+                                                          : (operation.inputs.size() >= 2U
+                                                                 ? operation.inputs.back().size
+                                                                 : 0U);
+                    if (address.exact)
+                        record_data_access_size(operation.memory_space->name(), *address.exact, access_size);
+                    else if (address.base)
+                        record_data_access_size(operation.memory_space->name(), *address.base, access_size);
+                }
+
                 // Persisted simplified P-code can expose exact RAM varnodes directly, unlike raw LOAD/STORE.
                 if (operation.output)
                     record_data_access_size(operation.output->space.name(), operation.output->offset,
                                             operation.output->size);
-                for (const Storage& input : operation.inputs)
-                    record_data_access_size(input.space.name(), input.offset, input.size);
+                for (const Storage& input : operation.inputs) {
+                    if (input.space.name() == "const") {
+                        // Address constants can flow through registers and arithmetic before LOAD/STORE, so their
+                        // eventual RAM access no longer carries a fixed address-space selector at the memory op.
+                        unresolved_data_address_constants.insert(input.offset);
+                    } else {
+                        record_data_access_size(input.space.name(), input.offset, input.size);
+                    }
+                }
 
                 // Raw fixed-address memory operations carry a constant pointer and a separate space selector.
-                if (!operation.memory_space || operation.inputs.empty() ||
-                    operation.inputs.front().space.name() != "const")
-                    continue;
-                if (operation.opcode == PcodeOpcode::load && operation.output) {
-                    record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
-                                            operation.output->size);
-                } else if (operation.opcode == PcodeOpcode::store && operation.inputs.size() >= 2U) {
-                    record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
-                                            operation.inputs.back().size);
+                if (operation.memory_space && !operation.inputs.empty() &&
+                    operation.inputs.front().space.name() == "const") {
+                    if (operation.opcode == PcodeOpcode::load && operation.output) {
+                        record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
+                                                operation.output->size);
+                    } else if (operation.opcode == PcodeOpcode::store && operation.inputs.size() >= 2U) {
+                        record_data_access_size(operation.memory_space->name(), operation.inputs.front().offset,
+                                                operation.inputs.back().size);
+                    }
                 }
+
+                if (!operation.output)
+                    continue;
+                PcodeAddressExpression output_value;
+                if (!operation.inputs.empty()) {
+                    const PcodeAddressExpression first = address_expression_for(operation.inputs.front());
+                    switch (operation.opcode) {
+                    case PcodeOpcode::copy:
+                    case PcodeOpcode::cast:
+                    case PcodeOpcode::int_zext:
+                    case PcodeOpcode::int_sext:
+                        output_value = first;
+                        break;
+                    case PcodeOpcode::int_add:
+                        if (operation.inputs.size() >= 2U)
+                            output_value = add_address_expressions(first, address_expression_for(operation.inputs[1]));
+                        break;
+                    case PcodeOpcode::int_sub:
+                        if (operation.inputs.size() >= 2U)
+                            output_value = subtract_address_expressions(first,
+                                                                        address_expression_for(operation.inputs[1]));
+                        break;
+                    case PcodeOpcode::ptradd:
+                    case PcodeOpcode::ptrsub:
+                        if (operation.inputs.size() >= 2U) {
+                            const auto index = address_expression_for(operation.inputs[1]);
+                            const bool has_exact_scale = operation.opcode == PcodeOpcode::ptradd &&
+                                                         operation.inputs.size() >= 3U &&
+                                                         address_expression_for(operation.inputs[2]).exact.has_value();
+                            if (first.exact && index.exact &&
+                                (operation.opcode == PcodeOpcode::ptrsub || has_exact_scale)) {
+                                const std::uint64_t scale = has_exact_scale
+                                                               ? *address_expression_for(operation.inputs[2]).exact
+                                                               : 1U;
+                                const std::uint64_t displacement = *index.exact * scale;
+                                const std::uint64_t value = operation.opcode == PcodeOpcode::ptradd
+                                                                ? *first.exact + displacement
+                                                                : *first.exact - displacement;
+                                output_value = PcodeAddressExpression{value, value};
+                            } else if (first.exact || first.base) {
+                                output_value = PcodeAddressExpression{
+                                    std::nullopt, first.base ? first.base : first.exact};
+                            }
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                const PcodeLocationKey output_key = pcode_location_key(*operation.output);
+                if (output_value.exact || output_value.base)
+                    pcode_address_values.insert_or_assign(output_key, std::move(output_value));
+                else
+                    pcode_address_values.erase(output_key);
             }
         }
     }
+    std::vector<DataAccessDescription> observed_data_accesses;
+    observed_data_accesses.reserve(observed_data_access_sizes.size() + unresolved_data_address_constants.size());
+    for (const auto& [location, size] : observed_data_access_sizes) {
+        const auto& [space, address] = location;
+        const std::uint64_t extent = static_cast<std::uint64_t>(size - 1U);
+        const std::uint64_t last = extent > std::numeric_limits<std::uint64_t>::max() - address
+                                       ? std::numeric_limits<std::uint64_t>::max()
+                                       : address + extent;
+        observed_data_accesses.push_back(DataAccessDescription{space, address, last});
+    }
+    for (const std::uint64_t address : unresolved_data_address_constants)
+        observed_data_accesses.push_back(DataAccessDescription{"", address, address, true});
+    if (state_->context.symbols) {
+        enumerated_symbols = state_->context.symbols->symbols_for_data_accesses(observed_data_accesses);
+        for (const SymbolDescription& symbol : enumerated_symbols) {
+            if (symbol.kind == SymbolKind::data)
+                ++provider_data_symbol_count;
+            else if (symbol.kind == SymbolKind::function)
+                ++provider_function_symbol_count;
+        }
+    }
+    metadata_span.attribute("recode.decompiler.metadata.data_access_range_count",
+                            static_cast<std::int64_t>(observed_data_accesses.size()));
+    if (telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
+        telemetry::log(
+            telemetry::Severity::trace, "decompiler", "Access-scoped provider symbol inventory captured",
+            std::array{telemetry::Field{"recode.function.address", static_cast<std::int64_t>(function.entry)},
+                       telemetry::Field{"recode.decompiler.symbol_count",
+                                        static_cast<std::int64_t>(enumerated_symbols.size())},
+                       telemetry::Field{"recode.decompiler.data_symbol_count",
+                                        static_cast<std::int64_t>(provider_data_symbol_count)},
+                       telemetry::Field{"recode.decompiler.function_symbol_count",
+                                        static_cast<std::int64_t>(provider_function_symbol_count)},
+                       telemetry::Field{"recode.decompiler.data_access_range_count",
+                                        static_cast<std::int64_t>(observed_data_accesses.size())}});
+    }
+    const auto find_enumerated_symbol = [&](std::uint64_t address, SymbolKind kind) -> const SymbolDescription* {
+        const auto found =
+            std::find_if(enumerated_symbols.begin(), enumerated_symbols.end(), [&](const SymbolDescription& candidate) {
+                return candidate.address == address && candidate.kind == kind;
+            });
+        return found == enumerated_symbols.end() ? nullptr : &*found;
+    };
     auto add_function_symbol = [&](std::uint64_t address, const std::string& name, const std::string& namespace_name) {
         if (ghidra::Funcdata* existing = state_->architecture->symboltab->getGlobalScope()->queryFunction(
                 ghidra::Address(code_space, address))) {
@@ -5685,6 +5821,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         }
     }
     std::map<std::uint64_t, ghidra::FunctionSymbol*> native_functions;
+    // Keep the complete function-name inventory for address rendering, but resolve ABI and flow metadata only for
+    // functions that participate in the decoded graph. QueryFlowProvider reads each function body from SQLite, so
+    // asking it about every project symbol here turns one decompilation into a project-wide body scan.
+    std::set<std::uint64_t> metadata_function_addresses;
+    for (const auto& [address, body] : decoded_bodies) {
+        static_cast<void>(body);
+        metadata_function_addresses.insert(address);
+    }
     // The original Architecture symbol-loading path installs every function
     // returned by LoadImage::getNextSymbol before flow recovery. Do the same
     // for the provider inventory, including functions not reached by the root
@@ -5751,12 +5895,14 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                     continue;
                 }
                 const std::uint64_t target = operation.inputs.front().offset;
+                metadata_function_addresses.insert(target);
                 if (native_functions.find(target) == native_functions.end()) {
                     install_external_function(target, "FUN_" + std::to_string(target));
                 }
             }
         }
     }
+    std::map<std::uint64_t, FlowDescription> provider_flows;
     for (const FunctionDescription& body : bodies) {
         if (!state_->context.flow) {
             continue;
@@ -5765,10 +5911,23 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
         if (!flow) {
             continue;
         }
+        provider_flows.emplace(body.entry, *flow);
         for (const IndirectCallTargetDescription& target : flow->indirect_call_targets) {
+            metadata_function_addresses.insert(target.target_address);
             if (native_functions.find(target.target_address) == native_functions.end()) {
                 install_external_function(target.target_address, "FUN_" + std::to_string(target.target_address));
             }
+        }
+    }
+    // Tail branches are not CPUI_CALL operations, but the flow provider can promote exact project-function tails to
+    // CALL_RETURN. Their target ABIs must therefore be installed just like direct call targets.
+    for (const auto& [address, body] : decoded_bodies) {
+        static_cast<void>(address);
+        for (const Instruction& instruction : body) {
+            if (!instruction.flow.target || instruction.flow.target->space.name() != state_->description.code_space ||
+                instruction.flow.kind != core::FlowKind::branch)
+                continue;
+            metadata_function_addresses.insert(instruction.flow.target->offset);
         }
     }
     std::size_t applied_prototype_count{};
@@ -5778,7 +5937,7 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
     for (const auto& [address, symbol] : native_functions) {
         ghidra::Funcdata* native_data = symbol->getFunction();
         std::string native_name = symbol->getName();
-        if (state_->context.prototypes) {
+        if (state_->context.prototypes && metadata_function_addresses.contains(address)) {
             const std::optional<PrototypeDescription> prototype = state_->context.prototypes->prototype_at(address);
             if (prototype) {
                 // Cache refresh is rooted in the analyzed function's own ABI; callee prototypes cannot define its token.
@@ -5790,19 +5949,17 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                 ++applied_prototype_count;
             }
         }
-        if (state_->context.flow) {
-            const std::optional<FlowDescription> flow = state_->context.flow->flow_at(address);
-            if (flow) {
-                const detail::ProviderFlowOverrideCounts counts =
-                    detail::apply_flow_description(state_->architecture.get(), native_data, *flow);
-                applied_flow_overrides.indirect_call_target_count += counts.indirect_call_target_count;
-                applied_flow_overrides.jump_table_count += counts.jump_table_count;
-                applied_flow_overrides.jump_table_case_count += counts.jump_table_case_count;
-                applied_flow_overrides.flow_override_count += counts.flow_override_count;
-                applied_flow_overrides.destination_override_count += counts.destination_override_count;
-                applied_flow_overrides.force_goto_count += counts.force_goto_count;
-                ++applied_flow_count;
-            }
+        const auto flow = provider_flows.find(address);
+        if (flow != provider_flows.end()) {
+            const detail::ProviderFlowOverrideCounts counts = detail::apply_flow_description(
+                state_->architecture.get(), native_data, flow->second);
+            applied_flow_overrides.indirect_call_target_count += counts.indirect_call_target_count;
+            applied_flow_overrides.jump_table_count += counts.jump_table_count;
+            applied_flow_overrides.jump_table_case_count += counts.jump_table_case_count;
+            applied_flow_overrides.flow_override_count += counts.flow_override_count;
+            applied_flow_overrides.destination_override_count += counts.destination_override_count;
+            applied_flow_overrides.force_goto_count += counts.force_goto_count;
+            ++applied_flow_count;
         }
     }
     metadata_span.attribute("recode.decompiler.metadata.symbol_count",
@@ -5837,6 +5994,10 @@ DecompilationResult Decompiler::decompile(const FunctionDescription& function) c
                             static_cast<std::int64_t>(function_symbol_rejected_count));
     metadata_span.attribute("recode.decompiler.metadata.provider_prototype_count",
                             static_cast<std::int64_t>(applied_prototype_count));
+    metadata_span.attribute("recode.decompiler.metadata.prototype_candidate_function_count",
+                            static_cast<std::int64_t>(metadata_function_addresses.size()));
+    metadata_span.attribute("recode.decompiler.metadata.cached_flow_function_count",
+                            static_cast<std::int64_t>(provider_flows.size()));
     metadata_span.attribute("recode.decompiler.metadata.flow_metadata_function_count",
                             static_cast<std::int64_t>(applied_flow_count));
     metadata_span.attribute("recode.decompiler.metadata.type_cache_count",

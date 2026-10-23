@@ -365,6 +365,8 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeValuesExposeDebuggerSymbolStorage
 /// Verifies bounded listing pages, random address resolution, control-flow edges, and malformed ranges.
 TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    std::string stage{"reading Listing metadata"};
+    try {
     const auto image = image_id();
     const auto info = service().handle("listing/info", object({{"imageId", image}}));
     ASSERT_GT(info.at("entryCount").integer(), 0);
@@ -372,6 +374,7 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
     EXPECT_FALSE(info.at("lastAddress").string().empty());
     EXPECT_TRUE(info.at("settings").is_object());
 
+    stage = "reading the first logical Listing page";
     const auto first_page = service().handle(
         "listing/range", object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{4}}}));
     // Keep the first few logical row kinds visible if a later range assertion finds no instruction in its page.
@@ -381,6 +384,7 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
 
     // Chunk queries must expose bounded candidate pages while retaining alternatives that the canonical Listing
     // presentation intentionally collapses to one selected row per address.
+    stage = "reading the first candidate page";
     const auto candidate_page = service().handle(
         "listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
                                            {"limit", std::int64_t{4}}}));
@@ -396,15 +400,18 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         ASSERT_FALSE(candidate.at("candidateId").string().empty());
         ASSERT_TRUE(candidate.at("instruction").is_object());
         const auto instruction_address = candidate.at("instruction").at("address").string();
+        stage = "reading the candidate instruction range";
         auto candidate_range = service().handle(
             "listing/candidateRange",
             object({{"imageId", image}, {"addressSpace", "ram"}, {"startOffset", instruction_address},
                     {"endOffset", instruction_address}, {"offset", std::int64_t{0}}, {"limit", std::int64_t{8}}}));
         EXPECT_GE(candidate_range.at("totalCount").integer(), 1);
+        stage = "resolving the candidate by address";
         const auto candidate_lookup = service().handle(
             "listing/candidateAddress",
             object({{"imageId", image}, {"addressSpace", "ram"}, {"offset", instruction_address}}));
         EXPECT_FALSE(candidate_lookup.at("candidates").array().empty());
+        stage = "reading the reverse candidate page";
         const auto reverse_candidates = service().handle(
             "listing/candidatePage",
             object({{"imageId", image}, {"offset", std::int64_t{0}}, {"limit", std::int64_t{2}},
@@ -428,14 +435,23 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
                                                                           {"limit", 1.5}})); },
         -32602, "limit must be a positive integer");
 
+    stage = "finding the first instruction row in the Listing";
+    const auto first = first_instruction_entry();
+    const auto instruction_position = first.at("position").integer();
+    stage = "requesting the bounded Listing page with references";
     const auto large_page = service().handle(
         "listing/range",
-        object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{4096}}}));
+        object({{"imageId", image}, {"startPosition", instruction_position}, {"count", std::int64_t{4096}}}));
+    stage = "reading the bounded Listing page entries";
     EXPECT_LE(large_page.at("entries").array().size(), 512U);
     bool found_incoming_xref = false;
+    std::size_t row_index{};
     for (const auto& entry : large_page.at("entries").array()) {
-        // Function and segment headers are metadata rows; this check targets navigable code/data destinations.
-        if (entry.at("kind").string() == "function-header" || entry.at("kind").string() == "segment-header")
+        stage = std::format("checking bounded Listing row {} ({})", row_index++,
+                            entry.find("kind") == nullptr ? "missing kind" : entry.at("kind").string());
+        // Function, segment, and padding rows are metadata; check only navigable code/data destinations.
+        const auto& kind = entry.at("kind").string();
+        if (kind == "function-header" || kind == "segment-header" || kind == "padding")
             continue;
         ASSERT_TRUE(entry.at("xrefs").is_array());
         ASSERT_TRUE(entry.at("xrefCount").is_number());
@@ -451,17 +467,12 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         break;
     }
     EXPECT_TRUE(found_incoming_xref);
-    const JsonValue* first = nullptr;
-    for (const auto& entry : first_page.at("entries").array())
-        if (entry.at("kind").string() == "instruction") {
-            first = &entry;
-            break;
-        }
-    ASSERT_NE(first, nullptr) << "listing start page did not include an instruction: " << first_page.stringify();
+    stage = "resolving the first instruction's Listing position";
     const auto resolved =
-        service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", first->at("address")}}));
-    EXPECT_EQ(resolved.at("entryId").string(), first->at("id").string());
-    EXPECT_EQ(resolved.at("address").string(), first->at("address").string());
+        service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", first.at("address")}}));
+    EXPECT_EQ(resolved.at("entryId").string(), first.at("id").string());
+    EXPECT_EQ(resolved.at("address").string(), first.at("address").string());
+    stage = "reading Listing control-flow edges";
     const auto edges = service().handle(
         "listing/edges",
         object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"endPosition", info.at("entryCount")}}));
@@ -474,6 +485,7 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         EXPECT_FALSE(edge.at("referenceType").string().empty());
     }
 
+    stage = "reading an empty out-of-range Listing page";
     const auto empty_page = service().handle(
         "listing/range",
         object({{"imageId", image}, {"startPosition", std::int64_t{9999999}}, {"count", std::int64_t{4}}}));
@@ -492,6 +504,9 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         -32602, "does not identify");
     expect_rpc_error([&] { return service().handle("listing/edges", object({{"imageId", image}})); }, -32602,
                      "require");
+    } catch (const std::exception& error) {
+        FAIL() << "Listing query failed while " << stage << ": " << error.what();
+    }
 }
 
 /// Verifies the logical listing exposes every mapped PE block with its inclusive address bounds and excludes TTD memory.
@@ -539,10 +554,19 @@ TEST_F(BackendServiceIntegrationTest, ListingIncludesPeSegmentHeadersAndImageExt
 TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTypeNames) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
 
+    const auto image = image_id();
+    const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+    ASSERT_FALSE(functions.empty());
+    const auto function_address = functions.front().at("entry").string();
+    const auto resolved = service().handle(
+        "listing/resolvePosition", object({{"imageId", image}, {"address", function_address}}));
+    const auto function_position = static_cast<std::size_t>(resolved.at("position").integer());
+    const auto page_start = function_position == 0U ? 0U : function_position - 1U;
+
     recode::observability::telemetry::SpanCaptureScope captured_spans;
     const auto page = service().handle(
-        "listing/range", object({{"imageId", image_id()}, {"startPosition", std::int64_t{0}},
-                                 {"count", std::int64_t{512}}}));
+        "listing/range", object({{"imageId", image}, {"startPosition", static_cast<std::int64_t>(page_start)},
+                                 {"count", std::int64_t{8}}}));
 
     ASSERT_FALSE(page.at("entries").array().empty());
     const auto function_header_count = std::ranges::count_if(page.at("entries").array(), [](const auto& entry) {

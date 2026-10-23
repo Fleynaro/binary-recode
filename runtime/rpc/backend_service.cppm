@@ -2013,6 +2013,9 @@ private:
             [this](const auto& function, const auto& artifact) {
                 return source_rpc_.publish_queued_function_source(function, artifact);
             });
+        // The analysis-stable queue activation barrier writes shared include files before any function task starts.
+        project_state_.facade->set_generated_project_headers_publisher(
+            [this] { return source_rpc_.publish_project_headers(); });
         write_descriptor();
         if (project_state_.descriptor.analysisComplete)
             run_native_analysis();

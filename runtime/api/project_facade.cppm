@@ -116,6 +116,13 @@ public:
         session_->set_generated_source_task_publisher(std::move(publisher));
     }
 
+    /// Registers project-wide source headers as a prerequisite to releasing durable function work.
+    /// @param publisher Callback that materializes current type and global headers from the active SQLite projection.
+    /// @post Decompilation processing waits for successful completion of this callback.
+    void set_generated_project_headers_publisher(project::GeneratedProjectHeadersPublisher publisher) {
+        session_->set_generated_project_headers_publisher(std::move(publisher));
+    }
+
     /// Starts deferred decompilation after the backend's callback and initial analysis setup are complete.
     /// @return Success when the request is retained, or a project lifecycle/output configuration diagnostic.
     [[nodiscard]] core::Result<void> enable_decompilation_processing() const {
@@ -137,6 +144,13 @@ public:
     /// @return Current durable decompilation lane counts or a storage diagnostic.
     [[nodiscard]] core::Result<task_queue::QueueCounts> runtime_task_counts() const {
         return session_->runtime_task_counts();
+    }
+
+    /// Reads dependency-backfill state so background observers do not mistake admission gaps for a drained queue.
+    /// @return Durable cursor and enumeration completion evidence, or a project storage diagnostic.
+    [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
+    runtime_dependency_backfill_progress() const {
+        return session_->runtime_dependency_backfill_progress();
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.
