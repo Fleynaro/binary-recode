@@ -556,6 +556,116 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTy
     EXPECT_LE(snapshot_count, 1U) << "Listing reopened " << snapshot_count << " SQLite query snapshots";
 }
 
+/// Verifies a user-assigned structure is durable and expands into addressable, byte-backed Listing fields.
+TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappedHeaderData) {
+    std::string stage{"analyzing the fixture"};
+    try {
+        ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+        const auto rpc = [this](std::string_view method, JsonValue params) {
+            try {
+                return service().handle(method, params);
+            } catch (const std::exception& error) {
+                throw std::runtime_error("RPC '" + std::string{method} + "' failed: " + error.what());
+            }
+        };
+        const auto image = image_id();
+        stage = "reading listing info";
+        const auto info = rpc("listing/info", object({{"imageId", image}}));
+        stage = "reading the PE header address";
+        const auto header_address = info.at("firstAddress").string();
+        ASSERT_FALSE(header_address.empty());
+
+        stage = "creating the structure type";
+        const auto type = rpc(
+            "type/create", object({{"type", structure_descriptor("type.rpc.listing-header", "RpcListingHeader",
+                                                                   "type-file.rpc.listing-header")},
+                                   {"relativePath", "types/rpc-listing-header.h"}}));
+        stage = "checking the created type identity";
+        ASSERT_NE(type.find("entityId"), nullptr) << type.stringify();
+        stage = "assigning the type to the PE header";
+        const auto mutation = rpc(
+            "listing/data/setType",
+            object({{"imageId", image}, {"address", header_address}, {"typeId", type.at("entityId").string()}}));
+        stage = "checking the mutation response";
+        ASSERT_NE(mutation.find("entityId"), nullptr) << mutation.stringify();
+        EXPECT_EQ(mutation.at("entityId").string(), "listing.data.ram." +
+                                                         std::format("{:x}", std::stoull(header_address, nullptr, 0)));
+
+        stage = "reading the typed Listing page";
+        const auto page = rpc("listing/range", object({{"imageId", image}, {"startPosition", std::int64_t{0}},
+                                                        {"count", std::int64_t{16}}}));
+        stage = "looking up the typed root";
+        const auto root = std::ranges::find_if(page.at("entries").array(), [&](const auto& entry) {
+            return entry.at("kind").string() == "data" && entry.at("address").string() == header_address;
+        });
+        ASSERT_NE(root, page.at("entries").array().end()) << page.stringify();
+        EXPECT_EQ(std::ranges::count_if(page.at("entries").array(), [&](const auto& entry) {
+                      return entry.at("kind").string() == "data" && entry.at("address").string() == header_address;
+                  }),
+                  1U) << "one canonical typed row should represent all symbols at the header address";
+        stage = "checking the typed root fields";
+        EXPECT_EQ(root->at("dataTypeName").string(), "RpcListingHeader");
+        EXPECT_EQ(root->at("byteLength").integer(), 8);
+        EXPECT_EQ(root->at("bytes").string(), "4D 5A 90 00 03 00 00 00");
+        EXPECT_TRUE(root->at("expandable").boolean());
+        ASSERT_EQ(root->at("children").array().size(), 2U);
+        const auto& first_field = root->at("children").array().front();
+        EXPECT_EQ(first_field.at("name").string(), "first");
+        EXPECT_EQ(first_field.at("typeName").string(), "uint32_t");
+        EXPECT_EQ(first_field.at("bytes").string(), "4D 5A 90 00");
+        EXPECT_EQ(first_field.at("comment").string(), "First value");
+        EXPECT_FALSE(first_field.at("value").string().empty());
+
+        EXPECT_TRUE(std::ranges::any_of(page.at("entries").array(), [&](const auto& entry) {
+            return entry.at("address").string() != header_address &&
+                   std::stoull(entry.at("address").string(), nullptr, 0) >
+                       std::stoull(header_address, nullptr, 0) &&
+                   entry.find("coveredByDataType") != nullptr && entry.at("coveredByDataType").boolean();
+        })) << "raw continuation bytes should be marked as covered by the typed root";
+
+        // Known globals use the generated declaration's type when their canonical symbol row has no type fact.
+        stage = "checking a typed global Listing row";
+        // Listing must also resolve types retained only by generated global declarations, not just persisted symbols.
+        static_cast<void>(wait_for_generated_source_tree());
+        const auto global_id = global_id_for_export("engine_state");
+        const auto global_address = global_id.substr(std::string_view{"global.ram."}.size());
+        const auto global_position = rpc("listing/resolvePosition",
+                                         object({{"imageId", image}, {"address", global_address}}));
+        const auto global_page = rpc(
+            "listing/range", object({{"imageId", image}, {"startPosition", global_position.at("position").integer()},
+                                      {"count", std::int64_t{4}}}));
+        const auto global_row = std::ranges::find_if(global_page.at("entries").array(), [&](const auto& entry) {
+            return entry.at("address").string() == global_address && entry.at("kind").string() == "data";
+        });
+        ASSERT_NE(global_row, global_page.at("entries").array().end()) << global_page.stringify();
+        EXPECT_NE(global_row->at("dataTypeName").string(), "data") << global_page.stringify();
+        EXPECT_NE(global_row->at("dataTypeId").string(), "type.symbol") << global_page.stringify();
+        ASSERT_NE(global_row->find("eolComment"), nullptr) << global_page.stringify();
+        EXPECT_EQ(global_row->at("eolComment").string(), "engine_state");
+
+        // Reloading Listing after a data edit must preserve function ownership at executable entry addresses.
+        stage = "checking function rows after the data type edit";
+        const auto function_id = function_id_for_export("filler_engine_a");
+        const auto function = rpc("function/get", object({{"functionId", function_id}}));
+        const auto function_address = function.at("entry").string();
+        const auto function_position = rpc("listing/resolvePosition",
+                                          object({{"imageId", image}, {"address", function_address}}));
+        const auto start_position = std::max<std::int64_t>(function_position.at("position").integer() - 2, 0);
+        const auto function_page = rpc("listing/range", object({{"imageId", image},
+                                                                 {"startPosition", start_position},
+                                                                 {"count", std::int64_t{16}}}));
+        EXPECT_TRUE(std::ranges::any_of(function_page.at("entries").array(), [&](const auto& entry) {
+            return entry.at("kind").string() == "function-header" && entry.at("address").string() == function_address;
+        })) << function_page.stringify();
+        EXPECT_FALSE(std::ranges::any_of(function_page.at("entries").array(), [&](const auto& entry) {
+            return entry.at("address").string() == function_address && entry.find("dataTypeName") != nullptr &&
+                   entry.at("dataTypeName").string() == "external symbol";
+        })) << function_page.stringify();
+    } catch (const std::exception& error) {
+        FAIL() << "Test failed while " << stage << ": " << error.what();
+    }
+}
+
 /// Verifies the project snapshot materializes dense chunk-backed instructions and Listing reads do not rescan them.
 TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsFromChunkCandidates) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;

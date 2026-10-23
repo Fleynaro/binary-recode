@@ -1110,6 +1110,75 @@ public:
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
+    /// Resolves selected data-object roots at exact Listing addresses through the range index.
+    /// @param addresses Distinct canonical addresses from a single image and address-space page.
+    /// @return Unique verified current root events, or an argument, SQLite, or history diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    data_objects_starting_at(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_objects_starting_at",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.page.requested_addresses",
+                       static_cast<std::int64_t>(addresses.size()));
+        if (!connection_ || !event_store_ || addresses.size() > contracts::maximum_listing_query_page_size) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Typed-data root lookup requires a reader and no more than one bounded Listing page");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+
+        // Keep the bounded request values outermost so SQLite performs exact range-index seeks instead of scanning
+        // every current data object for each Listing address.
+        std::string sql{"WITH requested(ordinal,space,start_key) AS (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(addresses.size() * 2U + 3U);
+        for (std::size_t index{}; index < addresses.size(); ++index) {
+            if (index != 0U)
+                sql += ',';
+            sql += '(' + std::to_string(index) + ",?,?)";
+            parameters.push_back(addresses[index].space.name());
+            parameters.push_back(padded_decimal(addresses[index].offset));
+        }
+        sql += "), matches AS (SELECT requested.ordinal,current.event_id,d.entity_id,"
+               "ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY current.sequence_key DESC,d.entity_id) "
+               "AS selected_row "
+               "FROM requested CROSS JOIN data_objects d "
+               "JOIN current_entity_events current ON current.project_id=? "
+               "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+               "WHERE d.space=requested.space AND d.start_key=requested.start_key AND d.type_state=? "
+               "AND d.selection=?) "
+               "SELECT event_id,entity_id FROM matches WHERE selected_row=1 ORDER BY entity_id;";
+        parameters.push_back(project_.value());
+        parameters.push_back(std::to_string(std::to_underlying(core::FactState::present)));
+        parameters.push_back(std::to_string(std::to_underlying(core::CandidateSelectionState::selected)));
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_root_rows");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > addresses.size()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Typed-data root lookup returned more objects than requested Listing addresses");
+            span.fail(error, "validate_address_result_count");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "data_object", "DataObjectStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_root_rows");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.result("root_rows_loaded");
+        return events;
+    }
+
     /// Selects the lowest-ID active function candidate at an exact entry using the 64-bit-safe address index.
     /// @param address Entry address whose current function snapshot is requested.
     /// @return The deterministically selected verified event, no value when absent, or an index/history diagnostic.

@@ -88,8 +88,10 @@ private:
         std::vector<core::FunctionSnapshot> functions;
         /// Decoded instructions that make up the represented function or range.
         std::vector<core::Instruction> instructions;
-        /// Canonical symbol snapshots indexed by name and address for RPC queries.
+        /// Canonical symbol snapshots used by global lookup and address-backed Listing queries.
         std::vector<core::Symbol> symbols;
+        /// Boundary after address-sorted symbols; keeps exact-address lookups from retaining a duplicate index vector.
+        std::size_t addressable_symbol_count{};
         /// PE-only region catalog, bounded by the 16-bit section count plus Headers and released on project close.
         std::vector<core::MemoryRegion> memory_regions;
         /// Projected listing rows returned for the requested range.

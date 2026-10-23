@@ -597,19 +597,56 @@ public:
                 if (raw && raw->size() == 1U)
                     bytes = std::format("{:02x}", static_cast<unsigned int>(raw->values().front()));
             }
+            // Only PE-import identities represent references to a separately linked external function or object.
+            const bool imported_external =
+                symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
+            const auto symbol_category = [&]() -> std::string {
+                switch (symbol.kind) {
+                    case core::SymbolKind::function:
+                        return "function";
+                    case core::SymbolKind::data:
+                        return "data";
+                    case core::SymbolKind::label:
+                        return "label";
+                    case core::SymbolKind::external:
+                    case core::SymbolKind::namespace_scope:
+                    case core::SymbolKind::unknown:
+                        return "symbol";
+                }
+                return "symbol";
+            }();
+            std::string type_id;
+            std::string type_name;
+            if (imported_external) {
+                type_id = "type.external";
+                type_name = "external symbol";
+            } else if (symbol.data_type) {
+                type_id = symbol.data_type->value();
+                type_name = type_id;
+            } else {
+                type_id = "type.symbol";
+                type_name = symbol_category;
+            }
+            const auto type_kind = imported_external ? "pointer" : "primitive";
+            const auto memory_region = std::ranges::find_if(context_.memory_regions, [&](const auto& candidate) {
+                return candidate.range.contains(*symbol.address);
+            });
+            const auto region = memory_region != context_.memory_regions.end() && memory_region->permissions.executable
+                                    ? "CODE"
+                                    : "DATA";
             return object({{"id", "data." + symbol.id.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", context_.address_string(*symbol.address)},
                            {"byteLength", std::int64_t{1}},
                            {"bytes", std::move(bytes)},
-                           {"region", "DATA"},
+                           {"region", region},
                            {"xrefs", std::move(xrefs)},
                            {"xrefCount", static_cast<std::int64_t>(xref_count)},
                            {"xrefsTruncated", xref_count > 8U},
                            {"kind", "data"},
-                           {"dataTypeId", "type.external"},
-                           {"dataTypeName", "external symbol"},
-                           {"dataTypeKind", "pointer"},
+                           {"dataTypeId", type_id},
+                           {"dataTypeName", type_name},
+                           {"dataTypeKind", type_kind},
                            {"value", symbol.name},
                            {"children", JsonValue::Array{}},
                            {"expandable", false}});

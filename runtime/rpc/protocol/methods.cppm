@@ -49,6 +49,7 @@ struct MethodMetadata final {
         MethodMetadata{"listing/candidateAddress"},
         MethodMetadata{"listing/candidatePage"},
         MethodMetadata{"listing/candidateRange"},
+        MethodMetadata{"listing/data/setType", true},
         MethodMetadata{"listing/edges"},
         MethodMetadata{"listing/info"},
         MethodMetadata{"listing/range"},

@@ -1419,6 +1419,59 @@ public:
                                                            "data_objects");
     }
 
+    /// Resolves only selected typed-data roots whose starts occur on one bounded Listing page.
+    /// @param addresses Distinct or repeated addresses from a single Listing page.
+    /// @return Unique address-ordered selected objects, or a projection/storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::DataObject>>
+    data_objects_starting_at(std::span<const core::Address> addresses) const override {
+        if (addresses.size() > core::contracts::maximum_listing_query_page_size)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Typed-data root lookup cannot exceed one bounded Listing page"));
+        if (addresses.empty())
+            return std::vector<core::DataObject>{};
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto events = (*entity_query)->data_objects_starting_at(addresses);
+            if (!events) {
+                log_entity_query_failure("data_objects_starting_at", events.error());
+                return std::unexpected(events.error());
+            }
+            std::vector<core::DataObject> rows;
+            rows.reserve(events->size());
+            for (const auto& event : *events) {
+                auto data = decode_entity_row<core::DataObject>(
+                    event, [](const auto& model) { return model.data_objects(); });
+                if (!data)
+                    return std::unexpected(data.error());
+                rows.push_back(std::move(*data));
+            }
+            return rows;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Pinned typed-data root query is unavailable for the selected SQLite revision"));
+
+        // The in-memory provider is a small deterministic test/fallback model; production performs indexed SQL lookup.
+        std::set<core::Address> requested(addresses.begin(), addresses.end());
+        std::map<core::EntityId, core::DataObject> selected;
+        std::shared_lock lock(mutex_);
+        for (const auto& [id, data] : data_objects_) {
+            static_cast<void>(id);
+            if (data.selection == core::CandidateSelectionState::selected &&
+                data.type_state == core::FactState::present && requested.contains(data.range.start))
+                selected.try_emplace(data.id, data);
+        }
+        std::vector<core::DataObject> rows;
+        rows.reserve(selected.size());
+        for (auto& [id, data] : selected) {
+            static_cast<void>(id);
+            rows.push_back(std::move(data));
+        }
+        return rows;
+    }
+
     /// Returns copies of references from one address.
     /// @param address Source address whose outgoing references are requested.
     /// @return Owned rows in deterministic projection insertion order.

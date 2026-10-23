@@ -287,6 +287,8 @@ public:
             return listing_rpc_service().listing_info(params);
         if (method == "listing/range")
             return listing_range(params);
+        if (method == "listing/data/setType")
+            return listing_data_type_set(params);
         if (method == "listing/candidatePage")
             return listing_rpc_service().listing_candidate_page(params);
         if (method == "listing/candidateRange")
@@ -1399,6 +1401,7 @@ private:
         query_state_.instruction_pcode_cache_order.clear();
         query_state_.functions.clear();
         query_state_.symbols.clear();
+        query_state_.addressable_symbol_count = 0U;
         query_state_.listing_rows.clear();
         query_state_.listing_unknown_spans.clear();
         query_state_.instruction_positions.clear();
@@ -1488,14 +1491,31 @@ private:
     void rebuild_listing_rows() {
         query_state_.listing_rows.clear();
         query_state_.listing_unknown_spans.clear();
-        std::vector<std::size_t> addressable_symbols;
-        addressable_symbols.reserve(query_state_.symbols.size());
-        for (std::size_t index{}; index < query_state_.symbols.size(); ++index)
-            if (query_state_.symbols[index].address)
-                addressable_symbols.push_back(index);
-        std::ranges::sort(addressable_symbols, [&](std::size_t left, std::size_t right) {
-            return *query_state_.symbols[left].address < *query_state_.symbols[right].address;
+        const auto is_imported_external = [](const core::Symbol& symbol) {
+            return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
+        };
+        std::ranges::sort(query_state_.symbols, [&](const auto& left_symbol, const auto& right_symbol) {
+            if (left_symbol.address.has_value() != right_symbol.address.has_value())
+                return left_symbol.address.has_value();
+            if (left_symbol.address && *left_symbol.address != *right_symbol.address)
+                return *left_symbol.address < *right_symbol.address;
+            if (is_imported_external(left_symbol) != is_imported_external(right_symbol))
+                return is_imported_external(left_symbol);
+            if (left_symbol.data_type.has_value() != right_symbol.data_type.has_value())
+                return left_symbol.data_type.has_value();
+            if ((left_symbol.kind == core::SymbolKind::data) != (right_symbol.kind == core::SymbolKind::data))
+                return left_symbol.kind == core::SymbolKind::data;
+            if (left_symbol.primary != right_symbol.primary)
+                return left_symbol.primary;
+            if (left_symbol.source_priority != right_symbol.source_priority)
+                return left_symbol.source_priority > right_symbol.source_priority;
+            return left_symbol.id.value() < right_symbol.id.value();
         });
+        query_state_.addressable_symbol_count = static_cast<std::size_t>(
+            std::ranges::find_if(query_state_.symbols, [](const auto& symbol) { return !symbol.address; }) -
+            query_state_.symbols.begin());
+        const auto addressable_symbol_end =
+            query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
         const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
             const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
                 return candidate.range.contains(address);
@@ -1528,10 +1548,29 @@ private:
                                                                .function_header = true});
             ++next_function;
         }
-        for (std::size_t symbol_index{}; symbol_index < query_state_.symbols.size(); ++symbol_index) {
+        std::size_t next_function_entry{};
+        for (std::size_t symbol_index{}; symbol_index < query_state_.addressable_symbol_count;) {
             const auto& symbol = query_state_.symbols[symbol_index];
-            if (!symbol.address)
+            const auto address = *symbol.address;
+            auto group_end = symbol_index + 1U;
+            while (group_end < query_state_.addressable_symbol_count &&
+                   query_state_.symbols[group_end].address == symbol.address)
+                ++group_end;
+
+            // A canonical function header owns its entry address; only a real imported symbol may coexist there.
+            const bool has_imported_external = std::ranges::any_of(
+                query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(symbol_index),
+                query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(group_end), is_imported_external);
+            while (next_function_entry < query_state_.functions.size() &&
+                   query_state_.functions[next_function_entry].key.entry < address)
+                ++next_function_entry;
+            const bool is_function_entry = next_function_entry < query_state_.functions.size() &&
+                                           query_state_.functions[next_function_entry].key.entry == address;
+            if (is_function_entry && !has_imported_external) {
+                symbol_index = group_end;
                 continue;
+            }
+
             auto previous_instruction = query_state_.instruction_index_by_address.upper_bound(*symbol.address);
             bool covered{};
             if (previous_instruction != query_state_.instruction_index_by_address.begin()) {
@@ -1540,9 +1579,9 @@ private:
                     const auto& instruction = query_state_.instructions[previous_instruction->second];
                     const auto length = std::max<std::uint64_t>(instruction.length, 1U);
                     covered = executable_address(instruction.key.address) &&
-                              instruction.key.address.space == symbol.address->space &&
-                              symbol.address->offset >= instruction.key.address.offset &&
-                              symbol.address->offset - instruction.key.address.offset < length;
+                              instruction.key.address.space == address.space &&
+                              address.offset >= instruction.key.address.offset &&
+                              address.offset - instruction.key.address.offset < length;
                 }
             }
             if (!covered)
@@ -1550,6 +1589,8 @@ private:
                     ListingRow{.instruction_index = query_state_.instructions.size(),
                                .symbol_index = symbol_index,
                                .data_row = true});
+            // Multiple projected names can alias one location; Listing chooses one typed, canonical row per address.
+            symbol_index = group_end;
         }
         if (query_state_.memory_regions.size() >= ListingRow::no_memory_region_index)
             throw std::length_error("PE memory region count exceeds listing row index capacity");
@@ -1598,11 +1639,10 @@ private:
                 ++instruction_it;
             }
             auto symbol_it = std::ranges::lower_bound(
-                addressable_symbols, region.range.start, std::ranges::less{}, [&](std::size_t index) {
-                    return *query_state_.symbols[index].address;
-                });
-            for (; symbol_it != addressable_symbols.end(); ++symbol_it) {
-                const auto& symbol = query_state_.symbols[*symbol_it];
+                query_state_.symbols.begin(), addressable_symbol_end, region.range.start, std::ranges::less{},
+                [](const auto& symbol) -> const core::Address& { return *symbol.address; });
+            for (; symbol_it != addressable_symbol_end; ++symbol_it) {
+                const auto& symbol = *symbol_it;
                 if (symbol.address->space != region.range.start.space ||
                     symbol.address->offset > region.range.end.offset)
                     break;
@@ -2401,10 +2441,16 @@ private:
 
     /// Builds listing endpoints from canonical row snapshots, process-local state, and bounded query callbacks.
     /// @return Request-local Listing service whose query callbacks share one pinned revision for this RPC only.
-    [[nodiscard]] ListingRpcService listing_rpc_service() {
+    /// Builds a Listing RPC view bound to one immutable project-model query revision.
+    /// @param pinned_query Optional snapshot shared with row type resolution; absent callers pin a fresh query.
+    /// @return Request-local Listing service whose pages and metadata observe the same project revision.
+    [[nodiscard]] ListingRpcService listing_rpc_service(
+        std::shared_ptr<const core::contracts::IProjectQuery> pinned_query = {}) {
         // One request needs mutually consistent listing rows, but retaining this pin in BackendService would block
         // writes to a shared in-memory SQLite database after the request returns.
-        const auto project_query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
+        auto project_query = std::move(pinned_query);
+        if (!project_query && query_state_.project_query)
+            project_query = query_state_.project_query->pinned_snapshot();
         std::unordered_map<std::string, std::string> type_name_cache;
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.memory_regions,
@@ -2706,31 +2752,351 @@ private:
         return "primitive";
     }
 
-    /// Builds stable child rows for a typed aggregate without materializing generated source.
-    /// @param type_id Canonical type identity assigned to the global object.
-    /// @param depth Current aggregate nesting depth, capped to protect malformed cyclic type graphs.
-    /// @return Direct structure or union fields with recursively represented aggregate children.
-    [[nodiscard]] JsonValue::Array listing_data_fields(std::string_view type_id, std::size_t depth = 0U) const {
+    /// Builds a bounded field tree for aggregates and arrays without expanding the type catalog into source files.
+    /// @param type_id Canonical type identity assigned to the listing object or a nested field.
+    /// @param depth Current nesting depth, capped to protect malformed recursive type graphs.
+    /// @param remaining_nodes Shared response budget consumed by each emitted field or array element.
+    /// @return Ordered direct children with stable identities, comments, and recursively available child descriptors.
+    [[nodiscard]] JsonValue::Array listing_data_fields(std::string_view type_id, std::size_t depth,
+                                                       std::size_t& remaining_nodes) const {
         JsonValue::Array fields;
-        // A malformed or recursive descriptor must not let a viewport request expand an unbounded type graph.
-        if (depth >= 8U || !project_state_.facade)
+        // A malformed type graph or a huge array must not turn one virtualized page into an unbounded response.
+        if (depth >= 8U || remaining_nodes == 0U || !project_state_.facade)
             return fields;
         const auto type = project_state_.facade->query()->data_type(type_id);
-        if (!type || (type->kind != core::DataTypeKind::structure && type->kind != core::DataTypeKind::union_type))
+        if (!type)
             return fields;
-        fields.reserve(type->fields.size());
-        for (const auto& field : type->fields) {
-            auto children = listing_data_fields(field.type_id, depth + 1U);
-            fields.push_back(object({{"id", field.id},
-                                     {"name", field.name},
-                                     {"typeId", field.type_id},
-                                     {"typeName", source_rpc_.type_name_for_id(field.type_id)},
-                                     {"offset", static_cast<std::int64_t>(field.offset)},
+        if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
+            fields.reserve(std::min(type->fields.size(), remaining_nodes));
+            for (const auto& field : type->fields) {
+                if (remaining_nodes == 0U)
+                    break;
+                --remaining_nodes;
+                auto children = listing_data_fields(field.type_id, depth + 1U, remaining_nodes);
+                const auto children_truncated = listing_data_children_truncated(field.type_id, children.size(), depth + 1U);
+                fields.push_back(object({{"id", field.id},
+                                         {"name", field.name},
+                                         {"typeId", field.type_id},
+                                         {"typeName", source_rpc_.type_name_for_id(field.type_id)},
+                                         {"offset", static_cast<std::int64_t>(field.offset)},
+                                         {"bytes", ""},
+                                         {"value", ""},
+                                         {"comment", field.comment},
+                                         {"childrenTruncated", children_truncated},
+                                         {"children", JsonValue{std::move(children)}}}));
+            }
+            return fields;
+        }
+
+        if (type->kind != core::DataTypeKind::array || type->element_type.empty() || type->element_count == 0U)
+            return fields;
+        const auto element = project_state_.facade->query()->data_type(type->element_type);
+        if (!element || element->size == 0U)
+            return fields;
+        const auto count = std::min<std::size_t>({type->element_count, remaining_nodes, 64U});
+        fields.reserve(count);
+        for (std::size_t index{}; index < count; ++index) {
+            --remaining_nodes;
+            auto children = listing_data_fields(type->element_type, depth + 1U, remaining_nodes);
+            const auto children_truncated = listing_data_children_truncated(type->element_type, children.size(), depth + 1U);
+            fields.push_back(object({{"id", std::string{type_id} + ".element." + std::to_string(index)},
+                                     {"name", "[" + std::to_string(index) + "]"},
+                                     {"typeId", type->element_type},
+                                     {"typeName", source_rpc_.type_name_for_id(type->element_type)},
+                                     {"offset", static_cast<std::int64_t>(index * element->size)},
                                      {"bytes", ""},
                                      {"value", ""},
+                                     {"childrenTruncated", children_truncated},
                                      {"children", JsonValue{std::move(children)}}}));
         }
         return fields;
+    }
+
+    /// Determines whether the current row's direct children exceed depth, array, or shared node limits.
+    /// @param type_id Canonical type identity whose children were materialized.
+    /// @param rendered_count Number of direct child rows retained in the response.
+    /// @param depth Nesting depth used by the tree builder.
+    /// @return True when a user expanding this row would otherwise mistake a bounded partial tree for a complete one.
+    [[nodiscard]] bool listing_data_children_truncated(std::string_view type_id, std::size_t rendered_count,
+                                                       std::size_t depth) const {
+        if (!project_state_.facade)
+            return false;
+        const auto type = project_state_.facade->query()->data_type(type_id);
+        if (!type)
+            return false;
+        const auto expected_count = type->kind == core::DataTypeKind::structure ||
+                                            type->kind == core::DataTypeKind::union_type
+                                        ? type->fields.size()
+                                        : type->kind == core::DataTypeKind::array
+                                              ? static_cast<std::size_t>(type->element_count)
+                                              : 0U;
+        return expected_count > rendered_count || (depth >= 8U && expected_count > 0U) ||
+               (type->kind == core::DataTypeKind::array && rendered_count > 64U);
+    }
+
+    /// Formats a static field value while recognizing character arrays and printable magic signatures.
+    /// @param type_id Canonical type identity that defines the field's storage and scalar interpretation.
+    /// @param field_name Optional field name used only for unambiguous magic/signature byte pairs.
+    /// @param bytes Available image bytes for the field, already bounded to the declared field width.
+    /// @param string_value Whether the persisted data object explicitly requests string display.
+    /// @return A quoted string, a typed scalar spelling, or a bounded hexadecimal value.
+    [[nodiscard]] std::string listing_data_value(std::string_view type_id, std::string_view field_name,
+                                                 std::span<const std::uint8_t> bytes,
+                                                 bool string_value = false) const {
+        if (bytes.empty())
+            return {};
+        const auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id)
+                                                : std::optional<core::DataTypeDescriptor>{};
+        const auto character_type = [&](std::string_view candidate_id) {
+            const auto candidate = project_state_.facade ? project_state_.facade->query()->data_type(candidate_id)
+                                                         : std::optional<core::DataTypeDescriptor>{};
+            if (!candidate || candidate->size != 1U ||
+                (candidate->kind != core::DataTypeKind::signed_integer &&
+                 candidate->kind != core::DataTypeKind::unsigned_integer))
+                return false;
+            auto name = candidate->name;
+            std::ranges::transform(name, name.begin(), [](unsigned char value) {
+                return static_cast<char>(std::tolower(value));
+            });
+            return name == "char" || name == "signed char" || name == "unsigned char" || name == "uchar";
+        };
+        bool is_character_array{};
+        if (type && type->kind == core::DataTypeKind::array)
+            is_character_array = character_type(type->element_type);
+        std::string normalized_field_name{field_name};
+        std::ranges::transform(normalized_field_name, normalized_field_name.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        const bool printable_signature =
+            (normalized_field_name.find("magic") != std::string::npos ||
+             normalized_field_name.find("signature") != std::string::npos) &&
+            std::ranges::all_of(bytes, [](std::uint8_t byte) { return byte >= 0x20U && byte <= 0x7eU; });
+        if (string_value || is_character_array || printable_signature)
+            return runtime_data_value({}, "string", bytes.first(std::min<std::size_t>(bytes.size(), 4096U)));
+        const auto value_kind = type ? listing_data_type_kind(type->kind) : std::string{};
+        const auto value_bytes = bytes.first(std::min<std::size_t>(bytes.size(), 16U));
+        return runtime_data_value(type_id, value_kind, value_bytes);
+    }
+
+    /// Fills static child bytes and values from one bounded parent image slice.
+    /// @param children Child rows whose offsets are relative to the supplied containing object.
+    /// @param parent_bytes Available immutable primary-image bytes for the containing object.
+    void update_listing_data_fields(JsonValue::Array& children, std::span<const std::uint8_t> parent_bytes) const {
+        for (auto& child : children) {
+            const auto offset_value = child.at("offset").integer();
+            if (offset_value < 0 || static_cast<std::uint64_t>(offset_value) >= parent_bytes.size())
+                continue;
+            const auto offset = static_cast<std::size_t>(offset_value);
+            const auto type_id = child.at("typeId").string();
+            const auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id)
+                                                    : std::optional<core::DataTypeDescriptor>{};
+            if (!type || type->size == 0U)
+                continue;
+            const auto field_size = std::min<std::size_t>(type->size, parent_bytes.size() - offset);
+            const auto field_bytes = parent_bytes.subspan(offset, field_size);
+            const auto display_size = std::min<std::size_t>(field_bytes.size(), 16U);
+            auto& fields = child.object();
+            fields["bytes"] = bytes_string(field_bytes.first(display_size)) +
+                              (display_size < field_bytes.size() ? " ..." : "");
+            const auto field_name = child.find("name");
+            fields["value"] = listing_data_value(type_id,
+                                                  field_name != nullptr && field_name->is_string()
+                                                      ? std::string_view{field_name->string()}
+                                                      : std::string_view{},
+                                                  field_bytes);
+            if (auto* nested = child.find("children"); nested != nullptr && nested->is_array())
+                update_listing_data_fields(nested->array(), field_bytes);
+        }
+    }
+
+    /// Adds canonical and user-assigned type facts to one bounded static Listing page.
+    /// @param response Static Listing range response whose data and padding entries may be decorated in place.
+    /// @param project_query Revision-pinned query used to resolve selected data objects consistently for this page.
+    /// @return Nothing; typed roots receive static values and covered continuation rows receive a hidden-row marker.
+    void decorate_listing_data_entries(JsonValue& response,
+                                       const std::shared_ptr<const core::contracts::IProjectQuery>& project_query) {
+        if (!project_query)
+            return;
+        auto& entries = response.at("entries").array();
+        std::vector<core::Address> requested_addresses;
+        requested_addresses.reserve(entries.size());
+        for (const auto& entry : entries) {
+            const auto* kind = entry.find("kind");
+            const auto* region = entry.find("region");
+            const auto* address = entry.find("address");
+            if (kind == nullptr || !kind->is_string() || (kind->string() != "data" && kind->string() != "padding") ||
+                region == nullptr || !region->is_string() || region->string() == "CODE" || address == nullptr ||
+                !address->is_string())
+                continue;
+            requested_addresses.push_back(parse_address(address->string()));
+        }
+        std::ranges::sort(requested_addresses);
+        requested_addresses.erase(std::unique(requested_addresses.begin(), requested_addresses.end()),
+                                   requested_addresses.end());
+        if (requested_addresses.empty())
+            return;
+
+        // The page cap is 512 rows; exact start keys resolve only roots visible on this page in one SQL batch.
+        const auto root_objects = project_query->data_objects_starting_at(requested_addresses);
+        if (!root_objects) {
+            telemetry::log(telemetry::Severity::warning, "listing",
+                           "Typed-data root lookup was unavailable for a Listing page",
+                           std::array{telemetry::Field{"recode.error.code",
+                                                       std::string{core::diagnostic_code_name(root_objects.error().code)}}});
+        }
+        std::map<core::Address, core::DataObject> objects_by_start;
+        std::vector<core::DataObject> page_root_data_objects;
+        if (root_objects) {
+            page_root_data_objects = *root_objects;
+            for (const auto& data : page_root_data_objects)
+                objects_by_start.insert_or_assign(data.range.start, data);
+        }
+        // Source generation retains a budgeted address-backed global catalog; pin it once so rows can reuse inferred
+        // decompiler types without scanning every generated symbol or re-reading function artifacts per page.
+        const auto generated_globals = source_state_.repository.generated_global_symbols();
+
+        /// Records one bounded typed interval used to collapse raw rows already represented by its parent object.
+        struct TypedRange final {
+            /// Inclusive address at which the typed object begins.
+            core::Address start;
+            /// Inclusive final byte covered by the declared type.
+            core::Address end;
+        };
+        std::vector<TypedRange> typed_ranges;
+        typed_ranges.reserve(page_root_data_objects.size() + entries.size());
+        for (const auto& data : page_root_data_objects)
+            typed_ranges.push_back(TypedRange{data.range.start, data.range.end});
+
+        std::size_t remaining_image_read_bytes = 256U * 1024U;
+        std::size_t remaining_field_nodes = 512U;
+        constexpr std::size_t maximum_single_typed_read = 64U * 1024U;
+        constexpr std::size_t maximum_displayed_bytes = 16U;
+        for (auto& entry : entries) {
+            const auto* kind_value = entry.find("kind");
+            const auto* region_value = entry.find("region");
+            const auto* address_value = entry.find("address");
+            if (kind_value == nullptr || !kind_value->is_string() ||
+                (kind_value->string() != "data" && kind_value->string() != "padding") ||
+                region_value == nullptr || !region_value->is_string() || region_value->string() == "CODE" ||
+                address_value == nullptr || !address_value->is_string())
+                continue;
+            const auto address = parse_address(address_value->string());
+            const auto persisted = objects_by_start.find(address);
+            const core::DataObject* data_object = persisted == objects_by_start.end() ? nullptr : &persisted->second;
+            const auto* initial_type_name = entry.find("dataTypeName");
+            if (data_object == nullptr && initial_type_name != nullptr && initial_type_name->is_string() &&
+                initial_type_name->string() == "external symbol")
+                continue;
+
+            std::string type_id;
+            std::string symbol_name;
+            const source::GeneratedGlobalSymbol* generated_global{};
+            if (data_object != nullptr) {
+                type_id = data_object->type.value();
+            } else {
+                const auto global_id = global_symbol_id(address.space.name(), address.offset);
+                if (generated_globals) {
+                    const auto generated = generated_globals->find(global_id);
+                    if (generated != generated_globals->end())
+                        generated_global = std::addressof(generated->second);
+                }
+                if (const auto override = source_state_.global_type_overrides.find(global_id);
+                    override != source_state_.global_type_overrides.end())
+                    type_id = override->second;
+
+                const auto symbol_end = query_state_.symbols.begin() +
+                                        static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
+                auto symbol = std::ranges::lower_bound(
+                    query_state_.symbols.begin(), symbol_end, address, std::ranges::less{},
+                    [](const auto& candidate) -> const core::Address& { return *candidate.address; });
+                for (; symbol != symbol_end; ++symbol) {
+                    const auto& candidate = *symbol;
+                    if (!candidate.address || *candidate.address != address)
+                        break;
+                    if ((candidate.kind == core::SymbolKind::external &&
+                         candidate.source == core::SymbolSource::import) ||
+                        candidate.kind == core::SymbolKind::function)
+                        continue;
+                    if (symbol_name.empty() && candidate.kind == core::SymbolKind::data)
+                        symbol_name = candidate.name;
+                    if (type_id.empty() && candidate.data_type)
+                        type_id = candidate.data_type->value();
+                }
+                // Decompiled globals may have a precise type even when the canonical symbol row has no type fact.
+                // Prefer project-symbol types above, then use the source artifact's stable address identity as fallback.
+                if (type_id.empty() && generated_global != nullptr)
+                    type_id = generated_global->type_id;
+                if (symbol_name.empty() && generated_global != nullptr)
+                    symbol_name = generated_global->name;
+            }
+            if (type_id.empty())
+                continue;
+            const auto type = project_query->data_type(type_id);
+            if (!type || type->size == 0U)
+                continue;
+            const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
+                return candidate.range.contains(address);
+            });
+            if (region == query_state_.memory_regions.end() || region->permissions.executable ||
+                type->size - 1U > region->range.end.offset - address.offset)
+                continue;
+
+            auto& fields = entry.object();
+            if (data_object != nullptr) {
+                fields["id"] = "data." + data_object->id.value();
+                fields["kind"] = "data";
+            }
+            fields["dataTypeId"] = type_id;
+            fields["dataTypeName"] = source_rpc_.type_name_for_id(type_id);
+            fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
+                                          ? "string"
+                                          : listing_data_type_kind(type->kind);
+            fields["byteLength"] = static_cast<std::int64_t>(type->size);
+            if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
+                fields["eolComment"] = symbol_name;
+
+            const auto read_size = std::min<std::size_t>({type->size, maximum_single_typed_read,
+                                                          remaining_image_read_bytes});
+            core::Bytes image_bytes;
+            if (read_size > 0U) {
+                remaining_image_read_bytes -= read_size;
+                const auto raw = project_state_.facade->read_primary_image(address, read_size);
+                if (raw)
+                    image_bytes = *raw;
+            }
+            const auto bytes = std::span<const std::uint8_t>{image_bytes.values()};
+            const auto displayed_size = std::min<std::size_t>(bytes.size(), maximum_displayed_bytes);
+            fields["bytes"] = bytes_string(bytes.first(displayed_size)) +
+                               (displayed_size < bytes.size() || bytes.size() < type->size ? " ..." : "");
+            fields["value"] = listing_data_value(type_id, {}, bytes,
+                                                  data_object != nullptr && data_object->string_value);
+            const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
+            std::size_t field_budget = initial_field_budget;
+            auto children = listing_data_fields(type_id, 0U, field_budget);
+            remaining_field_nodes -= initial_field_budget - field_budget;
+            const auto children_truncated = listing_data_children_truncated(type_id, children.size(), 0U);
+            update_listing_data_fields(children, bytes);
+            fields["expandable"] = !children.empty();
+            fields["childrenTruncated"] = children_truncated;
+            fields["children"] = JsonValue{std::move(children)};
+            typed_ranges.push_back(TypedRange{address, core::Address{address.space, address.offset + type->size - 1U}});
+        }
+
+        for (auto& entry : entries) {
+            const auto* kind_value = entry.find("kind");
+            const auto* address_value = entry.find("address");
+            if (kind_value == nullptr || !kind_value->is_string() || address_value == nullptr ||
+                !address_value->is_string() ||
+                (kind_value->string() != "data" && kind_value->string() != "padding"))
+                continue;
+            const auto address = parse_address(address_value->string());
+            const auto covered = std::ranges::any_of(typed_ranges, [&](const auto& range) {
+                return range.start.space == address.space && address.offset >= range.start.offset &&
+                       address.offset <= range.end.offset && address != range.start;
+            });
+            if (covered)
+                entry.object()["coveredByDataType"] = true;
+        }
     }
 
     /// Rebuilds child values from their parent runtime byte slice while retaining stable field identities.
@@ -2770,12 +3136,142 @@ private:
             const auto available_size = std::min(declared_size, parent_bytes.size() - offset);
             const auto field_bytes = parent_bytes.subspan(offset, available_size);
             auto& fields = child.object();
-            fields["bytes"] = bytes_string(field_bytes);
-            const auto runtime_value = runtime_data_value(child.at("typeId").string(), {}, field_bytes);
+            const auto display_size = std::min<std::size_t>(field_bytes.size(), 16U);
+            fields["bytes"] = bytes_string(field_bytes.first(display_size)) +
+                               (display_size < field_bytes.size() ? " ..." : "");
+            const auto* field_name = child.find("name");
+            const auto runtime_value = listing_data_value(
+                child.at("typeId").string(),
+                field_name != nullptr && field_name->is_string() ? std::string_view{field_name->string()}
+                                                                 : std::string_view{},
+                field_bytes);
             fields["runtimeValue"] = runtime_value;
             if (auto* nested = child.find("children"); nested != nullptr && nested->is_array())
                 update_runtime_data_fields(nested->array(), field_bytes);
         }
+    }
+
+    /// Persists an address-scoped typed-data definition through the project event log.
+    /// @param params JSON-RPC object containing imageId, address, and canonical typeId.
+    /// @return Mutation metadata and the stable data-object identity for write notification handling.
+    /// @throws RpcError When the image, data address, type layout, revision, or durable project command is invalid.
+    [[nodiscard]] JsonValue listing_data_type_set(const JsonValue& params) {
+        telemetry::Span span{"rpc.listing.data_type_set", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        source_rpc_.validate_image(params);
+        const auto address = parse_address(required_string(params, "address"));
+        const auto type_id = required_string(params, "typeId");
+        const auto facade = project_state_.facade;
+        if (!facade)
+            throw RpcError{-32001, "Typed Listing data requires an open project query."};
+
+        const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
+            return candidate.range.contains(address);
+        });
+        if (region == query_state_.memory_regions.end())
+            throw RpcError{-32602, "The selected address is outside the loaded PE image."};
+        if (region->permissions.executable)
+            throw RpcError{-32602, "Change Type from Listing is available only for mapped data addresses."};
+        const auto remaining_after_start = region->range.end.offset - address.offset;
+
+        const auto data_object_id = "listing.data." + address.space.name() + "." +
+                                    std::format("{:x}", address.offset);
+        constexpr std::size_t maximum_commit_attempts = 3U;
+        std::size_t revision_retry_count{};
+        for (std::size_t attempt{}; attempt < maximum_commit_attempts; ++attempt) {
+            // Background analysis may publish a newer projection revision between the picker and this write. Re-pin
+            // immediately before each command so transient revision conflicts do not reject an otherwise valid type.
+            const auto live_query = facade->query();
+            const auto project_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!project_query)
+                throw RpcError{-32001, "Typed Listing data requires an open project query."};
+            const auto type = project_query->data_type(type_id);
+            if (!type || type->size == 0U || type->kind == core::DataTypeKind::void_type ||
+                type->kind == core::DataTypeKind::unknown || type->kind == core::DataTypeKind::function_definition)
+                throw RpcError{-32602, "The selected Listing type must have a concrete object size."};
+            if (type->size - 1U > remaining_after_start)
+                throw RpcError{-32602, "The selected data type does not fit inside the mapped PE region."};
+            if (const auto layout_error = core::validate_data_type_layout(*type))
+                throw RpcError{-32602, "The selected data type has an invalid layout: " + *layout_error};
+
+            const auto mutation_key = address.space.name() + "-" + std::format("{:x}", address.offset) + "-" +
+                                      std::to_string(project_query->current_revision().value);
+            core::DataObject data;
+            data.id = core::EntityId{data_object_id};
+            data.range = core::AddressRange{address,
+                                            core::Address{address.space, address.offset + type->size - 1U}};
+            data.type_state = core::FactState::present;
+            data.type = core::DataTypeId{type_id};
+            data.display = source_rpc_.type_name_for_id(type_id, project_query);
+            data.selection = core::CandidateSelectionState::selected;
+            data.read_only = !region->permissions.writable;
+            data.aligned = type->alignment == 0U || address.offset % type->alignment == 0U;
+            data.provenance = "User-assigned from the Code/Data Listing";
+
+            telemetry::Span command_span{"project.data_object.define", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "project"};
+            command_span.attribute("recode.data_object.selection", std::string{"selected"});
+            command_span.attribute("recode.data_object.type_size", static_cast<std::int64_t>(type->size));
+            command_span.attribute("recode.data_object.attempt", static_cast<std::int64_t>(attempt + 1U));
+            const core::contracts::CommandRequest command{
+                core::CommandId{"rpc-listing-data-type-" + mutation_key},
+                core::ProjectId{project_state_.descriptor.id},
+                core::CorrelationId{"rpc-listing-data-type-correlation-" + mutation_key},
+                std::nullopt,
+                project_query->current_revision(),
+                core::contracts::DefineData{data}};
+            const auto committed = facade->execute(command);
+            if (!committed) {
+                const bool stale_revision_conflict =
+                    committed.error().code == core::DiagnosticCode::conflict &&
+                    committed.error().message.find("revision changed before commit") != std::string::npos;
+                if (stale_revision_conflict) {
+                    if (attempt + 1U < maximum_commit_attempts) {
+                        ++revision_retry_count;
+                        span.attribute("recode.listing.data_type.revision_retry_count",
+                                       static_cast<std::int64_t>(revision_retry_count));
+                        command_span.result("revision_conflict_retry");
+                        continue;
+                    }
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The project kept changing while assigning the Listing data type",
+                        "Retry the type change after project analysis settles.");
+                    command_span.fail(error, "revision_retry_limit");
+                    span.fail(error, "revision_retry_limit");
+                    throw RpcError{-32001, error.message};
+                }
+                command_span.fail(committed.error(), "commit_data_object");
+                span.fail(committed.error(), "commit_data_object");
+                throw RpcError{-32001, "Unable to assign the Listing data type: " + committed.error().message};
+            }
+            if (committed->status != core::contracts::CommandStatus::completed) {
+                const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Listing data type assignment did not complete");
+                command_span.fail(error, "validate_command_result");
+                span.fail(error, "validate_command_result");
+                throw RpcError{-32001, error.message};
+            }
+            command_span.result("committed");
+            span.attribute("recode.listing.data_type.revision_retry_count",
+                           static_cast<std::int64_t>(revision_retry_count));
+            span.attribute("recode.listing.data_type.kind", listing_data_type_kind(type->kind));
+            span.attribute("recode.listing.data_type.size", static_cast<std::int64_t>(type->size));
+            // The selected type changes the logical data interpretation; rebuild bounded row indexes at its revision.
+            refresh_model(true);
+            span.result("committed");
+            return object({{"entityId", data_object_id},
+                           {"changedFiles", JsonValue::Array{}},
+                           {"removedFiles", JsonValue::Array{}},
+                           {"invalidatedFiles", JsonValue::Array{}},
+                           {"sourceVersion", static_cast<std::int64_t>(source_rpc_.source_version())}});
+        }
+
+        const auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                             "The project kept changing while assigning the Listing data type",
+                                             "Retry the type change after project analysis settles.");
+        span.fail(error, "revision_conflict_retry_limit");
+        throw RpcError{-32001, error.message};
     }
 
     /// Re-decodes one static listing page from the explicitly selected debugger session.
@@ -2783,7 +3279,9 @@ private:
     /// @return Static rows when no session is selected, otherwise the same rows overlaid with session memory facts.
     /// @throws RpcError When the session cannot be mapped to this image or a debugger memory request fails.
     [[nodiscard]] JsonValue listing_range(const JsonValue& params) {
-        auto response = listing_rpc_service().listing_range(params);
+        const auto project_query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
+        auto response = listing_rpc_service(project_query).listing_range(params);
+        decorate_listing_data_entries(response, project_query);
         const auto* session_parameter = params.find("debugSessionId");
         if (session_parameter == nullptr)
             return response;
@@ -2831,43 +3329,6 @@ private:
 
             auto& entries = response.at("entries").array();
             failure_stage = "listing_metadata";
-            const auto data_objects = project_state_.facade ? project_state_.facade->query()->data_objects()
-                                                            : std::vector<core::DataObject>{};
-            for (auto& entry : entries) {
-                const auto* kind = entry.find("kind");
-                const auto* address = entry.find("address");
-                if (kind == nullptr || !kind->is_string() || kind->string() != "data" || address == nullptr ||
-                    !address->is_string())
-                    continue;
-                const auto static_address = parse_address(address->string());
-                const auto data_object = std::ranges::find_if(data_objects, [&](const auto& candidate) {
-                    return candidate.range.start == static_address;
-                });
-                if (data_object == data_objects.end())
-                    continue;
-                auto type_id = data_object->type.value();
-                if (static_address.space.name() == "ram") {
-                    const auto global_id = global_symbol_id(static_address.space.name(), static_address.offset);
-                    if (const auto override = source_state_.global_type_overrides.find(global_id);
-                        override != source_state_.global_type_overrides.end())
-                        type_id = override->second;
-                }
-                const auto type = project_state_.facade->query()->data_type(type_id);
-                if (!type)
-                    continue;
-
-                // A PE data descriptor supplies the object's real storage width and type; symbol rows alone only name its address.
-                auto& fields = entry.object();
-                fields["dataTypeId"] = type_id;
-                fields["dataTypeName"] = source_rpc_.type_name_for_id(type_id);
-                fields["dataTypeKind"] = data_object->string_value ? "string" : listing_data_type_kind(type->kind);
-                if (type->size > 0U)
-                    fields["byteLength"] = static_cast<std::int64_t>(type->size);
-                auto children = listing_data_fields(type_id);
-                fields["expandable"] = !children.empty();
-                fields["children"] = JsonValue{std::move(children)};
-            }
-
             failure_stage = "target_planning";
             std::vector<RuntimeListingTarget> targets;
             targets.reserve(entries.size());
@@ -2875,7 +3336,9 @@ private:
                 auto& entry = entries[entry_index];
                 const auto* kind = entry.find("kind");
                 const auto* address = entry.find("address");
-                if (kind == nullptr || !kind->is_string() || address == nullptr || !address->is_string())
+                const auto* covered_by_type = entry.find("coveredByDataType");
+                if (kind == nullptr || !kind->is_string() || address == nullptr || !address->is_string() ||
+                    (covered_by_type != nullptr && covered_by_type->is_boolean() && covered_by_type->boolean()))
                     continue;
                 const bool instruction = kind->string() == "instruction";
                 if (!instruction && kind->string() != "data")
@@ -2941,9 +3404,13 @@ private:
             const auto show_runtime_data_bytes = [](JsonValue& entry,
                                                     std::span<const std::uint8_t> runtime_bytes) {
                 auto& fields = entry.object();
-                fields["bytes"] = bytes_string(runtime_bytes);
-                fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
-                fields["runtimeValue"] = std::string{"0x"} + bytes_string(runtime_bytes);
+                const auto display_size = std::min<std::size_t>(runtime_bytes.size(), 16U);
+                fields["bytes"] = bytes_string(runtime_bytes.first(display_size)) +
+                                   (display_size < runtime_bytes.size() ? " ..." : "");
+                if (fields.find("byteLength") == fields.end())
+                    fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
+                fields["runtimeValue"] = std::string{"0x"} + bytes_string(runtime_bytes.first(display_size)) +
+                                          (display_size < runtime_bytes.size() ? " ..." : "");
                 fields["runtimeOverlay"] = true;
             };
             // Raw instruction fallback keeps modified bytes visible without pairing them with PE assembly or P-code.
@@ -2990,11 +3457,14 @@ private:
                     if (!target.instruction) {
                         try {
                             auto& fields = entry.object();
-                            fields["bytes"] = bytes_string(runtime_bytes);
-                            fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
+                            const auto display_size = std::min<std::size_t>(runtime_bytes.size(), 16U);
+                            fields["bytes"] = bytes_string(runtime_bytes.first(display_size)) +
+                                               (display_size < runtime_bytes.size() ? " ..." : "");
+                            if (fields.find("byteLength") == fields.end())
+                                fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
                             fields["runtimeValue"] =
-                                runtime_data_value(entry.at("dataTypeId").string(),
-                                                   entry.at("dataTypeKind").string(), runtime_bytes);
+                                listing_data_value(entry.at("dataTypeId").string(), {}, runtime_bytes,
+                                                   entry.at("dataTypeKind").string() == "string");
                             if (auto* children = entry.find("children"); children != nullptr && children->is_array())
                                 update_runtime_data_fields(children->array(), runtime_bytes);
                             fields["runtimeOverlay"] = true;

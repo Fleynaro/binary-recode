@@ -86,6 +86,7 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"listing/bookmark/update"},
         std::string_view{"listing/bookmark/delete"},
         std::string_view{"listing/breakpoint/set"},
+        std::string_view{"listing/data/setType"},
         std::string_view{"listing/settings/set"},
         std::string_view{"source/renameSymbol"},
         std::string_view{"source/setSymbolType"},
@@ -146,7 +147,7 @@ TEST(RuntimeRpcServer, PublishesWriteCompletionForRequestsAndNotifications) {
     // Reuses the same successful mutation with and without an envelope ID to cover HTTP notifications.
     const auto completed = [&](std::optional<std::int64_t> id) {
         std::ostringstream frame;
-        frame << "{\"jsonrpc\":\"2.0\",\"method\":\"source/setComment\",\"params\":{\"value\":\"ok\"}";
+        frame << "{\"jsonrpc\":\"2.0\",\"method\":\"listing/data/setType\",\"params\":{\"value\":\"ok\"}";
         if (id.has_value())
             frame << ",\"id\":" << *id;
         frame << '}';
@@ -159,7 +160,7 @@ TEST(RuntimeRpcServer, PublishesWriteCompletionForRequestsAndNotifications) {
         const auto response = server.process(request, "http");
         EXPECT_EQ(response.has_value(), id.has_value());
         EXPECT_NE(output.str().find("\"method\":\"rpc/writeCompleted\""), std::string::npos);
-        EXPECT_NE(output.str().find("\"method\":\"source/setComment\""), std::string::npos);
+        EXPECT_NE(output.str().find("\"method\":\"listing/data/setType\""), std::string::npos);
         EXPECT_NE(output.str().find("\"operationId\":\"op_"), std::string::npos);
     };
 
