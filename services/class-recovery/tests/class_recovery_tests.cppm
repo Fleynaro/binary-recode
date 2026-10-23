@@ -1411,25 +1411,34 @@ export [[nodiscard]] std::string render_semantic_model_report(
               "memory observation, not additional LOAD or STORE instructions.\n\n"
               "| Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |\n"
               "|---:|---:|---:|---|---|---|---|---|---|---|\n";
-    std::vector<const SemanticFieldObservation*> ordered_fields;
-    ordered_fields.reserve(model.fields.size());
-    for (const auto& field : model.fields)
-        ordered_fields.push_back(&field);
+    std::vector<std::uint32_t> ordered_fields(model.fields.size());
+    std::iota(ordered_fields.begin(), ordered_fields.end(), 0U);
     // Stable range order lets reviewers compare one access as a readable low-to-high bit layout.
-    std::ranges::stable_sort(ordered_fields, [](const auto* left, const auto* right) {
-        const auto left_begin = left->logical_bits ? left->logical_bits->begin_bit : 0U;
-        const auto left_end = left->logical_bits ? left->logical_bits->end_bit : 0U;
-        const auto right_begin = right->logical_bits ? right->logical_bits->begin_bit : 0U;
-        const auto right_end = right->logical_bits ? right->logical_bits->end_bit : 0U;
-        return std::tuple{left->owner_group, left->byte_offset, left->is_write, left->logical_bits.has_value(),
-                          left_begin, left_end, left->bit_mappings, left->operation_occurrence} <
-               std::tuple{right->owner_group, right->byte_offset, right->is_write, right->logical_bits.has_value(),
-                          right_begin, right_end, right->bit_mappings, right->operation_occurrence};
+    std::ranges::stable_sort(ordered_fields, [&](std::uint32_t left_index, std::uint32_t right_index) {
+        const auto left = model.fields.view(left_index);
+        const auto right = model.fields.view(right_index);
+        const auto left_begin = left.logical_bits ? left.logical_bits->begin_bit : 0U;
+        const auto left_end = left.logical_bits ? left.logical_bits->end_bit : 0U;
+        const auto right_begin = right.logical_bits ? right.logical_bits->begin_bit : 0U;
+        const auto right_end = right.logical_bits ? right.logical_bits->end_bit : 0U;
+        const auto left_prefix = std::tuple{left.owner_group, left.byte_offset, left.is_write,
+                                            left.logical_bits.has_value(), left_begin, left_end};
+        const auto right_prefix = std::tuple{right.owner_group, right.byte_offset, right.is_write,
+                                             right.logical_bits.has_value(), right_begin, right_end};
+        if (left_prefix != right_prefix)
+            return left_prefix < right_prefix;
+        const auto mapping_less = [](const auto& left_mapping, const auto& right_mapping) {
+            return left_mapping < right_mapping;
+        };
+        if (std::ranges::lexicographical_compare(left.bit_mappings, right.bit_mappings, mapping_less))
+            return true;
+        if (std::ranges::lexicographical_compare(right.bit_mappings, left.bit_mappings, mapping_less))
+            return false;
+        return left.operation_occurrence < right.operation_occurrence;
     });
     const auto field_indexes = sample_indexes(ordered_fields.size());
     for (const auto index : field_indexes) {
-        const auto* field_pointer = ordered_fields[index];
-        const auto& field = *field_pointer;
+        const auto field = model.fields.get(ordered_fields[index]);
         output << "| G" << field.owner_group << " | " << field.byte_offset << " | " << field.access_width_bytes
                << " bytes | ";
         if (!field.bit_mappings.empty()) {
@@ -6888,9 +6897,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPosting
     EXPECT_EQ(index.relations_by_occurrence[1U].row_index, 8U);
 }
 
-/// Verifies canonical type, operation-role, escape, and resume facts share bounded backing with query postings.
+/// Verifies canonical type, operation-role, field, escape, and resume facts share bounded backing with query postings.
 /// Failed staging must preserve all resident sources, and successful copy-on-write must detach only the mutated copy.
-TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheBoundedMapping) {
+TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheBoundedMapping) {
     telemetry::SpanCaptureScope spans;
     const auto temporary_directory = std::filesystem::temp_directory_path() /
         ("recode-class-recovery-type-fact-spill-" +
@@ -6954,6 +6963,28 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         pending_cursor.bit_demand = SemanticBitRange{8U, 40U};
         pending_cursor.transfer_ordinal = 3U;
         pending_dependencies.push_back(pending_cursor);
+        SemanticFieldObservationTable fields;
+        SemanticFieldObservation packed_field;
+        packed_field.owner_group = 3U;
+        packed_field.byte_offset = -8;
+        packed_field.access_width_bytes = 8U;
+        packed_field.logical_bits = SemanticBitRange{3U, 10U};
+        packed_field.bit_mappings.push_back(
+            SemanticBitRangeMapping{SemanticBitRange{0U, 7U}, SemanticBitRange{3U, 10U}});
+        packed_field.array_stride_bytes = 4;
+        packed_field.address_terms.push_back(SemanticAddressIndexTerm{6U, 4});
+        packed_field.operation_occurrence = 11U;
+        packed_field.content_occurrence = 12U;
+        packed_field.guard = "typed_guard";
+        packed_field.strength = SemanticEvidenceStrength::may;
+        packed_field.context_id = 5U;
+        packed_field.is_write = true;
+        packed_field.user_hypothesis_id = "reviewed-field";
+        packed_field.projection_source_field = 2U;
+        packed_field.projection_call_occurrence = 13U;
+        packed_field.projection_actual_occurrence = 14U;
+        packed_field.projection_byte_displacement = -4;
+        fields.push_back(packed_field);
         const auto posting_capacity = index.type_evidence_by_occurrence.capacity();
         const auto evidence_capacity = type_evidence.capacity();
         const auto use_observation_capacity = use_observations.capacity();
@@ -6966,12 +6997,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         const auto points_to_support_capacity = points_to_support_occurrences.capacity();
         const auto escape_fact_capacity = escape_facts.capacity();
         const auto pending_dependency_capacity = pending_dependencies.capacity();
+        const auto field_fact_capacity_bytes = fields.resident_capacity_bytes();
 
         const auto over_budget = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options);
+            escape_facts, pending_dependencies, options, {}, &fields);
         ASSERT_FALSE(over_budget);
         EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -6986,6 +7018,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
         EXPECT_FALSE(pending_dependencies.is_backed());
+        EXPECT_FALSE(fields.is_backed());
+        ASSERT_EQ(fields.size(), 1U);
+        EXPECT_EQ(fields.get(0U).guard, packed_field.guard);
+        EXPECT_EQ(fields.get(0U).bit_mappings, packed_field.bit_mappings);
+        EXPECT_EQ(fields.get(0U).address_terms[0U].stride_bytes, 4);
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
@@ -6998,6 +7035,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
+        EXPECT_EQ(fields.resident_capacity_bytes(), field_fact_capacity_bytes);
         ASSERT_EQ(type_evidence.size(), 2U);
         EXPECT_EQ(type_evidence[0U].kind, SemanticTypeKind::integer);
         EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
@@ -7008,7 +7046,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options,
-            [] { return true; });
+            [] { return true; }, &fields);
         ASSERT_FALSE(cancelled);
         EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7023,6 +7061,8 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_FALSE(points_to_support_occurrences.is_backed());
         EXPECT_FALSE(escape_facts.is_backed());
         EXPECT_FALSE(pending_dependencies.is_backed());
+        EXPECT_FALSE(fields.is_backed());
+        EXPECT_EQ(fields.get(0U).user_hypothesis_id, packed_field.user_hypothesis_id);
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
         EXPECT_EQ(use_observations.capacity(), use_observation_capacity);
@@ -7035,12 +7075,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(points_to_support_occurrences.capacity(), points_to_support_capacity);
         EXPECT_EQ(escape_facts.capacity(), escape_fact_capacity);
         EXPECT_EQ(pending_dependencies.capacity(), pending_dependency_capacity);
+        EXPECT_EQ(fields.resident_capacity_bytes(), field_fact_capacity_bytes);
 
         const auto spilled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options);
+            escape_facts, pending_dependencies, options, {}, &fields);
         ASSERT_TRUE(spilled);
         ASSERT_GT(*spilled, 0U);
         EXPECT_TRUE(index.type_evidence_by_occurrence.is_backed());
@@ -7055,6 +7096,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_TRUE(points_to_support_occurrences.is_backed());
         EXPECT_TRUE(escape_facts.is_backed());
         EXPECT_TRUE(pending_dependencies.is_backed());
+        EXPECT_TRUE(fields.is_backed());
+        EXPECT_TRUE(fields.row_segment().is_backed());
+        EXPECT_TRUE(fields.bit_mapping_segment().is_backed());
+        EXPECT_TRUE(fields.address_term_segment().is_backed());
+        EXPECT_TRUE(fields.text_segment().is_backed());
         EXPECT_EQ(type_evidence.capacity(), 0U);
         EXPECT_EQ(use_observations.capacity(), 0U);
         EXPECT_EQ(exact_value_groups.capacity(), 0U);
@@ -7066,6 +7112,10 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(points_to_support_occurrences.capacity(), 0U);
         EXPECT_EQ(escape_facts.capacity(), 0U);
         EXPECT_EQ(pending_dependencies.capacity(), 0U);
+        EXPECT_EQ(fields.row_segment().capacity(), 0U);
+        EXPECT_EQ(fields.bit_mapping_segment().capacity(), 0U);
+        EXPECT_EQ(fields.address_term_segment().capacity(), 0U);
+        EXPECT_EQ(fields.text_segment().capacity(), 0U);
         EXPECT_EQ(type_evidence.backed_bytes(), 2U * sizeof(SemanticTypeEvidence));
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
         EXPECT_EQ(exact_value_groups.backed_bytes(), sizeof(SemanticExactValueGroupRow));
@@ -7077,6 +7127,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(points_to_support_occurrences.backed_bytes(), 2U * sizeof(std::uint32_t));
         EXPECT_EQ(escape_facts.backed_bytes(), sizeof(SemanticEscapeFact));
         EXPECT_EQ(pending_dependencies.backed_bytes(), sizeof(SemanticPendingDependency));
+        EXPECT_EQ(fields.row_segment().backed_bytes(), sizeof(SemanticFieldObservationRow));
+        EXPECT_EQ(fields.bit_mapping_segment().backed_bytes(), sizeof(SemanticBitRangeMapping));
+        EXPECT_EQ(fields.address_term_segment().backed_bytes(), sizeof(SemanticAddressIndexTerm));
+        EXPECT_EQ(fields.backed_bytes(), fields.row_segment().backed_bytes() +
+                                            fields.bit_mapping_segment().backed_bytes() +
+                                            fields.address_term_segment().backed_bytes() +
+                                            fields.text_segment().backed_bytes());
         ASSERT_EQ(type_evidence.size(), 2U);
         ASSERT_EQ(use_observations.size(), 1U);
         ASSERT_EQ(exact_value_groups.size(), 1U);
@@ -7106,6 +7163,23 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeTypeAndUseRoleFactsShareTheB
         EXPECT_EQ(points_to_support_occurrences[1U], 9U);
         EXPECT_EQ(escape_facts[0U], escape_fact);
         EXPECT_EQ(pending_dependencies[0U], pending_cursor);
+        const auto field_view = fields.view(0U);
+        EXPECT_EQ(field_view.owner_group, packed_field.owner_group);
+        EXPECT_EQ(field_view.byte_offset, packed_field.byte_offset);
+        EXPECT_EQ(field_view.logical_bits, packed_field.logical_bits);
+        ASSERT_EQ(field_view.bit_mappings.size(), 1U);
+        EXPECT_EQ(field_view.bit_mappings.front(), packed_field.bit_mappings.front());
+        EXPECT_EQ(field_view.guard, packed_field.guard);
+        EXPECT_EQ(field_view.user_hypothesis_id, packed_field.user_hypothesis_id);
+        EXPECT_EQ(field_view.projection_byte_displacement, packed_field.projection_byte_displacement);
+
+        auto copied_fields = fields;
+        copied_fields.push_back(SemanticFieldObservation{.owner_group = 4U, .guard = "copy"});
+        EXPECT_FALSE(copied_fields.is_backed());
+        EXPECT_TRUE(fields.is_backed());
+        ASSERT_EQ(copied_fields.size(), 2U);
+        EXPECT_EQ(copied_fields[1U].guard, "copy");
+        EXPECT_EQ(fields.get(0U).guard, packed_field.guard);
 
         auto copied_evidence = type_evidence;
         copied_evidence.push_back(SemanticTypeEvidence{
@@ -9067,6 +9141,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     const auto& model = **model_result;
     EXPECT_EQ(model.machine_data_snapshot_version, *image_revision)
         << "The model must identify the exact image view pinned with its graph inventory.";
+    std::deque<SemanticFieldObservation> retained_guarded_field_rows;
     const auto find_guarded_field = [&](const GlobalDfgFunctionInput& input,
                                         const GlobalDfgLocalGraph& graph) -> const SemanticFieldObservation* {
         const auto access = std::ranges::find_if(graph.memory_accesses, [](const GlobalDfgMemoryAccess& row) {
@@ -9081,7 +9156,10 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
         const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& row) {
             return row.operation_occurrence == *operation;
         });
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_guarded_field_rows.push_back(*field);
+        return &retained_guarded_field_rows.back();
     };
 
     const auto* first_field = find_guarded_field(first_input, **first_graph);
@@ -10380,7 +10458,8 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
         return field.projection_source_field.has_value();
     });
     ASSERT_NE(malformed_projected_field, malformed_projection.fields.end());
-    malformed_projected_field->projection_call_occurrence.reset();
+    malformed_projection.fields.replace_projection_call_occurrence(
+        static_cast<std::size_t>(malformed_projected_field - malformed_projection.fields.begin()), std::nullopt);
     EXPECT_FALSE(service->encode_snapshot(malformed_projection))
         << "A projected field cannot be serialized without its callsite provenance.";
 
@@ -10759,6 +10838,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsPacketOverlayLayoutsConditionalA
     /// @return Semantic field observation indexed from that access, or null when provenance was lost.
     /// @pre The access belongs to the function graph included in this model build.
     /// @post The returned pointer remains valid while the immutable model is alive.
+    std::deque<SemanticFieldObservation> retained_opcode_field_rows;
     const auto field_for_access = [&](const auto& access) -> const SemanticFieldObservation* {
         const auto operation_occurrence = find_model_occurrence(
             model, input.function.key, SemanticNodeKind::operation, access.operation);
@@ -10766,7 +10846,10 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsPacketOverlayLayoutsConditionalA
             return nullptr;
         const auto field = std::ranges::find(model.fields, *operation_occurrence,
                                              &SemanticFieldObservation::operation_occurrence);
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_opcode_field_rows.push_back(*field);
+        return &retained_opcode_field_rows.back();
     };
     const auto* opcode_field = field_for_access(*opcode_access);
     const auto* payload32_field = field_for_access(*payload32_access);
@@ -11012,6 +11095,7 @@ TEST(ClassRecoveryPointerViewIntegration, SeparatesEmbeddedSubobjectFromPointerD
     /// @param access Raw Global DFG memory-access occurrence selected by exact offset and width.
     /// @return The field observation that retains the access operation, or null when indexing omitted its provenance.
     /// @pre The function graph was installed before this model generation was built.
+    std::deque<SemanticFieldObservation> retained_access_field_rows;
     const auto field_for_access = [&](const FunctionKey& function, const auto& access)
         -> const SemanticFieldObservation* {
         const auto operation_occurrence = find_model_occurrence(
@@ -11020,7 +11104,10 @@ TEST(ClassRecoveryPointerViewIntegration, SeparatesEmbeddedSubobjectFromPointerD
             return nullptr;
         const auto field = std::ranges::find(model.fields, *operation_occurrence,
                                              &SemanticFieldObservation::operation_occurrence);
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_access_field_rows.push_back(*field);
+        return &retained_access_field_rows.back();
     };
     const auto* inline_field = field_for_access(owner_input.function.key, *inline_access);
     const auto* pointer_slot_field = field_for_access(owner_input.function.key, *pointer_slot_access);
@@ -11128,9 +11215,14 @@ TEST(ClassRecoveryPointerViewIntegration, SeparatesEmbeddedSubobjectFromPointerD
                relation.destination_occurrence == *resolved_rcx_occurrence;
     })) << "The call's RCX SSA value is a bit-exact copy of the owner+0x08 adjusted pointer.";
 
+    const auto callee_field_index = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.operation_occurrence == callee_field->operation_occurrence;
+    });
+    ASSERT_NE(callee_field_index, model.fields.end());
+    const auto callee_field_row_index = static_cast<std::uint32_t>(callee_field_index - model.fields.begin());
     const auto projected_field = std::ranges::find_if(model.fields, [&](const auto& field) {
         return field.projection_source_field ==
-                   std::optional<std::uint32_t>{static_cast<std::uint32_t>(callee_field - model.fields.data())} &&
+                   std::optional<std::uint32_t>{callee_field_row_index} &&
                field.projection_call_occurrence == *call_occurrence;
     });
     ASSERT_NE(projected_field, model.fields.end())

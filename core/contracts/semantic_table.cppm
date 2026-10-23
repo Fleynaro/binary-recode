@@ -196,6 +196,16 @@ public:
         rows_.push_back(std::move(row));
     }
 
+    /// Replaces one resident row after detaching an immutable external span when necessary.
+    /// @param index Dense row index to replace.
+    /// @param row New row value assigned at that index.
+    /// @return No value; row count and every other row's identity stay unchanged.
+    /// @errors Throws std::out_of_range when index is not present and may propagate allocation errors while detaching.
+    void replace(std::size_t index, Row row) {
+        materialize();
+        rows_.at(index) = std::move(row);
+    }
+
     /// Appends another table's construction rows without keeping a duplicate batch in memory.
     /// @param source Table whose rows are transferred when resident or copied when externally backed.
     /// @return No value; source becomes empty after resident transfer and remains unchanged after backed copying.

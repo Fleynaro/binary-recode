@@ -762,7 +762,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 /// Encodes ordered value-to-memory segments used when one packed field is physically scattered.
 /// @param mappings Canonically value-ordered mappings retained by a semantic field or layout slot.
 /// @return JSON array with both coordinate ranges for every exact segment.
-[[nodiscard]] Json encode_bit_mappings(const std::vector<SemanticBitRangeMapping>& mappings) {
+[[nodiscard]] Json encode_bit_mappings(std::span<const SemanticBitRangeMapping> mappings) {
     Json encoded = Json::array();
     for (const auto& mapping : mappings)
         encoded.push_back(Json{{"value_bits", encode_bit_range(mapping.value_bits)},
@@ -1216,7 +1216,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("fields");
-    for (const auto& field : cancellable_rows(model.fields, cancellation)) {
+    for (const auto& field : cancellable_rows(model.fields.views(), cancellation)) {
         Json terms = Json::array();
         for (const auto& term : cancellable_rows(field.address_terms, cancellation))
             terms.push_back(Json{{"index", term.index_occurrence}, {"stride", term.stride_bytes}});
@@ -1230,9 +1230,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     {"operation", field.operation_occurrence},
                                     {"content", field.content_occurrence
                                          ? Json(*field.content_occurrence) : Json(nullptr)},
-                                    {"guard", field.guard}, {"strength", std::to_underlying(field.strength)},
+                                    {"guard", std::string{field.guard}},
+                                    {"strength", std::to_underlying(field.strength)},
                                     {"context", field.context_id}, {"write", field.is_write},
-                                    {"user_hypothesis_id", field.user_hypothesis_id},
+                                    {"user_hypothesis_id", std::string{field.user_hypothesis_id}},
                                     {"projection_source_field", field.projection_source_field
                                          ? Json(*field.projection_source_field) : Json(nullptr)},
                                     {"projection_call_occurrence", field.projection_call_occurrence
@@ -3263,7 +3264,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 10U: append(destination.object_groups, source.object_groups); break;
     case 11U: append(destination.abstract_regions, source.abstract_regions); break;
     case 12U: append(destination.observed_layout_shapes, source.observed_layout_shapes); break;
-    case 13U: append(destination.fields, source.fields); break;
+    case 13U: destination.fields.append_from(source.fields); break;
     case 14U: append(destination.memory_state_facts, source.memory_state_facts); break;
     case 15U: append_semantic_points_to_facts(destination, source); break;
     case 16U: destination.pending_dependencies.append_from(source.pending_dependencies); break;

@@ -3591,14 +3591,18 @@ TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
     };
     verify_fixture_semantic_manifest(machine_oracle, model, raw_functions);
 
+    std::deque<SemanticFieldObservation> retained_function_field_rows;
     const auto function_fields = [&](const recode::core::FunctionKey& function) {
         std::vector<const SemanticFieldObservation*> result;
-        for (const auto& field : model.fields) {
+        for (std::size_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
+            auto field = model.fields.get(field_index);
             if (field.operation_occurrence >= model.occurrences.size())
                 continue;
             const auto function_index = model.occurrences[field.operation_occurrence].function_index;
-            if (function_index < model.functions.size() && model.functions[function_index].function == function)
-                result.push_back(&field);
+            if (function_index < model.functions.size() && model.functions[function_index].function == function) {
+                retained_function_field_rows.push_back(std::move(field));
+                result.push_back(&retained_function_field_rows.back());
+            }
         }
         return result;
     };
@@ -5000,11 +5004,21 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     const auto& model = **model_result;
     ASSERT_EQ(model.fields.size(), inputs.size());
 
+    /// Keeps one compact-table field value beside its stable model row index for multi-query checks.
+    struct SelectedField final {
+        /// Stable dense row index used by field-alias APIs.
+        std::uint32_t row_index{};
+        /// Owning field value copied for readable assertions below.
+        SemanticFieldObservation observation;
+    };
+    std::vector<SelectedField> selected_fields;
+    selected_fields.reserve(inputs.size());
+
     /// Resolves the single observed memory field owned by one fixture function.
     /// @param function_key Function identity naming the exact local graph to inspect.
-    /// @return Field row for that graph's sole LOAD/STORE, or no value when the service omitted it.
+    /// @return Stable selected row and model index, or no row when the service omitted it.
     const auto field_for_function = [&](const recode::core::FunctionKey& function_key)
-        -> const SemanticFieldObservation* {
+        -> const SelectedField* {
         const auto function = std::ranges::find(model.functions, function_key,
                                                  &SemanticFunctionManifest::function);
         if (function == model.functions.end())
@@ -5014,7 +5028,11 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
             return candidate.operation_occurrence < model.occurrences.size() &&
                    model.occurrences[candidate.operation_occurrence].function_index == function_index;
         });
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        const auto row_index = static_cast<std::uint32_t>(std::ranges::distance(model.fields.begin(), field));
+        selected_fields.push_back(SelectedField{row_index, *field});
+        return &selected_fields.back();
     };
     const auto* global_read = field_for_function(inputs[0].function.key);
     const auto* global_write = field_for_function(inputs[1].function.key);
@@ -5033,8 +5051,8 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     ASSERT_NE(realigned_stack_read, nullptr);
     ASSERT_NE(tls_call_read, nullptr);
 
-    const auto tls_read_index = static_cast<std::uint32_t>(tls_read - model.fields.data());
-    const auto tls_write_index = static_cast<std::uint32_t>(tls_write - model.fields.data());
+    const auto tls_read_index = tls_read->row_index;
+    const auto tls_write_index = tls_write->row_index;
     const auto tls_alias = semantic_service->query_memory_alias(model, tls_read_index, tls_write_index);
     ASSERT_TRUE(tls_alias) << (tls_alias ? std::string{} : tls_alias.error().message);
     EXPECT_EQ(tls_alias->kind, SemanticMemoryAliasKind::may_alias)
@@ -5044,8 +5062,8 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     EXPECT_FALSE(tls_alias->complete);
     EXPECT_EQ(tls_alias->reason, "tls_runtime_instance_identity_unknown");
 
-    const auto global_read_index = static_cast<std::uint32_t>(global_read - model.fields.data());
-    const auto global_write_index = static_cast<std::uint32_t>(global_write - model.fields.data());
+    const auto global_read_index = global_read->row_index;
+    const auto global_write_index = global_write->row_index;
     const auto global_alias = semantic_service->query_memory_alias(model, global_read_index, global_write_index);
     ASSERT_TRUE(global_alias) << (global_alias ? std::string{} : global_alias.error().message);
     EXPECT_EQ(global_alias->kind, SemanticMemoryAliasKind::must_overlap)
@@ -5058,12 +5076,12 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     EXPECT_EQ((*memory_overlay)->source_target_snapshot_version, model.target_snapshot_version);
     ASSERT_EQ((*memory_overlay)->ranges_by_access.size(), 5U)
         << "The two exact RAM fields and three explicit TLS-template fields receive coordinates; stack stays local.";
-    ASSERT_TRUE(model.object_groups[global_read->owner_group].abstract_region);
+    ASSERT_TRUE(model.object_groups[global_read->observation.owner_group].abstract_region);
     const auto& global_region = model.abstract_regions[
-        *model.object_groups[global_read->owner_group].abstract_region];
-    ASSERT_TRUE(model.object_groups[tls_read->owner_group].abstract_region);
+        *model.object_groups[global_read->observation.owner_group].abstract_region];
+    ASSERT_TRUE(model.object_groups[tls_read->observation.owner_group].abstract_region);
     const auto& tls_region = model.abstract_regions[
-        *model.object_groups[tls_read->owner_group].abstract_region];
+        *model.object_groups[tls_read->observation.owner_group].abstract_region];
     const auto global_read_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
         inputs[0].function.key, (*graph_batch)[0]->graph_version, (*graph_batch)[0]->memory_accesses.front().id});
     const auto global_write_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
@@ -5173,23 +5191,23 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
                node.id == (*graph_batch)[3]->memory_accesses.front().operation;
     })) << "The cross-call TLS value must retain the callee STORE as source provenance.";
 
-    EXPECT_EQ(global_read->byte_offset, 0);
-    EXPECT_EQ(global_write->byte_offset, 0);
-    EXPECT_EQ(tls_read->byte_offset, 0);
-    EXPECT_EQ(tls_write->byte_offset, 0);
-    EXPECT_EQ(stack_write->byte_offset, -0x20);
-    EXPECT_EQ(stack_read->byte_offset, -0x20);
-    EXPECT_EQ(realigned_stack_read->byte_offset, 0x20)
+    EXPECT_EQ(global_read->observation.byte_offset, 0);
+    EXPECT_EQ(global_write->observation.byte_offset, 0);
+    EXPECT_EQ(tls_read->observation.byte_offset, 0);
+    EXPECT_EQ(tls_write->observation.byte_offset, 0);
+    EXPECT_EQ(stack_write->observation.byte_offset, -0x20);
+    EXPECT_EQ(stack_read->observation.byte_offset, -0x20);
+    EXPECT_EQ(realigned_stack_read->observation.byte_offset, 0x20)
         << "The exact displacement is relative to the aligned temporary base, not entry RSP.";
 
-    const auto global_group = global_read->owner_group;
-    const auto tls_group = tls_read->owner_group;
-    const auto stack_writer_group = stack_write->owner_group;
-    const auto stack_reader_group = stack_read->owner_group;
-    const auto realigned_stack_group = realigned_stack_read->owner_group;
-    EXPECT_EQ(global_write->owner_group, global_group)
+    const auto global_group = global_read->observation.owner_group;
+    const auto tls_group = tls_read->observation.owner_group;
+    const auto stack_writer_group = stack_write->observation.owner_group;
+    const auto stack_reader_group = stack_read->observation.owner_group;
+    const auto realigned_stack_group = realigned_stack_read->observation.owner_group;
+    EXPECT_EQ(global_write->observation.owner_group, global_group)
         << "Fields at one absolute process address aggregate across independent functions.";
-    EXPECT_EQ(tls_write->owner_group, tls_group)
+    EXPECT_EQ(tls_write->observation.owner_group, tls_group)
         << "Fields at one explicit TLS slot aggregate into its per-thread storage view.";
     EXPECT_NE(global_group, tls_group)
         << "Equal numeric offsets in `ram` and `tls` are different storage origins.";
@@ -7128,6 +7146,7 @@ TEST(ClassRecoveryStress, LinkedNodeCycleKeepsPointerViewsSeparateAndTerminates)
     /// @param function Function identity that scopes the local operation ID.
     /// @param access Machine access whose P-code provenance must survive semantic indexing.
     /// @return Matching field observation or null if the operation lost its owner/range fact.
+    std::deque<SemanticFieldObservation> retained_field_rows;
     const auto field_for = [&](const FunctionKey& function, const GlobalDfgMemoryAccess& access)
         -> const SemanticFieldObservation* {
         const auto operation_occurrence = occurrence_for(function, SemanticNodeKind::operation, access.operation);
@@ -7135,7 +7154,10 @@ TEST(ClassRecoveryStress, LinkedNodeCycleKeepsPointerViewsSeparateAndTerminates)
             return nullptr;
         const auto field = std::ranges::find(model.fields, *operation_occurrence,
                                              &SemanticFieldObservation::operation_occurrence);
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_field_rows.push_back(*field);
+        return &retained_field_rows.back();
     };
     const auto* head_field = field_for(walk.function.key, *head_slot);
     const auto* last_field = field_for(walk.function.key, *last_slot);

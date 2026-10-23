@@ -1517,6 +1517,7 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
     })) << "Byte-relative base and virtual-base views are not bit-identical objects.";
 
     // Map an output definition back to its memory observation for exact owner/offset/width assertions.
+    std::deque<SemanticFieldObservation> retained_left_field_rows;
     const auto find_field = [&](const StorageLocation& output) -> const SemanticFieldObservation* {
         const auto* value = find_output(output);
         if (!value)
@@ -1528,7 +1529,10 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
         const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
             return candidate.operation_occurrence == *operation_occurrence;
         });
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_left_field_rows.push_back(*field);
+        return &retained_left_field_rows.back();
     };
     const auto* left_field = find_field(left_field_value);
     ASSERT_NE(left_field, nullptr);
@@ -2009,6 +2013,7 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
     /// @param value SSA value produced by the field LOAD; it must belong to the current function graph.
     /// @return The field row for that LOAD, or null when the graph value cannot be mapped into this model.
     /// @pre The semantic model was built from the same Global DFG graph as `value`.
+    std::deque<SemanticFieldObservation> retained_field_rows;
     const auto field_for_value = [&](const GlobalDfgValue* value) -> const SemanticFieldObservation* {
         // Missing definitions are rejected so a formal input or constant cannot masquerade as a memory access.
         if (!value || !value->defining_operation)
@@ -2020,7 +2025,10 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
         const auto found = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
             return field.operation_occurrence == *operation_occurrence;
         });
-        return found == model.fields.end() ? nullptr : &*found;
+        if (found == model.fields.end())
+            return nullptr;
+        retained_field_rows.push_back(*found);
+        return &retained_field_rows.back();
     };
     const auto* right_field = field_for_value(right_field_value_record);
     const auto* left_field = field_for_value(left_field_value_record);
@@ -3060,6 +3068,7 @@ TEST(ClassRecoveryDispatchIntegration, TracksVbptrTableSelectionAcrossConstructi
     /// @param address Instruction address of its four-byte field LOAD.
     /// @return Matching field observation, or null when the analyzer omitted the access.
     /// @pre The graph and model were built from the same Global DFG revision.
+    std::deque<SemanticFieldObservation> retained_phase_field_rows;
     const auto field_for_load = [&](const recode::core::FunctionKey& function,
                                     const std::shared_ptr<const GlobalDfgLocalGraph>& graph,
                                     std::uint64_t address) -> const SemanticFieldObservation* {
@@ -3076,7 +3085,10 @@ TEST(ClassRecoveryDispatchIntegration, TracksVbptrTableSelectionAcrossConstructi
         const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
             return candidate.operation_occurrence == *occurrence;
         });
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_phase_field_rows.push_back(*field);
+        return &retained_phase_field_rows.back();
     };
     const auto* base_phase_field = field_for_load(
         base_method_input.function.key, *base_method_graph, base_phase_method_entry + 1U);
@@ -4296,6 +4308,7 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
     /// @param load_output Storage assigned to the selected LOAD result.
     /// @return Field row for that LOAD, or no value when address ownership was not recovered.
     /// @pre model was built from the graph and the LOAD output is an exact SSA value in that graph.
+    std::deque<SemanticFieldObservation> retained_contract_field_rows;
     const auto field_for_load = [&](const ProgramSemanticModel& model,
                                     const StorageLocation& load_output) -> const SemanticFieldObservation* {
         const auto value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
@@ -4309,7 +4322,10 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
             return nullptr;
         const auto field = std::ranges::find(model.fields, *operation_occurrence,
                                              &SemanticFieldObservation::operation_occurrence);
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_contract_field_rows.push_back(*field);
+        return &retained_contract_field_rows.back();
     };
 
     ClassRecoveryBuildPolicy no_end_policy;

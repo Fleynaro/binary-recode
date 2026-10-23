@@ -1524,6 +1524,7 @@ TEST(ClassRecoveryPackedIntegration, PackedUnalignedOverlapRetainsByteSpans) {
     /// @param is_write True for a STORE observation and false for a LOAD observation.
     /// @param logical_bits Exact selected lane, or no value for a whole physical access.
     /// @return One matching field row, or null when the analyzer omitted that machine observation.
+    std::deque<SemanticFieldObservation> retained_field_rows;
     const auto find_field = [&](std::uint32_t owner_function, std::int64_t offset, std::uint32_t width,
                                 bool is_write, std::optional<SemanticBitRange> logical_bits)
         -> const SemanticFieldObservation* {
@@ -1533,7 +1534,10 @@ TEST(ClassRecoveryPackedIntegration, PackedUnalignedOverlapRetainsByteSpans) {
                    field.byte_offset == offset && field.access_width_bytes == width &&
                    field.is_write == is_write && field.logical_bits == logical_bits;
         });
-        return found == model.fields.end() ? nullptr : &*found;
+        if (found == model.fields.end())
+            return nullptr;
+        retained_field_rows.push_back(*found);
+        return &retained_field_rows.back();
     };
     /// Checks one physical LOAD against its receiver-relative address and exact byte width in the raw graph.
     /// @param graph Immutable function graph containing the Low P-code memory access.
@@ -2050,6 +2054,7 @@ TEST(ClassRecoveryPackedIntegration, ScalarPointerAndVectorTypesRequireUseEviden
     /// @param width Physical machine access width in bytes.
     /// @param logical_bits Optional lane projected from the physical access.
     /// @return Pointer to the exact field row, or null when the expected evidence is missing.
+    std::deque<SemanticFieldObservation> retained_access_field_rows;
     const auto field_for_access = [&](std::uint32_t function, std::uint32_t operation,
                                       std::int64_t offset, std::uint32_t width,
                                       std::optional<SemanticBitRange> logical_bits)
@@ -2060,7 +2065,10 @@ TEST(ClassRecoveryPackedIntegration, ScalarPointerAndVectorTypesRequireUseEviden
                    field.logical_bits == logical_bits && field.operation_occurrence < model.occurrences.size() &&
                    model.occurrences[field.operation_occurrence].function_index == function;
         });
-        return found == model.fields.end() ? nullptr : &*found;
+        if (found == model.fields.end())
+            return nullptr;
+        retained_access_field_rows.push_back(*found);
+        return &retained_access_field_rows.back();
     };
     const auto flags_load_occurrence = operation_occurrence(numeric_input.function.key, flags_load->id);
     const auto mass_load_occurrence = operation_occurrence(numeric_input.function.key, mass_load->id);

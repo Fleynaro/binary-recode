@@ -919,7 +919,8 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparat
     });
     ASSERT_NE(source_field, model.fields.end())
         << "The helper's guarded +0x10 LOAD must remain a local field observation with its own guard context.";
-    const auto source_field_index = static_cast<std::uint32_t>(source_field - model.fields.begin());
+    const auto source_field_index = static_cast<std::uint32_t>(
+        std::ranges::distance(model.fields.begin(), source_field));
 
     /// Finds caller-side projected rows for one invocation's receiver group without relying on row ordering.
     /// @param caller_key Stable caller key expected to own the projected receiver group.
@@ -975,8 +976,8 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparat
     /// Checks that one caller query preserves both scopes and attaches only the exact source-context use fact.
     /// @param projected Caller-specific field projection selected above.
     /// @return `ok` on success, or a bounded diagnostic describing the missing edge or matching evidence.
-    const auto graph_preserves_scopes = [&](const SemanticFieldObservation& projected) {
-        const auto projected_index = static_cast<std::uint32_t>(&projected - model.fields.data());
+    const auto graph_preserves_scopes = [&](std::uint32_t projected_index) {
+        const auto projected = model.fields[projected_index];
         const auto graph_result = semantic_service->query_regular_type_graph(
             model, SemanticRegularTypeGraphQuery{projected.owner_group, projected.context_id});
         if (!graph_result)
@@ -1040,8 +1041,10 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparat
         }
         return diagnostic.str();
     };
-    const auto first_scope_diagnostic = graph_preserves_scopes(*first_projected);
-    const auto second_scope_diagnostic = graph_preserves_scopes(*second_projected);
+    const auto first_scope_diagnostic = graph_preserves_scopes(
+        static_cast<std::uint32_t>(std::ranges::distance(model.fields.begin(), first_projected)));
+    const auto second_scope_diagnostic = graph_preserves_scopes(
+        static_cast<std::uint32_t>(std::ranges::distance(model.fields.begin(), second_projected)));
     EXPECT_EQ(first_scope_diagnostic, "ok")
         << "Caller one's regular-type route must show its invocation context and the helper's guarded type use: "
         << first_scope_diagnostic;

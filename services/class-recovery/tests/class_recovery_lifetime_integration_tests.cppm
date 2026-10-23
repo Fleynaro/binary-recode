@@ -402,6 +402,7 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
     /// @param function_key Function whose local operation owns the field observation.
     /// @param operation_id Local Global DFG operation identity of the LOAD or STORE.
     /// @return Matching field row, or no value if semantic construction did not retain that access.
+    std::deque<SemanticFieldObservation> retained_field_rows;
     const auto field_for_operation = [&](const recode::core::FunctionKey& function_key,
                                          GlobalDfgId operation_id) -> const SemanticFieldObservation* {
         const auto function_index = function_index_for(function_key);
@@ -416,7 +417,10 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
         const auto occurrence_index = static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
         const auto field = std::ranges::find(model.fields, occurrence_index,
                                              &SemanticFieldObservation::operation_occurrence);
-        return field == model.fields.end() ? nullptr : &*field;
+        if (field == model.fields.end())
+            return nullptr;
+        retained_field_rows.push_back(*field);
+        return &retained_field_rows.back();
     };
     const auto* first_slot_field = field_for_operation(inputs[0].function.key, first_slot_store->id);
     const auto* later_slot_field = field_for_operation(inputs[0].function.key, later_slot_store->id);

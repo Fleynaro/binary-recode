@@ -803,7 +803,7 @@ void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicate
     };
     std::map<std::uint32_t, std::vector<std::uint32_t>> fields_by_content_occurrence;
     for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
-        const auto& field = model.fields[field_index];
+        const auto field = model.fields.view(field_index);
         if (!field.is_write && field.content_occurrence)
             fields_by_content_occurrence[*field.content_occurrence].push_back(field_index);
     }
@@ -1365,7 +1365,7 @@ struct SemanticUseObservationBuildResult final {
     }
 
     // Field rows retain packed logical ranges and path contexts that are more precise than the raw LOAD output.
-    for (const auto& field : model.fields) {
+    for (const auto& field : model.fields.views()) {
         if (observation_budget_exhausted)
             break;
         ++result.fields_scanned;
@@ -2123,7 +2123,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     for (const auto& group : model.object_groups)
         for (const auto root : group.root_occurrences)
             groups_by_root[root].push_back(group.id);
-    for (const auto& field : model.fields) {
+    for (const auto& field : model.fields.views()) {
         if (!field.content_occurrence || field.owner_group >= model.object_groups.size())
             continue;
         const auto nested = groups_by_root.find(*field.content_occurrence);
@@ -2436,7 +2436,7 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     };
 
     // Global and TLS pointer slots publish the pointee, not the storage region that owns the slot.
-    for (const auto& field : model.fields) {
+    for (const auto& field : model.fields.views()) {
         if (!field.is_write || !field.content_occurrence || field.owner_group >= model.object_groups.size())
             continue;
         const auto region_id = model.object_groups[field.owner_group].abstract_region;
@@ -3046,7 +3046,7 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(range->begin_bit);
         identity.integer(range->end_bit);
     };
-    const auto append_bit_mappings = [&](const std::vector<SemanticBitRangeMapping>& mappings) {
+    const auto append_bit_mappings = [&](std::span<const SemanticBitRangeMapping> mappings) {
         identity.integer(mappings.size());
         for (const auto& mapping : mappings) {
             identity.integer(mapping.value_bits.begin_bit);
@@ -3230,7 +3230,7 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         }
     }
     identity.integer(model.fields.size());
-    for (const auto& field : model.fields) {
+    for (const auto& field : model.fields.views()) {
         identity.integer(field.owner_group);
         identity.integer(std::bit_cast<std::uint64_t>(field.byte_offset));
         identity.integer(field.access_width_bytes);
@@ -3556,7 +3556,7 @@ void enrich_frontier_coordinates(ProgramSemanticModel& model) {
                 candidate_ranges.emplace(range->begin_bit, range->end_bit);
         };
 
-        for (const auto& field : model.fields) {
+        for (const auto& field : model.fields.views()) {
             const bool matches_field = matches_occurrence(field.operation_occurrence) ||
                                        (field.content_occurrence && matches_occurrence(*field.content_occurrence));
             const bool matches_object = !frontier.occurrence && frontier.object_group &&
@@ -14382,7 +14382,7 @@ public:
         };
         std::vector<StoreContextIndexEntry> store_contexts_by_operation;
         std::uint64_t store_context_index_candidate_row_count{};
-        for (const auto& field : model->fields) {
+        for (const auto& field : model->fields.views()) {
             if (!field.is_write || field.projection_source_field || field.projection_call_occurrence)
                 continue;
             store_contexts_by_operation.push_back(
@@ -14653,10 +14653,8 @@ public:
                             }
                         }
                     }
-                    auto& observation = model->fields[*field];
-                    observation.context_id = context_id;
-                    observation.guard = item_evidence.guard;
-                    observation.strength = SemanticEvidenceStrength::must;
+                    model->fields.replace_context_and_guard(
+                        *field, context_id, item_evidence.guard, SemanticEvidenceStrength::must);
                 }
             }
         }
@@ -15124,7 +15122,7 @@ public:
         };
         // Collapse repeated field-view failures that share one access/context/range while retaining disjoint packed
         // lanes as separately queryable frontiers in the durable model and its report.
-        const auto append_memory_state_frontier = [&](const SemanticFieldObservation& field,
+        const auto append_memory_state_frontier = [&](const auto& field,
                                                       std::string reason, std::string explanation) {
             auto selected_bits = field.logical_bits;
             if (!selected_bits && field.bit_mappings.size() == 1U)
@@ -15141,7 +15139,7 @@ public:
                     field.context_id, selected_bits});
         };
         // A selected bit/lane field needs memory-to-container mapping even when the LOAD itself is byte-addressed.
-        const auto requires_packed_memory_projection = [](const SemanticFieldObservation& field) {
+        const auto requires_packed_memory_projection = [](const auto& field) {
             if (field.access_width_bytes == 0U ||
                 field.access_width_bytes > std::numeric_limits<std::uint32_t>::max() / 8U)
                 return true;
@@ -15216,7 +15214,7 @@ public:
             return owner;
         };
         for (std::size_t field_index = 0U; field_index < model->fields.size(); ++field_index) {
-            const auto& field = model->fields[field_index];
+            const auto field = model->fields.view(field_index);
             if (field.is_write || field.operation_occurrence >= model->occurrences.size() ||
                 field.owner_group >= model->object_groups.size())
                 continue;
@@ -15617,7 +15615,7 @@ public:
             state_fact.byte_offset = field.byte_offset;
             state_fact.access_width_bytes = field.access_width_bytes;
             state_fact.logical_bits = field.logical_bits;
-            state_fact.bit_mappings = field.bit_mappings;
+            state_fact.bit_mappings.assign(field.bit_mappings.begin(), field.bit_mappings.end());
             state_fact.access_operation_occurrence = field.operation_occurrence;
             state_fact.context_id = field.context_id;
             state_fact.alternatives = std::move(exact_alternatives);
@@ -18010,9 +18008,14 @@ public:
                 add_saturated(normalized_guard_text_count, 1U);
             }
         };
-        for (auto& field : model->fields) {
-            if (field.operation_occurrence < model->occurrences.size())
+        for (std::size_t field_index = 0U; field_index < model->fields.size(); ++field_index) {
+            auto field = model->fields.get(field_index);
+            if (field.operation_occurrence < model->occurrences.size()) {
+                const auto previous_guard = field.guard;
                 normalize_guard(model->occurrences[field.operation_occurrence].function_index, field.guard);
+                if (field.guard != previous_guard)
+                    model->fields.replace_guard(field_index, field.guard);
+            }
         }
         for (auto& fact : model->memory_state_facts) {
             if (fact.access_operation_occurrence >= model->occurrences.size())
@@ -18137,7 +18140,7 @@ public:
             model->semantic_domains, model->semantic_domain_members, model->semantic_domain_rules,
             model->points_to_facts, model->points_to_support_occurrences, model->escape_facts,
             model->pending_dependencies,
-            semantic_table_spill_options_, policy.is_cancelled);
+            semantic_table_spill_options_, policy.is_cancelled, &model->fields);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -18169,7 +18172,7 @@ public:
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->object_groups);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->abstract_regions);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->observed_layout_shapes);
-        add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->fields);
+        add_saturated(semantic_model_outer_vector_capacity_bytes, model->fields.resident_capacity_bytes());
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->memory_state_facts);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_facts);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->points_to_support_occurrences);
@@ -18224,6 +18227,14 @@ public:
                        bounded_telemetry_count(semantic_model_query_index_capacity_bytes));
         span.attribute("class_recovery.model_storage.fixed_table_spill_bytes",
                        bounded_telemetry_count(*query_index_spill));
+        span.attribute("class_recovery.model_storage.field_fact_row_count",
+                       bounded_telemetry_count(static_cast<std::uint64_t>(model->fields.size())));
+        span.attribute("class_recovery.model_storage.field_fact_fixed_row_bytes",
+                       static_cast<std::int64_t>(sizeof(SemanticFieldObservationRow)));
+        span.attribute("class_recovery.model_storage.field_fact_resident_capacity_bytes",
+                       bounded_telemetry_count(model->fields.resident_capacity_bytes()));
+        span.attribute("class_recovery.model_storage.field_fact_backed_bytes",
+                       bounded_telemetry_count(model->fields.backed_bytes()));
         span.attribute("class_recovery.model_storage.occurrence_capacity_bytes",
                        bounded_telemetry_count(semantic_model_occurrence_capacity_bytes));
         span.attribute("class_recovery.model_storage.node_index_capacity_bytes",
@@ -18790,7 +18801,7 @@ public:
                 resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
                 resumed->points_to_facts, resumed->points_to_support_occurrences,
                 resumed->escape_facts, resumed->pending_dependencies,
-                semantic_table_spill_options_);
+                semantic_table_spill_options_, {}, &resumed->fields);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
                 return std::unexpected(query_index_spill.error());
@@ -19540,7 +19551,7 @@ public:
             resumed->semantic_domains, resumed->semantic_domain_members, resumed->semantic_domain_rules,
             resumed->points_to_facts, resumed->points_to_support_occurrences,
             resumed->escape_facts, resumed->pending_dependencies,
-            semantic_table_spill_options_);
+            semantic_table_spill_options_, {}, &resumed->fields);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -19609,7 +19620,7 @@ public:
 
         auto projected = std::make_shared<ProgramSemanticModel>(machine_model);
         // Replacement semantics prevent facts from an earlier client overlay from becoming their own support.
-        std::erase_if(projected->fields, [](const SemanticFieldObservation& field) {
+        projected->fields.erase_if([](const SemanticFieldObservation& field) {
             return !field.user_hypothesis_id.empty();
         });
         std::erase_if(projected->relations, [](const SemanticRelationFact& relation) {
@@ -19736,7 +19747,7 @@ public:
             projected->semantic_domains, projected->semantic_domain_members, projected->semantic_domain_rules,
             projected->points_to_facts, projected->points_to_support_occurrences,
             projected->escape_facts, projected->pending_dependencies,
-            semantic_table_spill_options_);
+            semantic_table_spill_options_, {}, &projected->fields);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());
@@ -20410,7 +20421,9 @@ public:
                 if (field_index < model.fields.size())
                     matches.push_back(model.fields[field_index]);
         } else {
-            matches = model.fields;
+            matches.reserve(model.fields.size());
+            for (const auto& field : model.fields.views())
+                matches.push_back(field.to_value());
         }
         auto result = make_fact_page(std::move(matches), page);
         span.attribute("class_recovery.field_match_count", static_cast<std::int64_t>(result.total_count));
@@ -21592,7 +21605,7 @@ public:
             indexed_model->semantic_domain_rules,
             indexed_model->points_to_facts, indexed_model->points_to_support_occurrences,
             indexed_model->escape_facts, indexed_model->pending_dependencies,
-            semantic_table_spill_options_, tracked_probe);
+            semantic_table_spill_options_, tracked_probe, &indexed_model->fields);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
             return std::unexpected(query_index_spill.error());

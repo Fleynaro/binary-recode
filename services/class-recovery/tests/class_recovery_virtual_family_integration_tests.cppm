@@ -736,11 +736,15 @@ TEST(ClassRecoveryVirtualFamilyIntegration, KeepsVtableSlotOffsetOutOfInstanceFi
     /// @param operation_occurrence Durable operation occurrence owning the LOAD.
     /// @return Non-projected field observation, or null if the access has no direct field row.
     /// @pre operation_occurrence belongs to the current immutable semantic-model generation.
+    std::deque<SemanticFieldObservation> retained_field_rows;
     const auto field_for_access = [&](std::uint32_t operation_occurrence) -> const SemanticFieldObservation* {
         const auto found = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
             return field.operation_occurrence == operation_occurrence && !field.projection_source_field;
         });
-        return found == model.fields.end() ? nullptr : &*found;
+        if (found == model.fields.end())
+            return nullptr;
+        retained_field_rows.push_back(*found);
+        return &retained_field_rows.back();
     };
     const auto* vptr_field = field_for_access(*vptr_read_occurrence);
     const auto* table_slot_field = field_for_access(*table_slot_read_occurrence);

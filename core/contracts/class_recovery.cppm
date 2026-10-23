@@ -1299,6 +1299,674 @@ struct SemanticFieldObservation final {
     std::optional<std::int64_t> projection_byte_displacement;
 };
 
+/// Fixed-layout row for one field observation; payload coordinates refer to flat generation-owned arenas.
+/// Keeping this row trivially copyable lets the service spill canonical field facts without persisting C++ pointers,
+/// allocator state, or one nested allocation per observation.
+struct SemanticFieldObservationRow final {
+    /// Candidate object group that owns this relative access.
+    std::uint32_t owner_group{};
+    /// Signed byte displacement from the object or rebased subobject origin.
+    std::int64_t byte_offset{};
+    /// Physical byte width of the source memory operation.
+    std::uint32_t access_width_bytes{};
+    /// First bit of a contiguous logical memory range, or zero when absent.
+    std::uint32_t logical_begin_bit{};
+    /// Exclusive end bit of a contiguous logical memory range, or zero when absent.
+    std::uint32_t logical_end_bit{};
+    /// First mapping row in the flat value-to-memory bit-map arena.
+    std::uint32_t bit_mapping_offset{};
+    /// Number of mapping rows in the flat value-to-memory bit-map arena.
+    std::uint32_t bit_mapping_count{};
+    /// Signed byte stride for a proven affine array access, or zero when absent.
+    std::int64_t array_stride_bytes{};
+    /// First address-index term in the flat affine-term arena.
+    std::uint32_t address_term_offset{};
+    /// Number of address-index terms in the flat affine-term arena.
+    std::uint32_t address_term_count{};
+    /// Source access operation occurrence retained for provenance.
+    std::uint32_t operation_occurrence{};
+    /// Logical contents occurrence, or the invalid-index sentinel when absent.
+    std::uint32_t content_occurrence{std::numeric_limits<std::uint32_t>::max()};
+    /// First byte in the flat guard-text arena.
+    std::uint32_t guard_text_offset{};
+    /// Guard-text byte count.
+    std::uint32_t guard_text_size{};
+    /// Strength of field ownership and byte-offset evidence.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+    /// Context row qualifying this access, or the invalid-index sentinel when absent.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// First byte in the flat client-hypothesis-text arena.
+    std::uint32_t hypothesis_text_offset{};
+    /// Client-hypothesis-text byte count.
+    std::uint32_t hypothesis_text_size{};
+    /// Immediate source field row for call-projected observations, or the invalid-index sentinel.
+    std::uint32_t projection_source_field{std::numeric_limits<std::uint32_t>::max()};
+    /// Call operation occurrence for a projected field, or the invalid-index sentinel.
+    std::uint32_t projection_call_occurrence{std::numeric_limits<std::uint32_t>::max()};
+    /// Actual pointer argument occurrence for a projected field, or the invalid-index sentinel.
+    std::uint32_t projection_actual_occurrence{std::numeric_limits<std::uint32_t>::max()};
+    /// Signed pointer displacement for a projected field, meaningful when its flag is set.
+    std::int64_t projection_byte_displacement{};
+    /// Presence flags for optional values and write direction.
+    std::uint16_t flags{};
+};
+static_assert(std::is_trivially_copyable_v<SemanticFieldObservationRow>);
+
+/// Read-only allocation-free view over one packed field row and its flat payload ranges.
+/// The view is valid while its parent field table remains unchanged and alive.
+struct SemanticFieldObservationView final {
+    /// Candidate owner group for this relative offset.
+    std::uint32_t owner_group{};
+    /// Signed byte displacement from the current owner or rebased subobject origin.
+    std::int64_t byte_offset{};
+    /// Physical memory access width, in bytes.
+    std::uint32_t access_width_bytes{};
+    /// One contiguous physical memory range, absent for whole or scattered accesses.
+    std::optional<SemanticBitRange> logical_bits;
+    /// Coordinate-paired mappings between logical value bits and physical memory bits.
+    std::span<const SemanticBitRangeMapping> bit_mappings;
+    /// Byte stride for an affine indexed access, when proven.
+    std::optional<std::int64_t> array_stride_bytes;
+    /// Independent dynamic address terms for this field path.
+    std::span<const SemanticAddressIndexTerm> address_terms;
+    /// Source access operation occurrence.
+    std::uint32_t operation_occurrence{};
+    /// SSA value occurrence carrying logical field contents, when available.
+    std::optional<std::uint32_t> content_occurrence;
+    /// Local guard rendering retained for display.
+    std::string_view guard;
+    /// Strength of field ownership and offset evidence.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+    /// Context fact qualifying this access, or UINT32_MAX when absent.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// True when the memory operation writes the represented bytes.
+    bool is_write{};
+    /// Stable client hypothesis identity; empty for machine-only facts.
+    std::string_view user_hypothesis_id;
+    /// Immediate prior field row in a call-projection provenance chain.
+    std::optional<std::uint32_t> projection_source_field;
+    /// Call operation occurrence that supplies the projected receiver.
+    std::optional<std::uint32_t> projection_call_occurrence;
+    /// Actual argument occurrence paired with the projected callee formal.
+    std::optional<std::uint32_t> projection_actual_occurrence;
+    /// Caller-side pointer displacement composed with the source field offset.
+    std::optional<std::int64_t> projection_byte_displacement;
+
+    /// Reconstructs the owning public contract for APIs that require retained strings and vectors.
+    /// @return Full independent field observation with copied payloads.
+    [[nodiscard]] SemanticFieldObservation to_value() const {
+        SemanticFieldObservation value;
+        value.owner_group = owner_group;
+        value.byte_offset = byte_offset;
+        value.access_width_bytes = access_width_bytes;
+        value.logical_bits = logical_bits;
+        value.bit_mappings.assign(bit_mappings.begin(), bit_mappings.end());
+        value.array_stride_bytes = array_stride_bytes;
+        value.address_terms.assign(address_terms.begin(), address_terms.end());
+        value.operation_occurrence = operation_occurrence;
+        value.content_occurrence = content_occurrence;
+        value.guard = std::string{guard};
+        value.strength = strength;
+        value.context_id = context_id;
+        value.is_write = is_write;
+        value.user_hypothesis_id = std::string{user_hypothesis_id};
+        value.projection_source_field = projection_source_field;
+        value.projection_call_occurrence = projection_call_occurrence;
+        value.projection_actual_occurrence = projection_actual_occurrence;
+        value.projection_byte_displacement = projection_byte_displacement;
+        return value;
+    }
+};
+
+/// Stores canonical field observations as fixed scalar rows plus flat typed payload arenas.
+/// Construction is append-only except for guard and hypothesis text replacement; copies share immutable spill owners
+/// through SemanticRowTable and detach before a later projection mutates row membership.
+class SemanticFieldObservationTable final {
+private:
+    /// Encodes presence without inflating each fixed row with several optional-value wrappers.
+    enum Flag : std::uint16_t {
+        has_logical_bits = 1U << 0U,
+        has_array_stride = 1U << 1U,
+        has_content_occurrence = 1U << 2U,
+        is_write = 1U << 3U,
+        has_projection_source = 1U << 4U,
+        has_projection_call = 1U << 5U,
+        has_projection_actual = 1U << 6U,
+        has_projection_displacement = 1U << 7U,
+    };
+
+public:
+    /// Row type exposed by materializing iteration for compatibility with owning client contracts.
+    using value_type = SemanticFieldObservation;
+
+    /// Input iterator that materializes one owning row when dereferenced.
+    /// Hot service scans should use `views()` to avoid rebuilding nested payloads per row.
+    class const_iterator final {
+    public:
+        /// Declares the owner value yielded by this iterator.
+        using value_type = SemanticFieldObservation;
+        /// Difference type used by standard input-range algorithms.
+        using difference_type = std::ptrdiff_t;
+        /// Input iterator category reflects that dereference replaces this cursor's cached owning value.
+        using iterator_concept = std::input_iterator_tag;
+        /// Legacy category that avoids promising stable references across cursor advancement.
+        using iterator_category = std::input_iterator_tag;
+        /// Reference type is the cursor's read-only materialization cache.
+        using reference = const value_type&;
+        /// Pointer type addresses the iterator's most recent cached materialization.
+        using pointer = const value_type*;
+
+        /// Creates an unbound cursor required by standard iterator concepts.
+        const_iterator() = default;
+
+        /// Creates an end or row-position cursor owned by one field table.
+        /// @param table Parent table whose rows this cursor reads.
+        /// @param index Dense field row index, including the one-past-end position.
+        const_iterator(const SemanticFieldObservationTable* table, std::size_t index) noexcept
+            : table_{table}, index_{index} {}
+
+        /// Materializes the current owning row into this cursor's stable cache.
+        /// @return A complete row whose variable-size payloads own their bytes; advancing and dereferencing this
+        ///         cursor may replace the cached value.
+        reference operator*() const {
+            cached_row_ = table_->get(index_);
+            return cached_row_;
+        }
+
+        /// Materializes a row for ordinary pointer-style iterator access.
+        /// @return Pointer valid until this iterator is dereferenced or advanced again.
+        pointer operator->() const { return &operator*(); }
+
+        /// Advances to the next dense field row.
+        /// @return This cursor after advancement.
+        const_iterator& operator++() noexcept {
+            ++index_;
+            return *this;
+        }
+
+        /// Advances to the next dense field row while preserving the prior cursor value.
+        /// @return The cursor value from before advancement.
+        const_iterator operator++(int) noexcept {
+            auto previous = *this;
+            ++*this;
+            return previous;
+        }
+
+        /// Compares table identity and dense row index.
+        /// @param left Cursor on the left side of the comparison.
+        /// @param right Cursor on the right side of the comparison.
+        /// @return True when both cursors name the same position in the same table.
+        friend bool operator==(const const_iterator& left, const const_iterator& right) noexcept {
+            return left.table_ == right.table_ && left.index_ == right.index_;
+        }
+
+        /// Computes a same-table dense row distance for indexed provenance calculations.
+        /// @param left Cursor whose index is the minuend.
+        /// @param right Cursor whose index is the subtrahend.
+        /// @return Signed row count between the cursors.
+        friend difference_type operator-(const const_iterator& left, const const_iterator& right) noexcept {
+            return static_cast<difference_type>(left.index_) - static_cast<difference_type>(right.index_);
+        }
+
+    private:
+        /// Parent row table; cursors do not outlive its model generation.
+        const SemanticFieldObservationTable* table_{};
+        /// Dense position into the parent table.
+        std::size_t index_{};
+        /// Per-cursor owner used only for `operator->` compatibility.
+        mutable value_type cached_row_;
+    };
+
+    /// Creates an empty field table ready for canonical construction.
+    SemanticFieldObservationTable() = default;
+
+    /// Copies resident arenas or shares the immutable row mapping pinned by the source.
+    /// @param other Existing field table whose row sequence is copied exactly.
+    SemanticFieldObservationTable(const SemanticFieldObservationTable& other) = default;
+
+    /// Copies resident arenas or shares the immutable row mapping pinned by the source.
+    /// @param other Existing table whose row sequence replaces this value.
+    /// @return This table after replacement.
+    SemanticFieldObservationTable& operator=(const SemanticFieldObservationTable& other) = default;
+
+    /// Transfers fixed rows and their payload arenas without copying nested field data.
+    /// @param other Table whose storage is transferred.
+    SemanticFieldObservationTable(SemanticFieldObservationTable&& other) noexcept = default;
+
+    /// Transfers fixed rows and their payload arenas without copying nested field data.
+    /// @param other Table whose storage replaces this value.
+    /// @return This table after replacement.
+    SemanticFieldObservationTable& operator=(SemanticFieldObservationTable&& other) noexcept = default;
+
+    /// Returns the number of canonical field observations.
+    /// @return Dense row count shared by all side arenas' range references.
+    [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+
+    /// Reports whether the field fact table has no observations.
+    /// @return True when its row count is zero.
+    [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+
+    /// Reports whether all fixed and payload rows are currently supplied by external backing.
+    /// @return True when the table's fixed row table is mapped rather than resident.
+    [[nodiscard]] bool is_backed() const noexcept { return rows_.is_backed(); }
+
+    /// Reports fixed and flat payload bytes supplied by the external backing owner.
+    /// @return Sum of row and arena bytes, excluding file headers and alignment padding.
+    [[nodiscard]] std::uint64_t backed_bytes() const noexcept {
+        return rows_.backed_bytes() + bit_mappings_.backed_bytes() + address_terms_.backed_bytes() +
+               text_bytes_.backed_bytes();
+    }
+
+    /// Reports currently resident vector capacity for all four canonical table segments.
+    /// @return Row and side-arena capacity bytes, excluding allocator metadata.
+    [[nodiscard]] std::uint64_t resident_capacity_bytes() const noexcept {
+        const auto byte_count = [](std::size_t count, std::size_t width) {
+            constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+            if (count > std::numeric_limits<std::uint64_t>::max() / width)
+                return maximum;
+            return static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(width);
+        };
+        const auto add = [](std::uint64_t left, std::uint64_t right) {
+            constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+            return right > maximum - left ? maximum : left + right;
+        };
+        return add(add(byte_count(rows_.capacity(), sizeof(SemanticFieldObservationRow)),
+                       byte_count(bit_mappings_.capacity(), sizeof(SemanticBitRangeMapping))),
+                   add(byte_count(address_terms_.capacity(), sizeof(SemanticAddressIndexTerm)),
+                       byte_count(text_bytes_.capacity(), sizeof(char))));
+    }
+
+    /// Returns a non-owning view over all field facts for allocation-free service scans.
+    /// @return Repeatable input range of lightweight views valid while this table is unchanged.
+    [[nodiscard]] auto views() const {
+        return std::views::iota(std::size_t{0U}, size()) |
+               std::views::transform([this](std::size_t index) { return view(index); });
+    }
+
+    /// Returns an owning field value reconstructed from one canonical row and its arenas.
+    /// @param index Dense field row index.
+    /// @return Full value-owned field fact for clients, builders, or snapshots.
+    /// @errors Throws std::out_of_range when the row index is not present.
+    [[nodiscard]] SemanticFieldObservation get(std::size_t index) const {
+        const auto row = rows_[index];
+        SemanticFieldObservation value;
+        const auto row_has = [&](Flag flag) { return (row.flags & static_cast<std::uint16_t>(flag)) != 0U; };
+        value.owner_group = row.owner_group;
+        value.byte_offset = row.byte_offset;
+        value.access_width_bytes = row.access_width_bytes;
+        if (row_has(has_logical_bits))
+            value.logical_bits = SemanticBitRange{row.logical_begin_bit, row.logical_end_bit};
+        const auto mappings = arena_range(bit_mappings_, row.bit_mapping_offset, row.bit_mapping_count);
+        value.bit_mappings.assign(mappings.begin(), mappings.end());
+        if (row_has(has_array_stride))
+            value.array_stride_bytes = row.array_stride_bytes;
+        const auto terms = arena_range(address_terms_, row.address_term_offset, row.address_term_count);
+        value.address_terms.assign(terms.begin(), terms.end());
+        value.operation_occurrence = row.operation_occurrence;
+        if (row_has(has_content_occurrence))
+            value.content_occurrence = row.content_occurrence;
+        value.guard = copy_text(row.guard_text_offset, row.guard_text_size);
+        value.strength = row.strength;
+        value.context_id = row.context_id;
+        value.is_write = row_has(is_write);
+        value.user_hypothesis_id = copy_text(row.hypothesis_text_offset, row.hypothesis_text_size);
+        if (row_has(has_projection_source))
+            value.projection_source_field = row.projection_source_field;
+        if (row_has(has_projection_call))
+            value.projection_call_occurrence = row.projection_call_occurrence;
+        if (row_has(has_projection_actual))
+            value.projection_actual_occurrence = row.projection_actual_occurrence;
+        if (row_has(has_projection_displacement))
+            value.projection_byte_displacement = row.projection_byte_displacement;
+        return value;
+    }
+
+    /// Returns a checked, allocation-free view over one canonical field observation.
+    /// @param index Dense field row index.
+    /// @return View whose ranges and text point into this table's flat arenas.
+    /// @errors Throws std::out_of_range when the row index is not present.
+    [[nodiscard]] SemanticFieldObservationView view(std::size_t index) const {
+        const auto row = rows_[index];
+        const auto row_has = [&](Flag flag) { return (row.flags & static_cast<std::uint16_t>(flag)) != 0U; };
+        return SemanticFieldObservationView{
+            .owner_group = row.owner_group,
+            .byte_offset = row.byte_offset,
+            .access_width_bytes = row.access_width_bytes,
+            .logical_bits = row_has(has_logical_bits)
+                                ? std::optional<SemanticBitRange>{
+                                      SemanticBitRange{row.logical_begin_bit, row.logical_end_bit}}
+                                : std::nullopt,
+            .bit_mappings = arena_range(bit_mappings_, row.bit_mapping_offset, row.bit_mapping_count),
+            .array_stride_bytes = row_has(has_array_stride)
+                                      ? std::optional<std::int64_t>{row.array_stride_bytes}
+                                      : std::nullopt,
+            .address_terms = arena_range(address_terms_, row.address_term_offset, row.address_term_count),
+            .operation_occurrence = row.operation_occurrence,
+            .content_occurrence = row_has(has_content_occurrence)
+                                      ? std::optional<std::uint32_t>{row.content_occurrence}
+                                      : std::nullopt,
+            .guard = view_text(row.guard_text_offset, row.guard_text_size),
+            .strength = row.strength,
+            .context_id = row.context_id,
+            .is_write = row_has(is_write),
+            .user_hypothesis_id = view_text(row.hypothesis_text_offset, row.hypothesis_text_size),
+            .projection_source_field = row_has(has_projection_source)
+                                           ? std::optional<std::uint32_t>{row.projection_source_field}
+                                           : std::nullopt,
+            .projection_call_occurrence = row_has(has_projection_call)
+                                              ? std::optional<std::uint32_t>{row.projection_call_occurrence}
+                                              : std::nullopt,
+            .projection_actual_occurrence = row_has(has_projection_actual)
+                                                ? std::optional<std::uint32_t>{row.projection_actual_occurrence}
+                                                : std::nullopt,
+            .projection_byte_displacement = row_has(has_projection_displacement)
+                                                ? std::optional<std::int64_t>{row.projection_byte_displacement}
+                                                : std::nullopt,
+        };
+    }
+
+    /// Reads one row through the owning value interface used by existing callers.
+    /// @param index Dense field row index.
+    /// @return Complete value-owned field observation.
+    /// @errors Throws std::out_of_range when the row index is not present.
+    [[nodiscard]] SemanticFieldObservation operator[](std::size_t index) const { return get(index); }
+
+    /// Returns an iterator to the first owning field row.
+    /// @return Cursor at row zero.
+    [[nodiscard]] const_iterator begin() const noexcept { return const_iterator{this, 0U}; }
+
+    /// Returns an iterator one past the final owning field row.
+    /// @return Cursor at the table's current size.
+    [[nodiscard]] const_iterator end() const noexcept { return const_iterator{this, size()}; }
+
+    /// Returns the first owning field row.
+    /// @return A complete row value.
+    /// @errors Throws std::out_of_range when the table is empty.
+    [[nodiscard]] SemanticFieldObservation front() const { return get(0U); }
+
+    /// Returns the final owning field row.
+    /// @return A complete row value.
+    /// @errors Throws std::out_of_range when the table is empty.
+    [[nodiscard]] SemanticFieldObservation back() const {
+        if (empty())
+            throw std::out_of_range{"The final semantic field row was requested from an empty table"};
+        return get(size() - 1U);
+    }
+
+    /// Reserves fixed row capacity before a known append batch.
+    /// @param count Minimum number of rows to reserve.
+    /// @return No value.
+    void reserve(std::size_t count) { rows_.reserve(count); }
+
+    /// Encodes one owning field fact into its fixed row and flat payload arenas.
+    /// @param value Complete source fact whose variable payload ownership is transferred where possible.
+    /// @return No value; the new dense row index is the previous size.
+    /// @errors Throws std::length_error when an arena range cannot fit its 32-bit compact handle.
+    void push_back(SemanticFieldObservation value) {
+        SemanticFieldObservationRow row;
+        row.owner_group = value.owner_group;
+        row.byte_offset = value.byte_offset;
+        row.access_width_bytes = value.access_width_bytes;
+        if (value.logical_bits) {
+            row.flags |= has_logical_bits;
+            row.logical_begin_bit = value.logical_bits->begin_bit;
+            row.logical_end_bit = value.logical_bits->end_bit;
+        }
+        row.bit_mapping_offset = checked_offset(bit_mappings_.size());
+        row.bit_mapping_count = checked_count(value.bit_mappings.size());
+        bit_mappings_.append_range(std::make_move_iterator(value.bit_mappings.begin()),
+                                   std::make_move_iterator(value.bit_mappings.end()));
+        if (value.array_stride_bytes) {
+            row.flags |= has_array_stride;
+            row.array_stride_bytes = *value.array_stride_bytes;
+        }
+        row.address_term_offset = checked_offset(address_terms_.size());
+        row.address_term_count = checked_count(value.address_terms.size());
+        address_terms_.append_range(std::make_move_iterator(value.address_terms.begin()),
+                                    std::make_move_iterator(value.address_terms.end()));
+        row.operation_occurrence = value.operation_occurrence;
+        if (value.content_occurrence) {
+            row.flags |= has_content_occurrence;
+            row.content_occurrence = *value.content_occurrence;
+        }
+        append_text(value.guard, row.guard_text_offset, row.guard_text_size);
+        row.strength = value.strength;
+        row.context_id = value.context_id;
+        if (value.is_write)
+            row.flags |= is_write;
+        append_text(value.user_hypothesis_id, row.hypothesis_text_offset, row.hypothesis_text_size);
+        if (value.projection_source_field) {
+            row.flags |= has_projection_source;
+            row.projection_source_field = *value.projection_source_field;
+        }
+        if (value.projection_call_occurrence) {
+            row.flags |= has_projection_call;
+            row.projection_call_occurrence = *value.projection_call_occurrence;
+        }
+        if (value.projection_actual_occurrence) {
+            row.flags |= has_projection_actual;
+            row.projection_actual_occurrence = *value.projection_actual_occurrence;
+        }
+        if (value.projection_byte_displacement) {
+            row.flags |= has_projection_displacement;
+            row.projection_byte_displacement = *value.projection_byte_displacement;
+        }
+        rows_.push_back(std::move(row));
+    }
+
+    /// Appends one snapshot batch while rebasing its arena handles into this table's dense coordinates.
+    /// @param source Source batch table whose rows are appended in their original order.
+    /// @return No value; source is cleared after a successful nonempty append.
+    /// @pre Source and destination are distinct table objects.
+    /// @errors Throws std::length_error if any combined arena exceeds the compact 32-bit handle range.
+    /// @sideeffects The empty-destination fast path transfers all resident or mapped segments without decoding rows.
+    void append_from(SemanticFieldObservationTable& source) {
+        if (this == &source || source.empty())
+            return;
+        if (empty() && bit_mappings_.empty() && address_terms_.empty() && text_bytes_.empty()) {
+            *this = std::move(source);
+            return;
+        }
+
+        const auto row_base = rows_.size();
+        const auto mapping_base = checked_offset(bit_mappings_.size());
+        const auto address_term_base = checked_offset(address_terms_.size());
+        const auto text_base = checked_offset(text_bytes_.size());
+        const auto ensure_combined_count = [](std::uint32_t base, std::size_t additional) {
+            if (additional > std::numeric_limits<std::uint32_t>::max() - base)
+                throw std::length_error{"Combined semantic field payload exceeds compact arena handles"};
+        };
+        ensure_combined_count(checked_count(row_base), source.size());
+        ensure_combined_count(mapping_base, source.bit_mappings_.size());
+        ensure_combined_count(address_term_base, source.address_terms_.size());
+        ensure_combined_count(text_base, source.text_bytes_.size());
+
+        rows_.reserve_for_append(source.size());
+        bit_mappings_.reserve_for_append(source.bit_mappings_.size());
+        address_terms_.reserve_for_append(source.address_terms_.size());
+        text_bytes_.reserve_for_append(source.text_bytes_.size());
+        for (const auto& source_row : source.rows_) {
+            auto row = source_row;
+            row.bit_mapping_offset += mapping_base;
+            row.address_term_offset += address_term_base;
+            row.guard_text_offset += text_base;
+            row.hypothesis_text_offset += text_base;
+            rows_.push_back(std::move(row));
+        }
+        bit_mappings_.append_range(source.bit_mappings_.begin(), source.bit_mappings_.end());
+        address_terms_.append_range(source.address_terms_.begin(), source.address_terms_.end());
+        text_bytes_.append_range(source.text_bytes_.begin(), source.text_bytes_.end());
+        source.clear();
+    }
+
+    /// Replaces only the guard text range while preserving stable field identity and other payload references.
+    /// @param index Dense field row to update.
+    /// @param text New normalized guard rendering.
+    /// @return No value; the previous arena bytes remain unreachable until final table spill/rebuild.
+    /// @errors Throws std::out_of_range for an invalid row and std::length_error for an oversized arena.
+    void replace_guard(std::size_t index, std::string_view text) {
+        auto row = rows_[index];
+        append_text(text, row.guard_text_offset, row.guard_text_size);
+        rows_.replace(index, row);
+    }
+
+    /// Replaces only the client hypothesis identity for one field row.
+    /// @param index Dense field row to update.
+    /// @param text New stable hypothesis identity, or empty for a machine-only fact.
+    /// @return No value; the previous arena bytes remain unreachable until final table spill/rebuild.
+    /// @errors Throws std::out_of_range for an invalid row and std::length_error for an oversized arena.
+    void replace_hypothesis(std::size_t index, std::string_view text) {
+        auto row = rows_[index];
+        append_text(text, row.hypothesis_text_offset, row.hypothesis_text_size);
+        rows_.replace(index, row);
+    }
+
+    /// Replaces the optional callsite handle used to validate projected field provenance.
+    /// @param index Dense field row whose callsite handle changes.
+    /// @param occurrence New call operation occurrence, or no value to model missing provenance.
+    /// @return No value; the row keeps its stable field identity and all non-callsite payload ranges.
+    /// @errors Throws std::out_of_range when the row index is not present.
+    void replace_projection_call_occurrence(std::size_t index, std::optional<std::uint32_t> occurrence) {
+        auto row = rows_[index];
+        if (occurrence) {
+            row.flags |= has_projection_call;
+            row.projection_call_occurrence = *occurrence;
+        } else {
+            row.flags &= static_cast<std::uint16_t>(~has_projection_call);
+            row.projection_call_occurrence = std::numeric_limits<std::uint32_t>::max();
+        }
+        rows_.replace(index, row);
+    }
+
+    /// Replaces the path context, display guard, and certainty for one existing machine access.
+    /// @param index Dense field row whose path evidence was refined.
+    /// @param context_id Canonical context row selected by the memory-state resolver.
+    /// @param guard Normalized guard text for that selected path.
+    /// @param strength Resulting evidence certainty after path refinement.
+    /// @return No value; access identity, bit coordinates, and provenance handles remain unchanged.
+    /// @errors Throws std::out_of_range for an invalid row and std::length_error for an oversized text arena.
+    void replace_context_and_guard(std::size_t index, std::uint32_t context_id, std::string_view guard,
+                                   SemanticEvidenceStrength strength) {
+        auto row = rows_[index];
+        append_text(guard, row.guard_text_offset, row.guard_text_size);
+        row.context_id = context_id;
+        row.strength = strength;
+        rows_.replace(index, row);
+    }
+
+    /// Removes rows matching a predicate by rebuilding all flat ranges in dense order.
+    /// @tparam Predicate Callable accepting a const owning field observation.
+    /// @param predicate Returns true for rows to discard.
+    /// @return No value; every retained row receives fresh compact arena ranges.
+    /// @sideeffects Allocates a replacement table before releasing this table's previous resident or mapped storage.
+    template <typename Predicate>
+    void erase_if(Predicate predicate) {
+        SemanticFieldObservationTable replacement;
+        replacement.reserve(size());
+        for (const auto& row : *this)
+            if (!predicate(row))
+                replacement.push_back(row);
+        *this = std::move(replacement);
+    }
+
+    /// Releases every resident or externally backed row and payload segment.
+    /// @return No value; the table becomes empty and ready for construction.
+    void clear() noexcept {
+        rows_.clear();
+        bit_mappings_.clear();
+        address_terms_.clear();
+        text_bytes_.clear();
+    }
+
+    /// Exposes the fixed row segment to the service-owned spill writer.
+    /// @return Mutable row segment; callers may only bind it as part of an atomic multi-segment spill.
+    [[nodiscard]] SemanticRowTable<SemanticFieldObservationRow>& row_segment() noexcept { return rows_; }
+
+    /// Exposes the flat bit-map segment to the service-owned spill writer.
+    /// @return Mutable bit-map segment paired with the same owner as the fixed rows.
+    [[nodiscard]] SemanticRowTable<SemanticBitRangeMapping>& bit_mapping_segment() noexcept { return bit_mappings_; }
+
+    /// Exposes the flat affine-term segment to the service-owned spill writer.
+    /// @return Mutable address-term segment paired with the same owner as the fixed rows.
+    [[nodiscard]] SemanticRowTable<SemanticAddressIndexTerm>& address_term_segment() noexcept { return address_terms_; }
+
+    /// Exposes the flat UTF-8 text segment to the service-owned spill writer.
+    /// @return Mutable text-byte segment paired with the same owner as the fixed rows.
+    [[nodiscard]] SemanticRowTable<char>& text_segment() noexcept { return text_bytes_; }
+
+private:
+    /// Converts a flat arena start into its fixed-width row handle.
+    /// @param size Current arena row count.
+    /// @return Checked 32-bit offset.
+    /// @errors Throws std::length_error when the handle space is exhausted.
+    [[nodiscard]] static std::uint32_t checked_offset(std::size_t size) {
+        return checked_count(size);
+    }
+
+    /// Converts a payload length into its fixed-width row count.
+    /// @param size Payload element count.
+    /// @return Checked 32-bit count.
+    /// @errors Throws std::length_error when the compact count cannot represent the payload.
+    [[nodiscard]] static std::uint32_t checked_count(std::size_t size) {
+        if (size > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error{"Semantic field payload exceeds the compact 32-bit arena range"};
+        return static_cast<std::uint32_t>(size);
+    }
+
+    /// Returns a typed payload subrange without forming a pointer from an empty arena.
+    /// @tparam Row Fixed-layout arena row type.
+    /// @param table Arena containing the requested payload.
+    /// @param offset First payload row.
+    /// @param count Number of payload rows.
+    /// @return Empty or bounded read-only span into the arena.
+    template <typename Row>
+    [[nodiscard]] static std::span<const Row> arena_range(const SemanticRowTable<Row>& table,
+                                                          std::uint32_t offset, std::uint32_t count) noexcept {
+        if (count == 0U)
+            return {};
+        return std::span<const Row>{table.data() + offset, static_cast<std::size_t>(count)};
+    }
+
+    /// Appends text bytes without per-observation heap allocations.
+    /// @param text Text to preserve exactly as UTF-8 bytes.
+    /// @param offset Receives the first byte offset in the flat text arena.
+    /// @param count Receives the encoded byte length.
+    /// @return No value; empty strings use a zero-length range.
+    /// @errors Throws std::length_error when the flat text arena range exceeds 32-bit handles.
+    void append_text(std::string_view text, std::uint32_t& offset, std::uint32_t& count) {
+        offset = checked_offset(text_bytes_.size());
+        count = checked_count(text.size());
+        text_bytes_.append_range(text.begin(), text.end());
+    }
+
+    /// Returns a view over an arena string while avoiding null-pointer arithmetic for empty strings.
+    /// @param offset First byte of the string.
+    /// @param count Encoded byte length.
+    /// @return Empty view or the exact stored byte sequence.
+    [[nodiscard]] std::string_view view_text(std::uint32_t offset, std::uint32_t count) const noexcept {
+        return count == 0U ? std::string_view{}
+                           : std::string_view{text_bytes_.data() + offset, static_cast<std::size_t>(count)};
+    }
+
+    /// Reconstructs an owning string from its flat arena range.
+    /// @param offset First byte of the string.
+    /// @param count Encoded byte length.
+    /// @return Copy of the exact text payload.
+    [[nodiscard]] std::string copy_text(std::uint32_t offset, std::uint32_t count) const {
+        const auto view = view_text(offset, count);
+        return std::string{view};
+    }
+
+    /// Fixed-size semantic field coordinates and provenance handles.
+    SemanticRowTable<SemanticFieldObservationRow> rows_;
+    /// Flat value-to-memory range mappings shared by all field rows.
+    SemanticRowTable<SemanticBitRangeMapping> bit_mappings_;
+    /// Flat affine address-index terms shared by all field rows.
+    SemanticRowTable<SemanticAddressIndexTerm> address_terms_;
+    /// Flat guard and client-hypothesis UTF-8 bytes addressed by row ranges.
+    SemanticRowTable<char> text_bytes_;
+};
+
 /// Classifies the address overlap between two machine-observed memory ranges.
 enum class SemanticMemoryAliasKind : std::uint8_t {
     /// Complete address evidence proves that the two byte ranges are disjoint.
@@ -1988,8 +2656,8 @@ struct ProgramSemanticModel final {
     std::vector<SemanticAbstractRegion> abstract_regions;
     /// Deduplicated observed layout signatures for downstream type and class projections.
     std::vector<SemanticObservedLayoutShape> observed_layout_shapes;
-    /// Machine-grounded field and packed-range observations.
-    std::vector<SemanticFieldObservation> fields;
+    /// Machine-grounded field and packed-range observations in fixed rows with flat variable-payload arenas.
+    SemanticFieldObservationTable fields;
     /// Current memory values at selected access points, with separate reaching STORE alternatives.
     std::vector<SemanticMemoryStateFact> memory_state_facts;
     /// Domain-separated identity of the immutable model generation that owns these whole-program memory facts.
