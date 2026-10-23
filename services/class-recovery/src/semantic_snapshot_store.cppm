@@ -12,7 +12,11 @@ module;
 #endif
 #include <Windows.h>
 #else
-#error "FileSemanticSnapshotStore currently requires the Windows LockFileEx repository lock."
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 export module recode.service.class_recovery.snapshot_store;
@@ -154,6 +158,8 @@ public:
         span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
                        static_cast<std::int64_t>(process_lock->attempts()));
         span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+        span.attribute("class_recovery.snapshot_store.repository_lock_backend",
+                       std::string{repository_lock_backend});
         span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
         auto locked_cancellation = check_cancellation("cancelled_after_repository_lock");
         if (!locked_cancellation) {
@@ -434,6 +440,8 @@ public:
         span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
                        static_cast<std::int64_t>(process_lock->attempts()));
         span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+        span.attribute("class_recovery.snapshot_store.repository_lock_backend",
+                       std::string{repository_lock_backend});
         span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", false);
 
         auto recovery_required = quota_ledger_.needs_initialization_or_recovery();
@@ -469,6 +477,9 @@ public:
                            static_cast<std::int64_t>(process_lock->wait_milliseconds()));
             span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
                            static_cast<std::int64_t>(process_lock->attempts()));
+            span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+            span.attribute("class_recovery.snapshot_store.repository_lock_backend",
+                           std::string{repository_lock_backend});
             span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
             auto initialized = initialize_and_recover_locked({}, span);
             if (!initialized) {
@@ -548,6 +559,8 @@ public:
         span.attribute("class_recovery.snapshot_store.repository_lock_attempts",
                        static_cast<std::int64_t>(acquired_lock->attempts()));
         span.attribute("class_recovery.snapshot_store.cross_process_lock_acquired", true);
+        span.attribute("class_recovery.snapshot_store.repository_lock_backend",
+                       std::string{repository_lock_backend});
         span.attribute("class_recovery.snapshot_store.repository_lock_exclusive", true);
 
         auto initialized = initialize_and_recover_locked({}, span);
@@ -832,12 +845,19 @@ private:
     static constexpr std::string_view snapshot_file_name{"snapshot.psm"};
     /// Keeps the configured artifact limit no larger than the codec's current portable JSON bound.
     static constexpr std::size_t maximum_supported_snapshot_bytes{256U * 1024U * 1024U};
-    /// A zero-length lock file gives Windows a stable byte range for kernel-managed cross-process exclusion.
+    /// One stable repository file anchors the platform's kernel-managed shared/exclusive process lock.
     static constexpr std::string_view repository_lock_file_name{".semantic-snapshot-store.lock"};
     /// Waits are bounded so a terminated or wedged peer cannot stall repository callers forever.
     static constexpr std::chrono::milliseconds maximum_repository_lock_wait{30000};
     /// Retry spacing bounds cancellation latency while avoiding a hot poll loop under process contention.
     static constexpr std::chrono::milliseconds repository_lock_retry_interval{5};
+#if defined(_WIN32)
+    /// Bounded backend category used to distinguish the native locking primitive in lifecycle telemetry.
+    static constexpr std::string_view repository_lock_backend{"windows_lockfileex"};
+#else
+    /// Bounded backend category used to distinguish the native locking primitive in lifecycle telemetry.
+    static constexpr std::string_view repository_lock_backend{"posix_flock"};
+#endif
 
     /// Converts a monotonic elapsed duration to the bounded signed representation used by telemetry.
     /// @param started Time point captured immediately before the measured repository stage.
@@ -851,16 +871,12 @@ private:
     }
 
     /// Owns the kernel lock for one repository operation so every process sees a serialized quota/file transition.
-    /// The process releases this byte-range lock automatically if it exits unexpectedly, avoiding stale lock files.
+    /// Windows releases the byte-range lock and POSIX releases flock ownership automatically after process exit.
     class CrossProcessRepositoryLock final {
     public:
         /// Releases the operating-system lock and handle after the repository operation leaves its critical section.
         ~CrossProcessRepositoryLock() {
-            if (handle_ == INVALID_HANDLE_VALUE)
-                return;
-            if (locked_)
-                UnlockFileEx(handle_, 0U, 1U, 0U, &overlapped_);
-            CloseHandle(handle_);
+            release();
         }
 
         /// Disallows a second owner for the same native byte-range lock.
@@ -871,9 +887,15 @@ private:
         /// Transfers ownership of the already acquired kernel lock into a Result value.
         /// @param other Lock guard whose native handle and measured wait must move to the new owner.
         CrossProcessRepositoryLock(CrossProcessRepositoryLock&& other) noexcept
-            : handle_(std::exchange(other.handle_, INVALID_HANDLE_VALUE)), overlapped_(other.overlapped_),
-              locked_(std::exchange(other.locked_, false)), attempts_(other.attempts_),
-              wait_milliseconds_(other.wait_milliseconds_) {}
+            : attempts_(other.attempts_), wait_milliseconds_(other.wait_milliseconds_) {
+#if defined(_WIN32)
+            handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
+            overlapped_ = other.overlapped_;
+#else
+            descriptor_ = std::exchange(other.descriptor_, -1);
+#endif
+            locked_ = std::exchange(other.locked_, false);
+        }
 
         /// Transfers a lock guard after releasing any repository lock already owned by this instance.
         /// @param other Lock guard whose native handle and measured wait become owned by this instance.
@@ -882,8 +904,12 @@ private:
             if (this == &other)
                 return *this;
             release();
+#if defined(_WIN32)
             handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
             overlapped_ = other.overlapped_;
+#else
+            descriptor_ = std::exchange(other.descriptor_, -1);
+#endif
             locked_ = std::exchange(other.locked_, false);
             attempts_ = other.attempts_;
             wait_milliseconds_ = other.wait_milliseconds_;
@@ -892,8 +918,8 @@ private:
 
         /// Acquires shared or exclusive access to one repository lock file with cancellation and a bounded wait.
         /// @param path Lock file below an already-created repository root; its contents are never interpreted.
-        /// @param exclusive True for publish/erase; false lets independent process readers share the byte range.
-        /// @param cancellation_probe Optional nonblocking probe used only while another process owns the byte range.
+        /// @param exclusive True for publish/erase; false lets independent process readers share the native lock.
+        /// @param cancellation_probe Optional nonblocking probe used only while another process owns the native lock.
         /// @return A movable guard that keeps the lock until destruction, with wait and retry measurements.
         /// @errors Returns cancelled for requested cancellation, invalid_argument for a throwing probe, and
         ///         resource_unavailable for native file/lock failures or the 30-second wait ceiling.
@@ -902,6 +928,7 @@ private:
             const std::function<recode::core::Result<bool>()>& cancellation_probe) {
             using recode::core::DiagnosticCode;
             using recode::core::Error;
+#if defined(_WIN32)
             HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -917,13 +944,40 @@ private:
                     DiagnosticCode::invalid_argument,
                     "Semantic snapshot repository lock path is not a regular file"));
             }
+#else
+            int open_flags = O_CREAT | O_RDWR;
+#ifdef O_CLOEXEC
+            open_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+            open_flags |= O_NOFOLLOW;
+#endif
+            const int descriptor = ::open(path.c_str(), open_flags, S_IRUSR | S_IWUSR);
+            if (descriptor < 0)
+                return std::unexpected(storage_error("Semantic snapshot repository lock file could not be opened"));
+
+            struct stat file_information {};
+            struct stat path_information {};
+            if (::fstat(descriptor, &file_information) != 0 || !S_ISREG(file_information.st_mode) ||
+                ::lstat(path.c_str(), &path_information) != 0 || !S_ISREG(path_information.st_mode) ||
+                file_information.st_dev != path_information.st_dev ||
+                file_information.st_ino != path_information.st_ino) {
+                ::close(descriptor);
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic snapshot repository lock path is not a regular file"));
+            }
+#endif
 
             const auto started = std::chrono::steady_clock::now();
             std::uint64_t attempts{};
+#if defined(_WIN32)
             OVERLAPPED overlapped{};
+#endif
             while (true) {
                 if (attempts != std::numeric_limits<std::uint64_t>::max())
                     ++attempts;
+#if defined(_WIN32)
                 const DWORD lock_flags = LOCKFILE_FAIL_IMMEDIATELY |
                                          (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0U);
                 if (LockFileEx(handle, lock_flags, 0U, 1U, 0U, &overlapped)) {
@@ -936,22 +990,46 @@ private:
                     return std::unexpected(storage_error(
                         "Semantic snapshot repository cross-process lock could not be acquired"));
                 }
+#else
+                const int lock_operation = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+                if (::flock(descriptor, lock_operation) == 0)
+                    return CrossProcessRepositoryLock{descriptor, attempts, elapsed_milliseconds(started)};
+                const int lock_error = errno;
+                const bool lock_is_busy = lock_error == EWOULDBLOCK || lock_error == EAGAIN || lock_error == EINTR;
+                if (!lock_is_busy) {
+                    ::close(descriptor);
+                    return std::unexpected(storage_error(
+                        "Semantic snapshot repository cross-process lock could not be acquired"));
+                }
+#endif
 
                 if (cancellation_probe) {
                     const auto cancelled = cancellation_probe();
                     if (!cancelled) {
+#if defined(_WIN32)
                         CloseHandle(handle);
+#else
+                        ::close(descriptor);
+#endif
                         return std::unexpected(cancelled.error());
                     }
                     if (*cancelled) {
+#if defined(_WIN32)
                         CloseHandle(handle);
+#else
+                        ::close(descriptor);
+#endif
                         return std::unexpected(Error::make(
                             DiagnosticCode::cancelled,
                             "Semantic snapshot operation was cancelled while waiting for the repository lock"));
                     }
                 }
                 if (std::chrono::steady_clock::now() - started >= maximum_repository_lock_wait) {
+#if defined(_WIN32)
                     CloseHandle(handle);
+#else
+                    ::close(descriptor);
+#endif
                     return std::unexpected(Error::make(
                         DiagnosticCode::resource_unavailable,
                         "Semantic snapshot repository lock wait exceeded its bounded deadline",
@@ -970,31 +1048,56 @@ private:
         [[nodiscard]] std::int64_t wait_milliseconds() const noexcept { return wait_milliseconds_; }
 
     private:
-        /// Creates a guard only after LockFileEx has acquired the requested byte range.
+        /// Creates a Windows guard only after LockFileEx has acquired the requested byte range.
         /// @param handle Valid open handle to the lock file.
         /// @param overlapped Byte range state accepted by the successful LockFileEx call.
         /// @param attempts Number of acquisition attempts including the successful attempt.
         /// @param wait_milliseconds Whole-millisecond acquisition duration.
+#if defined(_WIN32)
         CrossProcessRepositoryLock(HANDLE handle, OVERLAPPED overlapped, std::uint64_t attempts,
                                   std::int64_t wait_milliseconds) noexcept
             : handle_(handle), overlapped_(overlapped), locked_(true), attempts_(attempts),
               wait_milliseconds_(wait_milliseconds) {}
+#else
+        /// Creates a POSIX guard only after flock has acquired the lock file's shared or exclusive lock.
+        /// @param descriptor Valid open descriptor whose flock ownership is retained by this guard.
+        /// @param attempts Number of nonblocking acquisition attempts including the successful attempt.
+        /// @param wait_milliseconds Whole-millisecond acquisition duration.
+        CrossProcessRepositoryLock(int descriptor, std::uint64_t attempts,
+                                  std::int64_t wait_milliseconds) noexcept
+            : descriptor_(descriptor), locked_(true), attempts_(attempts),
+              wait_milliseconds_(wait_milliseconds) {}
+#endif
 
         /// Releases native state during move assignment before another process-local owner is transferred in.
         void release() noexcept {
+#if defined(_WIN32)
             if (handle_ == INVALID_HANDLE_VALUE)
                 return;
             if (locked_)
                 UnlockFileEx(handle_, 0U, 1U, 0U, &overlapped_);
             CloseHandle(handle_);
             handle_ = INVALID_HANDLE_VALUE;
+#else
+            if (descriptor_ < 0)
+                return;
+            if (locked_)
+                static_cast<void>(::flock(descriptor_, LOCK_UN));
+            static_cast<void>(::close(descriptor_));
+            descriptor_ = -1;
+#endif
             locked_ = false;
         }
 
         /// Open kernel handle retained for the lifetime of the critical section.
+#if defined(_WIN32)
         HANDLE handle_{INVALID_HANDLE_VALUE};
         /// Native byte-range descriptor paired with handle_ for lock and unlock.
         OVERLAPPED overlapped_{};
+#else
+        /// Open descriptor retained for the lifetime of the POSIX flock critical section.
+        int descriptor_{-1};
+#endif
         /// Distinguishes a successfully locked guard from a handle opened during an error path.
         bool locked_{};
         /// Number of acquisition attempts recorded for bounded telemetry.

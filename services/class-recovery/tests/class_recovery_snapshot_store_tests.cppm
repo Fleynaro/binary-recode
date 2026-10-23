@@ -12,8 +12,6 @@ module;
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
-#else
-#error "Cross-process snapshot-store integration tests currently require the Windows process API."
 #endif
 
 #include <gtest/gtest.h>
@@ -61,6 +59,7 @@ private:
     std::filesystem::path root_;
 };
 
+#if defined(_WIN32)
 /// Owns one test cleanup action so early GoogleTest assertion returns still release child processes and environment.
 /// The helper is deliberately local to these process tests; no application lifetime is coupled to test coordination.
 class ScopedWorkerCleanup final {
@@ -84,7 +83,9 @@ private:
     /// Cleanup action moved into the guard and invoked by its destructor.
     std::function<void()> cleanup_;
 };
+#endif
 
+#if defined(_WIN32)
 /// Reads one optional process environment value used to configure a filtered child test invocation.
 /// @param key Wide environment-variable name that is private to the snapshot-store test protocol.
 /// @return The complete value when set and representable in the bounded Windows environment buffer.
@@ -108,6 +109,7 @@ private:
     marker.close();
     return static_cast<bool>(marker);
 }
+#endif
 
 /// Writes one exact test payload and verifies close errors before a fixture is treated as durable input.
 /// @param path Destination file within a uniquely owned temporary repository.
@@ -155,6 +157,7 @@ private:
     return value ? std::optional<std::string>{*value} : std::nullopt;
 }
 
+#if defined(_WIN32)
 /// Waits for one child-process marker without polling indefinitely if the worker failed before reaching a gate.
 /// @param path Marker path expected from a particular point in the worker lifecycle.
 /// @param timeout Maximum time the parent test waits before reporting a failed handoff.
@@ -202,6 +205,7 @@ private:
     input >> result;
     return input ? std::optional<std::string>{std::move(result)} : std::nullopt;
 }
+#endif
 
 /// Publishes, reloads, and reuses exact bytes across store recreation to prove snapshots are disk-backed artifacts.
 /// The stable content locator is independent of semantic model IDs, so build-provenance variants can coexist.
@@ -693,6 +697,7 @@ TEST(ClassRecoverySnapshotStore, EnforcesRecordLimitsAndRejectsInvalidConfigurat
 /// Proves concurrent same-byte callers converge on one immutable locator and a single readable generation.
 /// The repository lock protects quota measurement and prevents readers from racing publication within one process.
 TEST(ClassRecoverySnapshotStore, ConcurrentIdenticalPublicationsConverge) {
+    telemetry::SpanCaptureScope spans;
     ScopedSnapshotStoreDirectory directory{"concurrent"};
     FileSemanticSnapshotStore store{directory.path()};
     const std::string encoded_snapshot{"{\"schema\":45,\"payload\":\"shared\"}"};
@@ -714,8 +719,26 @@ TEST(ClassRecoverySnapshotStore, ConcurrentIdenticalPublicationsConverge) {
     const auto reloaded = store.load_snapshot(*common_locator);
     ASSERT_TRUE(reloaded) << reloaded.error().message;
     EXPECT_EQ(*reloaded, encoded_snapshot);
+    const auto sequential_reuse = store.publish_snapshot(encoded_snapshot);
+    ASSERT_TRUE(sequential_reuse) << sequential_reuse.error().message;
+    EXPECT_EQ(*sequential_reuse, *common_locator);
+
+    const auto captured_spans = spans.spans();
+    const auto published_span = std::ranges::find_if(captured_spans, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_store.publish" && span.outcome == "ok";
+    });
+    ASSERT_NE(published_span, captured_spans.end());
+    const auto lock_backend = string_span_attribute(
+        *published_span, "class_recovery.snapshot_store.repository_lock_backend");
+    ASSERT_TRUE(lock_backend);
+#if defined(_WIN32)
+    EXPECT_EQ(*lock_backend, "windows_lockfileex");
+#else
+    EXPECT_EQ(*lock_backend, "posix_flock");
+#endif
 }
 
+#if defined(_WIN32)
 /// Runs the filtered child-process half of the cross-process quota test.
 /// @post Writes a start marker, pauses the first process after lock acquisition, and records whether each publication
 ///       committed or was rejected by the shared aggregate byte limit.
@@ -867,5 +890,6 @@ TEST(ClassRecoverySnapshotStore, ConcurrentProcessesRespectAggregateQuota) {
     ASSERT_FALSE(second_payload_result);
     EXPECT_EQ(second_payload_result.error().code, DiagnosticCode::resource_unavailable);
 }
+#endif
 
 } // namespace recode::services::class_recovery::snapshot_store_tests

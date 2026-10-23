@@ -257,8 +257,10 @@ semantic model.
   `ISemanticSnapshotStore` capability as an immutable file-backed artifact repository. It derives stable SHA-256
   locators from exact encoded bytes, enforces per-generation and aggregate payload limits, verifies content on reload,
   and exposes complete generation directories only after an atomic same-filesystem rename. A process-local mutex plus
-  a Windows kernel byte-range lock coordinates operations sharing one repository path across processes. Publish and
-  erase take exclusive locks; steady-state loads share access, while first-use migration and journal recovery upgrade
+  a native cross-process lock coordinates operations sharing one repository path across processes (`LockFileEx` on
+  Windows and `flock` on Unix-like systems). Both use the same lock file, shared-reader/exclusive-writer semantics, crash release,
+  a 30-second ceiling, and cancellation polling; spans identify the bounded lock backend. Publish and erase take
+  exclusive locks; steady-state loads share access, while first-use migration and journal recovery upgrade
   to exclusive ownership. SQLite keeps one compact row per generation and a single byte total, so quota checks stay
   O(1) after migration. The accounted quota covers snapshot payload plus legacy-untracked bytes, not SQLite metadata
   or transient rollback-journal bytes. With 200,000 generation rows, metadata is expected to occupy tens of megabytes

@@ -40,8 +40,11 @@ before handing bytes back to the codec. [`semantic_snapshot_quota_ledger.cppm`](
 keeps a SQLite row per generation, an aggregate byte total, and one crash-recovery journal row. It imports legacy
 artifacts in one streaming pass, then quota decisions and locator lookups are O(1) in retained artifact count. The
 payload quota includes preexisting untracked files but excludes SQLite index and transient rollback-journal overhead.
-A process-local shared mutex and Windows kernel byte-range lock coordinate operations across processes; steady-state
-loads stay shared, while migration and recovery take exclusive ownership. At 200,000 retained generations, the
+A process-local shared mutex and a native cross-process lock coordinate operations across processes: Windows uses
+`LockFileEx`, and Unix-like systems use `flock`. Both backends release ownership on process exit, preserve shared-reader and
+exclusive-writer semantics, poll cancellation while waiting, and cap lock waits at 30 seconds. Lock spans expose the
+bounded backend category and wait/retry measurements. Steady-state loads stay shared, while migration and recovery
+take exclusive ownership. At 200,000 retained generations, the
 metadata projection is expected to use tens of megabytes on disk rather than retaining snapshot payloads in RAM;
 SQLite's page cache and migration rollback journal are disk-backed/bounded resources. Publish and erase journal their
 intent before filesystem changes, allowing the next operation to complete or roll back an interrupted transition.
