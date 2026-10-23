@@ -17990,7 +17990,7 @@ public:
         refresh_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
         auto query_index_spill = spill_semantic_model_tables(
-            model->query_index, model->type_evidence, model->use_observations,
+            model->query_index, model->type_evidence, model->use_observations, model->pending_dependencies,
             semantic_table_spill_options_, policy.is_cancelled);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
@@ -18636,6 +18636,7 @@ public:
             rebuild_semantic_query_index(*resumed);
             auto query_index_spill = spill_semantic_model_tables(
                 resumed->query_index, resumed->type_evidence, resumed->use_observations,
+                resumed->pending_dependencies,
                 semantic_table_spill_options_);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
@@ -18690,65 +18691,75 @@ public:
         const bool may_restore_completeness = resumed->pending_dependency_drain_restores_completeness;
         std::deque<SemanticPendingDependency> pending(resumed->pending_dependencies.begin(),
                                                        resumed->pending_dependencies.end());
-        // The resumed model is private and the deque now owns every input cursor. Drop the copied vector capacity
-        // before rebuilding relation indexes; if a bounded resume leaves work behind, the durable vector is rebuilt
-        // later from the deque's remaining rows, while the caller's immutable snapshot remains untouched.
+        // The private deque owns each input cursor during this pass, so release the resumed table's row buffer or
+        // backing reference before relation indexes and later model facts accumulate. The caller's immutable snapshot
+        // keeps its own rows and mapping throughout this copy-on-write boundary.
         std::optional<telemetry::Span> resume_queue_handoff_release_span;
         resume_queue_handoff_release_span.emplace(
-            "class_recovery.release_copied_dependency_resume_vector",
+            "class_recovery.drop_dependency_resume_table_after_deque_handoff",
             telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
-        const auto released_resume_vector_row_count =
+        const auto handed_off_dependency_row_count =
             static_cast<std::uint64_t>(resumed->pending_dependencies.size());
         const auto received_resume_deque_row_count = static_cast<std::uint64_t>(pending.size());
-        const auto released_resume_vector_capacity_bytes =
+        const auto source_resident_capacity_bytes =
             resumed->pending_dependencies.capacity() * sizeof(SemanticPendingDependency);
+        const auto source_backed_row_bytes = resumed->pending_dependencies.backed_bytes();
+        const bool source_was_backed = resumed->pending_dependencies.is_backed();
         const bool resume_queue_handoff_row_count_matches =
-            released_resume_vector_row_count == received_resume_deque_row_count;
-        std::vector<SemanticPendingDependency>{}.swap(resumed->pending_dependencies);
-        const auto remaining_resume_vector_row_count =
+            handed_off_dependency_row_count == received_resume_deque_row_count;
+        resumed->pending_dependencies.clear();
+        const auto remaining_resume_table_row_count =
             static_cast<std::uint64_t>(resumed->pending_dependencies.size());
-        const auto remaining_resume_vector_capacity_bytes =
+        const auto remaining_resume_table_capacity_bytes =
             resumed->pending_dependencies.capacity() * sizeof(SemanticPendingDependency);
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.vector_row_count",
-            telemetry_count(released_resume_vector_row_count));
+            "class_recovery.dependency_resume_table_handoff.row_count",
+            telemetry_count(handed_off_dependency_row_count));
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.deque_row_count",
+            "class_recovery.dependency_resume_table_handoff.deque_row_count",
             telemetry_count(received_resume_deque_row_count));
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.estimated_capacity_bytes",
-            telemetry_count(static_cast<std::uint64_t>(released_resume_vector_capacity_bytes)));
+            "class_recovery.dependency_resume_table_handoff.source_resident_capacity_bytes",
+            telemetry_count(static_cast<std::uint64_t>(source_resident_capacity_bytes)));
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.remaining_vector_row_count",
-            telemetry_count(remaining_resume_vector_row_count));
+            "class_recovery.dependency_resume_table_handoff.source_backed_row_bytes",
+            telemetry_count(static_cast<std::uint64_t>(source_backed_row_bytes)));
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.remaining_vector_capacity_bytes",
-            telemetry_count(static_cast<std::uint64_t>(remaining_resume_vector_capacity_bytes)));
+            "class_recovery.dependency_resume_table_handoff.source_was_backed", source_was_backed);
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.row_count_matches_deque",
+            "class_recovery.dependency_resume_table_handoff.remaining_row_count",
+            telemetry_count(remaining_resume_table_row_count));
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_table_handoff.remaining_resident_capacity_bytes",
+            telemetry_count(static_cast<std::uint64_t>(remaining_resume_table_capacity_bytes)));
+        resume_queue_handoff_release_span->attribute(
+            "class_recovery.dependency_resume_table_handoff.row_count_matches_deque",
             resume_queue_handoff_row_count_matches);
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.last_consumer",
+            "class_recovery.dependency_resume_table_handoff.last_consumer",
             "resume_deque_initialization");
         resume_queue_handoff_release_span->attribute(
-            "class_recovery.dependency_resume_vector_release.estimate_scope",
-            "std_vector_capacity_payload_only");
-        resume_queue_handoff_release_span->result("released");
+            "class_recovery.dependency_resume_table_handoff.byte_scope",
+            "resident_capacity_and_relinquished_mapped_row_payload_are_reported_separately");
+        resume_queue_handoff_release_span->result("table_reference_released");
         telemetry::log_required(
-            telemetry::Severity::info, "class_recovery", "Released copied dependency-resume vector",
-            std::array{telemetry::Field{"vector_row_count", telemetry_count(released_resume_vector_row_count)},
+            telemetry::Severity::info, "class_recovery", "Dropped private dependency-resume table after deque handoff",
+            std::array{telemetry::Field{"table_row_count", telemetry_count(handed_off_dependency_row_count)},
                        telemetry::Field{"deque_row_count", telemetry_count(received_resume_deque_row_count)},
-                       telemetry::Field{"estimated_capacity_bytes",
+                       telemetry::Field{"source_resident_capacity_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(source_resident_capacity_bytes))},
+                       telemetry::Field{"source_backed_row_bytes",
+                                        telemetry_count(static_cast<std::uint64_t>(source_backed_row_bytes))},
+                       telemetry::Field{"source_was_backed", source_was_backed},
+                       telemetry::Field{"remaining_table_row_count",
+                                        telemetry_count(remaining_resume_table_row_count)},
+                       telemetry::Field{"remaining_table_capacity_bytes",
                                         telemetry_count(static_cast<std::uint64_t>(
-                                            released_resume_vector_capacity_bytes))},
-                       telemetry::Field{"remaining_vector_row_count",
-                                        telemetry_count(remaining_resume_vector_row_count)},
-                       telemetry::Field{"remaining_vector_capacity_bytes",
-                                        telemetry_count(static_cast<std::uint64_t>(
-                                            remaining_resume_vector_capacity_bytes))},
+                                            remaining_resume_table_capacity_bytes))},
                        telemetry::Field{"row_count_matches_deque", resume_queue_handoff_row_count_matches},
                        telemetry::Field{"last_consumer", "resume_deque_initialization"},
-                       telemetry::Field{"estimate_scope", "std_vector_capacity_payload_only"}});
+                       telemetry::Field{"byte_scope",
+                                        "resident_capacity_and_relinquished_mapped_row_payload_separate"}});
         resume_queue_handoff_release_span.reset();
 
         using PointsToKey = std::tuple<std::uint32_t, std::uint32_t, std::optional<std::uint32_t>, std::uint32_t,
@@ -19360,6 +19371,7 @@ public:
         rebuild_semantic_query_index(*resumed);
         auto query_index_spill = spill_semantic_model_tables(
             resumed->query_index, resumed->type_evidence, resumed->use_observations,
+            resumed->pending_dependencies,
             semantic_table_spill_options_);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
@@ -19552,6 +19564,7 @@ public:
         rebuild_semantic_query_index(*projected);
         auto query_index_spill = spill_semantic_model_tables(
             projected->query_index, projected->type_evidence, projected->use_observations,
+            projected->pending_dependencies,
             semantic_table_spill_options_);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
@@ -21401,6 +21414,7 @@ public:
         rebuild_semantic_query_index(*indexed_model);
         auto query_index_spill = spill_semantic_model_tables(
             indexed_model->query_index, indexed_model->type_evidence, indexed_model->use_observations,
+            indexed_model->pending_dependencies,
             semantic_table_spill_options_, tracked_probe);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");

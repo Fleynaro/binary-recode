@@ -197,6 +197,21 @@ public:
         source.clear();
     }
 
+    /// Replaces all rows with a range from a builder-owned queue or another input range.
+    /// @tparam Iterator Iterator type providing readable Row values.
+    /// @tparam Sentinel End marker compatible with Iterator.
+    /// @param first First row in the replacement range.
+    /// @param last End marker for the replacement range.
+    /// @return No value; any current resident or backed rows are released before the replacement is copied.
+    /// @post The destination contains exactly the input range in its original order.
+    /// @pre The input range does not refer to this table's current storage.
+    /// @errors May propagate allocation failures while copying the replacement rows.
+    template <std::input_iterator Iterator, std::sentinel_for<Iterator> Sentinel>
+    void assign(Iterator first, Sentinel last) {
+        clear();
+        rows_.assign(std::move(first), std::move(last));
+    }
+
     /// Constructs one row in resident storage and returns it to the builder.
     /// @tparam Arguments Constructor argument types for Row.
     /// @param arguments Arguments forwarded to Row's constructor.

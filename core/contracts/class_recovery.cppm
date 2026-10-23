@@ -1920,7 +1920,7 @@ struct ProgramSemanticModel final {
     /// Possible region publication, return, unknown-call, and callback escape routes.
     std::vector<SemanticEscapeFact> escape_facts;
     /// Typed pointer-inclusion deltas retained when the build work budget stopped before reaching a fixed point.
-    std::vector<SemanticPendingDependency> pending_dependencies;
+    SemanticRowTable<SemanticPendingDependency> pending_dependencies;
     /// Pinned query-session identity shared by every pending dependency in this generation.
     std::string pending_dependency_session_identity;
     /// True only when draining pending dependencies can restore completeness without another known frontier.

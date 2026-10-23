@@ -2101,6 +2101,16 @@ budget/cancellation atomicity, row equality and cleanup, copy-on-write, storage-
 This remains partial P10: nested-payload facts, context/proof tables, generation-aware durable compact storage,
 source-body eviction equivalence, and large-baseline RAM/disk/throughput measurements remain open.
 
+2026-10-23 continuation: `SemanticPendingDependency` is now the third fixed-layout authoritative fact family backed by
+the same bounded row mapping. The rows preserve source membership, transfer relation/destination, demanded bit range,
+use role, context, memory epoch handle, and outgoing-transfer cursor so a partial fixed point can resume from the exact
+serialized work state. Snapshot assembly moves resident batches into `SemanticRowTable`; build and reload apply the
+same storage policy. The pointer-resume integration fixture forces zero ordinary-table capacity, confirms pending rows
+are backed after build and reload, then drains the mapped queue without changing its source generation. Resume telemetry
+now distinguishes resident capacity from mapped row bytes instead of labeling both as vector capacity. This adds
+bounded storage for one continuation/proof family, but nested-payload facts, contexts, durable compact generations,
+source-body eviction equivalence, and baseline-scale resource measurements remain open.
+
 ### P11 — Complete mandatory stress program and snapshot sequence
 
 - [ ] Finish every S1/S2/S3 variant, all canonical mini-fixtures, M0-M21 outcomes and composed mega program.

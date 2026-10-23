@@ -204,7 +204,9 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     input.calling_convention_profile = **profile;
 
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
-    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    auto spill_options = recode::services::class_recovery::SemanticQueryIndexSpillOptions{};
+    spill_options.maximum_resident_bytes = 0U;
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service(spill_options);
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
 
@@ -219,6 +221,8 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         << "A bounded pointer delta pass must preserve queued relations instead of only publishing a budget frontier. "
         << "points_to=" << partial.points_to_facts.size() << ", relations=" << partial.relations.size()
         << ", type_evidence=" << partial.type_evidence.size() << ", frontiers=" << partial.frontiers.size();
+    ASSERT_TRUE(partial.pending_dependencies.is_backed())
+        << "Zero resident capacity must map the canonical resumable cursor rows before publication.";
     ASSERT_FALSE(partial.pending_dependency_session_identity.empty());
     ASSERT_FALSE(partial.pending_dependencies.empty());
     ASSERT_FALSE(partial.memory_state_facts.empty())
@@ -255,7 +259,8 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     EXPECT_NE(encoded->find("\"memory_state_epoch_identity\""), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
-    ASSERT_EQ((*decoded)->pending_dependencies, partial.pending_dependencies);
+    ASSERT_TRUE((*decoded)->pending_dependencies.is_backed());
+    ASSERT_TRUE(std::ranges::equal((*decoded)->pending_dependencies, partial.pending_dependencies));
     EXPECT_EQ((*decoded)->pending_dependency_session_identity, partial.pending_dependency_session_identity);
     EXPECT_EQ((*decoded)->memory_state_epoch_identity, partial.memory_state_epoch_identity)
         << "Snapshot reload must preserve the exact epoch that owns memory facts and queued handles.";
@@ -341,7 +346,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         << "Draining the only budget frontier must restore the model's pre-budget completeness.";
     EXPECT_FALSE(partial.pending_dependencies.empty())
         << "Delta processing must publish a new generation without consuming the caller's immutable snapshot.";
-    EXPECT_EQ(partial.pending_dependencies, (*decoded)->pending_dependencies)
+    EXPECT_TRUE(std::ranges::equal(partial.pending_dependencies, (*decoded)->pending_dependencies))
         << "Releasing the private resumed copy must not mutate the original source snapshot's queue.";
 
     const auto function = std::ranges::find(current->functions, input.function.key,
@@ -378,35 +383,48 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     };
     const auto queue_handoff_span = std::ranges::find_if(
         spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
-            return span.name == "class_recovery.release_copied_dependency_resume_vector";
+            return span.name == "class_recovery.drop_dependency_resume_table_after_deque_handoff";
         });
     ASSERT_NE(queue_handoff_span, spans.spans().end());
-    const auto copied_vector_rows = integer_attribute(
-        queue_handoff_span->attributes, "class_recovery.dependency_resume_vector_release.vector_row_count");
+    const auto table_rows = integer_attribute(
+        queue_handoff_span->attributes, "class_recovery.dependency_resume_table_handoff.row_count");
     const auto copied_deque_rows = integer_attribute(
-        queue_handoff_span->attributes, "class_recovery.dependency_resume_vector_release.deque_row_count");
-    const auto released_vector_bytes = integer_attribute(
-        queue_handoff_span->attributes, "class_recovery.dependency_resume_vector_release.estimated_capacity_bytes");
-    ASSERT_TRUE(copied_vector_rows);
+        queue_handoff_span->attributes, "class_recovery.dependency_resume_table_handoff.deque_row_count");
+    const auto source_resident_bytes = integer_attribute(
+        queue_handoff_span->attributes,
+        "class_recovery.dependency_resume_table_handoff.source_resident_capacity_bytes");
+    const auto source_backed_bytes = integer_attribute(
+        queue_handoff_span->attributes,
+        "class_recovery.dependency_resume_table_handoff.source_backed_row_bytes");
+    ASSERT_TRUE(table_rows);
     ASSERT_TRUE(copied_deque_rows);
-    ASSERT_TRUE(released_vector_bytes);
-    EXPECT_GT(*copied_vector_rows, 0);
-    EXPECT_EQ(*copied_vector_rows, *copied_deque_rows)
-        << "Every pending cursor must be owned by the work deque before the redundant vector is released.";
-    EXPECT_GT(*released_vector_bytes, 0);
+    ASSERT_TRUE(source_resident_bytes);
+    ASSERT_TRUE(source_backed_bytes);
+    EXPECT_GT(*table_rows, 0);
+    EXPECT_EQ(*table_rows, *copied_deque_rows)
+        << "Every pending cursor must be owned by the work deque before the private table reference is dropped.";
+    EXPECT_EQ(*source_resident_bytes, 0)
+        << "The zero-resident policy should back this queue rather than retain a row vector.";
+    EXPECT_GT(*source_backed_bytes, 0);
+    const auto source_was_backed = std::ranges::find(
+        queue_handoff_span->attributes,
+        "class_recovery.dependency_resume_table_handoff.source_was_backed", &telemetry::Field::key);
+    ASSERT_NE(source_was_backed, queue_handoff_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(source_was_backed->value));
+    EXPECT_TRUE(std::get<bool>(source_was_backed->value));
     const auto remaining_vector_rows = integer_attribute(
         queue_handoff_span->attributes,
-        "class_recovery.dependency_resume_vector_release.remaining_vector_row_count");
+        "class_recovery.dependency_resume_table_handoff.remaining_row_count");
     const auto remaining_vector_bytes = integer_attribute(
         queue_handoff_span->attributes,
-        "class_recovery.dependency_resume_vector_release.remaining_vector_capacity_bytes");
+        "class_recovery.dependency_resume_table_handoff.remaining_resident_capacity_bytes");
     ASSERT_TRUE(remaining_vector_rows);
     ASSERT_TRUE(remaining_vector_bytes);
     EXPECT_EQ(*remaining_vector_rows, 0);
     EXPECT_EQ(*remaining_vector_bytes, 0);
     const auto queue_handoff_parity = std::ranges::find(
         queue_handoff_span->attributes,
-        "class_recovery.dependency_resume_vector_release.row_count_matches_deque", &telemetry::Field::key);
+        "class_recovery.dependency_resume_table_handoff.row_count_matches_deque", &telemetry::Field::key);
     ASSERT_NE(queue_handoff_parity, queue_handoff_span->attributes.end());
     ASSERT_TRUE(std::holds_alternative<bool>(queue_handoff_parity->value));
     EXPECT_TRUE(std::get<bool>(queue_handoff_parity->value));
@@ -414,20 +432,20 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     const auto queue_handoff_log = std::ranges::find_if(
         logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
             return log.component == "class_recovery" &&
-                   log.message == "Released copied dependency-resume vector";
+                   log.message == "Dropped private dependency-resume table after deque handoff";
         });
     ASSERT_NE(queue_handoff_log, logs.logs().end());
-    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "vector_row_count"), copied_vector_rows);
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "table_row_count"), table_rows);
     EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "deque_row_count"), copied_deque_rows);
-    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "estimated_capacity_bytes"), released_vector_bytes);
-    const auto logged_remaining_vector_rows =
-        integer_attribute(queue_handoff_log->fields, "remaining_vector_row_count");
-    const auto logged_remaining_vector_bytes =
-        integer_attribute(queue_handoff_log->fields, "remaining_vector_capacity_bytes");
-    ASSERT_TRUE(logged_remaining_vector_rows);
-    ASSERT_TRUE(logged_remaining_vector_bytes);
-    EXPECT_EQ(*logged_remaining_vector_rows, 0);
-    EXPECT_EQ(*logged_remaining_vector_bytes, 0);
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "source_resident_capacity_bytes"), source_resident_bytes);
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "source_backed_row_bytes"), source_backed_bytes);
+    const auto logged_source_was_backed = std::ranges::find(
+        queue_handoff_log->fields, "source_was_backed", &telemetry::Field::key);
+    ASSERT_NE(logged_source_was_backed, queue_handoff_log->fields.end());
+    ASSERT_TRUE(std::holds_alternative<bool>(logged_source_was_backed->value));
+    EXPECT_TRUE(std::get<bool>(logged_source_was_backed->value));
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "remaining_table_row_count"), 0);
+    EXPECT_EQ(integer_attribute(queue_handoff_log->fields, "remaining_table_capacity_bytes"), 0);
     // Cursor uniqueness is needed only while checking the persisted queue and should be gone before delta work starts.
     const auto cursor_set_span = std::ranges::find_if(
         spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
@@ -847,7 +865,7 @@ TEST(ProgramSemanticModelDependencyResume, HighFanoutUsesOneCursorPerSourceMembe
     ASSERT_TRUE(encoded) << encoded.error().message;
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
-    ASSERT_EQ((*decoded)->pending_dependencies, partial.pending_dependencies);
+    ASSERT_TRUE(std::ranges::equal((*decoded)->pending_dependencies, partial.pending_dependencies));
 
     auto current = *decoded;
     for (std::size_t pass = 0U; !current->pending_dependencies.empty() && pass < 256U; ++pass) {

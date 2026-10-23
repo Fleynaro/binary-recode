@@ -145,3 +145,34 @@ This continuation took about 23 minutes wall-clock time from 10:30 to 10:53 UTC.
 ### Final Outcome
 
 Canonical use-role rows now spill with type-use facts and derived postings under the combined resident and mapping budgets. Snapshot bytes and query behavior remain storage-independent; spill rejection/cancellation preserve resident inputs and copy-on-write keeps prior generations unchanged. Focused and full Class Recovery validation pass. This is still one more fact family within partial P10 coverage: other authoritative facts, nested context/proof payloads, durable compact generations, source-body eviction equivalence, and baseline-scale resource measurements remain open. The overall Program Semantic Model goal is not complete.
+
+## Resumable Dependency-Cursor Spill Continuation (2026-10-23)
+
+### Execution Timeline
+
+- 2026-10-23 10:54 UTC — Committed the use-role spill checkpoint as `f8b7a1fd`; audited remaining model rows for high-volume fixed-layout candidates and selected persisted pointer-transfer cursors.
+- 2026-10-23 10:55 UTC — Began converting `SemanticPendingDependency` to the row-table abstraction and extending the bounded mapping, snapshot batch assembly, resume handoff telemetry, and resume-after-reload integration coverage.
+- 2026-10-23 11:10 UTC — Focused spill and mapped-resume validation passed CTest 2/2. The filtered test executable passed in 0.35 seconds; Mermaid report validation passed in 64.28 seconds.
+- 2026-10-23 11:12 UTC — The full Class Recovery suite passed CTest 2/2 on the warm graph. The test executable took 63.15 seconds and Mermaid validation took 32.71 seconds.
+
+### Implementation Details
+
+The selected rows hold generation-local source/destination/relation handles, bit demand, path context, memory epoch, role, and a deterministic transfer cursor. They now use `SemanticRowTable`, join the combined spill mapping, and are serialized in the same canonical order. Resume copies the bounded queue into its private deque, then drops only its private table reference; the caller's immutable partial generation stays pinned. Telemetry distinguishes ordinary resident capacity from mapped payload bytes because a mapped table has zero vector capacity. Snapshot decoding appends batches through the row-table API. See [class_recovery.cppm](../core/contracts/class_recovery.cppm), [semantic_table.cppm](../core/contracts/semantic_table.cppm), [semantic_query_index_spill.cppm](../services/class-recovery/src/semantic_query_index_spill.cppm), [semantic_snapshot_codec.cppm](../services/class-recovery/src/semantic_snapshot_codec.cppm), and [class_recovery_dependency_resume_tests.cppm](../services/class-recovery/tests/class_recovery_dependency_resume_tests.cppm).
+
+### Problems and Resolutions
+
+No source or test failure occurred in this continuation. Replacing vector storage required an explicit range assignment for the resumed deque suffix and row-range snapshot comparisons. Review also found that prior handoff telemetry described a vector capacity that no longer exists for mapped rows; the span/log now report resident capacity and mapped row payload separately.
+
+### Validation
+
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test --gtest_filter=ClassRecoveryQueryIndexSpillTest.*:ProgramSemanticModelDependencyResume.SnapshotPreservesAndDrainsPointerDeltaWorklist` — passed; CTest 2/2. The selected GoogleTests passed in 0.35 seconds and Mermaid validation in 64.28 seconds (CTest total 65.71 seconds).
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test` — passed on the warm graph; CTest 2/2. The full test executable passed in 63.15 seconds and Mermaid validation in 32.71 seconds (CTest total 95.90 seconds).
+- `git diff --check` — passed before and after validation.
+
+### Performance and Process Reflection
+
+This continuation took about 18 minutes wall-clock time from 10:54 to 11:12 UTC. Investigation, implementation, and documentation used roughly six minutes; the Core and service dependency rebuild took about 11.5 minutes, followed by a 65.71-second focused test/validator pass and a 95.90-second full feature pass. The focused command ran once and the full command ran once; no retries, failures, package setup, agents, or worktree conflicts occurred. The focused filter still invokes Mermaid validation, so most of its wall time was unrelated report parsing; future checks can run the built GoogleTest executable directly for fast behavioral feedback, then use the complete feature wrapper at milestones.
+
+### Final Outcome
+
+`SemanticPendingDependency` now shares bounded temporary storage with canonical type evidence, use-role observations, and derived postings. The focused mapped-resume test and full Class Recovery suite pass, including snapshot equivalence and Mermaid validation. Other nested-payload facts, context/proof tables, durable compact generations, source-body eviction equivalence, and 200,000-function resource measurements remain open; the overall Program Semantic Model goal and P10 remain active.
