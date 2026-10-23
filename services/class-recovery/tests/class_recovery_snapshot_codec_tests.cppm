@@ -35,8 +35,10 @@ namespace telemetry = recode::runtime::telemetry;
 /// Independent copies are a compact machine-backed stressor: each COPY creates a distinct occurrence and value,
 /// while keeping the Low P-code dependency depth shallow so this test measures codec batching rather than recursive
 /// graph-builder behavior. The resulting model remains valid because every output has a unique-space identity.
-/// @return Function input with 10,000 independent COPY operations and one returned value.
-[[nodiscard]] GlobalDfgFunctionInput large_snapshot_codec_fixture() {
+/// @param operation_count Positive number of independent COPY operations to create in the function body.
+/// @return Function input with the requested number of independent COPY operations and one returned value.
+/// @pre operation_count is greater than zero so the return register has a defined fixture source.
+[[nodiscard]] GlobalDfgFunctionInput large_snapshot_codec_fixture(std::size_t operation_count = 10000U) {
     using recode::services::global_dfg::tests::function_input;
     using recode::services::global_dfg::tests::instruction;
     using recode::services::global_dfg::tests::operation;
@@ -44,7 +46,6 @@ namespace telemetry = recode::runtime::telemetry;
     using recode::services::global_dfg::tests::storage;
 
     constexpr std::uint64_t entry{0x8c0000U};
-    constexpr std::size_t operation_count{10000U};
     const std::string function_name{"snapshot_codec_cancellation_fixture"};
     std::vector<recode::core::PcodeOp> operations;
     operations.reserve(operation_count + 1U);
@@ -210,6 +211,88 @@ TEST(ClassRecoverySnapshotCodec, CancelsAtBoundedValidationAndParserIntervalsWit
         return span.name == "class_recovery.encode_snapshot" && span.outcome == "error" &&
                string_attribute(span, "recode.error.code") == "cancelled";
     })) << "The public service lifecycle span must carry the typed cancellation outcome.";
+}
+
+/// Exercises the soft batch target, hard estimated row limit, and maximum JSON nesting before a model is published.
+/// Oversized row members are unknown schema extensions, so the valid medium case also verifies forward compatibility.
+TEST(ClassRecoverySnapshotCodec, EnforcesSingleRowAndNestingBudgetsWithoutBreakingRoundTrips) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(large_snapshot_codec_fixture(1U));
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto model = semantic_service->build(*global_dfg, "snapshot-codec-row-budget-program-v1");
+    ASSERT_TRUE(model) << model.error().message;
+    ASSERT_NE(*model, nullptr);
+
+    const auto encoded = semantic_service->encode_snapshot(**model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    constexpr std::string_view function_table_marker{"\"functions\":["};
+    const auto function_table = encoded->find(function_table_marker);
+    ASSERT_NE(function_table, std::string::npos);
+    const auto function_row = encoded->find('{', function_table + function_table_marker.size());
+    ASSERT_NE(function_row, std::string::npos)
+        << "The fixture must contain one machine-backed function row to exercise row-local staging.";
+    const auto row_extension_insertion = function_row + 1U;
+    const auto add_padding_extension = [row_extension_insertion](std::string snapshot, std::size_t payload_bytes) {
+        std::string member;
+        member.reserve(payload_bytes + 32U);
+        member.append("\"codec_padding\":\"");
+        member.append(payload_bytes, 'x');
+        member.append("\",");
+        snapshot.insert(row_extension_insertion, member);
+        return snapshot;
+    };
+
+    constexpr std::size_t medium_padding_bytes{3U * 1024U * 1024U};
+    const auto medium_snapshot = add_padding_extension(*encoded, medium_padding_bytes);
+    telemetry::SpanCaptureScope spans;
+    const auto medium_decode = semantic_service->decode_snapshot(medium_snapshot);
+    ASSERT_TRUE(medium_decode) << medium_decode.error().message;
+    EXPECT_EQ((*medium_decode)->model_id, (*model)->model_id);
+    const auto decode_spans = spans.spans();
+    const auto decode_span = std::ranges::find_if(decode_spans, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_codec.decode" && span.outcome == "ok";
+    });
+    ASSERT_NE(decode_span, decode_spans.end());
+    const auto largest_row = integer_attribute(
+        *decode_span, "class_recovery.snapshot_codec.largest_decode_row_estimate_bytes");
+    ASSERT_TRUE(largest_row);
+    const auto largest_batch = integer_attribute(
+        *decode_span, "class_recovery.snapshot_codec.largest_decode_batch_estimate_bytes");
+    ASSERT_TRUE(largest_batch);
+    const auto batch_budget = integer_attribute(
+        *decode_span, "class_recovery.snapshot_codec.decode_batch_estimate_budget_bytes");
+    ASSERT_TRUE(batch_budget);
+    EXPECT_GT(*largest_row, *batch_budget)
+        << "Flat unknown row members must count toward the estimate even when the typed decoder ignores them.";
+    EXPECT_GT(*largest_batch, *batch_budget)
+        << "One row above the batch target is accepted alone instead of being misreported as an exact multi-row batch.";
+    EXPECT_LE(*largest_row, 64 * 1024 * 1024);
+
+    const auto canonical_round_trip = semantic_service->encode_snapshot(**medium_decode);
+    ASSERT_TRUE(canonical_round_trip) << canonical_round_trip.error().message;
+    EXPECT_EQ(*canonical_round_trip, *encoded)
+        << "Unknown row extensions are discarded while known semantic rows retain canonical bytes.";
+
+    constexpr std::size_t rejected_padding_bytes{33U * 1024U * 1024U};
+    const auto oversized_row_snapshot = add_padding_extension(*encoded, rejected_padding_bytes);
+    const auto oversized_row_decode = semantic_service->decode_snapshot(oversized_row_snapshot);
+    ASSERT_FALSE(oversized_row_decode);
+    EXPECT_EQ(oversized_row_decode.error().code, DiagnosticCode::resource_unavailable);
+    EXPECT_NE(oversized_row_decode.error().message.find("row"), std::string::npos);
+
+    constexpr std::size_t excessive_nesting{600U};
+    std::string nested_extension;
+    nested_extension.reserve(excessive_nesting * 2U + 1U);
+    nested_extension.append(excessive_nesting, '[');
+    nested_extension.push_back('0');
+    nested_extension.append(excessive_nesting, ']');
+    std::string deeply_nested_snapshot = *encoded;
+    deeply_nested_snapshot.insert(row_extension_insertion, "\"codec_depth\":" + nested_extension + ",");
+    const auto deep_decode = semantic_service->decode_snapshot(deeply_nested_snapshot);
+    ASSERT_FALSE(deep_decode);
+    EXPECT_EQ(deep_decode.error().code, DiagnosticCode::resource_unavailable);
+    EXPECT_NE(deep_decode.error().message.find("nesting depth"), std::string::npos);
 }
 
 /// Rejects duplicate schema properties, incorrect field types, and truncated input before partial rows can escape.

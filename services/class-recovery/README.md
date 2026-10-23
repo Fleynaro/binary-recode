@@ -63,7 +63,8 @@ and estimated staging sizes. The estimate bounds JSON staging rather than exact 
 whole-program resident and the current caller-owned encoded string remains live. The two syntax scans and repeated
 schema-row conversion add CPU work; large-baseline throughput and peak-RSS measurements remain open. The
 binary/columnar format, spillable semantic fact tables, runtime integration, and 200,000-function memory gate remain
-open P10 work.
+open P10 work. Codec tests cover a one-row batch above the 4 MiB target, row rejection above the 64 MiB estimate, and
+JSON nesting rejection beyond 512 levels; those estimates remain staging policy, not measured process RSS.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting

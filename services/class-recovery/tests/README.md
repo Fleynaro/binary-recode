@@ -19,7 +19,9 @@ documentation-only oracles and are never passed to the analyzer.
   during large model validation and parser events, typed callback failures, duplicate-key, wrong-table-type, and
   truncated-document rejection, row/parser counters, and correlated service/codec span outcomes using a 10,000-operation Low P-code
   fixture. The fixture deliberately crosses a table-batch boundary so the report counters cannot pass on an
-  unchunked small input.
+  unchunked small input. Separate boundary coverage inserts an ignored 3 MiB row extension to prove a single batch may
+  exceed the 4 MiB target, confirms its canonical round trip, rejects a 33 MiB row that exceeds the 64 MiB estimate,
+  and rejects a 600-level nested extension above the parser depth limit.
 - [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
   exact Low P-code operations, ABI pointer width, direct/indirect call boundaries, field ranges, relations, and explicit
   unresolved frontiers. Its raw validation returns an assertion result that each fixture must check before semantic
