@@ -1667,6 +1667,145 @@ TEST(ClassRecoveryStress, UsesCompactGraphHandoffWithZeroBodyCacheBudget) {
     })) << "The short-lived handoff must not create service-owned body residency above the configured zero budget.";
 }
 
+/// Proves persisted semantic queries and exact node provenance remain available after every source graph body has
+/// been released under a zero-byte cache policy. Three independent functions ensure the check covers whole-program
+/// inventory handoff rather than only a single graph that happens to remain externally pinned.
+TEST(ClassRecoverySnapshotTest, ReloadedQueriesAndProvenanceSurviveZeroBodyCache) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::size_t function_count = 3U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.reserve(function_count);
+    std::string encoded_source_graphs;
+    {
+        auto source_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+        for (std::size_t index = 0U; index < function_count; ++index) {
+            const auto entry = 0x924f80U + static_cast<std::uint64_t>(index) * 0x100U;
+            inputs.push_back(late_body_field_target(entry, **profile_result));
+            const auto built = source_global_dfg->build_function(inputs.back());
+            ASSERT_TRUE(built) << built.error().message;
+            ASSERT_EQ((*built)->function, inputs.back().function.key);
+        }
+        const auto source_snapshot = source_global_dfg->save_portable_snapshot();
+        ASSERT_TRUE(source_snapshot) << source_snapshot.error().message;
+        encoded_source_graphs = *source_snapshot;
+    }
+
+    // Loading into a fresh service after the producer is destroyed removes its builder-return handles and makes every
+    // body cold. The zero-byte cache then forces each lease to reconstruct its exact body from portable storage.
+    GlobalDfgServiceOptions graph_options;
+    graph_options.maximum_resident_graph_body_bytes = 0U;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service(std::move(graph_options));
+    ASSERT_TRUE(global_dfg->load_portable_snapshot(encoded_source_graphs));
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    for (const auto& input : inputs) {
+        const auto lease = global_dfg->lease_local_graph(input.function.key);
+        ASSERT_TRUE(lease) << lease.error().message;
+        ASSERT_EQ((*lease)->function, input.function.key);
+    }
+
+    const auto model_result = semantic_service->build(*global_dfg, "snapshot-query-zero-cache-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.functions.size(), function_count);
+    ASSERT_EQ(model.fields.size(), function_count);
+
+    std::vector<SemanticFieldObservation> expected_fields;
+    std::vector<StableGlobalDfgNodeRef> expected_provenance;
+    expected_fields.reserve(model.fields.size());
+    expected_provenance.reserve(model.fields.size());
+    for (const auto& field : model.fields) {
+        ASSERT_EQ(field.byte_offset, 0x20);
+        ASSERT_EQ(field.access_width_bytes, 4U);
+        ASSERT_FALSE(field.is_write);
+        const auto initial_query = semantic_service->query_fields(
+            model, field.owner_group, field.operation_occurrence);
+        ASSERT_TRUE(initial_query) << initial_query.error().message;
+        ASSERT_EQ(initial_query->total_count, 1U);
+        ASSERT_EQ(initial_query->rows.size(), 1U);
+        expected_fields.push_back(initial_query->rows.front());
+
+        const auto stable_reference = stable_node_reference(model, field.operation_occurrence);
+        ASSERT_TRUE(stable_reference) << stable_reference.error().message;
+        expected_provenance.push_back(*stable_reference);
+    }
+
+    const auto encoded = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    auto restored_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto restored_model = restored_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(restored_model) << restored_model.error().message;
+    EXPECT_EQ((*restored_model)->model_id, model.model_id);
+    ASSERT_EQ((*restored_model)->fields.size(), expected_fields.size());
+
+    for (std::size_t index = 0U; index < expected_fields.size(); ++index) {
+        const auto& expected = expected_fields[index];
+        const auto restored_query = restored_service->query_fields(
+            **restored_model, expected.owner_group, expected.operation_occurrence);
+        ASSERT_TRUE(restored_query) << restored_query.error().message;
+        ASSERT_EQ(restored_query->total_count, 1U);
+        ASSERT_EQ(restored_query->rows.size(), 1U);
+        const auto& actual = restored_query->rows.front();
+        EXPECT_EQ(actual.owner_group, expected.owner_group);
+        EXPECT_EQ(actual.operation_occurrence, expected.operation_occurrence);
+        EXPECT_EQ(actual.byte_offset, expected.byte_offset);
+        EXPECT_EQ(actual.access_width_bytes, expected.access_width_bytes);
+        EXPECT_EQ(actual.logical_bits.has_value(), expected.logical_bits.has_value());
+        if (actual.logical_bits && expected.logical_bits) {
+            EXPECT_EQ(actual.logical_bits->begin_bit, expected.logical_bits->begin_bit);
+            EXPECT_EQ(actual.logical_bits->end_bit, expected.logical_bits->end_bit);
+        }
+        EXPECT_EQ(actual.bit_mappings.size(), expected.bit_mappings.size());
+        EXPECT_EQ(actual.array_stride_bytes, expected.array_stride_bytes);
+        EXPECT_EQ(actual.address_terms.size(), expected.address_terms.size());
+        EXPECT_EQ(actual.content_occurrence, expected.content_occurrence);
+        EXPECT_EQ(actual.guard, expected.guard);
+        EXPECT_EQ(actual.strength, expected.strength);
+        EXPECT_EQ(actual.context_id, expected.context_id);
+        EXPECT_EQ(actual.is_write, expected.is_write)
+            << "A snapshot-only query must reproduce the exact field fact after source-body eviction.";
+
+        const auto provenance = restored_service->find_node_views(**restored_model, expected_provenance[index]);
+        ASSERT_TRUE(provenance) << provenance.error().message;
+        EXPECT_FALSE(provenance->empty())
+            << "Content-qualified provenance must resolve from the reloaded semantic model without a graph body.";
+    }
+    const auto reencoded = restored_service->encode_snapshot(**restored_model);
+    ASSERT_TRUE(reencoded) << reencoded.error().message;
+    EXPECT_EQ(*reencoded, *encoded)
+        << "A source-body-free decode and query must preserve every canonical semantic table byte-for-byte.";
+
+    const auto captured = spans.spans();
+    const auto successful_body_leases = std::ranges::count_if(
+        captured, [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.lease_local_graph" && span.outcome == "ok" &&
+                   std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                       return attribute.key == "recode.global_dfg.graph_body.maximum_bytes" &&
+                              std::get_if<std::int64_t>(&attribute.value) &&
+                              *std::get_if<std::int64_t>(&attribute.value) == 0;
+                   });
+    });
+    EXPECT_GE(successful_body_leases, static_cast<std::ptrdiff_t>(function_count))
+        << "Each cold source graph must have been available through a bounded lease.";
+    EXPECT_TRUE(std::ranges::all_of(captured, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.service.lease_local_graph")
+            return true;
+        const auto attribute_value = [&](std::string_view key) -> std::optional<std::int64_t> {
+            const auto attribute = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+            if (attribute == span.attributes.end())
+                return std::nullopt;
+            const auto* value = std::get_if<std::int64_t>(&attribute->value);
+            return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+        };
+        const auto resident_bytes = attribute_value("recode.global_dfg.graph_body.resident_bytes");
+        const auto maximum_bytes = attribute_value("recode.global_dfg.graph_body.maximum_bytes");
+        return resident_bytes && maximum_bytes && *resident_bytes == 0 && *maximum_bytes == 0;
+    })) << "Leasing any body must keep the service-owned graph-body residency at the configured zero bytes.";
+}
+
 /// Verifies an unresolved branch alternative cannot promote a conditionally reached field to exhaustive evidence.
 /// The two explicit successors are known as destinations but have unknown predicates, so the reader's offset is a
 /// valid machine observation while its execution coverage and model completeness remain open.

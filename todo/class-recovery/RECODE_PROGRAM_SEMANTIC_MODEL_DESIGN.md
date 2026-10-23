@@ -2054,10 +2054,20 @@ work and do not change the underlying machine facts.
 ### P10 — Compact persistence and graph eviction
 
 - [ ] Complete spillable fact/context/proof tables, generation-qualified node indexes and deterministic compaction.
-- [ ] Serialize/reload model independently of source-body residency; implement atomic publication.
-- [ ] Validate malformed/stale inputs and memory/disk budget outcomes.
+- [x] Serialize/reload model independently of source-body residency; implement atomic publication.
+- [x] Validate malformed/stale inputs and memory/disk budget outcomes.
 
 **Gate:** same semantic queries after all idle graph bodies are evicted; exact provenance reload works; cancellation/disk errors preserve previous generation.
+
+2026-10-23 P10 checkpoint: snapshot serialization and atomic content-addressed publication are covered independently of
+graph construction. A new three-function test builds portable source graphs, loads them into a fresh Global DFG with a
+zero-byte resident-body budget, releases each graph lease, then queries a decoded semantic snapshot and resolves the
+same content-qualified provenance references. It also requires canonical encode/decode/encode bytes to match. Existing
+store tests cover malformed locators/payload corruption, per-record and aggregate disk quotas, migration and crash
+recovery, and cancellation before atomic publication while preserving the prior generation; codec tests cover malformed
+documents, stale handles, conservative row/nesting memory estimates, and bounded cancellation. The P10 phase remains
+open because spillable durable fact/context/proof tables and deterministic compact generation indexes are not yet
+implemented. The parser's row limit is an estimated working-set guard, not a measured RSS guarantee.
 
 ### P11 — Complete mandatory stress program and snapshot sequence
 

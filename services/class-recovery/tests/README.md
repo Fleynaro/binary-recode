@@ -153,6 +153,11 @@ documentation-only oracles and are never passed to the analyzer.
   graph also checks exact value/operation row totals for all converted dense-ID passes instead of materializing
   per-value/per-operation pointer hash tables. Its use-observation span, aggregate build span, and completion log also
   agree that its single LOAD's memory-access row was handled without a temporary ID-to-pointer map.
+  `ClassRecoverySnapshotTest.ReloadedQueriesAndProvenanceSurviveZeroBodyCache` loads three portable source graphs into
+  a fresh Global DFG service with a zero-byte resident-body budget, releases each bounded graph lease, then decodes
+  the semantic snapshot into a separate service. It compares every queried field fact, resolves each stable operation
+  reference, and requires encode-after-decode bytes to remain canonical while all graph leases report zero cached
+  bytes.
   `ClassRecoveryValueIntegration.DiscoversExactAndComputedRelationsWithoutASelectedRoot` also verifies that exact
   COPY members and computed quantity-domain members survive value-group materialization, while the unmodified input
   and incremented result remain distinct exact identities. Its parent-release and partition-release span/log checks
