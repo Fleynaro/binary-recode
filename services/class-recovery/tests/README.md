@@ -15,8 +15,11 @@ documentation-only oracles and are never passed to the analyzer.
   rebuilding DFGs. Its filtered child-process worker is launched by the parent integration test and is skipped during
   ordinary standalone discovery.
 - [class_recovery_snapshot_codec_tests.cppm](class_recovery_snapshot_codec_tests.cppm) verifies deterministic
-  snapshot bytes, cancellation during large model validation and JSON parser events, typed callback failures,
-  bounded row/parser counters, and correlated service/codec span outcomes using a 640-operation Low P-code fixture.
+  snapshot bytes, a decode/encode canonical round trip, table splitting across bounded JSON row batches, cancellation
+  during large model validation and parser events, typed callback failures, duplicate-key, wrong-table-type, and
+  truncated-document rejection, row/parser counters, and correlated service/codec span outcomes using a 10,000-operation Low P-code
+  fixture. The fixture deliberately crosses a table-batch boundary so the report counters cannot pass on an
+  unchunked small input.
 - [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
   exact Low P-code operations, ABI pointer width, direct/indirect call boundaries, field ranges, relations, and explicit
   unresolved frontiers. Its raw validation returns an assertion result that each fixture must check before semantic

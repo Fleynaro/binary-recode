@@ -213,9 +213,18 @@ semantic model.
   Encoding now emits every top-level relation array one row at a time; it does not retain the full serialized-model JSON
   DOM alongside the model and final byte string. Each temporary row is released before the next one is built, while
   nested payloads within a single row remain row-scoped. Codec spans/logs report bounded stage, row/event, byte,
-  streamed-table and largest-table counts; cancellation never returns partial output. Decode still uses a full JSON DOM,
-  and the 256 MiB output cap remains a per-generation limit, so this is an encode-peak reduction rather than the
-  planned binary/columnar persistence format or a 200,000-function scale certification. Schema v45 persists multiple
+  streamed-table and largest-table counts; cancellation never returns partial output. Decode makes two syntax passes:
+  the first keeps only known root metadata and empty table containers, and the second converts recognized top-level
+  fact rows plus source/data manifest rows in batches capped at 8,192 rows or a conservative 4 MiB JSON-DOM estimate;
+  one batch can exceed 4 MiB only when it consists of a single row larger than the batch target. A single decoded row
+  is limited to a 64 MiB estimate and nesting to 512 levels; these estimates are not exact RSS measurements. Each
+  batch reuses the existing schema row decoder with dense cross-table validation deferred until
+  all batches are assembled. Duplicate known root properties are rejected, while unknown extension properties are
+  skipped as the decoder did not consume them before. Decode spans report table/row/batch counts, parser passes,
+  split tables, and largest row/batch estimates. The extra syntax scan and repeated per-batch header conversion trade
+  CPU for a bounded JSON staging set; the returned whole-program model and caller's encoded byte string stay resident.
+  The 256 MiB snapshot cap remains per generation, and large-baseline peak-RSS/throughput gates plus binary/columnar
+  persistence remain open. Schema v45 persists multiple
   STORE source fragments on one current-memory alternative, including each source's value, context, bit mapping, and
   invocation-route provenance. Schema v39 persists caller guard-field proof links scoped to exact memory-base roots.
   Schema v38 persists recursive stack-frame activation ambiguity so alias queries cannot mistake one static function

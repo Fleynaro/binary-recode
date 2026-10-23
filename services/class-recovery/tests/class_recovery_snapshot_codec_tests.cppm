@@ -31,10 +31,11 @@ using recode::core::contracts::GlobalDfgFunctionInput;
 using recode::core::contracts::ProgramSemanticModel;
 namespace telemetry = recode::runtime::telemetry;
 
-/// Builds one legal Low P-code function with enough independent semantic rows to cross codec poll intervals.
-/// The chain is a compact machine-backed stressor: each COPY creates a distinct occurrence and value, allowing the
-/// test to cancel during actual validation and serialization without hand-constructing invalid model handles.
-/// @return Function input whose 640 COPY operations use stable unique-space temporaries and end in a return register.
+/// Builds one legal Low P-code function with enough independent semantic rows to exercise both codec batch limits.
+/// Independent copies are a compact machine-backed stressor: each COPY creates a distinct occurrence and value,
+/// while keeping the Low P-code dependency depth shallow so this test measures codec batching rather than recursive
+/// graph-builder behavior. The resulting model remains valid because every output has a unique-space identity.
+/// @return Function input with 10,000 independent COPY operations and one returned value.
 [[nodiscard]] GlobalDfgFunctionInput large_snapshot_codec_fixture() {
     using recode::services::global_dfg::tests::function_input;
     using recode::services::global_dfg::tests::instruction;
@@ -43,17 +44,18 @@ namespace telemetry = recode::runtime::telemetry;
     using recode::services::global_dfg::tests::storage;
 
     constexpr std::uint64_t entry{0x8c0000U};
-    constexpr std::size_t operation_count{640U};
+    constexpr std::size_t operation_count{10000U};
     const std::string function_name{"snapshot_codec_cancellation_fixture"};
     std::vector<recode::core::PcodeOp> operations;
     operations.reserve(operation_count + 1U);
-    auto previous = storage("register", 0x08U, 8U);
+    const auto input = storage("register", 0x08U, 8U);
+    StorageLocation last_output = input;
     for (std::size_t index = 0U; index < operation_count; ++index) {
         const auto destination = storage("unique", entry + 0x100U + index * 8U, 8U);
-        operations.push_back(operation(PcodeOpcode::copy, destination, {previous}));
-        previous = destination;
+        operations.push_back(operation(PcodeOpcode::copy, destination, {input}));
+        last_output = destination;
     }
-    operations.push_back(operation(PcodeOpcode::copy, storage("register", 0U, 8U), {previous}));
+    operations.push_back(operation(PcodeOpcode::copy, storage("register", 0U, 8U), {last_output}));
     return function_input(function_name, "ram", entry,
                           {instruction(function_name, Address{AddressSpaceId{"ram"}, entry},
                                        std::move(operations), return_flow())});
@@ -118,6 +120,10 @@ TEST(ClassRecoverySnapshotCodec, CancelsAtBoundedValidationAndParserIntervalsWit
     const auto restored = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_EQ((*restored)->model_id, (*model)->model_id);
+    const auto round_tripped = semantic_service->encode_snapshot(**restored);
+    ASSERT_TRUE(round_tripped) << round_tripped.error().message;
+    EXPECT_EQ(*round_tripped, *encoded)
+        << "Streaming row batches must preserve every typed table and the canonical serialized form.";
 
     std::size_t decode_probe_calls{};
     const auto cancelled_decode = semantic_service->decode_snapshot(*encoded, [&] {
@@ -147,11 +153,41 @@ TEST(ClassRecoverySnapshotCodec, CancelsAtBoundedValidationAndParserIntervalsWit
         return span.name == "class_recovery.snapshot_codec.decode" && span.outcome == "error";
     });
     ASSERT_NE(decoded_cancel_span, captured.end());
-    EXPECT_EQ(string_attribute(*decoded_cancel_span, "recode.error.stage"), "json_parse");
+    EXPECT_EQ(string_attribute(*decoded_cancel_span, "recode.error.stage"), "json_header_scan");
     const auto parser_events = integer_attribute(*decoded_cancel_span,
                                                   "class_recovery.snapshot_codec.parser_events");
     ASSERT_TRUE(parser_events);
     EXPECT_GE(*parser_events, 256);
+    const auto decoded_success_span = std::ranges::find_if(captured, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_codec.decode" && span.outcome == "ok";
+    });
+    ASSERT_NE(decoded_success_span, captured.end());
+    const auto decode_tables = integer_attribute(
+        *decoded_success_span, "class_recovery.snapshot_codec.streaming_decode_tables");
+    ASSERT_TRUE(decode_tables);
+    EXPECT_GE(*decode_tables, 20);
+    const auto decode_rows = integer_attribute(
+        *decoded_success_span, "class_recovery.snapshot_codec.streaming_decode_rows");
+    ASSERT_TRUE(decode_rows);
+    EXPECT_GE(*decode_rows, static_cast<std::int64_t>((*model)->occurrences.size()));
+    const auto decode_batches = integer_attribute(
+        *decoded_success_span, "class_recovery.snapshot_codec.streaming_decode_batches");
+    ASSERT_TRUE(decode_batches);
+    EXPECT_GT(*decode_batches, 0);
+    const auto split_tables = integer_attribute(
+        *decoded_success_span, "class_recovery.snapshot_codec.streaming_decode_split_tables");
+    ASSERT_TRUE(split_tables);
+    EXPECT_GT(*split_tables, 0)
+        << "The fixture's large operation/value tables must cross the bounded row-count batch boundary.";
+    const auto largest_decode_row = integer_attribute(
+        *decoded_success_span, "class_recovery.snapshot_codec.largest_decode_row_estimate_bytes");
+    ASSERT_TRUE(largest_decode_row);
+    EXPECT_GT(*largest_decode_row, 96)
+        << "The row estimate must include flat object keys and scalar values, not just nested payloads.";
+    const auto largest_decode_batch = integer_attribute(
+        *decoded_success_span, "class_recovery.snapshot_codec.largest_decode_batch_estimate_bytes");
+    ASSERT_TRUE(largest_decode_batch);
+    EXPECT_LE(*largest_decode_batch, 4 * 1024 * 1024);
     const auto encoded_success_span = std::ranges::find_if(captured, [](const auto& span) {
         return span.name == "class_recovery.snapshot_codec.encode" && span.outcome == "ok";
     });
@@ -174,6 +210,41 @@ TEST(ClassRecoverySnapshotCodec, CancelsAtBoundedValidationAndParserIntervalsWit
         return span.name == "class_recovery.encode_snapshot" && span.outcome == "error" &&
                string_attribute(span, "recode.error.code") == "cancelled";
     })) << "The public service lifecycle span must carry the typed cancellation outcome.";
+}
+
+/// Rejects duplicate schema properties, incorrect field types, and truncated input before partial rows can escape.
+/// @post Each malformed input returns a typed invalid-argument result and no partially reconstructed model.
+TEST(ClassRecoverySnapshotCodec, RejectsDuplicatePropertiesWrongTypesAndTruncatedDocuments) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto model = semantic_service->build(*global_dfg, "snapshot-codec-malformed-input-v1");
+    ASSERT_TRUE(model) << model.error().message;
+    const auto encoded = semantic_service->encode_snapshot(**model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+
+    auto duplicate_property = *encoded;
+    ASSERT_FALSE(duplicate_property.empty());
+    duplicate_property.insert(1U, "\"model_id\":\"shadow\",");
+    const auto duplicate_result = semantic_service->decode_snapshot(duplicate_property);
+    ASSERT_FALSE(duplicate_result);
+    EXPECT_EQ(duplicate_result.error().code, DiagnosticCode::invalid_argument);
+
+    auto wrong_table_type = *encoded;
+    const auto empty_function_table = wrong_table_type.find("\"functions\":[]");
+    ASSERT_NE(empty_function_table, std::string::npos)
+        << "The empty-program fixture should encode a recognized empty function table.";
+    wrong_table_type.replace(empty_function_table, std::string_view{"\"functions\":[]"}.size(),
+                             "\"functions\":false");
+    const auto wrong_type_result = semantic_service->decode_snapshot(wrong_table_type);
+    ASSERT_FALSE(wrong_type_result);
+    EXPECT_EQ(wrong_type_result.error().code, DiagnosticCode::invalid_argument);
+
+    auto truncated = *encoded;
+    ASSERT_FALSE(truncated.empty());
+    truncated.pop_back();
+    const auto truncated_result = semantic_service->decode_snapshot(truncated);
+    ASSERT_FALSE(truncated_result);
+    EXPECT_EQ(truncated_result.error().code, DiagnosticCode::invalid_argument);
 }
 
 /// Rejects exceptions thrown by codec cancellation callbacks without leaking exception payloads into diagnostics.

@@ -53,8 +53,16 @@ atomic publication. Staging bytes are refunded only after cleanup is confirmed. 
 validation still happens in the codec; clients select generations by the locator returned from publication.
 The current JSON encoder writes each top-level fact table row directly to its bounded output stream and reports
 aggregate table/row counts plus the largest serialized table. This avoids holding a second full-model JSON DOM beside
-the immutable PSM and result bytes. Decode still reconstructs from a JSON DOM, and large nested vectors inside a single
-fact row remain row-scoped temporary allocations; the binary/columnar format and 200,000-function memory gate remain
+the immutable PSM and result bytes. Decode now uses two strict syntax passes: the first retains only known schema
+metadata and empty table containers, and the second converts rows in batches capped at 8,192 rows or a conservative
+4 MiB JSON-DOM estimate; one batch can exceed 4 MiB only when it contains a single row larger than the batch target.
+A single row is capped at a 64 MiB estimate and nesting at 512 levels; source-module and
+image-data manifest arrays are streamed through the same path. Dense cross-table handles are validated once after
+all batches are moved into the output model. Decode spans report parser passes, tables, rows, batches, split tables,
+and estimated staging sizes. The estimate bounds JSON staging rather than exact RSS; the output model remains
+whole-program resident and the current caller-owned encoded string remains live. The two syntax scans and repeated
+schema-row conversion add CPU work; large-baseline throughput and peak-RSS measurements remain open. The
+binary/columnar format, spillable semantic fact tables, runtime integration, and 200,000-function memory gate remain
 open P10 work.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function

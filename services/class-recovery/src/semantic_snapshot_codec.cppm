@@ -3032,12 +3032,195 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     return {};
 }
 
+/// Names one independently streamed top-level or metadata-owned array in the snapshot schema.
+/// The depth value is the JSON depth at which the array itself begins; its direct children are decoded as rows.
+constexpr std::array<std::pair<std::string_view, std::string_view>, 30U> snapshot_table_paths{{
+    {"external_lifetime_effect_contracts", ""}, {"external_memory_no_write_contracts", ""},
+    {"functions", ""}, {"occurrences", ""}, {"node_index", ""}, {"cfg_edge_identities", ""},
+    {"global_storage_identities", ""}, {"exact_value_groups", ""}, {"semantic_domains", ""},
+    {"tag_assignments", ""}, {"object_groups", ""}, {"abstract_regions", ""},
+    {"observed_layout_shapes", ""}, {"fields", ""}, {"memory_state_facts", ""},
+    {"points_to_facts", ""}, {"pending_dependencies", ""}, {"escape_facts", ""},
+    {"relations", ""}, {"machine_data_reads", ""}, {"indirect_call_targets", ""},
+    {"virtual_table_metadata", ""}, {"type_evidence", ""}, {"use_observations", ""},
+    {"contexts", ""}, {"frontiers", ""}, {"source_manifest", "modules"},
+    {"data_manifest", "regions"}, {"data_manifest", "relocations"}, {"data_manifest", "modules"}}};
+
+/// Root-level scalar/object properties retained while all large fact arrays are discarded or streamed by row.
+constexpr std::array<std::string_view, 16U> snapshot_header_properties{
+    "schema", "model_id", "memory_state_epoch_identity", "program_identity", "source_manifest", "complete",
+    "target_snapshot_version", "machine_data_snapshot_version", "pending_dependency_session_identity",
+    "pending_dependency_drain_restores_completeness", "pending_use_observation_relation_index",
+    "pending_use_observation_drain_restores_completeness", "data_manifest", "rule_set_version",
+    "build_policy_manifest", "statistics"};
+
+/// Rejects one syntactically valid row whose conservative in-memory staging estimate exceeds the bounded decoder.
+struct SnapshotDecodeBudgetAbort final {
+    /// Sanitized error returned after parser stack unwinding releases the partial row DOM.
+    Error error;
+};
+
+/// Counters for the streaming decoder's two parser passes and its bounded table-row staging.
+struct SnapshotDecodeMetrics final {
+    /// Number of recognized fact and metadata arrays present in the input document.
+    std::uint64_t tables_seen{};
+    /// Number of rows accepted by the second-pass row decoder.
+    std::uint64_t rows_decoded{};
+    /// Number of nonempty row batches converted into typed model tables.
+    std::uint64_t batches_decoded{};
+    /// Number of tables whose rows were split across more than one bounded batch.
+    std::uint64_t tables_split_across_batches{};
+    /// Largest conservative payload estimate for any single decoded row.
+    std::size_t largest_row_estimate_bytes{};
+    /// Largest conservative aggregate payload estimate for one decoded batch.
+    std::size_t largest_batch_estimate_bytes{};
+};
+
+/// Finds one schema-owned array using its root property and optional metadata-object property.
+/// @param root_property Root-level JSON property that owns the array directly or through one object.
+/// @param nested_property Empty for a root table, or the exact metadata-object member for a nested table.
+/// @param array_depth JSON nesting depth where this array begins (one for root tables, two for manifest tables).
+/// @return Stable descriptor index when the path is a known table; no value for unknown extension properties.
+[[nodiscard]] std::optional<std::size_t> snapshot_table_index(std::string_view root_property,
+                                                              std::string_view nested_property,
+                                                              int array_depth) noexcept {
+    for (std::size_t index = 0U; index < snapshot_table_paths.size(); ++index) {
+        const auto& [root, nested] = snapshot_table_paths[index];
+        const int expected_depth = nested.empty() ? 1 : 2;
+        if (expected_depth == array_depth && root == root_property && nested == nested_property)
+            return index;
+    }
+    return std::nullopt;
+}
+
+/// Determines whether a root property belongs to the supported schema, allowing unknown extensions to be skipped.
+/// @param property Candidate direct child key of the snapshot root object.
+/// @return True for a known root metadata property or a root-owned semantic fact table.
+[[nodiscard]] bool known_snapshot_root_property(std::string_view property) noexcept {
+    if (std::ranges::find(snapshot_header_properties, property) != snapshot_header_properties.end())
+        return true;
+    return snapshot_table_index(property, "", 1).has_value();
+}
+
+/// Determines whether a known manifest member is retained or streamed instead of accumulating as an extension DOM.
+/// @param root_property Root metadata object currently being parsed.
+/// @param nested_property Direct child key inside that metadata object.
+/// @return True for a required scalar manifest member or one of its separately streamed arrays.
+[[nodiscard]] bool known_manifest_member(std::string_view root_property,
+                                         std::string_view nested_property) noexcept {
+    if (snapshot_table_index(root_property, nested_property, 2U).has_value())
+        return true;
+    if (root_property == "source_manifest")
+        return nested_property == "target_architecture_identity" || nested_property == "image_set_content_id" ||
+               nested_property == "module_mapping_is_complete";
+    if (root_property == "data_manifest")
+        return nested_property == "manifest_version" || nested_property == "snapshot_version" ||
+               nested_property == "global_dfg_content_id" || nested_property == "content_id" ||
+               nested_property == "relocation_normalized_content_id" ||
+               nested_property == "derived_image_set_content_id" || nested_property == "mapped_byte_count" ||
+               nested_property == "all_modules_fully_covered";
+    return true;
+}
+
+/// Determines whether a small fixed-shape root object keeps one of its expected scalar fields.
+/// @param root_property Root metadata object being parsed.
+/// @param nested_property Candidate child property inside that object.
+/// @return True only for a current schema field consumed by the decoder.
+[[nodiscard]] bool known_fixed_object_member(std::string_view root_property,
+                                             std::string_view nested_property) noexcept {
+    if (root_property == "statistics")
+        return nested_property == "functions" || nested_property == "operations" || nested_property == "values" ||
+               nested_property == "memory_accesses" || nested_property == "value_flow_transitions" ||
+               nested_property == "value_flow_queries" || nested_property == "call_input_queries" ||
+               nested_property == "call_output_queries" || nested_property == "pointer_propagation_depth" ||
+               nested_property == "fixed_point_rounds";
+    if (root_property == "build_policy_manifest")
+        return nested_property == "policy_id" || nested_property == "maximum_functions" ||
+               nested_property == "maximum_occurrences" || nested_property == "maximum_field_observations" ||
+               nested_property == "maximum_value_flow_queries" || nested_property == "maximum_work_items" ||
+               nested_property == "maximum_static_dispatch_feedback_rounds" ||
+               nested_property == "maximum_pointer_depth" || nested_property == "maximum_pointer_transfer_depth" ||
+               nested_property == "maximum_address_expression_depth" ||
+               nested_property == "query_maximum_visited_states" || nested_property == "query_maximum_call_depth" ||
+               nested_property == "query_maximum_materialized_call_chain_depth" ||
+               nested_property == "query_maximum_alias_candidates" ||
+               nested_property == "query_maximum_pointer_dereference_depth" ||
+               nested_property == "query_include_unknown_remainders" || nested_property == "query_exit_policy" ||
+               nested_property == "query_return_resolution_mode" || nested_property == "allow_partial_results";
+    return true;
+}
+
+/// Adds a conservative estimate of one JSON event's retained DOM payload without allocating another serialized copy.
+/// @param current Saturating estimate accumulated for the active row or batch.
+/// @param payload_bytes Length of a string/key payload, or zero for non-string tokens.
+/// @return Saturated estimate that includes container-node and allocator slack for each retained event.
+[[nodiscard]] std::size_t add_json_payload_estimate(std::size_t current, std::size_t payload_bytes) noexcept {
+    constexpr std::size_t node_and_allocator_slack{96U};
+    constexpr std::size_t payload_multiplier{2U};
+    const auto payload_estimate = payload_bytes > std::numeric_limits<std::size_t>::max() / payload_multiplier
+                                      ? std::numeric_limits<std::size_t>::max()
+                                      : payload_bytes * payload_multiplier;
+    const auto event_estimate = payload_estimate > std::numeric_limits<std::size_t>::max() - node_and_allocator_slack
+                                    ? std::numeric_limits<std::size_t>::max()
+                                    : payload_estimate + node_and_allocator_slack;
+    return event_estimate > std::numeric_limits<std::size_t>::max() - current
+               ? std::numeric_limits<std::size_t>::max()
+               : current + event_estimate;
+}
+
+/// Moves one decoded table from a row-batch model into the generation being assembled.
+/// @param destination Whole-program model whose rows remain in serialized table order.
+/// @param source Temporary model produced from exactly one bounded JSON row batch.
+/// @param table_index Stable table descriptor selected by the parser callback.
+/// @return No value; one table's decoded rows are moved without copying nested vectors or strings.
+void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSemanticModel& source,
+                                   std::size_t table_index) {
+    const auto append = []<typename Row>(std::vector<Row>& output, std::vector<Row>& input) {
+        output.insert(output.end(), std::make_move_iterator(input.begin()), std::make_move_iterator(input.end()));
+    };
+    switch (table_index) {
+    case 0U: append(destination.external_lifetime_effect_contracts, source.external_lifetime_effect_contracts); break;
+    case 1U: append(destination.external_memory_no_write_contracts, source.external_memory_no_write_contracts); break;
+    case 2U: append(destination.functions, source.functions); break;
+    case 3U: append(destination.occurrences, source.occurrences); break;
+    case 4U: append(destination.node_index, source.node_index); break;
+    case 5U: append(destination.cfg_edge_identities, source.cfg_edge_identities); break;
+    case 6U: append(destination.global_storage_identities, source.global_storage_identities); break;
+    case 7U: append(destination.exact_value_groups, source.exact_value_groups); break;
+    case 8U: append(destination.semantic_domains, source.semantic_domains); break;
+    case 9U: append(destination.tag_assignments, source.tag_assignments); break;
+    case 10U: append(destination.object_groups, source.object_groups); break;
+    case 11U: append(destination.abstract_regions, source.abstract_regions); break;
+    case 12U: append(destination.observed_layout_shapes, source.observed_layout_shapes); break;
+    case 13U: append(destination.fields, source.fields); break;
+    case 14U: append(destination.memory_state_facts, source.memory_state_facts); break;
+    case 15U: append(destination.points_to_facts, source.points_to_facts); break;
+    case 16U: append(destination.pending_dependencies, source.pending_dependencies); break;
+    case 17U: append(destination.escape_facts, source.escape_facts); break;
+    case 18U: append(destination.relations, source.relations); break;
+    case 19U: append(destination.machine_data_reads, source.machine_data_reads); break;
+    case 20U: append(destination.indirect_call_targets, source.indirect_call_targets); break;
+    case 21U: append(destination.virtual_table_metadata, source.virtual_table_metadata); break;
+    case 22U: append(destination.type_evidence, source.type_evidence); break;
+    case 23U: append(destination.use_observations, source.use_observations); break;
+    case 24U: append(destination.contexts, source.contexts); break;
+    case 25U: append(destination.frontiers, source.frontiers); break;
+    case 26U: append(destination.source_manifest.modules, source.source_manifest.modules); break;
+    case 27U: append(destination.data_manifest.regions, source.data_manifest.regions); break;
+    case 28U: append(destination.data_manifest.relocations, source.data_manifest.relocations); break;
+    case 29U: append(destination.data_manifest.modules, source.data_manifest.modules); break;
+    default: throw std::logic_error("Unknown semantic snapshot table descriptor");
+    }
+}
+
 /// Decodes the versioned JSON value and reconstructs every value-only table.
 /// @param root Parsed JSON object from the deterministic encoder.
 /// @param cancellation Operation-scoped poller that bounds row reconstruction and validation.
+/// @param validate_handles True for a complete snapshot; false only for one independently decoded table batch.
 /// @return Model whose vectors retain their serialized order and dense identities.
 [[nodiscard]] Result<ProgramSemanticModel> decode_model_value(const Json& root,
-                                                               SnapshotCodecCancellation& cancellation) {
+                                                               SnapshotCodecCancellation& cancellation,
+                                                               bool validate_handles = true) {
     cancellation.set_stage("model_reconstruction");
         if (!root.is_object() || (root.value("schema", 0U) != 2U && root.value("schema", 0U) != 3U &&
                                   root.value("schema", 0U) != 4U && root.value("schema", 0U) != 5U &&
@@ -3493,9 +3676,13 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 const auto origin_kind = static_cast<SemanticObjectOriginKind>(kind);
                 const bool addressed_origin = origin_kind == SemanticObjectOriginKind::absolute_storage ||
                                                origin_kind == SemanticObjectOriginKind::thread_local_storage;
+                // A streamed object-group batch is decoded before the final function table is cross-validated.
+                // Preserve the intrinsic origin shape here, then defer only the function-index bound to the final
+                // whole-model validation pass where all function rows are available.
                 if ((addressed_origin && (!address || function_scope)) ||
                     (origin_kind == SemanticObjectOriginKind::stack_frame &&
-                     (address || !function_scope || *function_scope >= model.functions.size())) ||
+                     (address || !function_scope ||
+                      (validate_handles && *function_scope >= model.functions.size()))) ||
                     (origin_kind == SemanticObjectOriginKind::unknown && (address || function_scope)))
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "Semantic object origin has incompatible scope and location fields"));
@@ -4240,15 +4427,416 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             stats.at("value_flow_queries").get<std::uint64_t>(),
             stats.at("call_input_queries").get<std::uint64_t>(),
             stats.at("call_output_queries").get<std::uint64_t>(), pointer_depth};
-        auto valid = validate_model_handles(model, cancellation);
-        if (!valid)
-            return std::unexpected(valid.error());
+        if (validate_handles) {
+            auto valid = validate_model_handles(model, cancellation);
+            if (!valid)
+                return std::unexpected(valid.error());
+        }
         // The public service rebuilds derived postings once, after it has migrated and refreshed model identity.
         return model;
     } catch (const std::exception&) {
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot is malformed or contains a value of the wrong type"));
     }
+}
+
+/// Streams a snapshot's large arrays into bounded JSON row batches before the final cross-table validation pass.
+/// @param encoded_snapshot Exact supported-schema JSON bytes retained by the caller for this decode operation.
+/// @param cancellation Operation-local callback poller shared by both syntax passes and typed row conversion.
+/// @param metrics Output counters for bounded table staging and parser telemetry.
+/// @return Complete value-only semantic model with every dense handle checked after all batches are assembled.
+/// @errors Returns invalid_argument for malformed or inconsistent JSON, resource_unavailable for a row/depth budget,
+///         and cancelled when the caller stops either parser pass or any typed batch conversion.
+[[nodiscard]] Result<ProgramSemanticModel> decode_snapshot_tables_streaming(
+    std::string_view encoded_snapshot, SnapshotCodecCancellation& cancellation, SnapshotDecodeMetrics& metrics) {
+    constexpr std::size_t root_table_count{26U};
+    constexpr std::size_t maximum_root_properties{root_table_count + snapshot_header_properties.size()};
+    constexpr std::size_t maximum_row_estimate_bytes{64U * 1024U * 1024U};
+    constexpr std::size_t maximum_batch_estimate_bytes{4U * 1024U * 1024U};
+    constexpr std::size_t maximum_batch_rows{8192U};
+    constexpr int maximum_json_depth{512};
+
+    const auto root_property_slot = [](std::string_view property) -> std::optional<std::size_t> {
+        for (std::size_t index = 0U; index < root_table_count; ++index)
+            if (snapshot_table_paths[index].first == property)
+                return index;
+        for (std::size_t index = 0U; index < snapshot_header_properties.size(); ++index)
+            if (snapshot_header_properties[index] == property)
+                return root_table_count + index;
+        return std::nullopt;
+    };
+    const auto payload_size = [](const Json& value) -> std::size_t {
+        return value.is_string() ? value.get_ref<const std::string&>().size() : 0U;
+    };
+    const auto budget_error = [] {
+        return Error::make(DiagnosticCode::resource_unavailable,
+                           "Semantic snapshot contains a row that exceeds the bounded JSON decode budget",
+                           "Split oversized semantic fact rows at the producer or use a compact table-oriented snapshot format.");
+    };
+    const auto depth_error = [] {
+        return Error::make(DiagnosticCode::resource_unavailable,
+                           "Semantic snapshot exceeds the maximum supported JSON nesting depth",
+                           "Rebuild the snapshot with bounded nested fact vectors and retry decoding.");
+    };
+
+    // The header pass validates the complete JSON syntax while discarding each row's nested payload as it is read.
+    // It retains only the small root metadata and empty array containers needed to seed independent row batches.
+    cancellation.set_stage("json_header_scan");
+    std::string current_root_property;
+    std::string current_nested_property;
+    std::optional<std::size_t> active_table;
+    int active_array_depth{};
+    bool current_root_ignored{};
+    bool current_nested_ignored{};
+    bool duplicate_known_property{};
+    bool unexpected_known_property_type{};
+    std::array<bool, maximum_root_properties> seen_root_properties{};
+    std::array<bool, snapshot_table_paths.size()> seen_nested_tables{};
+    bool row_open{};
+    int row_depth{};
+    std::size_t row_estimate{};
+
+    Json::parser_callback_t header_callback = [&](int depth, Json::parse_event_t event, Json& parsed) {
+        cancellation.observe_parser_event();
+        if (depth > maximum_json_depth)
+            throw SnapshotDecodeBudgetAbort{depth_error()};
+        if (event == Json::parse_event_t::key && depth == 1) {
+            current_root_property = parsed.get<std::string>();
+            current_nested_property.clear();
+            current_root_ignored = false;
+            current_nested_ignored = false;
+            const auto slot = root_property_slot(current_root_property);
+            if (slot && seen_root_properties[*slot]) {
+                duplicate_known_property = true;
+                current_root_ignored = true;
+            } else if (slot) {
+                seen_root_properties[*slot] = true;
+            } else {
+                current_root_ignored = true;
+            }
+            return !current_root_ignored;
+        }
+        if (event == Json::parse_event_t::key && depth == 2 &&
+            (current_root_property == "source_manifest" || current_root_property == "data_manifest")) {
+            current_nested_property = parsed.get<std::string>();
+            current_nested_ignored = !known_manifest_member(current_root_property, current_nested_property);
+            if (const auto table = snapshot_table_index(current_root_property, current_nested_property, 2);
+                table && seen_nested_tables[*table]) {
+                duplicate_known_property = true;
+                current_nested_ignored = true;
+            } else if (table) {
+                seen_nested_tables[*table] = true;
+            }
+            return !current_nested_ignored;
+        }
+        if (event == Json::parse_event_t::key && depth == 2 &&
+            (current_root_property == "statistics" || current_root_property == "build_policy_manifest")) {
+            current_nested_property = parsed.get<std::string>();
+            current_nested_ignored = !known_fixed_object_member(current_root_property, current_nested_property);
+            return !current_nested_ignored;
+        }
+
+        if (active_table) {
+            const int direct_row_depth = active_array_depth + 1;
+            if ((event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start) &&
+                depth == direct_row_depth) {
+                row_open = true;
+                row_depth = direct_row_depth;
+                row_estimate = add_json_payload_estimate(0U, payload_size(parsed));
+                return true;
+            }
+            if (row_open && depth >= row_depth) {
+                if ((event == Json::parse_event_t::object_end || event == Json::parse_event_t::array_end) &&
+                    depth == row_depth) {
+                    metrics.largest_row_estimate_bytes =
+                        std::max(metrics.largest_row_estimate_bytes, row_estimate);
+                    if (row_estimate > maximum_row_estimate_bytes)
+                        throw SnapshotDecodeBudgetAbort{budget_error()};
+                    row_open = false;
+                    return false;
+                }
+                if (event == Json::parse_event_t::key || event == Json::parse_event_t::value ||
+                    event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start)
+                    row_estimate = add_json_payload_estimate(row_estimate, payload_size(parsed));
+                if (row_estimate > maximum_row_estimate_bytes)
+                    throw SnapshotDecodeBudgetAbort{budget_error()};
+                if (depth > row_depth) {
+                    // Retain container skeletons and keys long enough to observe nested payload sizes, but discard
+                    // scalar values after estimating them so the header pass never accumulates whole fact rows.
+                    return event == Json::parse_event_t::key || event == Json::parse_event_t::object_start ||
+                           event == Json::parse_event_t::array_start;
+                }
+                // Direct row fields stay parseable until the row-end callback so key and scalar payloads are counted.
+                return event != Json::parse_event_t::value;
+            }
+            if (event == Json::parse_event_t::value && depth == direct_row_depth) {
+                const auto estimate = add_json_payload_estimate(0U, payload_size(parsed));
+                metrics.largest_row_estimate_bytes = std::max(metrics.largest_row_estimate_bytes, estimate);
+                if (estimate > maximum_row_estimate_bytes)
+                    throw SnapshotDecodeBudgetAbort{budget_error()};
+                return false;
+            }
+            if (event == Json::parse_event_t::array_end && depth == active_array_depth) {
+                active_table.reset();
+                active_array_depth = 0;
+                return true;
+            }
+        }
+
+        if (current_root_ignored || current_nested_ignored)
+            return false;
+        if (event == Json::parse_event_t::array_start && depth == 1) {
+            if (const auto table = snapshot_table_index(current_root_property, "", 1)) {
+                active_table = *table;
+                active_array_depth = depth;
+                ++metrics.tables_seen;
+                return true;
+            }
+            if (known_snapshot_root_property(current_root_property))
+                unexpected_known_property_type = true;
+            return false;
+        }
+        if (event == Json::parse_event_t::array_start && depth == 2 &&
+            (current_root_property == "source_manifest" || current_root_property == "data_manifest")) {
+            if (const auto table = snapshot_table_index(current_root_property, current_nested_property, 2)) {
+                active_table = *table;
+                active_array_depth = depth;
+                ++metrics.tables_seen;
+                return true;
+            }
+            if (known_manifest_member(current_root_property, current_nested_property))
+                unexpected_known_property_type = true;
+            return false;
+        }
+        if (event == Json::parse_event_t::object_start && depth == 1) {
+            const bool object_expected = current_root_property == "source_manifest" ||
+                                         current_root_property == "data_manifest" ||
+                                         current_root_property == "statistics" ||
+                                         current_root_property == "build_policy_manifest";
+            if (!object_expected && known_snapshot_root_property(current_root_property))
+                unexpected_known_property_type = true;
+            return object_expected;
+        }
+        if (event == Json::parse_event_t::object_start && depth == 2 &&
+            (current_root_property == "source_manifest" || current_root_property == "data_manifest")) {
+            if (known_manifest_member(current_root_property, current_nested_property))
+                unexpected_known_property_type = true;
+            return false;
+        }
+        if (event == Json::parse_event_t::value && depth == 1) {
+            if (snapshot_table_index(current_root_property, "", 1)) {
+                unexpected_known_property_type = true;
+                return false;
+            }
+            return std::ranges::find(snapshot_header_properties, current_root_property) !=
+                   snapshot_header_properties.end();
+        }
+        if (event == Json::parse_event_t::value && depth == 2 &&
+            (current_root_property == "source_manifest" || current_root_property == "data_manifest")) {
+            if (snapshot_table_index(current_root_property, current_nested_property, 2)) {
+                unexpected_known_property_type = true;
+                return false;
+            }
+            return known_manifest_member(current_root_property, current_nested_property);
+        }
+        if (event == Json::parse_event_t::object_end && depth == 1)
+            return current_root_property == "source_manifest" || current_root_property == "data_manifest" ||
+                   current_root_property == "statistics" || current_root_property == "build_policy_manifest";
+        if (event == Json::parse_event_t::array_end && depth == 1 && active_table && active_array_depth == depth) {
+            active_table.reset();
+            active_array_depth = 0;
+        }
+        return true;
+    };
+
+    Json header_root = Json::parse(encoded_snapshot.begin(), encoded_snapshot.end(), header_callback, true, false);
+    if (duplicate_known_property)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot contains a duplicate schema property"));
+    if (unexpected_known_property_type)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot contains a schema property with the wrong JSON type"));
+    if (!header_root.is_object())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot root must be a JSON object"));
+
+    cancellation.set_stage("model_reconstruction");
+    auto base_model = decode_model_value(header_root, cancellation, false);
+    if (!base_model)
+        return std::unexpected(base_model.error());
+    ProgramSemanticModel model = std::move(*base_model);
+
+    // The second pass materializes one row at a time, converts bounded batches with the existing schema decoder,
+    // then drops their JSON DOM before advancing to the next batch.
+    cancellation.set_stage("json_table_stream");
+    current_root_property.clear();
+    current_nested_property.clear();
+    active_table.reset();
+    active_array_depth = 0;
+    row_open = false;
+    row_depth = 0;
+    row_estimate = 0U;
+    std::optional<Error> row_decode_error;
+    Json batch_rows = Json::array();
+    std::size_t batch_estimate{};
+    std::uint64_t active_table_batches{};
+
+    auto flush_batch = [&](std::size_t table) -> bool {
+        if (batch_rows.empty() || row_decode_error)
+            return !row_decode_error.has_value();
+        cancellation.set_stage("model_reconstruction");
+        const auto batch_row_count = batch_rows.size();
+        Json batch_root = header_root;
+        const auto& [root_property, nested_property] = snapshot_table_paths[table];
+        if (nested_property.empty())
+            batch_root[std::string{root_property}] = std::move(batch_rows);
+        else
+            batch_root[std::string{root_property}][std::string{nested_property}] = std::move(batch_rows);
+        auto decoded = decode_model_value(batch_root, cancellation, false);
+        if (!decoded) {
+            row_decode_error = decoded.error();
+            batch_rows = Json::array();
+            batch_estimate = 0U;
+            return false;
+        }
+        append_decoded_snapshot_table(model, *decoded, table);
+        ++metrics.batches_decoded;
+        ++active_table_batches;
+        metrics.rows_decoded += static_cast<std::uint64_t>(batch_row_count);
+        metrics.largest_batch_estimate_bytes =
+            std::max(metrics.largest_batch_estimate_bytes, batch_estimate);
+        batch_rows = Json::array();
+        batch_estimate = 0U;
+        cancellation.set_stage("json_table_stream");
+        return true;
+    };
+
+    Json::parser_callback_t table_callback = [&](int depth, Json::parse_event_t event, Json& parsed) {
+        cancellation.observe_parser_event();
+        if (depth > maximum_json_depth)
+            throw SnapshotDecodeBudgetAbort{depth_error()};
+        if (event == Json::parse_event_t::key && depth == 1) {
+            current_root_property = parsed.get<std::string>();
+            current_nested_property.clear();
+            return snapshot_table_index(current_root_property, "", 1).has_value() ||
+                   current_root_property == "source_manifest" || current_root_property == "data_manifest";
+        }
+        if (event == Json::parse_event_t::key && depth == 2 &&
+            (current_root_property == "source_manifest" || current_root_property == "data_manifest")) {
+            current_nested_property = parsed.get<std::string>();
+            return snapshot_table_index(current_root_property, current_nested_property, 2).has_value();
+        }
+
+        if (active_table) {
+            const int direct_row_depth = active_array_depth + 1;
+            if ((event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start) &&
+                depth == direct_row_depth) {
+                if (row_decode_error)
+                    return false;
+                row_open = true;
+                row_depth = direct_row_depth;
+                row_estimate = add_json_payload_estimate(0U, payload_size(parsed));
+                return true;
+            }
+            if (row_open && depth >= row_depth &&
+                !((event == Json::parse_event_t::object_end || event == Json::parse_event_t::array_end) &&
+                  depth == row_depth)) {
+                if (event == Json::parse_event_t::key || event == Json::parse_event_t::value ||
+                    event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start)
+                    row_estimate = add_json_payload_estimate(row_estimate, payload_size(parsed));
+                if (row_estimate > maximum_row_estimate_bytes)
+                    throw SnapshotDecodeBudgetAbort{budget_error()};
+                return true;
+            }
+            if ((event == Json::parse_event_t::object_end || event == Json::parse_event_t::array_end) &&
+                depth == direct_row_depth && row_open) {
+                metrics.largest_row_estimate_bytes = std::max(metrics.largest_row_estimate_bytes, row_estimate);
+                row_open = false;
+                if (row_decode_error)
+                    return false;
+                if (!batch_rows.empty() &&
+                    (batch_rows.size() >= maximum_batch_rows ||
+                     row_estimate > maximum_batch_estimate_bytes -
+                                        std::min(batch_estimate, maximum_batch_estimate_bytes)))
+                    static_cast<void>(flush_batch(*active_table));
+                if (row_decode_error)
+                    return false;
+                batch_rows.push_back(std::move(parsed));
+                batch_estimate = row_estimate > std::numeric_limits<std::size_t>::max() - batch_estimate
+                                     ? std::numeric_limits<std::size_t>::max()
+                                     : batch_estimate + row_estimate;
+                if (batch_rows.size() >= maximum_batch_rows || batch_estimate >= maximum_batch_estimate_bytes)
+                    static_cast<void>(flush_batch(*active_table));
+                return false;
+            }
+            if (event == Json::parse_event_t::value && depth == direct_row_depth) {
+                const auto scalar_estimate = add_json_payload_estimate(0U, payload_size(parsed));
+                metrics.largest_row_estimate_bytes = std::max(metrics.largest_row_estimate_bytes, scalar_estimate);
+                if (row_decode_error)
+                    return false;
+                if (!batch_rows.empty() &&
+                    (batch_rows.size() >= maximum_batch_rows ||
+                     scalar_estimate > maximum_batch_estimate_bytes -
+                                           std::min(batch_estimate, maximum_batch_estimate_bytes)))
+                    static_cast<void>(flush_batch(*active_table));
+                if (row_decode_error)
+                    return false;
+                batch_rows.push_back(std::move(parsed));
+                batch_estimate = scalar_estimate > std::numeric_limits<std::size_t>::max() - batch_estimate
+                                     ? std::numeric_limits<std::size_t>::max()
+                                     : batch_estimate + scalar_estimate;
+                if (batch_rows.size() >= maximum_batch_rows || batch_estimate >= maximum_batch_estimate_bytes)
+                    static_cast<void>(flush_batch(*active_table));
+                return false;
+            }
+            if ((event == Json::parse_event_t::array_end && depth == active_array_depth) ||
+                (event == Json::parse_event_t::object_end && depth == active_array_depth)) {
+                static_cast<void>(flush_batch(*active_table));
+                if (active_table_batches > 1U)
+                    ++metrics.tables_split_across_batches;
+                active_table_batches = 0U;
+                active_table.reset();
+                active_array_depth = 0;
+                return true;
+            }
+        }
+
+        if (event == Json::parse_event_t::array_start && depth == 1) {
+            if (const auto table = snapshot_table_index(current_root_property, "", 1)) {
+                active_table = *table;
+                active_array_depth = depth;
+                active_table_batches = 0U;
+                return true;
+            }
+            return false;
+        }
+        if (event == Json::parse_event_t::array_start && depth == 2 &&
+            (current_root_property == "source_manifest" || current_root_property == "data_manifest")) {
+            if (const auto table = snapshot_table_index(current_root_property, current_nested_property, 2)) {
+                active_table = *table;
+                active_array_depth = depth;
+                active_table_batches = 0U;
+                return true;
+            }
+            return false;
+        }
+        if (event == Json::parse_event_t::object_start && depth == 1)
+            return current_root_property == "source_manifest" || current_root_property == "data_manifest";
+        if (event == Json::parse_event_t::value && depth <= 2)
+            return false;
+        if (event == Json::parse_event_t::object_end && depth == 1)
+            return true;
+        return true;
+    };
+
+    static_cast<void>(Json::parse(encoded_snapshot.begin(), encoded_snapshot.end(), table_callback, true, false));
+    if (row_decode_error)
+        return std::unexpected(*row_decode_error);
+    cancellation.set_stage("model_validation");
+    auto valid = validate_model_handles(model, cancellation);
+    if (!valid)
+        return std::unexpected(valid.error());
+    return model;
 }
 
 } // namespace snapshot_detail
@@ -4363,6 +4951,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
     span.attribute("class_recovery.snapshot_codec.snapshot_bytes", static_cast<std::int64_t>(encoded_snapshot.size()));
     snapshot_detail::SnapshotCodecCancellation cancellation{is_cancelled};
+    snapshot_detail::SnapshotDecodeMetrics decode_metrics;
+    const auto bounded_integer_attribute = [](std::size_t value) {
+        constexpr auto maximum = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
+        return static_cast<std::int64_t>(std::min(value, maximum));
+    };
     const auto record_progress = [&] {
         span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
                        static_cast<std::int64_t>(cancellation.probe_calls()));
@@ -4371,6 +4964,23 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         span.attribute("class_recovery.snapshot_codec.parser_events",
                        static_cast<std::int64_t>(cancellation.parser_event_count()));
         span.attribute("class_recovery.snapshot_codec.last_stage", cancellation.stage());
+        span.attribute("class_recovery.snapshot_codec.streaming_decode_passes", std::int64_t{2});
+        span.attribute("class_recovery.snapshot_codec.streaming_decode_tables",
+                       static_cast<std::int64_t>(decode_metrics.tables_seen));
+        span.attribute("class_recovery.snapshot_codec.streaming_decode_rows",
+                       static_cast<std::int64_t>(decode_metrics.rows_decoded));
+        span.attribute("class_recovery.snapshot_codec.streaming_decode_batches",
+                       static_cast<std::int64_t>(decode_metrics.batches_decoded));
+        span.attribute("class_recovery.snapshot_codec.streaming_decode_split_tables",
+                       static_cast<std::int64_t>(decode_metrics.tables_split_across_batches));
+        span.attribute("class_recovery.snapshot_codec.largest_decode_row_estimate_bytes",
+                       bounded_integer_attribute(decode_metrics.largest_row_estimate_bytes));
+        span.attribute("class_recovery.snapshot_codec.largest_decode_batch_estimate_bytes",
+                       bounded_integer_attribute(decode_metrics.largest_batch_estimate_bytes));
+        span.attribute("class_recovery.snapshot_codec.decode_row_estimate_budget_bytes",
+                       std::int64_t{64 * 1024 * 1024});
+        span.attribute("class_recovery.snapshot_codec.decode_batch_estimate_budget_bytes",
+                       std::int64_t{4 * 1024 * 1024});
     };
     const auto fail = [&](const Error& error, std::string_view stage)
         -> Result<std::shared_ptr<const ProgramSemanticModel>> {
@@ -4389,22 +4999,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                     "Semantic snapshot is empty or exceeds the decoding size limit"),
                         "snapshot_size_limit");
 
-        cancellation.set_stage("json_parse");
+        cancellation.set_stage("json_header_scan");
         cancellation.checkpoint();
-        snapshot_detail::Json::parser_callback_t parse_progress;
-        if (is_cancelled) {
-            parse_progress = [&cancellation](int, snapshot_detail::Json::parse_event_t,
-                                             snapshot_detail::Json&) {
-                cancellation.observe_parser_event();
-                return true;
-            };
-        }
-        const auto root = snapshot_detail::Json::parse(encoded_snapshot.begin(), encoded_snapshot.end(),
-                                                       parse_progress, true, false);
-        cancellation.set_stage("model_reconstruction");
-        auto model = snapshot_detail::decode_model_value(root, cancellation);
+        auto model = snapshot_detail::decode_snapshot_tables_streaming(encoded_snapshot, cancellation,
+                                                                        decode_metrics);
         if (!model)
-            return fail(model.error(), "model_reconstruction");
+            return fail(model.error(), cancellation.stage());
         cancellation.set_stage("decode_complete");
         cancellation.checkpoint();
         auto result = std::make_shared<const ProgramSemanticModel>(std::move(*model));
@@ -4414,9 +5014,26 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                        static_cast<std::int64_t>(result->fields.size()));
         record_progress();
         span.result("ok");
+        telemetry::log(telemetry::Severity::debug, "class_recovery",
+                       "Decoded semantic snapshot with bounded table-row staging",
+                       std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded_snapshot.size())},
+                                  telemetry::Field{"streaming_decode_tables",
+                                                   static_cast<std::int64_t>(decode_metrics.tables_seen)},
+                                  telemetry::Field{"streaming_decode_rows",
+                                                   static_cast<std::int64_t>(decode_metrics.rows_decoded)},
+                                  telemetry::Field{"streaming_decode_batches",
+                                                   static_cast<std::int64_t>(decode_metrics.batches_decoded)},
+                                  telemetry::Field{"streaming_decode_split_tables",
+                                                   static_cast<std::int64_t>(
+                                                       decode_metrics.tables_split_across_batches)},
+                                  telemetry::Field{"largest_decode_batch_estimate_bytes",
+                                                   bounded_integer_attribute(
+                                                       decode_metrics.largest_batch_estimate_bytes)}});
         return result;
     } catch (const snapshot_detail::SnapshotCodecAbort&) {
         return fail(cancellation.abort_error(), cancellation.stage());
+    } catch (const snapshot_detail::SnapshotDecodeBudgetAbort& abort) {
+        return fail(abort.error, cancellation.stage());
     } catch (const std::exception&) {
         return fail(Error::make(DiagnosticCode::invalid_argument,
                                 "Semantic snapshot JSON is malformed or exceeds safe parsing limits"),
