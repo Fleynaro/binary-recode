@@ -629,7 +629,9 @@ TEST(ProgramSemanticModelDependencyResume, EscapeSnapshotIsReleasedAfterWidening
     input.calling_convention_profile = **profile;
 
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
-    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    SemanticQueryIndexSpillOptions spill_options;
+    spill_options.maximum_resident_bytes = 0U;
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service(spill_options);
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
     ClassRecoveryBuildPolicy policy;
@@ -641,11 +643,20 @@ TEST(ProgramSemanticModelDependencyResume, EscapeSnapshotIsReleasedAfterWidening
     ASSERT_FALSE(partial.pending_dependencies.empty());
     ASSERT_FALSE(partial.escape_facts.empty())
         << "A global pointer STORE must create escape facts while pointer propagation still has a resumable suffix.";
+    ASSERT_TRUE(partial.escape_facts.is_backed())
+        << "The canonical escape rows should join the model's mapped fact store before snapshotting.";
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_TRUE((*decoded)->escape_facts.is_backed());
     const auto original_escape_facts = (*decoded)->escape_facts;
+    const auto queried_escape_facts = semantic_service->query_escape_facts(
+        **decoded, std::nullopt, original_escape_facts.front().pointer_occurrence);
+    ASSERT_TRUE(queried_escape_facts) << queried_escape_facts.error().message;
+    EXPECT_TRUE(std::ranges::any_of(queried_escape_facts->rows, [&](const SemanticEscapeFact& fact) {
+        return fact == original_escape_facts.front();
+    })) << "The occurrence posting must still address canonical escape rows after snapshot remapping.";
 
     auto current = *decoded;
     std::size_t resume_passes{};

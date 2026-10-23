@@ -176,3 +176,37 @@ This continuation took about 18 minutes wall-clock time from 10:54 to 11:12 UTC.
 ### Final Outcome
 
 `SemanticPendingDependency` now shares bounded temporary storage with canonical type evidence, use-role observations, and derived postings. The focused mapped-resume test and full Class Recovery suite pass, including snapshot equivalence and Mermaid validation. Other nested-payload facts, context/proof tables, durable compact generations, source-body eviction equivalence, and 200,000-function resource measurements remain open; the overall Program Semantic Model goal and P10 remain active.
+
+## Canonical Escape-Fact Spill Continuation (2026-10-23)
+
+### Execution Timeline
+
+- 2026-10-23 ~11:14 UTC — Confirmed the prior checkpoint `497ded07` and selected `SemanticEscapeFact` as the next bounded P10 family after inspecting its definition and every mutation, sorting, query, snapshot, and resume use.
+- 2026-10-23 ~11:17–11:25 UTC — Converted escape rows to `SemanticRowTable`, added a dedicated segment to the shared spill mapping, updated snapshot batch assembly, resume copy-on-write sorting, telemetry, tests, module documentation, and the P10 progress log. Core contract changes triggered a CMake reconfigure and dependent rebuild.
+- 2026-10-23 ~11:25 UTC — Focused spill and escape-resume checks passed CTest 2/2; Mermaid validation also passed.
+- 2026-10-23 ~11:27 UTC — The full Class Recovery test executable and Mermaid validation passed CTest 2/2.
+- 2026-10-23 ~11:29 UTC — Added a public occurrence-filtered escape-query assertion against a decoded mapped model; the focused checks passed again.
+
+### Implementation Details
+
+`SemanticEscapeFact` is a fixed-layout machine-derived route fact: it records the possible region, pointer occurrence, escape sink, optional publishing boundary, context, strength, open-target state, and optional region-relative displacement. `ProgramSemanticModel::escape_facts` now uses `SemanticRowTable`; the class-recovery spill allocator places its rows in a separate aligned segment and counts those rows against the combined resident and mapping budgets. Snapshot encoding keeps the existing canonical JSON shape. Decode batch assembly appends rows without first materializing another table-wide vector, then the same policy maps the rebuilt model.
+
+Resume reads the mapped rows through their immutable range. If widening adds routes, the private generation detaches on its first append and later sorts/deduplicates the resident copy; if no rows change, it keeps the already sorted backing. The temporary copy used to iterate widening rows reports both resident-capacity and mapped-payload bytes and releases its mapping reference after use. Tests cover atomic rejection/cancellation, mapped row equality, copy-on-write isolation, mapped snapshot reload, public occurrence queries through rebuilt postings, and preservation of all preexisting routes during bounded resume. See [class_recovery.cppm](../core/contracts/class_recovery.cppm), [semantic_table.cppm](../core/contracts/semantic_table.cppm), [semantic_query_index_spill.cppm](../services/class-recovery/src/semantic_query_index_spill.cppm), [semantic_snapshot_codec.cppm](../services/class-recovery/src/semantic_snapshot_codec.cppm), [class_recovery_tests.cppm](../services/class-recovery/tests/class_recovery_tests.cppm), and [class_recovery_dependency_resume_tests.cppm](../services/class-recovery/tests/class_recovery_dependency_resume_tests.cppm).
+
+### Problems and Resolutions
+
+`SemanticRowTable` exposes immutable iterators, so the old vector sort/erase code could not be retained. Canonicalization now uses its checked resident-only `sort` method and adjacent-dedup helper. Resume skips those mutations when the table remains backed; appending widening alternatives triggers copy-on-write first. The existing snapshot-release capacity metric would have reported zero for mapped input, so it now includes the fixed row payload reported by the table. No build or test failure occurred in this continuation.
+
+### Validation
+
+- `git diff --check` — passed before final documentation and after the query assertion.
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test --gtest_filter=ClassRecoveryQueryIndexSpillTest.AuthoritativeTypeAndUseRoleFactsShareTheBoundedMapping:ProgramSemanticModelDependencyResume.EscapeSnapshotIsReleasedAfterWidening` — passed twice, CTest 2/2. First run: CTest total 35.95 seconds; selected executable 0.13 seconds and Mermaid validation 35.36 seconds. Second run after adding the public-query assertion: CTest total 30.02 seconds; selected executable 0.19 seconds and Mermaid validation 29.77 seconds.
+- `$env:CMAKE_BUILD_PARALLEL_LEVEL='1'; .\build.bat class_recovery --test` — passed once, CTest 2/2. The full Class Recovery GoogleTest executable took 61.74 seconds; Mermaid validation took 36.89 seconds; total CTest time was 98.66 seconds.
+
+### Performance and Process Reflection
+
+This continuation took approximately 15 minutes of wall-clock time, estimated from the first inspection at about 11:14 UTC through final focused validation at about 11:29 UTC. Investigation, implementation, tests, and documentation used roughly four minutes; CMake reconfiguration and the single-job Core-dependent rebuild used about eight minutes; the initial focused run, full suite, and final focused rerun together used about 2.75 minutes. The focused command ran twice and the full feature command once; no retries, failures, package setup, agents, worktree conflicts, or duplicated work occurred. The full Class Recovery executable was appropriate at this completed row-family boundary; the second focused run validated the additional public-query assertion without repeating the full suite. A future P10 row-family pass should first inventory all mutation and snapshot paths and then group compatible fixed-layout rows to amortize Core module rebuilds.
+
+### Final Outcome
+
+Escape routes now share bounded temporary storage with type-use, use-role, and resumable dependency rows. Spill rejection and cancellation preserve resident sources, mapped snapshot reload preserves canonical rows, public queries still resolve through rebuilt postings, and resume widening keeps prior routes while using copy-on-write. Focused and full Class Recovery checks pass. Payload-rich points-to, field, relation, memory-state, context, guard/proof facts, durable compact-generation publication, source-body-eviction query equivalence, and measured planning-baseline resource checks remain open; P10 and the overall Program Semantic Model goal remain active and incomplete.

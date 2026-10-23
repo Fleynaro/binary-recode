@@ -2497,14 +2497,13 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     });
     model.points_to_facts.erase(std::unique(model.points_to_facts.begin(), model.points_to_facts.end()),
                                 model.points_to_facts.end());
-    std::ranges::sort(model.escape_facts, [](const SemanticEscapeFact& left, const SemanticEscapeFact& right) {
+    model.escape_facts.sort([](const SemanticEscapeFact& left, const SemanticEscapeFact& right) {
         return std::tie(left.region_id, left.pointer_occurrence, left.sink, left.boundary_occurrence,
                         left.context_id, left.strength, left.target_set_open, left.byte_displacement) <
                std::tie(right.region_id, right.pointer_occurrence, right.sink, right.boundary_occurrence,
                         right.context_id, right.strength, right.target_set_open, right.byte_displacement);
     });
-    model.escape_facts.erase(std::unique(model.escape_facts.begin(), model.escape_facts.end()),
-                             model.escape_facts.end());
+    model.escape_facts.erase_adjacent_duplicates();
     span.attribute("class_recovery.dependency_worklist.cursor_scheduled_count",
                    static_cast<std::int64_t>(std::min<std::uint64_t>(
                        scheduled_cursor_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
@@ -17990,7 +17989,8 @@ public:
         refresh_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
         auto query_index_spill = spill_semantic_model_tables(
-            model->query_index, model->type_evidence, model->use_observations, model->pending_dependencies,
+            model->query_index, model->type_evidence, model->use_observations, model->escape_facts,
+            model->pending_dependencies,
             semantic_table_spill_options_, policy.is_cancelled);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
@@ -18636,7 +18636,7 @@ public:
             rebuild_semantic_query_index(*resumed);
             auto query_index_spill = spill_semantic_model_tables(
                 resumed->query_index, resumed->type_evidence, resumed->use_observations,
-                resumed->pending_dependencies,
+                resumed->escape_facts, resumed->pending_dependencies,
                 semantic_table_spill_options_);
             if (!query_index_spill) {
                 span.fail(query_index_spill.error(), "query_index_spill");
@@ -19232,11 +19232,11 @@ public:
             telemetry::current_operation_id(), telemetry::SpanKind::internal, "class_recovery");
         const auto released_escape_snapshot_row_count = static_cast<std::uint64_t>(existing_escapes.size());
         const auto released_escape_snapshot_capacity_bytes =
-            existing_escapes.capacity() * sizeof(SemanticEscapeFact);
-        std::vector<SemanticEscapeFact>{}.swap(existing_escapes);
+            existing_escapes.capacity() * sizeof(SemanticEscapeFact) + existing_escapes.backed_bytes();
+        existing_escapes.clear();
         const auto remaining_escape_snapshot_row_count = static_cast<std::uint64_t>(existing_escapes.size());
         const auto remaining_escape_snapshot_capacity_bytes =
-            existing_escapes.capacity() * sizeof(SemanticEscapeFact);
+            existing_escapes.capacity() * sizeof(SemanticEscapeFact) + existing_escapes.backed_bytes();
         escape_snapshot_release_span->attribute(
             "class_recovery.escape_widening_snapshot_release.row_count",
             telemetry_count(released_escape_snapshot_row_count));
@@ -19358,20 +19358,21 @@ public:
         resumed->points_to_facts.erase(std::unique(resumed->points_to_facts.begin(),
                                                     resumed->points_to_facts.end()),
                                        resumed->points_to_facts.end());
-        std::ranges::sort(resumed->escape_facts, [](const SemanticEscapeFact& left,
-                                                    const SemanticEscapeFact& right) {
-            return std::tie(left.region_id, left.pointer_occurrence, left.sink, left.boundary_occurrence,
-                            left.context_id, left.strength, left.target_set_open, left.byte_displacement) <
-                   std::tie(right.region_id, right.pointer_occurrence, right.sink, right.boundary_occurrence,
-                            right.context_id, right.strength, right.target_set_open, right.byte_displacement);
-        });
-        resumed->escape_facts.erase(std::unique(resumed->escape_facts.begin(), resumed->escape_facts.end()),
-                                    resumed->escape_facts.end());
+        if (!resumed->escape_facts.is_backed()) {
+            resumed->escape_facts.sort([](const SemanticEscapeFact& left,
+                                          const SemanticEscapeFact& right) {
+                return std::tie(left.region_id, left.pointer_occurrence, left.sink, left.boundary_occurrence,
+                                left.context_id, left.strength, left.target_set_open, left.byte_displacement) <
+                       std::tie(right.region_id, right.pointer_occurrence, right.sink, right.boundary_occurrence,
+                                right.context_id, right.strength, right.target_set_open, right.byte_displacement);
+            });
+            resumed->escape_facts.erase_adjacent_duplicates();
+        }
         refresh_semantic_model_identity(*resumed);
         rebuild_semantic_query_index(*resumed);
         auto query_index_spill = spill_semantic_model_tables(
             resumed->query_index, resumed->type_evidence, resumed->use_observations,
-            resumed->pending_dependencies,
+            resumed->escape_facts, resumed->pending_dependencies,
             semantic_table_spill_options_);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
@@ -19564,7 +19565,7 @@ public:
         rebuild_semantic_query_index(*projected);
         auto query_index_spill = spill_semantic_model_tables(
             projected->query_index, projected->type_evidence, projected->use_observations,
-            projected->pending_dependencies,
+            projected->escape_facts, projected->pending_dependencies,
             semantic_table_spill_options_);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");
@@ -21414,7 +21415,7 @@ public:
         rebuild_semantic_query_index(*indexed_model);
         auto query_index_spill = spill_semantic_model_tables(
             indexed_model->query_index, indexed_model->type_evidence, indexed_model->use_observations,
-            indexed_model->pending_dependencies,
+            indexed_model->escape_facts, indexed_model->pending_dependencies,
             semantic_table_spill_options_, tracked_probe);
         if (!query_index_spill) {
             span.fail(query_index_spill.error(), "query_index_spill");

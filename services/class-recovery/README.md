@@ -70,13 +70,15 @@ capacities, split between authoritative rows and derived query postings, with oc
 shown separately. It deliberately excludes nested vector/string payloads, allocator metadata, and the model root, so it
 helps quantify fixed row storage without claiming to be total model memory or adding another scan over all rows.
 After deterministic query-index construction, large fixed-layout postings and the canonical `SemanticTypeEvidence`,
-`SemanticUseObservation`, and resumable `SemanticPendingDependency` tables are moved from ordinary vectors into one
-temporary model-owned file mapping. Type evidence records machine-supported scalar, pointer, vector, and aggregate
+`SemanticUseObservation`, `SemanticEscapeFact`, and resumable `SemanticPendingDependency` tables are moved from ordinary
+vectors into one temporary model-owned file mapping. Type evidence records machine-supported scalar, pointer, vector, and aggregate
 interpretations; use observations record which value occupies an operation, memory, control-flow, PHI, or call-boundary
 role, with row-level provenance; pending dependencies retain bounded pointer-transfer cursors and their exact relation,
-context, and bit-demand handles. Their combined resident vector capacity uses a 64 MiB default threshold; one mapping
-is capped at 2 GiB per model, and a
-4 GiB process-wide reservation covers concurrent live mappings. Snapshot decode rebuilds postings and remaps all three
+context, and bit-demand handles; escape facts record region publication, function return, opaque-call, and callback
+routes with their boundary, path context, certainty, open-target state, and region-relative displacement. Escape rows
+remain canonical model facts rather than being reconstructed from postings. Their combined resident vector capacity
+uses a 64 MiB default threshold; one mapping is capped at 2 GiB per model, and a 4 GiB process-wide reservation
+covers concurrent live mappings. Snapshot decode rebuilds postings and remaps all four
 canonical fact tables from the snapshot sequence. Query consumers see the same immutable row order regardless of
 backing. The OS manages mapped pages, so this removes those ordinary vector allocations and bounds temporary file
 bytes, but it is not a hard RSS cap or a page-cache budget. Other authoritative facts, contexts, provenance payloads,

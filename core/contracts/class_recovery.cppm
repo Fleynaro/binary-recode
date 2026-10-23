@@ -1917,8 +1917,8 @@ struct ProgramSemanticModel final {
     std::string memory_state_epoch_identity;
     /// Inclusion constraints from pointer values to possible memory regions.
     std::vector<SemanticPointsToFact> points_to_facts;
-    /// Possible region publication, return, unknown-call, and callback escape routes.
-    std::vector<SemanticEscapeFact> escape_facts;
+    /// Possible region publication, return, unknown-call, and callback escape routes in canonical row order.
+    SemanticRowTable<SemanticEscapeFact> escape_facts;
     /// Typed pointer-inclusion deltas retained when the build work budget stopped before reaching a fixed point.
     SemanticRowTable<SemanticPendingDependency> pending_dependencies;
     /// Pinned query-session identity shared by every pending dependency in this generation.

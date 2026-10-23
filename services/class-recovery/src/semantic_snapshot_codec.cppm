@@ -3196,7 +3196,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     case 14U: append(destination.memory_state_facts, source.memory_state_facts); break;
     case 15U: append(destination.points_to_facts, source.points_to_facts); break;
     case 16U: destination.pending_dependencies.append_from(source.pending_dependencies); break;
-    case 17U: append(destination.escape_facts, source.escape_facts); break;
+    case 17U: destination.escape_facts.append_from(source.escape_facts); break;
     case 18U: append(destination.relations, source.relations); break;
     case 19U: append(destination.machine_data_reads, source.machine_data_reads); break;
     case 20U: append(destination.indirect_call_targets, source.indirect_call_targets); break;
