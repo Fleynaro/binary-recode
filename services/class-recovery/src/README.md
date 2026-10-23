@@ -341,3 +341,7 @@ semantic model.
   consumed by this module.
 - [Source CMake target](../CMakeLists.txt) compiles these modules as C++23 and links Core, Global DFG, and telemetry.
 - [Service tests](../tests/README.md) define the fixtures that validate this implementation.
+- [semantic_query_index_spill.cppm](semantic_query_index_spill.cppm) provides the file-backed storage policy for
+  rebuildable postings. It bounds ordinary vector capacity at 64 MiB per model by default, caps a model's mapping at
+  2 GiB, and reserves at most 4 GiB across concurrent live mappings in one process. OS page residency is not a hard
+  RSS guarantee; authoritative facts and nested semantic payloads remain resident.

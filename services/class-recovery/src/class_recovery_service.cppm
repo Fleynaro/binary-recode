@@ -4,6 +4,8 @@
 // rather than unconditional unions of every value seen at one shared callee entry.
 export module recode.service.class_recovery;
 
+export import recode.service.class_recovery.query_index_spill;
+
 import std;
 import recode.core.address;
 import recode.core.contracts.class_recovery;
@@ -3653,12 +3655,11 @@ template <typename Field, typename IsDynamicIndexed>
 /// @param occurrence Dense source-node occurrence requested by the client.
 /// @return Non-owning range valid for the lifetime of the immutable model index.
 [[nodiscard]] std::span<const SemanticOccurrencePosting> postings_for_occurrence(
-    const std::vector<SemanticOccurrencePosting>& postings, std::uint32_t occurrence) {
+    const SemanticRowTable<SemanticOccurrencePosting>& postings, std::uint32_t occurrence) {
     const auto first = std::ranges::lower_bound(postings, occurrence, {}, &SemanticOccurrencePosting::occurrence);
     const auto last = std::ranges::upper_bound(postings, occurrence, {}, &SemanticOccurrencePosting::occurrence);
-    const auto first_offset = static_cast<std::size_t>(std::distance(postings.begin(), first));
     const auto count = static_cast<std::size_t>(std::distance(first, last));
-    return std::span<const SemanticOccurrencePosting>{postings}.subspan(first_offset, count);
+    return std::span<const SemanticOccurrencePosting>{first, count};
 }
 
 /// Finds the contiguous call-binding posting range for one guard/invocation context.
@@ -3666,14 +3667,13 @@ template <typename Field, typename IsDynamicIndexed>
 /// @param context_id Dense semantic context whose imported guard qualifies its call bindings.
 /// @return Non-owning relation-index range valid for the lifetime of the model query index.
 [[nodiscard]] std::span<const SemanticContextRelationPosting> postings_for_context(
-    const std::vector<SemanticContextRelationPosting>& postings, std::uint32_t context_id) {
+    const SemanticRowTable<SemanticContextRelationPosting>& postings, std::uint32_t context_id) {
     const auto first = std::ranges::lower_bound(postings, context_id, {},
                                                 &SemanticContextRelationPosting::context_id);
     const auto last = std::ranges::upper_bound(postings, context_id, {},
                                                &SemanticContextRelationPosting::context_id);
-    const auto first_offset = static_cast<std::size_t>(std::distance(postings.begin(), first));
     const auto count = static_cast<std::size_t>(std::distance(first, last));
-    return std::span<const SemanticContextRelationPosting>{postings}.subspan(first_offset, count);
+    return std::span<const SemanticContextRelationPosting>{first, count};
 }
 
 /// Ensures transient postings were built from the exact model generation being queried.
@@ -6820,6 +6820,12 @@ void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_
 /// Creates a whole-program analyzer whose only source truth is the immutable Global DFG contract.
 class ProgramSemanticAnalyzer final : public IClassRecoveryService {
 public:
+    /// Creates the analyzer with an explicit storage budget for its rebuildable query postings.
+    /// @param query_index_spill_options Resident threshold, maximum temporary spill bytes, and optional temp directory.
+    /// @post Every model built or reindexed by this analyzer follows this physical storage policy.
+    explicit ProgramSemanticAnalyzer(SemanticQueryIndexSpillOptions query_index_spill_options = {})
+        : query_index_spill_options_{std::move(query_index_spill_options)} {}
+
     /// Builds a complete or explicitly partial semantic model under one pinned function/target inventory.
     /// @param global_dfg Authoritative DFG service supplying all local graphs and transparent flow.
     /// @param program_identity Stable image or corpus identity included in the generated model ID.
@@ -17983,15 +17989,20 @@ public:
         model->complete = model->complete && model->frontiers.empty();
         refresh_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
+        auto query_index_spill = spill_semantic_query_index(
+            model->query_index, query_index_spill_options_, policy.is_cancelled);
+        if (!query_index_spill) {
+            span.fail(query_index_spill.error(), "query_index_spill");
+            return std::unexpected(query_index_spill.error());
+        }
         // Record the fixed row-buffer footprint without a second scan over potentially hundreds of millions of rows.
         // This is a lower bound: nested vectors, dynamic strings, allocator headers, and the model object are excluded.
         std::uint64_t semantic_model_outer_vector_capacity_bytes{};
         std::uint64_t semantic_model_query_index_capacity_bytes{};
         std::uint64_t semantic_model_occurrence_capacity_bytes{};
         std::uint64_t semantic_model_node_index_capacity_bytes{};
-        const auto add_vector_capacity = [&]<typename Row>(std::uint64_t& total,
-                                                           const std::vector<Row>& rows) {
-            add_capacity_bytes(total, rows.capacity(), sizeof(Row));
+        const auto add_vector_capacity = [&]<typename Rows>(std::uint64_t& total, const Rows& rows) {
+            add_capacity_bytes(total, rows.capacity(), sizeof(typename Rows::value_type));
         };
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->source_manifest.modules);
         add_vector_capacity(semantic_model_outer_vector_capacity_bytes, model->data_manifest.regions);
@@ -18060,6 +18071,8 @@ public:
                        bounded_telemetry_count(semantic_model_outer_vector_capacity_bytes));
         span.attribute("class_recovery.model_storage.query_index_capacity_bytes",
                        bounded_telemetry_count(semantic_model_query_index_capacity_bytes));
+        span.attribute("class_recovery.model_storage.query_index_spill_bytes",
+                       bounded_telemetry_count(*query_index_spill));
         span.attribute("class_recovery.model_storage.occurrence_capacity_bytes",
                        bounded_telemetry_count(semantic_model_occurrence_capacity_bytes));
         span.attribute("class_recovery.model_storage.node_index_capacity_bytes",
@@ -18270,7 +18283,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 76>{
+            std::array<telemetry::Field, 77>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -18289,6 +18302,8 @@ public:
                                  bounded_telemetry_count(semantic_model_outer_vector_capacity_bytes)},
                 telemetry::Field{"semantic_model_query_index_capacity_bytes",
                                  bounded_telemetry_count(semantic_model_query_index_capacity_bytes)},
+                telemetry::Field{"semantic_model_query_index_spill_bytes",
+                                 bounded_telemetry_count(*query_index_spill)},
                 telemetry::Field{"semantic_model_occurrence_capacity_bytes",
                                  bounded_telemetry_count(semantic_model_occurrence_capacity_bytes)},
                 telemetry::Field{"semantic_model_node_index_capacity_bytes",
@@ -18618,6 +18633,14 @@ public:
                 resumed->use_observations.end());
             refresh_semantic_model_identity(*resumed);
             rebuild_semantic_query_index(*resumed);
+            auto query_index_spill = spill_semantic_query_index(resumed->query_index,
+                                                                 query_index_spill_options_);
+            if (!query_index_spill) {
+                span.fail(query_index_spill.error(), "query_index_spill");
+                return std::unexpected(query_index_spill.error());
+            }
+            span.attribute("class_recovery.resume.query_index_spill_bytes",
+                           telemetry_count(*query_index_spill));
             span.attribute("class_recovery.resume.relation_count", telemetry_count(processed_relations));
             span.attribute("class_recovery.resume.use_observation_count",
                            telemetry_count(static_cast<std::uint64_t>(resumed->use_observations.size())));
@@ -19333,6 +19356,14 @@ public:
                                     resumed->escape_facts.end());
         refresh_semantic_model_identity(*resumed);
         rebuild_semantic_query_index(*resumed);
+        auto query_index_spill = spill_semantic_query_index(resumed->query_index,
+                                                             query_index_spill_options_);
+        if (!query_index_spill) {
+            span.fail(query_index_spill.error(), "query_index_spill");
+            return std::unexpected(query_index_spill.error());
+        }
+        span.attribute("class_recovery.resume.query_index_spill_bytes",
+                       telemetry_count(*query_index_spill));
         span.attribute("class_recovery.resume.processed_count", telemetry_count(processed_count));
         span.attribute("class_recovery.resume.pending_count",
                        telemetry_count(static_cast<std::uint64_t>(resumed->pending_dependencies.size())));
@@ -19516,6 +19547,14 @@ public:
         derive_observed_layout_shapes(*projected);
         refresh_semantic_model_identity(*projected);
         rebuild_semantic_query_index(*projected);
+        auto query_index_spill = spill_semantic_query_index(projected->query_index,
+                                                             query_index_spill_options_);
+        if (!query_index_spill) {
+            span.fail(query_index_spill.error(), "query_index_spill");
+            return std::unexpected(query_index_spill.error());
+        }
+        span.attribute("class_recovery.projection.query_index_spill_bytes",
+                       static_cast<std::int64_t>(*query_index_spill));
         span.attribute("class_recovery.projected_field_count", static_cast<std::int64_t>(projected->fields.size()));
         span.attribute("class_recovery.projected_relation_count",
                        static_cast<std::int64_t>(projected->relations.size()));
@@ -21356,6 +21395,14 @@ public:
             return std::unexpected(*cancelled);
         }
         rebuild_semantic_query_index(*indexed_model);
+        auto query_index_spill = spill_semantic_query_index(indexed_model->query_index,
+                                                             query_index_spill_options_, tracked_probe);
+        if (!query_index_spill) {
+            span.fail(query_index_spill.error(), "query_index_spill");
+            return std::unexpected(query_index_spill.error());
+        }
+        span.attribute("class_recovery.decode.query_index_spill_bytes",
+                       static_cast<std::int64_t>(*query_index_spill));
         if (const auto cancelled = poll_after_decode()) {
             span.fail(*cancelled, cancelled->code == DiagnosticCode::cancelled
                                       ? "cancelled_after_query_index" : "cancellation_callback_failed");
@@ -21369,6 +21416,9 @@ public:
         span.result(identity_recomputed ? "reindexed" : "ok");
         return std::shared_ptr<const ProgramSemanticModel>{std::move(indexed_model)};
     }
+private:
+    /// Physical storage controls copied into every build/reload operation owned by this service instance.
+    SemanticQueryIndexSpillOptions query_index_spill_options_;
 };
 
 } // namespace recode::services::class_recovery::detail
@@ -21376,9 +21426,11 @@ public:
 export namespace recode::services::class_recovery {
 
 /// Creates the standalone analyzer that consumes Global DFG and returns immutable Program Semantic Models.
+/// @param query_index_spill_options Physical query-posting threshold, temporary spill cap, and optional temp directory.
 /// @return Shared backend-independent service implementing the public Core class-recovery contract.
-[[nodiscard]] std::shared_ptr<recode::core::contracts::IClassRecoveryService> make_class_recovery_service() {
-    return std::make_shared<detail::ProgramSemanticAnalyzer>();
+[[nodiscard]] std::shared_ptr<recode::core::contracts::IClassRecoveryService> make_class_recovery_service(
+    SemanticQueryIndexSpillOptions query_index_spill_options = {}) {
+    return std::make_shared<detail::ProgramSemanticAnalyzer>(std::move(query_index_spill_options));
 }
 
 } // namespace recode::services::class_recovery

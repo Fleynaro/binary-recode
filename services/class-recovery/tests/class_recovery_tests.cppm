@@ -6627,6 +6627,169 @@ TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutD
         << "The completion log must retain the same low-cost memory lower bound as its build span.";
 }
 
+/// Verifies fixed-layout query postings retain stable ordering and copy-on-write behavior after mapped spill.
+/// The custom directory isolates the model-owned temporary file, while a cancellation case proves that failed staging
+/// leaves every source vector untouched.
+TEST(ClassRecoveryQueryIndexSpillTest, MovesSortedPostingsToTemporaryBackingAndPreservesReadSemantics) {
+    telemetry::SpanCaptureScope spans;
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-query-index-spill-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 4096U;
+    options.temporary_directory = temporary_directory;
+
+    {
+        SemanticModelQueryIndex index;
+        index.relations_by_occurrence.push_back(SemanticOccurrencePosting{3U, 9U});
+        index.relations_by_occurrence.push_back(SemanticOccurrencePosting{5U, 11U});
+        index.call_bindings_by_context.push_back(SemanticContextRelationPosting{7U, 13U});
+        index.fields_by_owner_group.push_back(SemanticGroupPosting{17U, 19U});
+        index.stable_node_index_rows.push_back(23U);
+        const auto original_relation_count = index.relations_by_occurrence.size();
+
+        const auto spilled = spill_semantic_query_index(index, options);
+        ASSERT_TRUE(spilled);
+        ASSERT_GT(*spilled, 0U);
+        EXPECT_TRUE(index.relations_by_occurrence.is_backed());
+        EXPECT_TRUE(index.call_bindings_by_context.is_backed());
+        EXPECT_TRUE(index.fields_by_owner_group.is_backed());
+        EXPECT_TRUE(index.stable_node_index_rows.is_backed());
+        EXPECT_EQ(index.relations_by_occurrence.capacity(), 0U);
+        EXPECT_EQ(index.relations_by_occurrence.backed_bytes(),
+                  2U * sizeof(SemanticOccurrencePosting));
+        ASSERT_EQ(index.relations_by_occurrence.size(), original_relation_count);
+        EXPECT_EQ(index.relations_by_occurrence[0U].occurrence, 3U);
+        EXPECT_EQ(index.relations_by_occurrence[0U].row_index, 9U);
+        EXPECT_EQ(index.relations_by_occurrence[1U].occurrence, 5U);
+        EXPECT_EQ(index.relations_by_occurrence[1U].row_index, 11U);
+        EXPECT_EQ(index.call_bindings_by_context[0U].context_id, 7U);
+        EXPECT_EQ(index.call_bindings_by_context[0U].relation_index, 13U);
+        EXPECT_EQ(index.fields_by_owner_group[0U].group_id, 17U);
+        EXPECT_EQ(index.fields_by_owner_group[0U].row_index, 19U);
+        EXPECT_EQ(index.stable_node_index_rows[0U], 23U);
+
+        auto copied_index = index;
+        copied_index.relations_by_occurrence.push_back(SemanticOccurrencePosting{8U, 15U});
+        EXPECT_FALSE(copied_index.relations_by_occurrence.is_backed())
+            << "Mutating a copied posting table must materialize only the copy.";
+        EXPECT_TRUE(index.relations_by_occurrence.is_backed());
+        ASSERT_EQ(copied_index.relations_by_occurrence.size(), original_relation_count + 1U);
+        EXPECT_EQ(copied_index.relations_by_occurrence[2U].occurrence, 8U);
+        EXPECT_EQ(copied_index.relations_by_occurrence[2U].row_index, 15U);
+        EXPECT_EQ(index.relations_by_occurrence.size(), original_relation_count);
+    }
+
+    const auto captured_spans = spans.spans();
+    const auto spill_span = std::ranges::find(captured_spans, "class_recovery.query_index.spill",
+                                               &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(spill_span, captured_spans.end());
+    const auto spilled_attribute = std::ranges::find(
+        spill_span->attributes, "class_recovery.query_index_spill.spilled", &telemetry::Field::key);
+    ASSERT_NE(spilled_attribute, spill_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&spilled_attribute->value), nullptr);
+    EXPECT_TRUE(std::get<bool>(spilled_attribute->value));
+    const auto mapping_directory_empty = std::filesystem::directory_iterator{temporary_directory} ==
+                                         std::filesystem::directory_iterator{};
+    EXPECT_TRUE(mapping_directory_empty)
+        << "The temporary mapping must be removed when the final table owner is destroyed.";
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(temporary_directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
+/// Verifies spill budgets and cancellation fail before replacing resident query rows.
+/// @return No value; each rejected spill must preserve readable and mutable resident postings.
+TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPostingsUnchanged) {
+    SemanticModelQueryIndex index;
+    index.relations_by_occurrence.push_back(SemanticOccurrencePosting{2U, 4U});
+    index.relations_by_occurrence.push_back(SemanticOccurrencePosting{6U, 8U});
+    const auto resident_capacity = index.relations_by_occurrence.capacity();
+
+    SemanticQueryIndexSpillOptions constrained;
+    constrained.maximum_resident_bytes = 0U;
+    constrained.maximum_spill_bytes = 1U;
+    const auto over_budget = spill_semantic_query_index(index, constrained);
+    ASSERT_FALSE(over_budget);
+    EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
+    EXPECT_FALSE(index.relations_by_occurrence.is_backed());
+    EXPECT_EQ(index.relations_by_occurrence.capacity(), resident_capacity);
+    ASSERT_EQ(index.relations_by_occurrence.size(), 2U);
+    EXPECT_EQ(index.relations_by_occurrence[0U].occurrence, 2U);
+    EXPECT_EQ(index.relations_by_occurrence[1U].occurrence, 6U);
+
+    constrained.maximum_spill_bytes = 4096U;
+    const auto cancelled = spill_semantic_query_index(index, constrained, [] { return true; });
+    ASSERT_FALSE(cancelled);
+    EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
+    EXPECT_FALSE(index.relations_by_occurrence.is_backed());
+    EXPECT_EQ(index.relations_by_occurrence.capacity(), resident_capacity);
+    ASSERT_EQ(index.relations_by_occurrence.size(), 2U);
+    EXPECT_EQ(index.relations_by_occurrence[0U].row_index, 4U);
+    EXPECT_EQ(index.relations_by_occurrence[1U].row_index, 8U);
+}
+
+/// Verifies public model queries and snapshot round trips are identical with resident and file-backed postings.
+/// The same graph generation feeds both analyzers, while the mapped analyzer is forced to spill every nonempty table.
+TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStorageIndependent) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto resident_service = recode::services::class_recovery::make_class_recovery_service();
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 4096U;
+    auto mapped_service = recode::services::class_recovery::make_class_recovery_service(options);
+
+    const auto input = arithmetic_fixture(0x80fbf0U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto resident_model = resident_service->build(*global_dfg, "query-index-storage-equivalence-v1");
+    ASSERT_TRUE(resident_model) << resident_model.error().message;
+    const auto mapped_model = mapped_service->build(*global_dfg, "query-index-storage-equivalence-v1");
+    ASSERT_TRUE(mapped_model) << mapped_model.error().message;
+    ASSERT_EQ((*resident_model)->model_id, (*mapped_model)->model_id)
+        << "Storage policy must not change semantic identity.";
+    ASSERT_FALSE((*resident_model)->occurrences.empty());
+    ASSERT_TRUE((*mapped_model)->query_index.relations_by_occurrence.is_backed());
+    ASSERT_TRUE((*mapped_model)->query_index.stable_node_index_rows.is_backed());
+
+    const auto occurrence = static_cast<std::uint32_t>((*resident_model)->occurrences.size() - 1U);
+    const auto resident_reference = stable_node_reference(**resident_model, occurrence);
+    const auto mapped_reference = stable_node_reference(**mapped_model, occurrence);
+    ASSERT_TRUE(resident_reference) << resident_reference.error().message;
+    ASSERT_TRUE(mapped_reference) << mapped_reference.error().message;
+    EXPECT_EQ(resident_reference->node_anchor, mapped_reference->node_anchor);
+    const auto resident_views = resident_service->find_node_views(**resident_model, *resident_reference);
+    const auto mapped_views = mapped_service->find_node_views(**mapped_model, *mapped_reference);
+    ASSERT_TRUE(resident_views) << resident_views.error().message;
+    ASSERT_TRUE(mapped_views) << mapped_views.error().message;
+    ASSERT_EQ(resident_views->size(), mapped_views->size());
+    ASSERT_FALSE(resident_views->empty());
+    EXPECT_EQ(resident_views->front().relation_indexes, mapped_views->front().relation_indexes);
+    EXPECT_EQ(resident_views->front().field_indexes, mapped_views->front().field_indexes);
+    EXPECT_EQ(resident_views->front().memory_state_fact_indexes,
+              mapped_views->front().memory_state_fact_indexes);
+    EXPECT_EQ(resident_views->front().points_to_fact_indexes, mapped_views->front().points_to_fact_indexes);
+    EXPECT_EQ(resident_views->front().type_evidence_indexes, mapped_views->front().type_evidence_indexes);
+    EXPECT_EQ(resident_views->front().frontier_indexes, mapped_views->front().frontier_indexes);
+
+    const auto resident_snapshot = resident_service->encode_snapshot(**resident_model);
+    const auto mapped_snapshot = mapped_service->encode_snapshot(**mapped_model);
+    ASSERT_TRUE(resident_snapshot) << resident_snapshot.error().message;
+    ASSERT_TRUE(mapped_snapshot) << mapped_snapshot.error().message;
+    EXPECT_EQ(*resident_snapshot, *mapped_snapshot)
+        << "Derived posting storage is excluded from the canonical durable snapshot.";
+    const auto decoded = mapped_service->decode_snapshot(*mapped_snapshot);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_TRUE((*decoded)->query_index.relations_by_occurrence.is_backed());
+    const auto decoded_views = mapped_service->find_node_views(**decoded, *mapped_reference);
+    ASSERT_TRUE(decoded_views) << decoded_views.error().message;
+    ASSERT_EQ(decoded_views->size(), resident_views->size());
+    EXPECT_EQ(decoded_views->front().relation_indexes, resident_views->front().relation_indexes);
+    EXPECT_EQ(decoded_views->front().field_indexes, resident_views->front().field_indexes);
+    EXPECT_EQ(decoded_views->front().type_evidence_indexes, resident_views->front().type_evidence_indexes);
+}
+
 /// Verifies Class Recovery compacts detached CFG adjacency, instruction coordinates, and operation membership before
 /// reclaiming the remaining block projection after lifetime analysis. A guarded branch exercises both directions of
 /// canonical cfg_edges, while an opaque call separates two reads of the same aliased receiver into distinct lifetime

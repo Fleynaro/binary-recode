@@ -14,6 +14,7 @@ target_sources(recode_class_recovery
             src/semantic_type_constraints.cppm
             src/semantic_regular_type_graph.cppm
             src/semantic_snapshot_codec.cppm
+            src/semantic_query_index_spill.cppm
             src/semantic_snapshot_quota_ledger.cppm
             src/semantic_snapshot_store.cppm
 )

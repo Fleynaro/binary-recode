@@ -69,6 +69,13 @@ The final build span and completion log also report a constant-table-pass lower 
 capacities, split between authoritative rows and derived query postings, with occurrence and durable-node directories
 shown separately. It deliberately excludes nested vector/string payloads, allocator metadata, and the model root, so it
 helps quantify fixed row storage without claiming to be total model memory or adding another scan over all rows.
+After deterministic query-index construction, large fixed-layout postings are moved from ordinary vectors into one
+temporary model-owned file mapping. The default per-model threshold is 64 MiB of vector capacity, the mapping is capped
+at 2 GiB per model, and a 4 GiB process-wide reservation covers concurrent live mappings. Snapshot decode rebuilds and
+applies the same policy because postings are derived. Query rows use OS-managed mapped pages, so this removes their
+ordinary vector allocations and bounds temporary disk use, but it is not a hard RSS cap or a page-cache budget. The
+authoritative semantic facts and nested payloads remain resident; P10 spillable fact/context/proof tables and compact
+generation publication are still open.
 The may-write fixed-point stage builds only its reverse caller adjacency. A dense last-caller stamp table suppresses
 duplicate targets as they are discovered, rather than retaining a corpus-sized forward `set` for every function
 alongside the reverse graph or buffering repeated callsite candidates. Ascending caller order makes the resulting

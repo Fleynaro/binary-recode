@@ -5,6 +5,7 @@
 export module recode.core.contracts.class_recovery;
 
 import std;
+export import recode.core.contracts.semantic_table;
 import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.diagnostics;
@@ -1702,39 +1703,39 @@ struct SemanticModelQueryIndex final {
     /// Model generation whose authoritative fact tables produced these transient postings.
     std::string model_id;
     /// Relation rows grouped by source, destination, or boundary occurrence.
-    std::vector<SemanticOccurrencePosting> relations_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> relations_by_occurrence;
     /// Primary call argument and return substitutions grouped by their imported caller context.
-    std::vector<SemanticContextRelationPosting> call_bindings_by_context;
+    SemanticRowTable<SemanticContextRelationPosting> call_bindings_by_context;
     /// Field rows grouped by access operation or data-content occurrence.
-    std::vector<SemanticOccurrencePosting> fields_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> fields_by_occurrence;
     /// Field rows grouped by candidate owner view for bounded recursive-type graph expansion.
-    std::vector<SemanticGroupPosting> fields_by_owner_group;
+    SemanticRowTable<SemanticGroupPosting> fields_by_owner_group;
     /// Memory-state rows grouped by access point, reaching STORE, or stored-value occurrence.
-    std::vector<SemanticOccurrencePosting> memory_state_facts_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> memory_state_facts_by_occurrence;
     /// Points-to memberships grouped by their pointer value and retained transfer support.
-    std::vector<SemanticOccurrencePosting> points_to_facts_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> points_to_facts_by_occurrence;
     /// Escape facts grouped by pointer value and optional publication/call boundary.
-    std::vector<SemanticOccurrencePosting> escape_facts_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> escape_facts_by_occurrence;
     /// Type-use rows grouped by constrained occurrence.
-    std::vector<SemanticOccurrencePosting> type_evidence_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> type_evidence_by_occurrence;
     /// Machine-use role rows grouped by subject, operation/boundary, and related value occurrence.
-    std::vector<SemanticOccurrencePosting> use_observations_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> use_observations_by_occurrence;
     /// Frontier rows grouped by their affected occurrence.
-    std::vector<SemanticOccurrencePosting> frontiers_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> frontiers_by_occurrence;
     /// Candidate object groups grouped by each supporting root occurrence.
-    std::vector<SemanticOccurrencePosting> object_groups_by_root;
+    SemanticRowTable<SemanticOccurrencePosting> object_groups_by_root;
     /// Machine-image LOAD facts grouped by their source operation occurrence.
-    std::vector<SemanticOccurrencePosting> machine_data_reads_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> machine_data_reads_by_occurrence;
     /// Indirect target facts grouped by the CALLIND operation occurrence.
-    std::vector<SemanticOccurrencePosting> indirect_call_targets_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> indirect_call_targets_by_occurrence;
     /// Optional ABI metadata facts grouped by every CALLIND that reached their address point.
-    std::vector<SemanticOccurrencePosting> virtual_table_metadata_by_occurrence;
+    SemanticRowTable<SemanticOccurrencePosting> virtual_table_metadata_by_occurrence;
     /// Node-index rows ordered by durable function/node identity for local-ID-independent rebinding.
-    std::vector<std::uint32_t> stable_node_index_rows;
+    SemanticRowTable<std::uint32_t> stable_node_index_rows;
     /// CFG edge-directory rows ordered by durable function/edge identity for local-ID-independent rebinding.
-    std::vector<std::uint32_t> stable_cfg_edge_index_rows;
+    SemanticRowTable<std::uint32_t> stable_cfg_edge_index_rows;
     /// Global-storage rows ordered by durable range identity for bounded lookup.
-    std::vector<std::uint32_t> stable_global_storage_index_rows;
+    SemanticRowTable<std::uint32_t> stable_global_storage_index_rows;
 };
 
 /// Aggregates source coverage and bounded work counters for one immutable model generation.
@@ -1985,7 +1986,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     for (std::uint32_t row_index = 0; row_index < model.node_index.size(); ++row_index)
         if (!model.node_index[row_index].stable_anchor.empty())
             index.stable_node_index_rows.push_back(row_index);
-    std::ranges::sort(index.stable_node_index_rows, [&](std::uint32_t left, std::uint32_t right) {
+    index.stable_node_index_rows.sort([&](std::uint32_t left, std::uint32_t right) {
         const auto& left_row = model.node_index[left];
         const auto& right_row = model.node_index[right];
         return std::tuple{model.functions[left_row.function_index].function_anchor,
@@ -1996,7 +1997,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     for (std::uint32_t row_index = 0; row_index < model.cfg_edge_identities.size(); ++row_index)
         if (!model.cfg_edge_identities[row_index].stable_anchor.empty())
             index.stable_cfg_edge_index_rows.push_back(row_index);
-    std::ranges::sort(index.stable_cfg_edge_index_rows, [&](std::uint32_t left, std::uint32_t right) {
+    index.stable_cfg_edge_index_rows.sort([&](std::uint32_t left, std::uint32_t right) {
         const auto& left_row = model.cfg_edge_identities[left];
         const auto& right_row = model.cfg_edge_identities[right];
         return std::tuple{model.functions[left_row.function_index].function_anchor,
@@ -2007,7 +2008,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     for (std::uint32_t row_index = 0; row_index < model.global_storage_identities.size(); ++row_index)
         if (!model.global_storage_identities[row_index].stable_anchor.empty())
             index.stable_global_storage_index_rows.push_back(row_index);
-    std::ranges::sort(index.stable_global_storage_index_rows, [&](std::uint32_t left, std::uint32_t right) {
+    index.stable_global_storage_index_rows.sort([&](std::uint32_t left, std::uint32_t right) {
         return model.global_storage_identities[left].stable_anchor <
                model.global_storage_identities[right].stable_anchor;
     });
@@ -2093,16 +2094,15 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     /// Orders every posting vector so a query can binary-search a compact occurrence interval.
     /// @param postings Rows for one fact category.
     /// @return No value; establishes occurrence then fact-row ordering.
-    const auto order_postings = [](std::vector<SemanticOccurrencePosting>& postings) {
-        std::ranges::sort(postings, [](const SemanticOccurrencePosting& left,
-                                       const SemanticOccurrencePosting& right) {
+    const auto order_postings = [](SemanticRowTable<SemanticOccurrencePosting>& postings) {
+        postings.sort([](const SemanticOccurrencePosting& left,
+                         const SemanticOccurrencePosting& right) {
             return std::tie(left.occurrence, left.row_index) < std::tie(right.occurrence, right.row_index);
         });
     };
     order_postings(index.relations_by_occurrence);
-    std::ranges::sort(index.call_bindings_by_context,
-                      [](const SemanticContextRelationPosting& left,
-                         const SemanticContextRelationPosting& right) {
+    index.call_bindings_by_context.sort([](const SemanticContextRelationPosting& left,
+                                           const SemanticContextRelationPosting& right) {
         return std::tie(left.context_id, left.relation_index) <
                std::tie(right.context_id, right.relation_index);
     });
@@ -2126,8 +2126,8 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     order_postings(index.machine_data_reads_by_occurrence);
     order_postings(index.indirect_call_targets_by_occurrence);
     order_postings(index.virtual_table_metadata_by_occurrence);
-    std::ranges::sort(index.fields_by_owner_group, [](const SemanticGroupPosting& left,
-                                                      const SemanticGroupPosting& right) {
+    index.fields_by_owner_group.sort([](const SemanticGroupPosting& left,
+                                        const SemanticGroupPosting& right) {
         return std::tie(left.group_id, left.row_index) < std::tie(right.group_id, right.row_index);
     });
     model.query_index = std::move(index);

@@ -1,0 +1,504 @@
+// Module purpose: This module moves the rebuildable fixed-layout postings of a Program Semantic Model into one
+// temporary file-backed mapping after their deterministic sort. The model retains random-access row views while the
+// operating system pages mapped data on demand; the temporary file is owned by the model and disappears on release.
+module;
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+export module recode.service.class_recovery.query_index_spill;
+
+import std;
+import recode.core.contracts.class_recovery;
+import recode.core.diagnostics;
+import recode.runtime.telemetry;
+
+namespace recode::services::class_recovery {
+
+using recode::core::DiagnosticCode;
+using recode::core::Error;
+using recode::core::Result;
+using namespace recode::core::contracts;
+namespace telemetry = recode::runtime::telemetry;
+
+/// Defines the physical budget for rebuildable query postings without changing semantic model content.
+/// The mapped rows remain immutable and are not serialized because they can be deterministically rebuilt from facts.
+export struct SemanticQueryIndexSpillOptions final {
+    /// Maximum ordinary vector-capacity bytes retained before the query index is moved to temporary backing.
+    std::uint64_t maximum_resident_bytes{64ULL * 1024ULL * 1024ULL};
+    /// Maximum aligned row payload bytes allowed in one temporary mapping.
+    std::uint64_t maximum_spill_bytes{2ULL * 1024ULL * 1024ULL * 1024ULL};
+    /// Optional directory for temporary mapped files; an empty path uses the operating-system temp directory.
+    std::filesystem::path temporary_directory;
+};
+
+namespace detail {
+
+/// Caps all live query-index mappings owned by this process, including simultaneously retained model generations.
+inline constexpr std::uint64_t query_index_process_spill_byte_limit{4ULL * 1024ULL * 1024ULL * 1024ULL};
+
+/// Tracks mapped bytes across independent analyzer instances so per-model limits cannot multiply without bound.
+inline std::atomic<std::uint64_t> active_query_index_spill_bytes{};
+
+/// Owns one temporary file and its shared writable mapping for the model's derived query postings.
+/// @invariants The mapping size is fixed before any row span is attached, and cleanup is tied to the last shared owner.
+class TemporaryMappedIndexFile final {
+public:
+    /// Creates an auto-cleaned mapping of the requested fixed byte size.
+    /// @param requested_directory Caller-selected temporary directory, or an empty path for the OS temp directory.
+    /// @param byte_count Nonzero mapping length that must fit the host's addressable size type.
+    /// @return Shared file owner with one mapped writable view.
+    /// @errors Returns resource_unavailable when a temporary file or mapping cannot be created.
+    [[nodiscard]] static Result<std::shared_ptr<TemporaryMappedIndexFile>> create(
+        const std::filesystem::path& requested_directory, std::size_t byte_count) {
+        if (byte_count == 0U)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic query-index spill requires a nonempty mapping"));
+        if (byte_count > query_index_process_spill_byte_limit)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Semantic query-index mapping exceeds the process-wide spill limit"));
+        auto active_bytes = active_query_index_spill_bytes.load(std::memory_order_relaxed);
+        while (active_bytes <= query_index_process_spill_byte_limit &&
+               byte_count <= query_index_process_spill_byte_limit - active_bytes) {
+            if (active_query_index_spill_bytes.compare_exchange_weak(
+                    active_bytes, active_bytes + byte_count, std::memory_order_acq_rel,
+                    std::memory_order_relaxed))
+                break;
+        }
+        if (active_bytes > query_index_process_spill_byte_limit ||
+            byte_count > query_index_process_spill_byte_limit - active_bytes)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Concurrent query-index mappings exceed the process-wide spill limit"));
+        const auto release_process_reservation = [byte_count](void*) noexcept {
+            active_query_index_spill_bytes.fetch_sub(byte_count, std::memory_order_acq_rel);
+        };
+        std::unique_ptr<void, decltype(release_process_reservation)> budget_lease{
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(1U)), release_process_reservation};
+        std::error_code filesystem_error;
+        const auto directory = requested_directory.empty() ? std::filesystem::temp_directory_path(filesystem_error)
+                                                           : requested_directory;
+        if (filesystem_error) {
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The operating-system temporary directory is unavailable"));
+        }
+        std::filesystem::create_directories(directory, filesystem_error);
+        if (filesystem_error) {
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The semantic query-index spill directory cannot be created"));
+        }
+
+        auto file = std::shared_ptr<TemporaryMappedIndexFile>{new TemporaryMappedIndexFile{}};
+        file->byte_count_ = byte_count;
+        file->process_budget_reservation_held_ = true;
+        budget_lease.release();
+#if defined(_WIN32)
+        static std::atomic<std::uint64_t> next_file_ordinal{};
+        for (std::uint32_t attempt = 0U; attempt < 32U; ++attempt) {
+            const auto ordinal = next_file_ordinal.fetch_add(1U, std::memory_order_relaxed);
+            const auto name = L"recode-semantic-query-index-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                              std::to_wstring(ordinal) + L".tmp";
+            const auto path = directory / name;
+            const auto handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                            CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) {
+                if (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS)
+                    continue;
+                return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                                   "The temporary query-index spill file cannot be opened"));
+            }
+            file->file_handle_ = handle;
+            break;
+        }
+        if (file->file_handle_ == INVALID_HANDLE_VALUE)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "A unique temporary query-index spill file cannot be allocated"));
+        LARGE_INTEGER length{};
+        length.QuadPart = static_cast<LONGLONG>(byte_count);
+        if (!SetFilePointerEx(static_cast<HANDLE>(file->file_handle_), length, nullptr, FILE_BEGIN) ||
+            !SetEndOfFile(static_cast<HANDLE>(file->file_handle_)))
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The temporary query-index spill file cannot be sized"));
+        const auto mapping = CreateFileMappingW(static_cast<HANDLE>(file->file_handle_), nullptr, PAGE_READWRITE,
+                                                static_cast<DWORD>(static_cast<std::uint64_t>(byte_count) >> 32U),
+                                                static_cast<DWORD>(byte_count), nullptr);
+        if (!mapping)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The temporary query-index spill mapping cannot be created"));
+        file->mapping_handle_ = mapping;
+        file->view_ = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0U, 0U, byte_count);
+        if (!file->view_)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The temporary query-index spill view cannot be mapped"));
+#else
+        static std::atomic<std::uint64_t> next_file_ordinal{};
+        const auto pattern = directory / ("recode-semantic-query-index-" +
+                                          std::to_string(next_file_ordinal.fetch_add(1U,
+                                                                                    std::memory_order_relaxed)) +
+                                          "-XXXXXX");
+        auto native_path = pattern.string();
+        std::vector<char> mutable_path(native_path.begin(), native_path.end());
+        mutable_path.push_back('\0');
+        const int descriptor = mkstemp(mutable_path.data());
+        if (descriptor < 0)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The temporary query-index spill file cannot be created"));
+        file->file_descriptor_ = descriptor;
+        if (unlink(mutable_path.data()) != 0) {
+            // Keep the generated path so the owner can retry cleanup after closing the descriptor.
+            file->temporary_path_ = mutable_path.data();
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The temporary query-index spill file cannot be prepared"));
+        }
+        if (ftruncate(descriptor, static_cast<off_t>(byte_count)) != 0)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The temporary query-index spill file cannot be prepared"));
+        file->view_ = mmap(nullptr, byte_count, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+        if (file->view_ == MAP_FAILED) {
+            file->view_ = nullptr;
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "The temporary query-index spill view cannot be mapped"));
+        }
+#endif
+        return file;
+    }
+
+    /// Releases the mapping and closes the auto-deleted temporary backing file.
+    ~TemporaryMappedIndexFile() {
+#if defined(_WIN32)
+        if (view_)
+            UnmapViewOfFile(view_);
+        if (mapping_handle_)
+            CloseHandle(static_cast<HANDLE>(mapping_handle_));
+        if (file_handle_ != INVALID_HANDLE_VALUE)
+            CloseHandle(static_cast<HANDLE>(file_handle_));
+#else
+        if (view_)
+            munmap(view_, byte_count_);
+        if (file_descriptor_ >= 0)
+            close(file_descriptor_);
+        if (!temporary_path_.empty()) {
+            std::error_code cleanup_error;
+            std::filesystem::remove(temporary_path_, cleanup_error);
+        }
+#endif
+        if (process_budget_reservation_held_)
+            active_query_index_spill_bytes.fetch_sub(byte_count_, std::memory_order_acq_rel);
+    }
+
+    /// Returns the writable byte view used only while copying canonical query rows.
+    /// @return Mapped storage base address.
+    [[nodiscard]] std::byte* writable_bytes() noexcept { return static_cast<std::byte*>(view_); }
+
+    /// Returns the immutable byte view retained by published SemanticRowTable objects.
+    /// @return Mapped storage base address.
+    [[nodiscard]] const std::byte* bytes() const noexcept { return static_cast<const std::byte*>(view_); }
+
+    /// Returns the exact allocated mapping length.
+    /// @return Mapping bytes, excluding filesystem metadata.
+    [[nodiscard]] std::size_t size_bytes() const noexcept { return byte_count_; }
+
+private:
+    /// Creates a blank owner before platform resources are attached by create().
+    TemporaryMappedIndexFile() = default;
+
+    /// Prevents copying native handles, mapped views, or the process-budget lease.
+    /// @param other Owner whose OS resources remain exclusively managed by its existing shared pointer.
+    TemporaryMappedIndexFile(const TemporaryMappedIndexFile& other) = delete;
+
+    /// Prevents assigning native handles, mapped views, or the process-budget lease.
+    /// @param other Owner whose OS resources remain exclusively managed by its existing shared pointer.
+    /// @return No value; assignment of a live mapping owner is unsupported.
+    TemporaryMappedIndexFile& operator=(const TemporaryMappedIndexFile& other) = delete;
+
+    /// Exact fixed view length used to unmap the entire temporary allocation.
+    std::size_t byte_count_{};
+    /// Windows file handle; the final close deletes the temporary path.
+    void* file_handle_{
+#if defined(_WIN32)
+        INVALID_HANDLE_VALUE
+#else
+        nullptr
+#endif
+    };
+    /// Windows mapping handle, retained until the view is released.
+    void* mapping_handle_{};
+    /// POSIX descriptor for the unlinked temporary file.
+    int file_descriptor_{-1};
+#if !defined(_WIN32)
+    /// Fallback path removed by the destructor if the initial unlink attempt fails.
+    std::filesystem::path temporary_path_;
+#endif
+    /// Platform mapping base address.
+    void* view_{};
+    /// True after this file's payload bytes have been reserved from the process-wide live-mapping budget.
+    bool process_budget_reservation_held_{};
+};
+
+/// Returns a safe signed integer representation for bounded telemetry values.
+/// @param value Unsigned counter or byte count.
+/// @return Value saturated at the maximum signed 64-bit telemetry range.
+[[nodiscard]] std::int64_t telemetry_count(std::uint64_t value) noexcept {
+    return static_cast<std::int64_t>(std::min<std::uint64_t>(
+        value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+}
+
+} // namespace detail
+
+/// Moves sorted rebuildable postings into one temporary mapped file when their resident capacities exceed the budget.
+/// @param index Query postings already sorted by their canonical keys.
+/// @param options Resident and spill byte limits plus an optional temporary directory.
+/// @param is_cancelled Optional nonblocking probe checked before allocation and between bounded copy chunks.
+/// @return Aligned mapped bytes, or zero when the index is already within its resident threshold.
+/// @errors Returns invalid_argument for invalid limits or a throwing probe, cancelled on request, and
+///         resource_unavailable when spill size or temporary storage cannot satisfy the configured limits.
+/// @sideeffects On success, posting vectors become immutable backed row tables and their resident capacities are freed.
+export [[nodiscard]] Result<std::uint64_t> spill_semantic_query_index(
+    SemanticModelQueryIndex& index, const SemanticQueryIndexSpillOptions& options,
+    const std::function<bool()>& is_cancelled = {}) {
+    telemetry::Span span{"class_recovery.query_index.spill", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
+    span.attribute("class_recovery.query_index_spill.resident_threshold_bytes",
+                   detail::telemetry_count(options.maximum_resident_bytes));
+    span.attribute("class_recovery.query_index_spill.maximum_spill_bytes",
+                   detail::telemetry_count(options.maximum_spill_bytes));
+    span.attribute("class_recovery.query_index_spill.process_spill_limit_bytes",
+                   detail::telemetry_count(detail::query_index_process_spill_byte_limit));
+    span.attribute("class_recovery.query_index_spill.cancellation_probe_present", static_cast<bool>(is_cancelled));
+    const auto fail = [&](const Error& error, std::string_view stage) -> Result<std::uint64_t> {
+        span.fail(error, stage);
+        telemetry::log_diagnostic(error.code == DiagnosticCode::cancelled ? telemetry::Severity::info
+                                                                          : telemetry::Severity::warning,
+                                  "class_recovery", "query_index_spill", error);
+        return std::unexpected(error);
+    };
+    if (options.maximum_spill_bytes == 0U)
+        return fail(Error::make(DiagnosticCode::invalid_argument,
+                                "Semantic query-index spill limit must be nonzero"),
+                    "invalid_spill_limit");
+
+    std::uint64_t resident_capacity_bytes{};
+    std::uint64_t logical_row_bytes{};
+    std::uint64_t total_aligned_bytes{};
+    std::uint64_t total_rows{};
+    std::array<std::size_t, 17U> table_offsets{};
+    bool size_overflow{};
+    const auto include_table = [&]<typename Table>(std::size_t slot, const Table& table) {
+        using Row = typename Table::value_type;
+        static_assert(std::is_trivially_copyable_v<Row>,
+                      "Spilled semantic query-index rows must have a stable fixed-layout representation");
+        const auto size = static_cast<std::uint64_t>(table.size());
+        const auto capacity = static_cast<std::uint64_t>(table.capacity());
+        if (size > std::numeric_limits<std::uint64_t>::max() / sizeof(Row) ||
+            capacity > std::numeric_limits<std::uint64_t>::max() / sizeof(Row) ||
+            size > std::numeric_limits<std::uint64_t>::max() - total_rows) {
+            size_overflow = true;
+            return;
+        }
+        const auto rows_bytes = size * sizeof(Row);
+        const auto capacity_bytes = capacity * sizeof(Row);
+        if (capacity_bytes > std::numeric_limits<std::uint64_t>::max() - resident_capacity_bytes ||
+            rows_bytes > std::numeric_limits<std::uint64_t>::max() - logical_row_bytes) {
+            size_overflow = true;
+            return;
+        }
+        resident_capacity_bytes += capacity_bytes;
+        logical_row_bytes += rows_bytes;
+        total_rows += size;
+        const auto alignment = static_cast<std::uint64_t>(alignof(Row));
+        const auto aligned_offset = (total_aligned_bytes + alignment - 1U) & ~(alignment - 1U);
+        if (aligned_offset < total_aligned_bytes ||
+            rows_bytes > std::numeric_limits<std::uint64_t>::max() - aligned_offset ||
+            aligned_offset > std::numeric_limits<std::size_t>::max()) {
+            size_overflow = true;
+            return;
+        }
+        table_offsets[slot] = static_cast<std::size_t>(aligned_offset);
+        total_aligned_bytes = aligned_offset + rows_bytes;
+    };
+    include_table(0U, index.relations_by_occurrence);
+    include_table(1U, index.call_bindings_by_context);
+    include_table(2U, index.fields_by_occurrence);
+    include_table(3U, index.fields_by_owner_group);
+    include_table(4U, index.memory_state_facts_by_occurrence);
+    include_table(5U, index.points_to_facts_by_occurrence);
+    include_table(6U, index.escape_facts_by_occurrence);
+    include_table(7U, index.type_evidence_by_occurrence);
+    include_table(8U, index.use_observations_by_occurrence);
+    include_table(9U, index.frontiers_by_occurrence);
+    include_table(10U, index.object_groups_by_root);
+    include_table(11U, index.machine_data_reads_by_occurrence);
+    include_table(12U, index.indirect_call_targets_by_occurrence);
+    include_table(13U, index.virtual_table_metadata_by_occurrence);
+    include_table(14U, index.stable_node_index_rows);
+    include_table(15U, index.stable_cfg_edge_index_rows);
+    include_table(16U, index.stable_global_storage_index_rows);
+    span.attribute("class_recovery.query_index_spill.table_count", std::int64_t{17});
+    span.attribute("class_recovery.query_index_spill.row_count", detail::telemetry_count(total_rows));
+    span.attribute("class_recovery.query_index_spill.resident_capacity_bytes",
+                   detail::telemetry_count(resident_capacity_bytes));
+    span.attribute("class_recovery.query_index_spill.logical_row_bytes", detail::telemetry_count(logical_row_bytes));
+    if (size_overflow)
+        return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                "Semantic query-index storage size exceeds the supported address space"),
+                    "spill_size_overflow");
+    if (resident_capacity_bytes <= options.maximum_resident_bytes) {
+        span.attribute("class_recovery.query_index_spill.spilled", false);
+        span.attribute("class_recovery.query_index_spill.backing", "resident_vectors");
+        span.result("resident_within_threshold");
+        return std::uint64_t{};
+    }
+    if (logical_row_bytes == 0U) {
+        index.relations_by_occurrence.release_empty_resident_capacity();
+        index.call_bindings_by_context.release_empty_resident_capacity();
+        index.fields_by_occurrence.release_empty_resident_capacity();
+        index.fields_by_owner_group.release_empty_resident_capacity();
+        index.memory_state_facts_by_occurrence.release_empty_resident_capacity();
+        index.points_to_facts_by_occurrence.release_empty_resident_capacity();
+        index.escape_facts_by_occurrence.release_empty_resident_capacity();
+        index.type_evidence_by_occurrence.release_empty_resident_capacity();
+        index.use_observations_by_occurrence.release_empty_resident_capacity();
+        index.frontiers_by_occurrence.release_empty_resident_capacity();
+        index.object_groups_by_root.release_empty_resident_capacity();
+        index.machine_data_reads_by_occurrence.release_empty_resident_capacity();
+        index.indirect_call_targets_by_occurrence.release_empty_resident_capacity();
+        index.virtual_table_metadata_by_occurrence.release_empty_resident_capacity();
+        index.stable_node_index_rows.release_empty_resident_capacity();
+        index.stable_cfg_edge_index_rows.release_empty_resident_capacity();
+        index.stable_global_storage_index_rows.release_empty_resident_capacity();
+        span.attribute("class_recovery.query_index_spill.spilled", false);
+        span.attribute("class_recovery.query_index_spill.backing", "empty_index_released");
+        span.result("empty_index_released");
+        return std::uint64_t{};
+    }
+    if (total_aligned_bytes > options.maximum_spill_bytes ||
+        total_aligned_bytes > std::numeric_limits<std::size_t>::max())
+        return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                "Semantic query-index rows exceed the configured spill byte budget",
+                                "Raise the query-index spill limit or lower the model fact and occurrence budgets."),
+                    "spill_budget_exceeded");
+
+    const auto check_cancellation = [&](std::string_view stage) -> std::optional<Error> {
+        span.attribute("class_recovery.query_index_spill.cancellation_stage", stage);
+        if (!is_cancelled)
+            return std::nullopt;
+        try {
+            if (!is_cancelled())
+                return std::nullopt;
+            return Error::make(DiagnosticCode::cancelled,
+                               "Semantic query-index spill was cancelled before model publication");
+        } catch (...) {
+            return Error::make(DiagnosticCode::invalid_argument,
+                               "Semantic query-index cancellation callback failed",
+                               "Use a nonthrowing, nonblocking cancellation probe and retry the build.");
+        }
+    };
+    if (const auto cancelled = check_cancellation("preflight"))
+        return fail(*cancelled, "cancelled_before_mapping");
+    auto file = detail::TemporaryMappedIndexFile::create(options.temporary_directory,
+                                                          static_cast<std::size_t>(total_aligned_bytes));
+    if (!file)
+        return fail(file.error(), "temporary_mapping_create");
+
+    std::uint64_t copied_bytes{};
+    std::optional<Error> copy_error;
+    const auto copy_table = [&]<typename Table>(std::size_t slot, const Table& table) -> bool {
+        using Row = typename Table::value_type;
+        const auto byte_count = table.size() * sizeof(Row);
+        if (byte_count == 0U)
+            return true;
+        const auto* source = reinterpret_cast<const std::byte*>(table.data());
+        auto* destination = file.value()->writable_bytes() + table_offsets[slot];
+        constexpr std::size_t copy_chunk_bytes = 1024U * 1024U;
+        for (std::size_t offset = 0U; offset < byte_count;) {
+            const auto chunk = std::min(copy_chunk_bytes, byte_count - offset);
+            std::memcpy(destination + offset, source + offset, chunk);
+            offset += chunk;
+            copied_bytes += chunk;
+            if ((offset % copy_chunk_bytes) == 0U) {
+                if (const auto cancelled = check_cancellation("copy_rows")) {
+                    copy_error = *cancelled;
+                    return false;
+                }
+            }
+        }
+        if (const auto cancelled = check_cancellation("copy_rows")) {
+            copy_error = *cancelled;
+            return false;
+        }
+        return true;
+    };
+    const bool copy_completed = copy_table(0U, index.relations_by_occurrence) &&
+        copy_table(1U, index.call_bindings_by_context) && copy_table(2U, index.fields_by_occurrence) &&
+        copy_table(3U, index.fields_by_owner_group) && copy_table(4U, index.memory_state_facts_by_occurrence) &&
+        copy_table(5U, index.points_to_facts_by_occurrence) && copy_table(6U, index.escape_facts_by_occurrence) &&
+        copy_table(7U, index.type_evidence_by_occurrence) && copy_table(8U, index.use_observations_by_occurrence) &&
+        copy_table(9U, index.frontiers_by_occurrence) && copy_table(10U, index.object_groups_by_root) &&
+        copy_table(11U, index.machine_data_reads_by_occurrence) &&
+        copy_table(12U, index.indirect_call_targets_by_occurrence) &&
+        copy_table(13U, index.virtual_table_metadata_by_occurrence) &&
+        copy_table(14U, index.stable_node_index_rows) && copy_table(15U, index.stable_cfg_edge_index_rows) &&
+        copy_table(16U, index.stable_global_storage_index_rows);
+    if (!copy_completed) {
+        const auto error = copy_error.value_or(
+            Error::make(DiagnosticCode::resource_unavailable,
+                        "Semantic query-index rows could not be copied to backing"));
+        return fail(error, error.code == DiagnosticCode::cancelled ? "cancelled_during_copy" : "spill_copy_failed");
+    }
+
+    const auto bind_table = [&]<typename Table>(std::size_t slot, Table& table) {
+        using Row = typename Table::value_type;
+        if (table.empty()) {
+            table.release_empty_resident_capacity();
+            return;
+        }
+        const auto* rows = reinterpret_cast<const Row*>(file.value()->bytes() + table_offsets[slot]);
+        table.attach_backing(file.value(), rows, table.size());
+    };
+    bind_table(0U, index.relations_by_occurrence);
+    bind_table(1U, index.call_bindings_by_context);
+    bind_table(2U, index.fields_by_occurrence);
+    bind_table(3U, index.fields_by_owner_group);
+    bind_table(4U, index.memory_state_facts_by_occurrence);
+    bind_table(5U, index.points_to_facts_by_occurrence);
+    bind_table(6U, index.escape_facts_by_occurrence);
+    bind_table(7U, index.type_evidence_by_occurrence);
+    bind_table(8U, index.use_observations_by_occurrence);
+    bind_table(9U, index.frontiers_by_occurrence);
+    bind_table(10U, index.object_groups_by_root);
+    bind_table(11U, index.machine_data_reads_by_occurrence);
+    bind_table(12U, index.indirect_call_targets_by_occurrence);
+    bind_table(13U, index.virtual_table_metadata_by_occurrence);
+    bind_table(14U, index.stable_node_index_rows);
+    bind_table(15U, index.stable_cfg_edge_index_rows);
+    bind_table(16U, index.stable_global_storage_index_rows);
+
+    span.attribute("class_recovery.query_index_spill.spilled", true);
+    span.attribute("class_recovery.query_index_spill.backing", "temporary_file_mapping_os_paged");
+    span.attribute("class_recovery.query_index_spill.mapped_bytes",
+                   detail::telemetry_count(file.value()->size_bytes()));
+    span.attribute("class_recovery.query_index_spill.copied_bytes", detail::telemetry_count(copied_bytes));
+    span.attribute("class_recovery.query_index_spill.resident_vector_capacity_after_bytes", std::int64_t{0});
+    span.attribute("class_recovery.query_index_spill.working_set_policy", "os_managed_file_mapping_not_hard_rss_cap");
+    telemetry::log(telemetry::Severity::info, "class_recovery",
+                   "Moved derived query postings to a temporary file-backed mapping",
+                   std::array{telemetry::Field{"row_count", detail::telemetry_count(total_rows)},
+                              telemetry::Field{"resident_capacity_bytes_before",
+                                               detail::telemetry_count(resident_capacity_bytes)},
+                              telemetry::Field{"mapped_bytes", detail::telemetry_count(file.value()->size_bytes())},
+                              telemetry::Field{"backing", "temporary_file_mapping_os_paged"}});
+    span.result("spilled");
+    return static_cast<std::uint64_t>(file.value()->size_bytes());
+}
+
+} // namespace recode::services::class_recovery
+

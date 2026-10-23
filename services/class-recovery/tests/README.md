@@ -79,6 +79,11 @@ documentation-only oracles and are never passed to the analyzer.
   through the snapshot codec. See [the little-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossDirectCall.md),
   [the big-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossBigEndianDirectCall.md),
   and both raw graphs under [reports/global_dfg/bitfields/](reports/global_dfg/bitfields/).
+- [class_recovery_tests.cppm](class_recovery_tests.cppm) also contains `ClassRecoveryQueryIndexSpillTest`, which
+  forces sorted fixed-layout postings into temporary mapped storage, checks resident and spill-budget/cancellation
+  behavior, verifies copy-on-write detachment and mapping cleanup, and compares public queries plus canonical
+  snapshot round trips between resident and spill-backed models. The storage-equivalence test also verifies the
+  spill span is independent of durable semantic identity.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written

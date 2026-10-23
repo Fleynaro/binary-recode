@@ -2053,7 +2053,8 @@ work and do not change the underlying machine facts.
 
 ### P10 — Compact persistence and graph eviction
 
-- [ ] Spill authoritative fact/context/proof tables and their query postings under a bounded working-set policy.
+- [ ] Spill authoritative fact/context/proof tables under a bounded application-controlled page-working-set policy.
+- [x] Spill deterministic rebuildable query postings into a model-owned temporary mapping under per-model and process byte limits.
 - [x] Qualify stable node lookup by function content generation and node kind.
 - [x] Rebuild deterministic sorted query postings after build and snapshot reload.
 - [ ] Compact complete generations into a durable table format and release full staging rows before publication.
@@ -2073,7 +2074,12 @@ open because spillable durable fact/context/proof tables and compact generation 
 Build telemetry now records a constant-time lower bound for fixed-capacity top-level semantic and query-index vectors,
 including the occurrence and durable-node directories, without claiming to account for nested payloads. This provides
 row-width/capacity evidence for the future layout work; it is not a peak-RSS measurement. The parser's row limit is an
-estimated staging guard, not a measured RSS guarantee.
+estimated staging guard, not a measured RSS guarantee. Rebuilt query postings now use `SemanticRowTable` and spill to a
+temporary file-backed mapping after 64 MiB of per-model resident vector capacity; one model may spill at most 2 GiB,
+and all live query-index mappings within one process share a 4 GiB reservation. Snapshot reload rebuilds and applies
+the same policy. The OS manages mapped-page residency, so this bounds ordinary vector allocations and temporary disk
+bytes but is not a hard RSS or mapped-page working-set cap. Authoritative facts and nested context/proof payloads
+remain resident, and compact generation publication remains open.
 
 ### P11 — Complete mandatory stress program and snapshot sequence
 
