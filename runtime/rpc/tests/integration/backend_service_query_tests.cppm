@@ -515,6 +515,7 @@ TEST_F(BackendServiceIntegrationTest, ListingIncludesPeSegmentHeadersAndImageExt
     const auto image = image_id();
     const auto info = service().handle("listing/info", object({{"imageId", image}}));
     std::map<std::string, std::pair<std::string, std::string>> segments;
+    std::map<std::string, std::pair<std::int64_t, std::int64_t>> segment_positions;
     constexpr std::int64_t page_size{512};
     // Keep every RPC bounded while collecting region headers that may follow the instruction-heavy text section.
     for (std::int64_t offset{}; offset < info.at("entryCount").integer(); offset += page_size) {
@@ -523,8 +524,11 @@ TEST_F(BackendServiceIntegrationTest, ListingIncludesPeSegmentHeadersAndImageExt
         for (const auto& entry : page.at("entries").array()) {
             if (entry.at("kind").string() != "segment-header")
                 continue;
-            segments.emplace(entry.at("segmentName").string(),
-                             std::pair{entry.at("address").string(), entry.at("endAddress").string()});
+            const auto name = entry.at("segmentName").string();
+            segments.emplace(name, std::pair{entry.at("address").string(), entry.at("endAddress").string()});
+            segment_positions.emplace(name,
+                                      std::pair{entry.at("position").integer(),
+                                                entry.at("segmentEndPosition").integer()});
         }
     }
 
@@ -539,6 +543,18 @@ TEST_F(BackendServiceIntegrationTest, ListingIncludesPeSegmentHeadersAndImageExt
     }
     EXPECT_EQ(actual_names, expected_names);
     EXPECT_FALSE(segments.contains("tdb"));
+    ASSERT_EQ(info.at("segments").array().size(), expected_names.size());
+    std::set<std::string> catalog_names;
+    for (const auto& segment : info.at("segments").array()) {
+        const auto name = segment.at("segmentName").string();
+        catalog_names.insert(name);
+        ASSERT_TRUE(segments.contains(name));
+        EXPECT_EQ(segment.at("address").string(), segments.at(name).first);
+        EXPECT_EQ(segment.at("endAddress").string(), segments.at(name).second);
+        EXPECT_EQ(segment.at("position").integer(), segment_positions.at(name).first);
+        EXPECT_EQ(segment.at("segmentEndPosition").integer(), segment_positions.at(name).second);
+    }
+    EXPECT_EQ(catalog_names, expected_names);
 
     ASSERT_TRUE(segments.contains("Headers"));
     ASSERT_TRUE(segments.contains(".reloc"));

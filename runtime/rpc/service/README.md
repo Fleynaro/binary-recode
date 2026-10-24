@@ -39,9 +39,11 @@ algorithms live in the `source/` child package.
 - [`decompilation_index.cppm`](decompilation_index.cppm) owns `function/dependents`, including entity identity parsing,
   bounded reverse-index paging, and the explicit coverage evidence needed to distinguish an incomplete empty page.
 - [`listing.cppm`](listing.cppm) owns listing row projection and range/edge
-  queries, bookmarks, breakpoint presentation, and settings. It borrows the
-  canonical snapshots and marker/settings state; live debugger breakpoint
-  synchronization is a callback into the backend composition root.
+  queries, bookmarks, breakpoint presentation, and settings. Its listing-info
+  response also exposes the complete compact PE section catalog so callers can
+  identify section ownership without paging through the instruction stream. It
+  borrows the canonical snapshots and marker/settings state; live debugger
+  breakpoint synchronization is a callback into the backend composition root.
 - [`project.cppm`](project.cppm) owns project status/workspace DTO mapping and
   create, close, and initialization endpoint orchestration. It accepts current
   snapshots and narrow lifecycle callbacks; project resource ownership remains

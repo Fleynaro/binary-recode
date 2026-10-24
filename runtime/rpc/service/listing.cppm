@@ -706,12 +706,15 @@ public:
         }
         span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(logical_entry_count()));
         span.attribute("recode.listing.segment_count", static_cast<std::int64_t>(context_.memory_regions.size()));
+        auto segments = listing_segment_metadata();
+        span.attribute("recode.listing.segment_metadata_count", static_cast<std::int64_t>(segments.size()));
         span.result("ok");
         return object({{"imageId", context_.image_id},
                        {"entryCount", static_cast<std::int64_t>(logical_entry_count())},
                        {"firstAddress", first_address()},
                        {"lastAddress", last_address()},
                        {"version", static_cast<std::int64_t>(context_.listing_version)},
+                       {"segments", std::move(segments)},
                        {"settings", context_.settings}});
     }
 
@@ -1525,6 +1528,42 @@ private:
         }
         return context_.listing_rows.empty() ? "0x0"
                                              : context_.address_string(listing_row_address(context_.listing_rows.back()));
+    }
+
+    /// Returns every PE section boundary without requiring the caller to page through instruction-heavy rows.
+    /// The ordered row lookup keeps this metadata read proportional to the small region catalog rather than the full
+    /// listing size, which may contain millions of canonical instruction rows.
+    /// @returns Compact section identity, canonical start/end positions, and inclusive mapped address bounds.
+    /// @throws RpcError If a projected memory region has no corresponding canonical segment-header row.
+    [[nodiscard]] JsonValue::Array listing_segment_metadata() const {
+        JsonValue::Array segments;
+        segments.reserve(context_.memory_regions.size());
+        for (std::size_t region_index{}; region_index < context_.memory_regions.size(); ++region_index) {
+            const auto& region = context_.memory_regions[region_index];
+            const auto first_row = std::ranges::lower_bound(
+                context_.listing_rows, region.range.start, std::ranges::less{},
+                [this](const ListingRow& row) { return listing_row_address(row); });
+            auto header = first_row;
+            for (; header != context_.listing_rows.end(); ++header) {
+                if (listing_row_address(*header) != region.range.start)
+                    break;
+                if (header->memory_region_index == region_index)
+                    break;
+            }
+            if (header == context_.listing_rows.end() || header->memory_region_index != region_index)
+                throw RpcError{-32001, "Listing section has no canonical header row"};
+
+            const auto position = logical_position_for_physical(
+                static_cast<std::size_t>(header - context_.listing_rows.begin()));
+            const auto end_position = listing_position(region.range.end).value_or(position);
+            segments.push_back(object({{"id", "segment." + region.id.value()},
+                                       {"position", static_cast<std::int64_t>(position)},
+                                       {"address", context_.address_string(region.range.start)},
+                                       {"endAddress", context_.address_string(region.range.end)},
+                                       {"segmentName", region.name},
+                                       {"segmentEndPosition", static_cast<std::int64_t>(end_position)}}));
+        }
+        return segments;
     }
 
     /// Reads a required non-empty string from listing parameters.
