@@ -698,7 +698,14 @@ public:
     [[nodiscard]] core::Result<void> publish_project_headers() {
         telemetry::Span span{"source.project_headers.publish", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
-        std::unique_lock state_lock{context_.state_mutex};
+        std::unique_lock state_lock{context_.state_mutex, std::defer_lock};
+        while (!state_lock.try_lock()) {
+            // A source read can hold the backend lock while it waits for this startup gate; let the publisher use
+            // the stable open-project snapshot instead of waiting on the RPC that is waiting on the task queue.
+            if (context_.queued_task_waiters.load(std::memory_order_acquire) != 0U)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
         std::scoped_lock publication_lock{context_.source_publication_mutex};
         if (!context_.project_state.facade) {
             const auto error = core::Error::make(core::DiagnosticCode::project_closed,
