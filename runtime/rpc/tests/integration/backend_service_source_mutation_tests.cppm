@@ -22,6 +22,7 @@ import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
 import recode.core.debugger;
 import recode.core.pcode_opcode;
+import recode.observability.telemetry;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
 import recode.test_report_snapshots;
@@ -166,14 +167,15 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
         << original.stringify();
     const auto original_prototype = original.at("prototype");
     // Only this function is under test, so materialize it on demand instead of queueing every fixture function.
-    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
-    const auto initial_tree = service().handle("source/tree", object({}));
-    const auto source_file = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
-    });
-    ASSERT_NE(source_file, initial_tree.at("files").array().end());
-    const auto initial_map =
-        service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
+    const auto initial_materialization =
+        service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    const auto initial_source_relative =
+        std::ranges::find_if(initial_materialization.at("changedFiles").array(), [](const auto& path) {
+            return std::filesystem::path(path.string()).extension() == ".cpp";
+        });
+    ASSERT_NE(initial_source_relative, initial_materialization.at("changedFiles").array().end());
+    const auto source_path = project_root_ / "recode" / initial_source_relative->string();
+    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto initial_parameter = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
                entry.at("name").string() == "param_1";
@@ -181,8 +183,25 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     ASSERT_NE(initial_parameter, initial_map.at("entries").array().end())
         << "The generated first parameter must resolve to its stable ordinal before it can be renamed";
 
+    recode::observability::telemetry::SpanCaptureScope captured_parameter_rename;
     const auto renamed_to_lol =
         service().handle("source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "lol"}}));
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "rpc.model.function_snapshot.refresh";
+              }),
+              1U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "projection.listing.compatibility_materialize";
+              }),
+              0U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "source.tree";
+              }),
+              0U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "source.function_mutation.response";
+              }),
+              1U);
     EXPECT_EQ(renamed_to_lol.at("entityId").string(), first_parameter_id);
     ASSERT_EQ(renamed_to_lol.at("changedFiles").array().size(), 2U)
         << "A parameter rename should publish only the owning function source and header";
@@ -210,7 +229,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     EXPECT_EQ(obj_metadata.at("parameters").array()[0].at("name").string(), "obj");
     EXPECT_EQ(obj_metadata.at("prototype").at("parameters").array()[0].at("name").string(), "obj");
 
-    const auto final_map = service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
+    const auto final_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto final_parameter = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
                entry.at("name").string() == "obj";
@@ -772,6 +791,93 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
     EXPECT_EQ(source_signature.find("default"), std::string::npos) << source_signature;
     EXPECT_EQ(header_signature.find("default"), std::string::npos) << header_signature;
     EXPECT_NE(source.find("snapshot_eight_argument_callee("), std::string::npos) << source;
+}
+
+/// Verifies a global type overlay leaves the canonical Listing model intact without materializing all instructions.
+TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMaterialization) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto& files = source_tree.at("files").array();
+    const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_file, files.end());
+    const auto global_file = std::ranges::find_if(files, [](const auto& file) {
+        return file.at("kind").string() == "global-header" &&
+               file.at("relativePath").string() == "globals/default.h";
+    });
+    ASSERT_NE(global_file, files.end());
+    const auto source_map = service().handle(
+        "source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto global_id = global_id_for_export("engine_state");
+    const auto global = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
+    });
+    ASSERT_NE(global, source_map.at("entries").array().end());
+    const auto image = image_id();
+    const auto before = service().handle("listing/info", object({{"imageId", image}}));
+    const auto changed = [&] {
+        recode::observability::telemetry::SpanCaptureScope captured_assignment;
+        const auto result = service().handle(
+            "source/setSymbolType",
+            object({{"symbolId", global_id}, {"typeId", "type.uint8"}, {"targetKind", "global"}}));
+        // A source-only overlay must not reconstruct the address-sorted model used by Listing RPCs.
+        EXPECT_EQ(std::ranges::count_if(captured_assignment.spans(), [](const auto& span) {
+                      return span.name == "projection.listing.compatibility_materialize";
+                  }),
+                  0U);
+        EXPECT_EQ(std::ranges::count_if(captured_assignment.spans(), [](const auto& span) {
+                      return span.name == "source.tree" || span.name == "source.type_dependents.invalidate";
+                  }),
+                  0U);
+        return result;
+    }();
+    EXPECT_EQ(changed.at("entityId").string(), global_id);
+    ASSERT_EQ(changed.at("changedFiles").array().size(), 1U);
+    EXPECT_EQ(changed.at("changedFiles").array().front().string(), "globals/default.h");
+    recode::observability::telemetry::SpanCaptureScope captured_background_refresh;
+    const auto refreshed_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    // The extension reloads metadata after source/changed; a stale generation revision must not decompile the
+    // whole project while that follow-up RPC owns the serialized backend dispatcher.
+    EXPECT_EQ(std::ranges::count_if(captured_background_refresh.spans(), [](const auto& span) {
+                  return span.name == "decompiler.request";
+              }),
+              0U);
+    EXPECT_EQ(refreshed_tree.at("sourceVersion").integer(), changed.at("sourceVersion").integer());
+    const auto updated_global_map =
+        service().handle("source/map", object({{"documentPath", global_file->at("absolutePath")}}));
+    const auto updated_global_type = std::ranges::find_if(updated_global_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+               entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(updated_global_type, updated_global_map.at("entries").array().end());
+    EXPECT_EQ(updated_global_type->at("typeId").string(), "type.uint8");
+    const auto updated_function_map =
+        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto updated_function_global_type =
+        std::ranges::find_if(updated_function_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
+        });
+    ASSERT_NE(updated_function_global_type, updated_function_map.at("entries").array().end());
+    EXPECT_EQ(updated_function_global_type->at("typeId").string(), "type.uint8");
+    const auto after = service().handle("listing/info", object({{"imageId", image}}));
+    EXPECT_EQ(after.at("version").integer(), before.at("version").integer());
+
+    // The suite reuses its project, so restore the fixture's original global type after this regression.
+    const auto restored = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
+    EXPECT_EQ(restored.at("entityId").string(), global_id);
+    const auto restored_global_map =
+        service().handle("source/map", object({{"documentPath", global_file->at("absolutePath")}}));
+    const auto restored_global_type = std::ranges::find_if(restored_global_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+               entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(restored_global_type, restored_global_map.at("entries").array().end());
+    EXPECT_EQ(restored_global_type->at("typeId").string(), "type.uint4");
 }
 
 /// Verifies global declarations, per-function imports, and rename propagation across every use.

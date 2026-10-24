@@ -332,23 +332,32 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
         return candidate.at("id").string() == function_id;
     });
     ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
-    static_cast<void>(service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
-                                                                       {"targetKind", "parameter"},
-                                                                       {"ownerTypeId", function_id},
-                                                                       {"newTypeId", "type.int4"}})));
+    recode::observability::telemetry::SpanCaptureScope captured_parameter_type;
+    const auto typed = service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
+                                                                          {"targetKind", "parameter"},
+                                                                          {"ownerTypeId", function_id},
+                                                                          {"newTypeId", "type.int4"}}));
+    EXPECT_EQ(typed.at("entityId").string(), function_id + ".parameter.0");
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_type.spans(), [](const auto& span) {
+                  return span.name == "source.tree";
+              }),
+              0U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_type.spans(), [](const auto& span) {
+                  return span.name == "rpc.types.function_mutation_response";
+              }),
+              1U);
+    const auto function_source_relative =
+        std::ranges::find_if(typed.at("changedFiles").array(), [](const auto& path) {
+            return std::filesystem::path(path.string()).extension() == ".cpp";
+        });
+    ASSERT_NE(function_source_relative, typed.at("changedFiles").array().end());
+    auto function_header_path = std::filesystem::path(function_source_relative->string());
+    function_header_path.replace_extension(".h");
+    const auto function_header_path_absolute = project_root_ / "recode" / function_header_path;
+    const auto primitive_header_path = project_root_ / "recode" / "types" / "primitives.h";
+    ASSERT_TRUE(std::filesystem::exists(primitive_header_path)) << primitive_header_path;
 
-    // Parameter edits publish their own file pair; the test only needs that target plus canonical type headers.
-    const auto source_tree = service().handle("source/tree", object({}));
-    const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
-    });
-    ASSERT_NE(function_header, source_tree.at("files").array().end()) << "generated function header is missing";
-    const auto primitive_header = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
-        return candidate.at("relativePath").string() == "types/primitives.h";
-    });
-    ASSERT_NE(primitive_header, source_tree.at("files").array().end()) << "generated primitives header is missing";
-
-    std::ifstream file(function_header->at("absolutePath").string(), std::ios::binary);
+    std::ifstream file(function_header_path_absolute, std::ios::binary);
     ASSERT_TRUE(file) << "Unable to read generated function header";
     std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     file.close();
@@ -363,7 +372,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
     const auto parameter_character =
         static_cast<std::int64_t>(parameter_name - (line_start == std::string::npos ? 0U : line_start + 1U));
     auto parameter_symbol =
-        service().handle("source/resolveSymbol", object({{"documentPath", function_header->at("absolutePath")},
+        service().handle("source/resolveSymbol", object({{"documentPath", function_header_path_absolute.string()},
                                                          {"line", parameter_line},
                                                          {"character", parameter_character}}));
     ASSERT_FALSE(parameter_symbol.is_null()) << "Header parameter name did not resolve";
@@ -375,7 +384,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
         "source/renameSymbol", object({{"symbolId", parameter_symbol.at("entityId")}, {"newName", "decodedValue"}}));
     EXPECT_EQ(renamed.at("entityId").string(), function_id + ".parameter.0");
 
-    std::ifstream renamed_file(function_header->at("absolutePath").string(), std::ios::binary);
+    std::ifstream renamed_file(function_header_path_absolute, std::ios::binary);
     ASSERT_TRUE(renamed_file) << "Unable to read regenerated function header";
     std::string renamed_header((std::istreambuf_iterator<char>(renamed_file)), std::istreambuf_iterator<char>());
     renamed_file.close();
@@ -389,7 +398,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
     const auto renamed_character = static_cast<std::int64_t>(
         renamed_name - (renamed_line_start == std::string::npos ? 0U : renamed_line_start + 1U));
     parameter_symbol =
-        service().handle("source/resolveSymbol", object({{"documentPath", function_header->at("absolutePath")},
+        service().handle("source/resolveSymbol", object({{"documentPath", function_header_path_absolute.string()},
                                                          {"line", renamed_line},
                                                          {"character", renamed_character}}));
     ASSERT_FALSE(parameter_symbol.is_null()) << "Renamed header parameter name did not resolve";
@@ -402,7 +411,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiv
                                                                           {"newTypeId", "type.int8"}}));
     EXPECT_EQ(retyped.at("entityId").string(), function_id + ".parameter.0");
 
-    std::ifstream retyped_file(function_header->at("absolutePath").string(), std::ios::binary);
+    std::ifstream retyped_file(function_header_path_absolute, std::ios::binary);
     ASSERT_TRUE(retyped_file) << "Unable to read regenerated function header after type change";
     const std::string retyped_header((std::istreambuf_iterator<char>(retyped_file)), std::istreambuf_iterator<char>());
     retyped_file.close();

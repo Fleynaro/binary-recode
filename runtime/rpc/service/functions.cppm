@@ -79,8 +79,12 @@ struct FunctionRpcContext final {
     /// Callback that recovers a function signature for generated source.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         recover_signature;
-    /// Callback that refreshes the project model and optionally retains unaffected generated function artifacts.
-    std::function<void(bool)> refresh_model;
+    /// Callback that refreshes the full model after an instruction-history edit that may change candidate membership.
+    std::function<void()> refresh_model;
+    /// Callback that replaces one canonical function snapshot without rebuilding unrelated project indexes.
+    std::function<void(std::string_view)> refresh_function_snapshot;
+    /// Callback that advances Listing revision and drops cached P-Code for one overridden instruction address.
+    std::function<void(const core::Address&)> refresh_instruction_override;
     /// Callback that removes cached generated source for one changed function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
     /// Callback that publishes the current source/header for one changed function before its mutation is acknowledged.
@@ -841,8 +845,8 @@ public:
                 context_.variable_renames[parameter_id] = {native_name, requested_name};
             context_.parameter_symbol_names[parameter_id] = requested_name;
         }
-        // A full prototype edit affects only this function's declaration and source artifact.
-        context_.refresh_model(true);
+        // A full prototype edit changes one function snapshot; unrelated indexes and source artifacts remain valid.
+        context_.refresh_function_snapshot(function_id);
         context_.invalidate_function_source_artifacts(function_id);
         ++context_.source_revision;
         const auto revision = committed->committed_revision.value_or(core::Revision{context_.source_version()});
@@ -1251,9 +1255,11 @@ private:
         if (committed->status != core::contracts::CommandStatus::completed)
             throw RpcError{-32001, "Instruction override did not complete"};
 
-        // A history toggle may affect any earlier candidate edit, so it drops all generated source artifacts.
-        context_.refresh_model(!toggles_history);
-        if (!toggles_history) {
+        // History toggles can change candidate membership globally; ordinary overrides only invalidate one address.
+        if (toggles_history) {
+            context_.refresh_model();
+        } else {
+            context_.refresh_instruction_override(edited_address);
             for (const auto& function_id : affected_function_ids)
                 context_.invalidate_function_source_artifacts(function_id);
         }

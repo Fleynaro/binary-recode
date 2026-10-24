@@ -38,6 +38,8 @@ struct TypeRpcContext final {
     std::function<JsonValue()> source_tree;
     /// Callback that evicts generated function artifacts whose signatures or locals depend on a changed type.
     std::function<void(std::string_view)> invalidate_type_dependents;
+    /// Callback that returns the files for one function-scoped mutation without enumerating the source tree.
+    std::function<JsonValue(std::string, std::uint64_t, std::string)> function_source_mutation_result;
 
     /// Captures borrowed presentation state and callbacks for one lock-protected RPC request.
     /// @param active_facade Project facade that owns the current project operations.
@@ -47,16 +49,19 @@ struct TypeRpcContext final {
     /// @param last_modified_resolver Callback that returns the revision that last changed a data type.
     /// @param source_tree_provider Provider that returns generated source files for the requested project.
     /// @param type_dependent_invalidator Evicts source artifacts that depend on a changed canonical type.
+    /// @param function_mutation_result_builder Builds one function-scoped mutation response without a tree scan.
     TypeRpcContext(std::shared_ptr<api::ProjectFacade> active_facade, std::string active_project_root,
                    std::uint64_t& active_marker_sequence,
                    std::function<std::string(std::string_view)> type_name_resolver,
                    std::function<std::uint64_t(std::string_view)> last_modified_resolver,
                    std::function<JsonValue()> source_tree_provider,
-                   std::function<void(std::string_view)> type_dependent_invalidator)
+                   std::function<void(std::string_view)> type_dependent_invalidator,
+                   std::function<JsonValue(std::string, std::uint64_t, std::string)> function_mutation_result_builder = {})
         : facade(std::move(active_facade)), project_root(std::move(active_project_root)),
           marker_sequence(active_marker_sequence), type_name(std::move(type_name_resolver)),
           last_modified(std::move(last_modified_resolver)), source_tree(std::move(source_tree_provider)),
-          invalidate_type_dependents(std::move(type_dependent_invalidator)) {}
+          invalidate_type_dependents(std::move(type_dependent_invalidator)),
+          function_source_mutation_result(std::move(function_mutation_result_builder)) {}
 };
 
 /// Owns type and generated-file RPC validation, DTO mapping, impact queries, and canonical mutations.
@@ -559,6 +564,18 @@ public:
     /// @param affected_type_id Stable identity of the data type affected by the mutation.
     [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
                                                  std::string affected_type_id = {}) {
+        if (context_.function_source_mutation_result) {
+            const auto function_id = function_source_owner(entity_id, affected_type_id);
+            if (!function_id.empty()) {
+                telemetry::Span span{"rpc.types.function_mutation_response", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "rpc"};
+                span.attribute("recode.types.mutation.response_scope", "single_function");
+                span.attribute("recode.types.mutation.response_file_count", std::int64_t{2});
+                auto result = context_.function_source_mutation_result(entity_id, revision, function_id);
+                span.result("targeted_files");
+                return result;
+            }
+        }
         const auto candidate_type_id = affected_type_id.empty() ? std::string_view{entity_id}
                                                                  : std::string_view{affected_type_id};
         if (context_.facade && context_.facade->query()->data_type(candidate_type_id) &&
@@ -1087,6 +1104,26 @@ public:
 private:
     /// Project and type callbacks used by type-related RPC methods.
     TypeRpcContext context_;
+
+    /// Finds the owning function when a mutation targets a function, parameter, or local symbol.
+    /// @param entity_id Stable identity returned for the edited entity.
+    /// @param affected_type_id Optional owner or affected type identity supplied by the mutation caller.
+    /// @return The owning function identity, or an empty string when the mutation is not function-scoped.
+    [[nodiscard]] static std::string function_source_owner(std::string_view entity_id,
+                                                           std::string_view affected_type_id) {
+        const auto owner = [](std::string_view identity) -> std::string {
+            const bool function_identity = identity.starts_with("function-") || identity.starts_with("function.");
+            if (!function_identity)
+                return {};
+            for (const auto separator : {identity.find(".parameter."), identity.find(".local.")})
+                if (separator != std::string_view::npos)
+                    return std::string{identity.substr(0U, separator)};
+            return std::string{identity};
+        };
+        if (auto function_id = owner(affected_type_id); !function_id.empty())
+            return function_id;
+        return owner(entity_id);
+    }
 
     /// Returns the canonical type kind used by the RPC contract.
     /// @param kind Data-type category to serialize for the RPC response.

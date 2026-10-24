@@ -22,6 +22,7 @@ import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
 import recode.core.debugger;
 import recode.core.pcode_opcode;
+import recode.observability.telemetry;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
 import recode.test_report_snapshots;
@@ -41,6 +42,8 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
         return candidate.at("id").string() == function_id;
     });
     ASSERT_NE(function, snapshot.at("functions").array().end());
+    const auto original_block_count = function->at("blockCount").integer();
+    ASSERT_GT(original_block_count, 0);
     const auto original = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_NE(original.find("prototype"), nullptr);
 
@@ -96,8 +99,27 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
                                     object({{"functionId", function_id}, {"prototype", duplicate_id_prototype}}));
         },
         -32602, "parameter IDs must be unique");
+    recode::observability::telemetry::SpanCaptureScope captured_prototype;
     const auto updated =
         service().handle("function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}}));
+    EXPECT_EQ(std::ranges::count_if(captured_prototype.spans(), [](const auto& span) {
+                  return span.name == "rpc.model.function_snapshot.refresh";
+              }),
+              1U);
+    const auto function_refresh = std::ranges::find_if(captured_prototype.spans(), [](const auto& span) {
+        return span.name == "rpc.model.function_snapshot.refresh";
+    });
+    ASSERT_NE(function_refresh, captured_prototype.spans().end());
+    const auto reused_blocks = std::ranges::find_if(function_refresh->attributes, [](const auto& field) {
+        return field.key == "recode.rpc.model.reused_basic_block_count";
+    });
+    ASSERT_NE(reused_blocks, function_refresh->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(reused_blocks->value));
+    EXPECT_EQ(std::get<std::int64_t>(reused_blocks->value), original_block_count);
+    EXPECT_EQ(std::ranges::count_if(captured_prototype.spans(), [](const auto& span) {
+                  return span.name == "projection.listing.compatibility_materialize";
+              }),
+              0U);
     EXPECT_EQ(updated.at("entityId").string(), function_id);
     EXPECT_TRUE(std::ranges::any_of(updated.at("changedFiles").array(),
                                     [](const auto& path) { return path.string().ends_with(".h"); }));
@@ -273,6 +295,8 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
         return candidate.at("id").string() == function_id;
     });
     ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
+    const auto original_block_count = function->at("blockCount").integer();
+    ASSERT_GT(original_block_count, 0);
     const auto function_name = function->at("name").string();
     /// Reads the canonical parameter type after each durable edit so source publication can be compared with SQLite.
     const auto canonical_parameter_type = [&service = service(), &function_id](std::size_t ordinal) {
@@ -284,13 +308,16 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     };
     // This regression edits one prototype, so materialize only its function; a project-wide pass would race unrelated
     // queue publishers against the synchronous type changes and make the result depend on background timing.
-    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
-    const auto source_tree = service().handle("source/tree", object({}));
-    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
-    });
-    ASSERT_NE(source_file, source_tree.at("files").array().end()) << "damage source file is not generated";
-    const auto source_path = std::filesystem::path(source_file->at("absolutePath").string());
+    const auto initial_materialization =
+        service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    const auto source_relative =
+        std::ranges::find_if(initial_materialization.at("changedFiles").array(), [](const auto& path) {
+            return std::filesystem::path(path.string()).extension() == ".cpp";
+        });
+    ASSERT_NE(source_relative, initial_materialization.at("changedFiles").array().end())
+        << "damage source file is not generated";
+    const auto source_relative_path = std::filesystem::path(source_relative->string());
+    const auto source_path = project_root_ / "recode" / source_relative_path;
     /// Reads the regenerated damage function for each mutation assertion.
     const auto read_source = [&source_path]() {
         std::ifstream file(source_path, std::ios::binary);
@@ -325,12 +352,36 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     const auto original_source = read_source();
     const auto original_param_1 = parameter_declaration(original_source, "param_1");
     const auto parameter_2_id = function_id + ".parameter.1";
-    const auto first_parameter_2_type =
-        service().handle("source/setSymbolType", object({{"symbolId", parameter_2_id},
-                                                         {"targetKind", "parameter"},
-                                                         {"ownerTypeId", function_id},
-                                                         {"newTypeId", "type.uint64"}}));
+    recode::observability::telemetry::SpanCaptureScope captured_parameter_type;
+    const auto first_parameter_2_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", parameter_2_id},
+                                         {"targetKind", "parameter"},
+                                         {"ownerTypeId", function_id},
+                                         {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_type.spans(), [](const auto& span) {
+                  return span.name == "source.tree";
+              }),
+              0U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_type.spans(), [](const auto& span) {
+                  return span.name == "rpc.types.function_mutation_response";
+              }),
+              1U);
+    const auto function_refresh = std::ranges::find_if(captured_parameter_type.spans(), [](const auto& span) {
+        return span.name == "rpc.model.function_snapshot.refresh";
+    });
+    ASSERT_NE(function_refresh, captured_parameter_type.spans().end());
+    const auto reused_blocks = std::ranges::find_if(function_refresh->attributes, [](const auto& field) {
+        return field.key == "recode.rpc.model.reused_basic_block_count";
+    });
+    ASSERT_NE(reused_blocks, function_refresh->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(reused_blocks->value));
+    EXPECT_EQ(std::get<std::int64_t>(reused_blocks->value), original_block_count);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_type.spans(), [](const auto& span) {
+                  return span.name == "projection.listing.compatibility_materialize";
+              }),
+              0U);
     EXPECT_EQ(first_parameter_2_type.at("entityId").string(), parameter_2_id);
+    ASSERT_EQ(first_parameter_2_type.at("changedFiles").array().size(), 2U);
     EXPECT_EQ(canonical_parameter_type(1U), "type.uint64");
     const auto first_typed_source = read_source();
     EXPECT_NE(first_typed_source.find("uint64_t param_2"), std::string::npos) << first_typed_source;
@@ -386,7 +437,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     const std::string primitives_include = "#include \"types/primitives.h\"";
     EXPECT_EQ(typed_source.find(type_include), std::string::npos) << typed_source;
     EXPECT_EQ(typed_source.find(primitives_include), std::string::npos) << typed_source;
-    auto function_header_path = std::filesystem::path{source_file->at("relativePath").string()};
+    auto function_header_path = source_relative_path;
     function_header_path.replace_extension(".h");
     const auto function_header_include = std::format("#include \"{}\"", function_header_path.generic_string());
     EXPECT_NE(typed_source.find(function_header_include), std::string::npos) << typed_source;
@@ -400,7 +451,7 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
     header_file.close();
     EXPECT_NE(header_content.str().find(type_include), std::string::npos) << header_content.str();
     EXPECT_NE(header_content.str().find(primitives_include), std::string::npos) << header_content.str();
-    const auto type_path = std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "rpc-damage-ped.h";
+    const auto type_path = project_root_ / "recode" / "types" / "rpc-damage-ped.h";
     std::ifstream type_file(type_path, std::ios::binary);
     ASSERT_TRUE(type_file) << "Unable to read generated custom type header: " << type_path;
     const std::string type_content((std::istreambuf_iterator<char>(type_file)), std::istreambuf_iterator<char>());

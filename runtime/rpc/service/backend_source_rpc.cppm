@@ -69,8 +69,8 @@ struct BackendSourceRpcContext final {
     std::atomic_uint32_t& queued_task_waiters;
     /// Serializes concurrent task callbacks because two decompilation workers may publish presentation state at once.
     std::mutex& source_publication_mutex;
-    /// Callback that rebuilds canonical query projections under the backend lifecycle lock.
-    std::function<void(bool)> refresh_model;
+    /// Callback that replaces one canonical function snapshot under the backend lifecycle lock.
+    std::function<void(std::string_view)> refresh_function_snapshot;
     /// Callback that reads a durable revision timestamp from the active project facade.
     std::function<std::uint64_t(std::string_view)> entity_last_modified;
     /// Callback that invalidates generated artifacts for one edited function under the backend lock.
@@ -310,10 +310,10 @@ private:
         return member->string();
     }
 
-    /// Rebuilds canonical backend indexes through the callback that holds lifecycle/resource ownership.
-    /// @param preserve_source_artifacts Whether unaffected process-local artifacts remain reusable after refresh.
-    void invoke_refresh_model(bool preserve_source_artifacts) {
-        context_.refresh_model(preserve_source_artifacts);
+    /// Replaces one canonical function snapshot through the backend model owner.
+    /// @param function_id Stable identity of the function whose canonical source facts changed.
+    void invoke_refresh_function_snapshot(std::string_view function_id) {
+        context_.refresh_function_snapshot(function_id);
     }
 
     /// Selects the newest canonical model query used by standalone source and type resolution operations.
@@ -1105,11 +1105,12 @@ public:
                            context_.source_state.materialized_function_ids.contains(function.key.entity.value());
                 },
                 .prepare_global_source =
-                [this, defer_function_materialization, manifest_current, generation_revision_matches,
-                 project_metadata] {
-                    // A completed matching pass already accumulated declarations without rebuilding every function.
-                    const bool use_cached_symbols =
-                        defer_function_materialization || manifest_current || generation_revision_matches;
+                [this, background_generation_allowed, defer_function_materialization, manifest_current,
+                 generation_revision_matches, project_metadata] {
+                    // Background refreshes hold the serialized RPC handler; reuse bounded artifacts and retained
+                    // declarations even when a source-version bump made the prior generation marker stale.
+                    const bool use_cached_symbols = background_generation_allowed || defer_function_materialization ||
+                                                    manifest_current || generation_revision_matches;
                     auto symbols = collect_generated_global_symbols(use_cached_symbols);
                     merge_project_global_symbols(symbols, *project_metadata);
                     context_.source_state.repository.set_generated_global_symbols(symbols);
@@ -1462,10 +1463,69 @@ public:
         return source::GeneratedSourceTextBuilder::render_type_file(types, relative_path, render_context);
     }
 
-    /// Renders all discovered globals and imports the generated headers for their canonical types.
+    /// Renders all discovered globals and imports headers for their effective, possibly overlaid types.
     /// @param symbols Symbols to resolve, index, or include in the result.
-    [[nodiscard]] std::string generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
-        return source::GeneratedSourceTextBuilder::render_global_file(symbols, generated_source_text_context());
+    /// @param project_query Optional pinned project query reused by nested type rendering lookups.
+    /// @param metadata Optional bounded project metadata snapshot already loaded for this render.
+    [[nodiscard]] std::string generated_global_file(
+        const std::map<std::string, GeneratedGlobalSymbol>& symbols,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {},
+        std::shared_ptr<const SourceProjectMetadata> metadata = {}) const {
+        return source::GeneratedSourceTextBuilder::render_global_file(
+            symbols, generated_source_text_context(std::move(project_query), std::move(metadata)),
+            context_.source_state.global_type_overrides);
+    }
+
+    /// Publishes one session-overlaid global declaration without constructing the project-wide source tree.
+    /// The cached global inventory is shared immutably, so the renderer applies the one overlay while streaming the
+    /// already-known symbol map instead of copying it or walking every function artifact again.
+    /// @param symbol_id Stable global symbol identity whose effective type changed.
+    /// @return Source change set naming the single rewritten global header.
+    /// @throws RpcError when the project, cached symbol, output directory, or generated file cannot be resolved.
+    [[nodiscard]] JsonValue publish_global_type_header(std::string_view symbol_id) {
+        telemetry::Span span{"source.global_type_header.publish", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.global_header.file_count", std::int64_t{1});
+        if (!context_.project_state.facade)
+            throw RpcError{-32001, "A project must be open before publishing a global type change."};
+        const auto live_query = context_.project_state.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Unable to pin project metadata for the global type change."};
+        const auto metadata = source_project_metadata(query);
+        auto symbols = context_.source_state.repository.generated_global_symbols();
+        if (!symbols || symbols->empty()) {
+            auto collected = collect_generated_global_symbols(true);
+            merge_project_global_symbols(collected, *metadata);
+            context_.source_state.repository.set_generated_global_symbols(std::move(collected));
+            symbols = context_.source_state.repository.generated_global_symbols();
+        }
+        if (!symbols || !symbols->contains(std::string{symbol_id}))
+            throw RpcError{-32001, "The selected global is not present in the generated symbol inventory."};
+
+        const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
+        const auto global_path = generated_root / source::GeneratedSourceRepository::global_header_relative_path();
+        std::error_code error;
+        std::filesystem::create_directories(global_path.parent_path(), error);
+        if (error)
+            throw RpcError{-32001, "Unable to create the generated global-header directory: " + error.message()};
+        const auto generated_source = generated_global_file(*symbols, query, metadata);
+        source::GeneratedSourceRepository::write_generated(global_path, generated_source, error);
+        if (error)
+            throw RpcError{-32001, "Unable to publish the generated global header: " + error.message()};
+
+        ArtifactChangeSet changes;
+        changes.changed_files.emplace_back(
+            source::GeneratedSourceRepository::global_header_relative_path().generic_string());
+        changes.invalidated_files = changes.changed_files;
+        changes.source_version = source_version();
+        changes.revision = changes.source_version;
+        auto result = changes.to_json().object();
+        result.emplace("entityId", std::string{symbol_id});
+        span.attribute("recode.source.global_header.symbol_count", static_cast<std::int64_t>(symbols->size()));
+        span.attribute("recode.source.global_header.byte_count", static_cast<std::int64_t>(generated_source.size()));
+        span.result("published");
+        return JsonValue{std::move(result)};
     }
 
     /// Maps the storage width of an untyped global to its generated unsigned primitive type.
@@ -1502,6 +1562,9 @@ public:
             line_start = line_end + 1U;
         }
         for (const auto& [id, symbol] : symbols) {
+            const auto override = context_.source_state.global_type_overrides.find(id);
+            auto type_id = override == context_.source_state.global_type_overrides.end() ? symbol.type_id
+                                                                                           : override->second;
             const auto marker = "// <recode-global id=\"" + id + "\">";
             // The marker immediately precedes the editable declaration in generated_global_file.
             const auto marker_line =
@@ -1524,7 +1587,8 @@ public:
                         {"name", symbol.name},
                         {"editTarget", "name"}}));
 
-            auto type_id = symbol.type_id.empty() ? primitive_global_type_id(symbol.size) : symbol.type_id;
+            if (type_id.empty())
+                type_id = primitive_global_type_id(symbol.size);
             if (type_id.empty())
                 type_id = "type.uint1";
             auto type = context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
@@ -2326,6 +2390,29 @@ public:
             append_function_prototype_range_entry(entries, function, header, declaration_search_start);
         } else {
             entries = artifact->entries;
+            // Global type selections are session overlays, so patch their source-map DTOs without rebuilding a
+            // potentially expensive function artifact just to move a type range to the selected canonical type.
+            if (!context_.source_state.global_type_overrides.empty()) {
+                const auto live_query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+                const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+                for (auto& entry : entries) {
+                    if (!entry.is_object())
+                        continue;
+                    const auto* entity_type = entry.find("entityType");
+                    const auto* entity_id = entry.find("entityId");
+                    if (entity_type == nullptr || !entity_type->is_string() || entity_type->string() != "global" ||
+                        entity_id == nullptr || !entity_id->is_string())
+                        continue;
+                    const auto override = context_.source_state.global_type_overrides.find(entity_id->string());
+                    if (override == context_.source_state.global_type_overrides.end())
+                        continue;
+                    entry.object().insert_or_assign("typeId", override->second);
+                    if (query) {
+                        if (const auto type = query->data_type(override->second))
+                            entry.object().insert_or_assign("typeKind", type_wire_kind(type->kind));
+                    }
+                }
+            }
             // Refresh the declaration parameter ranges from the signature snapshot as a stable F2 fallback.
             append_function_parameter_name_entries(entries, function, artifact->source,
                                                    artifact->signature ? artifact->signature : function.signature);
@@ -3049,7 +3136,12 @@ public:
                 .source_revision = context_.source_state.source_revision,
                 .repository = context_.source_state.repository,
                 .materialized_function_ids = context_.source_state.materialized_function_ids,
-                .refresh_model = [this](bool preserve_source_artifacts) { invoke_refresh_model(preserve_source_artifacts); },
+                .refresh_function_snapshot = [this](std::string_view function_id) {
+                    invoke_refresh_function_snapshot(function_id);
+                },
+                .publish_global_header = [this](std::string_view symbol_id) {
+                    return publish_global_type_header(symbol_id);
+                },
                 .invalidate_function_source_artifacts =
                     [this](std::string_view function_id) { context_.invalidate_function_source_artifacts(function_id); },
                 .materialize_function_source = [this](std::string_view function_id) {
@@ -3162,7 +3254,36 @@ public:
             context_.project_state.facade, context_.project_state.descriptor.rootPath, context_.listing_state.marker_sequence,
             resolve_type_name,
             [this](std::string_view id) { return invoke_entity_last_modified(id); }, [this] { return source_tree(); },
-            [this](std::string_view id) { context_.invalidate_function_source_artifacts_for_type(id); }}};
+            [this](std::string_view id) { context_.invalidate_function_source_artifacts_for_type(id); },
+            [this](std::string entity_id, std::uint64_t revision, std::string function_id) {
+                return function_source_mutation_result(std::move(entity_id), revision, function_id);
+            }}};
+    }
+
+    /// Builds a function-scoped mutation response from two stable output paths without requesting the whole tree.
+    /// @param entity_id Stable identity of the edited function, parameter, or local.
+    /// @param revision Canonical project revision produced by the mutation.
+    /// @param function_id Owning function identity whose source and header were refreshed.
+    /// @return A targeted artifact change set containing only the owning function's files.
+    /// @throws RpcError when the owning function is absent from the current projected snapshot.
+    [[nodiscard]] JsonValue function_source_mutation_result(std::string entity_id, std::uint64_t revision,
+                                                            std::string_view function_id) const {
+        const auto function = std::ranges::find(
+            context_.query_state.functions, function_id,
+            [](const core::FunctionSnapshot& candidate) { return candidate.key.entity.value(); });
+        if (function == context_.query_state.functions.end())
+            throw RpcError{-32001, "The function source mutation owner is not present in the current project snapshot"};
+
+        ArtifactChangeSet changes;
+        changes.changed_files = {
+            source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp").generic_string(),
+            source::GeneratedSourceRepository::function_source_relative_path(*function, ".h").generic_string()};
+        changes.invalidated_files = changes.changed_files;
+        changes.source_version = source_version();
+        changes.revision = revision;
+        auto result = changes.to_json().object();
+        result.emplace("entityId", std::move(entity_id));
+        return JsonValue{std::move(result)};
     }
 
     /// Shapes source-mutation responses through the type service's shared impact and DTO mapping.
