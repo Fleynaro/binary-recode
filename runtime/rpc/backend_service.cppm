@@ -4674,8 +4674,9 @@ private:
                            static_cast<std::int64_t>(revision_retry_count));
             span.attribute("recode.listing.data_type.kind", listing_data_type_kind(type->kind));
             span.attribute("recode.listing.data_type.size", static_cast<std::int64_t>(type->size));
-            // The selected type changes the logical data interpretation; rebuild bounded row indexes at its revision.
-            refresh_model(true);
+            // The live SQLite query decorates typed rows on demand; this event does not change cached code or symbols.
+            if (committed->committed_revision)
+                listing_state_.listing_version = committed->committed_revision->value;
             span.result("committed");
             return object({{"entityId", data_object_id},
                            {"changedFiles", JsonValue::Array{}},

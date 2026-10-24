@@ -622,14 +622,29 @@ TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappe
                                    {"relativePath", "types/rpc-listing-header.h"}}));
         stage = "checking the created type identity";
         ASSERT_NE(type.find("entityId"), nullptr) << type.stringify();
+        stage = "reading Listing version before the typed-data edit";
+        const auto before_mutation_info = rpc("listing/info", object({{"imageId", image}}));
         stage = "assigning the type to the PE header";
-        const auto mutation = rpc(
-            "listing/data/setType",
-            object({{"imageId", image}, {"address", header_address}, {"typeId", type.at("entityId").string()}}));
+        const auto mutation = [&] {
+            recode::observability::telemetry::SpanCaptureScope captured_type_assignment;
+            const auto result = rpc(
+                "listing/data/setType",
+                object({{"imageId", image}, {"address", header_address}, {"typeId", type.at("entityId").string()}}));
+            const auto compatibility_materializations = std::ranges::count_if(
+                captured_type_assignment.spans(), [](const auto& span) {
+                    return span.name == "projection.listing.compatibility_materialize";
+                });
+            EXPECT_EQ(compatibility_materializations, 0)
+                << "a one-address data-type edit must not materialize all instruction rows";
+            return result;
+        }();
         stage = "checking the mutation response";
         ASSERT_NE(mutation.find("entityId"), nullptr) << mutation.stringify();
         EXPECT_EQ(mutation.at("entityId").string(), "listing.data.ram." +
                                                          std::format("{:x}", std::stoull(header_address, nullptr, 0)));
+        stage = "checking Listing version after the typed-data edit";
+        const auto after_mutation_info = rpc("listing/info", object({{"imageId", image}}));
+        EXPECT_GT(after_mutation_info.at("version").integer(), before_mutation_info.at("version").integer());
 
         stage = "reading the typed Listing page";
         const auto page = rpc("listing/range", object({{"imageId", image}, {"startPosition", std::int64_t{0}},
