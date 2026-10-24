@@ -414,6 +414,70 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     EXPECT_FALSE(unknown->complete);
 }
 
+/// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.
+TEST(RuntimeDependencyIndex, CachedGlobalDependencyMigrationResumesWithoutRequeueingFunctions) {
+    ScopedDependencyIndexDirectory directory{"cached-global-migration"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:cached-global-migration");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto claimed = (*index)->claim_backfill("worker:migration", 5U, 1U);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(*claimed);
+    const std::array<std::pair<std::string, std::string>, 2> functions{{
+        {"function:a", "input:a"}, {"function:b", "input:b"}}};
+    const auto staged = (*index)->stage_backfill_functions("worker:migration", functions);
+    ASSERT_TRUE(staged) << (staged ? "" : staged.error().message);
+    ASSERT_EQ(staged->size(), 2U);
+
+    const auto artifact_json =
+        R"json({"rpcBuildInput":{"varnodes":[{"createIndex":10,"space":"ram","offset":"4660","name":"first"},{"createIndex":11,"space":"ram","offset":"4660","name":"first"},{"createIndex":12,"space":"register","offset":"4660","name":"reg"},{"createIndex":13,"space":"ram","offset":"4661","name":""}]}})json";
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        auto [artifact, dependencies] = make_nested_generation(100U + i, "field:inner.field2", functions[i].second, 5U);
+        artifact.function_identity = functions[i].first;
+        artifact.artifact_json = artifact_json;
+        dependencies.function_identity = functions[i].first;
+        const auto published = (*index)->publish(std::move(artifact), std::move(dependencies));
+        ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    }
+    ASSERT_TRUE((*index)->advance_backfill("worker:migration", 200U, "function:b", true));
+    const auto old_global = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1234", ""}, {}, 10U);
+    ASSERT_TRUE(old_global) << (old_global ? "" : old_global.error().message);
+    EXPECT_TRUE(old_global->function_identities.empty());
+
+    const auto first_page = (*index)->migrate_cached_global_dependencies_page(1U);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    EXPECT_EQ(first_page->artifact_count, 1U);
+    EXPECT_EQ(first_page->dependency_count, 1U);
+    EXPECT_FALSE(first_page->complete);
+    const auto second_page = (*index)->migrate_cached_global_dependencies_page(1U);
+    ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
+    EXPECT_EQ(second_page->artifact_count, 1U);
+    EXPECT_EQ(second_page->dependency_count, 1U);
+    EXPECT_TRUE(second_page->complete);
+
+    const auto migrated_global = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1234", ""}, {}, 10U);
+    ASSERT_TRUE(migrated_global) << (migrated_global ? "" : migrated_global.error().message);
+    EXPECT_EQ(migrated_global->function_identities, (std::vector<std::string>{"function:a", "function:b"}));
+    const auto sites = (*index)->access_sites("function:a");
+    ASSERT_TRUE(sites) << (sites ? "" : sites.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*sites, [](const auto& site) {
+        return site.site_identity == "function:a:high-symbol-global:10" &&
+               site.root_identity == "global.ram.0x1234" && site.source_ordinal == 10U;
+    }));
+
+    const auto progress = (*index)->backfill_progress();
+    ASSERT_TRUE(progress) << (progress ? "" : progress.error().message);
+    ASSERT_TRUE(progress->has_value());
+    EXPECT_EQ(progress->value().extractor_version, 2U);
+    EXPECT_TRUE(progress->value().enumeration_complete);
+    const auto no_rebuild = (*index)->claim_backfill("worker:migration", 5U, 2U);
+    ASSERT_TRUE(no_rebuild) << (no_rebuild ? "" : no_rebuild.error().message);
+    EXPECT_FALSE(*no_rebuild) << "The cached migration must preserve completed function coverage";
+}
+
 /// Verifies exact deep-field lookup, unresolved address-backed global lookup, and the full nested path round-trip.
 TEST(RuntimeDependencyIndex, NestedFieldsAndArrayIndexesRoundTripThroughTheSidecar) {
     ScopedDependencyIndexDirectory directory{"nested"};

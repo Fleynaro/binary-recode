@@ -27,29 +27,34 @@ decompilation into generated source and mapping values. Backend
 `decompile_function` tasks keep their queue row running after the native artifact
 and dependency rows are committed to `runtime.sqlite`; the source callback then
 writes the matching function `.cpp` and `.h` files before task completion.
-Dependency-index backfill, mutation refresh, and on-demand source requests use
-this same task kind. Pending requests coalesce; any request arriving after a
-worker claims its row receives a successor, even with identical inputs. Missing
-files for an already-current SQLite generation are rebuilt synchronously from
-its saved presentation or native builder input, without a publication-only
-queue row. If a queued task fails to publish either output, the queue retries
+Dependency-index backfill and on-demand source requests use this same task kind.
+An indexed entity mutation first admits one durable `dependency_fanout` task per
+changed dependency key; the worker walks reverse-index pages of at most 500
+function IDs and atomically admits each page plus its continuation. Mutations do
+not enumerate dependents or uncovered project functions synchronously. If the
+dependency registry is not initialized yet, the existing resumable backfill
+scans the current revision and admits unresolved functions. Pending requests
+coalesce; any request arriving after a worker claims its row receives a
+successor, even with identical inputs. Missing
+files for an already-current SQLite generation are repaired by a durable
+publication task that can reuse saved native builder input without rerunning
+the decompiler. If a queued task fails to publish either output, the queue retries
 it and does not report it as completed. Background recovery keeps up to
 the configured lane concurrency in flight instead of waiting for each function
 before queuing the next. `SourceMappingService`
 owns source-map DTO assembly, `SourceResolutionService` owns editor cursor and
 instruction-address resolution, and `GeneratedSourceTreeService` owns staged
 generated-file publication and stale-path reconciliation. Workspace-open tree
-requests return immediately and schedule missing function outputs through the
-same durable task lane when full recovery is enabled; the returned inventory
+requests return immediately and schedule missing function outputs in bounded ID
+pages through the same durable task lane when recovery is enabled; the returned inventory
 marks not-yet-written function files as `materialized: false`, and per-function
 C/header files are published as the tasks complete. A status endpoint reports
 recovery progress/errors, and the manifest lets later opens reuse the finished
 tree without re-decompilation.
-When a current SQLite generation already has reusable native builder input,
-missing `.cpp` or `.h` outputs are reconstructed synchronously from that input
-instead of creating a publication-only task row. Presentation schema upgrades
-also rebuild from the retained native input, so updated source rendering takes
-effect without rerunning native decompilation.
+When a current SQLite generation already has reusable native builder input, a
+publication task reconstructs missing `.cpp` or `.h` outputs from that input.
+Presentation schema upgrades also rebuild from retained native input, so updated
+source rendering takes effect without rerunning native decompilation.
 GZF migration explicitly publishes this tree before its RPC completes, creates
 the stable `types`, `functions`, and `globals` roots, stages the project-local
 Patch SDK, and starts background generation for the imported function inventory.
@@ -59,19 +64,19 @@ catalog grows. Pointer and array wrapper headers document their canonical type
 identity so every imported type-file navigation path resolves to a real file.
 `SourceMutationCoordinator`
 owns source edit validation, canonical write sequencing, and process-local
-rename and local-type overlays. Function-scoped parameter and local renames
-immediately materialize their affected function after invalidating its cached
-artifact, so an open editor receives current C text even when automatic
-whole-project generation is disabled. Native local source-map IDs use function scope
+rename and local-type overlays. Function-scoped parameter and local edits
+invalidate their affected function and rely on the durable mutation hook to queue
+its source output, so the RPC does not wait even when automatic whole-project
+generation is disabled. Native local source-map IDs use function scope
 and HighSymbol storage identity: mapped storage includes size and first use,
 while dynamic storage uses its first-use PC and DynamicHash. Function-scoped
 body, signature, comment, and symbol edits
 preserve cached artifacts for unrelated functions and invalidate the edited
 function so its generated files can be refreshed without rebuilding unrelated
-functions. Local type assignment immediately publishes the edited function
-through the interactive decompiler path, even while project-wide source
-generation is still pending. Broader project/type mutations retain their wider
-invalidation scope. `BackendService` retains
+functions. Local type assignment persists the selected storage/type facts and
+queues the edited function through the normal durable task lane. Broader
+project/type mutations retain their dependency-indexed invalidation scope, and a canonical type edit republishes
+only the generated header bound to that type instead of invoking the full source-tree publisher. `BackendService` retains
 canonical query adaptation, decompiler scheduling, resource ownership, and the
 lock-scoped callbacks consumed by these services.
 
@@ -81,33 +86,34 @@ dimensions as type targets. Balanced suffix parsing preserves arbitrary
 dimension counts and prevents a type replacement from leaving old extents in
 the generated declaration.
 
-Local type mutations are sent to native decompilation as explicit isolated
-HighSymbol overlays. Recovered bindings are relabeled as generated-source
-overlays before the query provider filters out ordinary native symbols; this
-ensures the selected type reaches native analysis and pointer uses retain their
-required casts. For selected stack arrays whose native mapping has no first-use
-PC, the decompiler installs an address-tied HighSymbol so indexed stores receive
-the selected element type and render the corresponding conversion. Ordinary
-inferred stack locals keep the recommendation path because distinct locals can
-reuse overlapping byte ranges at different points. The expanded qsort fixture
+Committed local-type bindings are visible to the durable decompilation worker,
+and source presentation overlays are applied while the queue publisher rebuilds
+the C artifact from saved native provenance. For selected stack arrays whose
+native mapping has no first-use PC, the decompiler installs an address-tied
+HighSymbol so indexed stores receive the selected element type and render the
+corresponding conversion. Ordinary inferred stack locals keep the
+recommendation path because distinct locals can reuse overlapping byte ranges
+at different points. The expanded qsort fixture
 checks array edits through `source/setSymbolType`, while the snapshot pointer
 fixture verifies that an int8-selected local still gets a pointer cast at its
 LOAD use.
 
 For Listing and Global Search navigation, `BackendService` handles
 `source/refreshEntity` for a function directly: it resolves one analyzed
-function, obtains its durable `decompile_function` task result, and publishes
-that function's `.cpp` and `.h` before the task completes. Dependency backfill,
-mutation refresh, and source requests share this task kind. An identical source
+function, queues its durable `decompile_function` task, and returns invalidation
+paths without waiting. The queue publishes that function's `.cpp` and `.h`
+before task completion. Dependency backfill and direct source requests use the
+`decompile_function` task kind; indexed mutation refreshes use the preceding
+durable fan-out chain to queue only dependent functions. An identical source
 request joins an in-flight task, while a new input revision or event-gated
 mutation gets a successor. Non-function refreshes continue through
 `SourceMutationCoordinator`.
 
 The task queue's project-wide dependency backfill decompiles each eligible
 function and publishes its files as part of that same task. The optional
-`RECODE_AUTO_FUNCTION_GENERATION_LIMIT` still controls whether `source/tree`
-starts an additional recovery pass for missing files in already-indexed
-projects. A selected function is always repaired on demand; the explicit
+`RECODE_AUTO_FUNCTION_GENERATION_LIMIT` controls whether `source/tree` queues an
+additional recovery pass for missing files in already-indexed projects. A
+selected function is queued for repair on demand; the explicit
 Generate All command opts into the background recovery pass.
 The backend reads this nonnegative decimal setting from the process environment,
 then the executable-adjacent `.env`, then the working-directory `.env`; invalid

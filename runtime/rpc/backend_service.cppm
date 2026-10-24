@@ -658,7 +658,6 @@ private:
                 .instructions = query_state_.instructions,
                 .function_index_by_entry = query_state_.function_index_by_entry,
                 .function_instruction_indices = query_state_.function_instruction_indices,
-                .queued_task_waiters = queued_task_waiters_,
                 .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& {
                     return find_function(id);
                 },
@@ -2976,6 +2975,10 @@ private:
             [this](const auto& function, const auto& artifact) {
                 return source_rpc_.publish_queued_function_source(function, artifact);
             });
+        project_state_.facade->set_generated_source_function_invalidator(
+            [this](std::span<const std::string> function_ids) {
+                source_rpc_.invalidate_queued_function_sources(function_ids);
+            });
         project_state_.facade->set_generated_project_headers_publisher(
             [this] { return source_rpc_.publish_project_headers(); });
         // Reopened migrated projects rebuild their native memory/decoder context before queue admission.
@@ -3880,10 +3883,6 @@ private:
                 [this](const core::Address& address) { refresh_instruction_override(address); },
             .invalidate_function_source_artifacts =
                 [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
-            .materialize_function_source = [this](std::string_view function_id) {
-                // Interactive signature edits must republish their own source without starting project-wide work.
-                return source_rpc_.refresh_source_entity(object({{"entityId", std::string{function_id}}}));
-            },
             .type_mutation_result =
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
                     return source_rpc_.type_mutation_result(std::move(id), revision, std::move(affected_type_id));

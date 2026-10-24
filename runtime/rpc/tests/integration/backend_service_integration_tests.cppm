@@ -271,6 +271,86 @@ protected:
         return service().handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
     }
 
+    /// Waits until the durable publisher has written one function's invalidated source pair.
+    /// @param function_id Stable identity of the function whose source output must become current.
+    /// @return A source-tree snapshot reporting the selected function source as materialized.
+    /// @throws std::runtime_error If the function is absent or queue publication does not finish in time.
+    [[nodiscard]] static JsonValue wait_for_function_source_files(std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto tree = service().handle("source/tree", object({}));
+            const auto source_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-source" &&
+                       file.at("entityId").string() == function_id;
+            });
+            if (source_file == tree.at("files").array().end())
+                throw std::runtime_error("Generated source inventory does not contain function " +
+                                         std::string{function_id});
+            if (source_file->at("materialized").boolean())
+                return tree;
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        const auto source_status = service().handle("source/tree/status", object({}));
+        const auto queue_status = service().handle("taskQueue/status", object({}));
+        const auto queue_page = service().handle(
+            "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{20}}}));
+        throw std::runtime_error("Timed out waiting for durable source publication for " +
+                                 std::string{function_id} + "; source status=" + source_status.stringify() +
+                                 "; queue status=" + queue_status.stringify() + "; function tasks=" +
+                                 queue_page.stringify());
+    }
+
+    /// Confirms a source refresh has a durable queue record without waiting for its asynchronous worker.
+    /// @param function_id Stable identity of the function whose generated files were requested.
+    /// @return Queue record for the selected function after source refresh admission.
+    /// @throws std::runtime_error when the RPC returns without retaining the requested work in task history.
+    [[nodiscard]] static JsonValue function_source_task(std::string_view function_id) {
+        const auto page = service().handle(
+            "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
+        const auto task = std::ranges::find_if(page.at("tasks").array(), [&](const auto& candidate) {
+            return candidate.at("functionId").string() == function_id;
+        });
+        if (task == page.at("tasks").array().end())
+            throw std::runtime_error("No durable queue record exists for function " + std::string{function_id} +
+                                     ": " + page.stringify());
+        return *task;
+    }
+
+    /// Waits for a dependent function task updated after an asynchronous source mutation to publish both files.
+    /// @param function_id Stable function identity whose generated source should reflect the mutation.
+    /// @param updated_after_unix_ms Lower bound captured immediately before the mutation RPC.
+    /// @return The completed durable source task that ran after the mutation was requested.
+    /// @throws std::runtime_error when the bounded wait expires or the latest matching task fails.
+    [[nodiscard]] static JsonValue wait_for_function_source_task_after(std::string_view function_id,
+                                                                       std::int64_t updated_after_unix_ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        JsonValue last_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_page = service().handle(
+                "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}},
+                                          {"limit", std::int64_t{100}}}));
+            const JsonValue* latest = nullptr;
+            for (const auto& task : last_page.at("tasks").array()) {
+                if (task.at("functionId").string() != function_id ||
+                    task.at("kind").string() != "decompile_function" ||
+                    task.at("updatedAtMs").integer() < updated_after_unix_ms)
+                    continue;
+                if (latest == nullptr || task.at("taskId").integer() > latest->at("taskId").integer())
+                    latest = &task;
+            }
+            if (latest != nullptr) {
+                const auto status = latest->at("status").string();
+                if (status == "completed")
+                    return *latest;
+                if (status == "failed" || status == "cancelled")
+                    throw std::runtime_error("Dependent source task ended as " + status + ": " + latest->stringify());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for a post-mutation source task for " +
+                                 std::string{function_id} + ": " + last_page.stringify());
+    }
+
     /// Runs the shared native-facts profile once without coupling general RPC queries to DIA COM registration.
     /// @return True when the available integration analyzers complete without an error; failures are reported by the
     /// current call and a later test may retry.

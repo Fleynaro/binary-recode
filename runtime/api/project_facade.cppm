@@ -126,6 +126,12 @@ public:
         session_->set_generated_source_task_publisher(std::move(publisher));
     }
 
+    /// Registers the backend cache invalidator used before background dependency fan-out admits function tasks.
+    /// @param invalidator Callback that evicts generated source only for the supplied bounded function page.
+    void set_generated_source_function_invalidator(project::GeneratedSourceFunctionInvalidator invalidator) {
+        session_->set_generated_source_function_invalidator(std::move(invalidator));
+    }
+
     /// Registers project-wide source headers as a prerequisite to releasing durable function work.
     /// @param publisher Callback that materializes current type and global headers from the active SQLite projection.
     /// @post Decompilation processing waits for successful completion of this callback.
@@ -161,6 +167,23 @@ public:
     [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
     runtime_dependency_backfill_progress() const {
         return session_->runtime_dependency_backfill_progress();
+    }
+
+    /// Queues the selected functions and reverse-indexed dependents as durable work without waiting for native output.
+    /// @param refresh_keys Stable semantic dependencies whose indexed users need regenerated artifacts.
+    /// @param direct_refresh_functions Function identities that need work even without a reverse edge.
+    /// @param force_native_decompilation Whether matching durable native artifacts must be recomputed.
+    /// @param publish_generated_source Whether workers must publish the matching function `.cpp` and `.h` files.
+    /// @param priority Queue scheduling priority; smaller values run before background tasks.
+    /// @param on_functions_queued Optional callback invoked after each function page is durably admitted.
+    /// @return Success once the bounded task pages are durable, or a project/index/queue diagnostic.
+    [[nodiscard]] core::Result<void> enqueue_decompilation_refresh(
+        const std::vector<decompilation_index::DependencyKey>& refresh_keys,
+        const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
+        bool publish_generated_source, std::int32_t priority = 0,
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) const {
+        return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
+                                                  publish_generated_source, priority, on_functions_queued);
     }
 
     /// Reads the current decompilation lane concurrency and enabled state.

@@ -248,8 +248,12 @@ private:
                 const auto exponent = std::min<std::uint32_t>(record.attempt_count > 0U ? record.attempt_count - 1U : 0U,
                                                                8U);
                 const auto retry_delay = std::chrono::milliseconds{250} * (std::uint64_t{1} << exponent);
-                const auto failed = queue_->fail(record.task_id, lease_owner_, result.error().message, retryable, 5U,
-                                                  retry_delay);
+                // A cached dependency-index migration can span many bounded pages. Keep fan-out durable and
+                // retryable while that migration advances instead of terminally dropping a user mutation after five
+                // short attempts. The queue stores the delay on disk, so no worker or growing RAM list is retained.
+                const auto maximum_attempts = record.task_kind == "dependency_fanout" ? 1000U : 5U;
+                const auto failed = queue_->fail(record.task_id, lease_owner_, result.error().message, retryable,
+                                                  maximum_attempts, retry_delay);
                 ++failed_count;
                 if (!failed)
                     task_span.fail(failed.error(), "record_failure");

@@ -121,7 +121,7 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
               }),
               0U);
     EXPECT_EQ(updated.at("entityId").string(), function_id);
-    EXPECT_TRUE(std::ranges::any_of(updated.at("changedFiles").array(),
+    EXPECT_TRUE(std::ranges::any_of(updated.at("invalidatedFiles").array(),
                                     [](const auto& path) { return path.string().ends_with(".h"); }));
 
     const auto current = service().handle("function/get", object({{"functionId", function_id}}));
@@ -137,9 +137,9 @@ TEST_F(BackendServiceIntegrationTest, OrdinaryFunctionPrototypeCanBeReplacedAndR
     EXPECT_EQ(current.at("prototype").at("parameters").array()[1].at("id").string(), "second");
     EXPECT_EQ(current.at("prototype").at("parameters").array()[2].at("id").string(), "third");
 
-    // This assertion covers one edited function, so materialize its source directly instead of queueing every fixture function.
+    // This assertion covers one edited function, so wait only for its queued source instead of queueing every fixture function.
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_function_source_files(function_id);
     const auto header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
     });
@@ -306,16 +306,16 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
             throw std::runtime_error("Canonical function prototype is missing an edited parameter");
         return parameters[ordinal].at("typeId").string();
     };
-    // This regression edits one prototype, so materialize only its function; a project-wide pass would race unrelated
-    // queue publishers against the synchronous type changes and make the result depend on background timing.
+    // This regression edits one prototype, so queue only its function and avoid unrelated project-wide work.
     const auto initial_materialization =
         service().handle("source/refreshEntity", object({{"entityId", function_id}}));
     const auto source_relative =
-        std::ranges::find_if(initial_materialization.at("changedFiles").array(), [](const auto& path) {
+        std::ranges::find_if(initial_materialization.at("invalidatedFiles").array(), [](const auto& path) {
             return std::filesystem::path(path.string()).extension() == ".cpp";
         });
-    ASSERT_NE(source_relative, initial_materialization.at("changedFiles").array().end())
-        << "damage source file is not generated";
+    ASSERT_NE(source_relative, initial_materialization.at("invalidatedFiles").array().end())
+        << "damage source file was not invalidated";
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto source_relative_path = std::filesystem::path(source_relative->string());
     const auto source_path = project_root_ / "recode" / source_relative_path;
     /// Reads the regenerated damage function for each mutation assertion.
@@ -381,7 +381,9 @@ TEST_F(BackendServiceIntegrationTest, DamageFunctionStructurePointerTypeImportsH
               }),
               0U);
     EXPECT_EQ(first_parameter_2_type.at("entityId").string(), parameter_2_id);
-    ASSERT_EQ(first_parameter_2_type.at("changedFiles").array().size(), 2U);
+    EXPECT_TRUE(first_parameter_2_type.at("changedFiles").array().empty());
+    ASSERT_EQ(first_parameter_2_type.at("invalidatedFiles").array().size(), 2U);
+    static_cast<void>(wait_for_function_source_files(function_id));
     EXPECT_EQ(canonical_parameter_type(1U), "type.uint64");
     const auto first_typed_source = read_source();
     EXPECT_NE(first_typed_source.find("uint64_t param_2"), std::string::npos) << first_typed_source;

@@ -311,7 +311,7 @@ struct DependencyCoverageSummary final {
 /// Captures the persistent keyset position and lease for one resumable project dependency backfill.
 struct DependencyBackfillProgress final {
     /// Version of the dependency extractor that populated the current index generations.
-    std::uint32_t extractor_version{1U};
+    std::uint32_t extractor_version{2U};
     /// Projection revision whose stable function search the current cursor belongs to.
     std::uint64_t project_revision{};
     /// Last-modified timestamp from the prior newest-first function page, absent before the first page.
@@ -326,6 +326,16 @@ struct DependencyBackfillProgress final {
     bool enumeration_complete{};
     /// Whether another live process currently owns the short backfill lease.
     bool lease_active{};
+};
+
+/// Reports one bounded cached-artifact migration page for the version-2 global-symbol dependency extractor.
+struct CachedGlobalDependencyMigrationPage final {
+    /// Cached function artifacts visited by this transaction.
+    std::uint32_t artifact_count{};
+    /// New reverse-dependency rows inserted from HighSymbol varnode provenance.
+    std::uint64_t dependency_count{};
+    /// Whether all cached artifacts have been visited and extractor version 2 is now active.
+    bool complete{};
 };
 
 /// Holds one bounded keyset page of functions whose dependency snapshots are not yet complete.
@@ -1242,6 +1252,183 @@ public:
         return std::optional<DependencyBackfillProgress>{std::move(progress)};
     }
 
+    /// Adds version-2 global HighSymbol edges from cached native artifacts without running native decompilation.
+    /// The cursor and each small insert transaction are durable, so a project restart resumes at the next artifact.
+    /// @param limit Maximum artifact rows visited in this page; bounded to keep SQLite write-lock time short.
+    /// @return Page counts and completion state, or an error that leaves the prior cursor/version intact.
+    [[nodiscard]] core::Result<CachedGlobalDependencyMigrationPage>
+    migrate_cached_global_dependencies_page(std::uint32_t limit = 64U) {
+        if (limit == 0U || limit > 256U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Cached global-dependency migration page must contain between 1 and 256 artifacts"));
+        std::scoped_lock lock{mutex_};
+        auto transaction = begin_transaction();
+        if (!transaction)
+            return std::unexpected(transaction.error());
+        const auto backfill = connection_->query_text_rows(
+            "SELECT extractor_version FROM dependency_backfill_state WHERE project_id=?;",
+            std::array<std::string, 1>{project_id_});
+        if (!backfill)
+            return std::unexpected(backfill.error());
+        if (backfill->empty()) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return CachedGlobalDependencyMigrationPage{0U, 0U, true};
+        }
+        if (backfill->front().size() != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Cached dependency migration found malformed backfill state"));
+        const auto version = dependency_index_detail::parse_u64(backfill->front().front(),
+                                                                 "cached migration extractor version");
+        if (!version)
+            return std::unexpected(version.error());
+        if (*version >= 2U) {
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return CachedGlobalDependencyMigrationPage{0U, 0U, true};
+        }
+        if (*version != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "Cached global-dependency migration supports only extractor version 1 to version 2"));
+
+        const auto now = std::to_string(now_milliseconds());
+        const auto initialized = connection_->execute_cached(
+            "INSERT OR IGNORE INTO dependency_global_symbol_migration(project_id,cursor_function_identity,complete,"
+            "updated_at_ms) VALUES(?,'',0,?);",
+            std::array<std::string, 2>{project_id_, now});
+        if (!initialized)
+            return std::unexpected(initialized.error());
+        const auto progress = connection_->query_text_rows(
+            "SELECT cursor_function_identity,complete FROM dependency_global_symbol_migration WHERE project_id=?;",
+            std::array<std::string, 1>{project_id_});
+        if (!progress)
+            return std::unexpected(progress.error());
+        if (progress->size() != 1U || progress->front().size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Cached global-dependency migration cursor is unavailable"));
+        const auto complete = dependency_index_detail::parse_u64(progress->front()[1],
+                                                                 "cached migration completion flag");
+        if (!complete || *complete > 1U)
+            return std::unexpected(complete ? core::Error::make(
+                                                 core::DiagnosticCode::projection_failure,
+                                                 "Cached migration completion flag is malformed")
+                                           : complete.error());
+        if (*complete == 1U) {
+            const auto activated = connection_->execute_cached(
+                "UPDATE dependency_backfill_state SET extractor_version=2,updated_at_ms=? WHERE project_id=? "
+                "AND extractor_version=1;",
+                std::array<std::string, 2>{now, project_id_});
+            if (!activated)
+                return std::unexpected(activated.error());
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return CachedGlobalDependencyMigrationPage{0U, 0U, true};
+        }
+
+        const auto artifact_page = connection_->query_text_rows(
+            "SELECT function_identity FROM function_artifacts WHERE function_identity>? "
+            "ORDER BY function_identity ASC LIMIT ?;",
+            std::array<std::string, 2>{progress->front()[0], std::to_string(static_cast<std::uint64_t>(limit) + 1U)});
+        if (!artifact_page)
+            return std::unexpected(artifact_page.error());
+        if (artifact_page->empty()) {
+            const auto marked = connection_->execute_cached(
+                "UPDATE dependency_global_symbol_migration SET complete=1,updated_at_ms=? WHERE project_id=?;",
+                std::array<std::string, 2>{now, project_id_});
+            if (!marked)
+                return std::unexpected(marked.error());
+            const auto activated = connection_->execute_cached(
+                "UPDATE dependency_backfill_state SET extractor_version=2,updated_at_ms=? WHERE project_id=? "
+                "AND extractor_version=1;",
+                std::array<std::string, 2>{now, project_id_});
+            if (!activated)
+                return std::unexpected(activated.error());
+            if (const auto committed = transaction->commit(); !committed)
+                return std::unexpected(committed.error());
+            return CachedGlobalDependencyMigrationPage{0U, 0U, true};
+        }
+
+        const auto artifact_count = std::min<std::size_t>(artifact_page->size(), limit);
+        const auto& cursor = artifact_page->at(artifact_count - 1U).front();
+        if (cursor.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Cached artifact migration returned an empty function identity"));
+        const auto insert_edges = connection_->execute_cached(
+            "WITH artifact_page AS ("
+            "SELECT a.function_identity,a.input_fingerprint,a.artifact_json FROM function_artifacts a "
+            "JOIN dependency_backfill_functions f ON f.project_id=? AND f.function_identity=a.function_identity "
+            "AND f.input_fingerprint=a.input_fingerprint AND f.status<>'removed' "
+            "WHERE a.function_identity>? AND a.function_identity<=? ORDER BY a.function_identity ASC), "
+            "global_uses AS ("
+            "SELECT p.function_identity,p.input_fingerprint,"
+            "'global.'||json_extract(v.value,'$.space')||'.0x'||"
+            "printf('%X',CAST(json_extract(v.value,'$.offset') AS INTEGER)) AS entity_id,"
+            "MIN(CAST(json_extract(v.value,'$.createIndex') AS INTEGER)) AS create_index "
+            "FROM artifact_page p JOIN json_each(p.artifact_json,'$.rpcBuildInput.varnodes') v "
+            "WHERE json_extract(v.value,'$.space')='ram' "
+            "AND COALESCE(json_extract(v.value,'$.name'),'')<>'' "
+            "AND json_type(v.value,'$.createIndex')='integer' "
+            "AND CAST(json_extract(v.value,'$.offset') AS INTEGER)>=0 "
+            "GROUP BY p.function_identity,p.input_fingerprint,json_extract(v.value,'$.space'),"
+            "CAST(json_extract(v.value,'$.offset') AS INTEGER)) "
+            "INSERT OR IGNORE INTO function_dependencies(project_id,function_identity,input_fingerprint,entity_kind,"
+            "entity_id,facet,relation,site_identity) "
+            "SELECT ?,function_identity,input_fingerprint,'global_symbol',entity_id,'','high_symbol_global',"
+            "function_identity||':high-symbol-global:'||create_index FROM global_uses;",
+            std::array<std::string, 4>{project_id_, progress->front()[0], cursor, project_id_});
+        if (!insert_edges)
+            return std::unexpected(insert_edges.error());
+        const auto insert_sites = connection_->execute_cached(
+            "WITH artifact_page AS ("
+            "SELECT a.function_identity,a.input_fingerprint,a.artifact_json FROM function_artifacts a "
+            "JOIN dependency_backfill_functions f ON f.project_id=? AND f.function_identity=a.function_identity "
+            "AND f.input_fingerprint=a.input_fingerprint AND f.status<>'removed' "
+            "WHERE a.function_identity>? AND a.function_identity<=? ORDER BY a.function_identity ASC), "
+            "global_uses AS ("
+            "SELECT p.function_identity,p.input_fingerprint,"
+            "'global.'||json_extract(v.value,'$.space')||'.0x'||"
+            "printf('%X',CAST(json_extract(v.value,'$.offset') AS INTEGER)) AS entity_id,"
+            "MIN(CAST(json_extract(v.value,'$.createIndex') AS INTEGER)) AS create_index "
+            "FROM artifact_page p JOIN json_each(p.artifact_json,'$.rpcBuildInput.varnodes') v "
+            "WHERE json_extract(v.value,'$.space')='ram' "
+            "AND COALESCE(json_extract(v.value,'$.name'),'')<>'' "
+            "AND json_type(v.value,'$.createIndex')='integer' "
+            "AND CAST(json_extract(v.value,'$.offset') AS INTEGER)>=0 "
+            "GROUP BY p.function_identity,p.input_fingerprint,json_extract(v.value,'$.space'),"
+            "CAST(json_extract(v.value,'$.offset') AS INTEGER)) "
+            "INSERT OR IGNORE INTO dependency_access_sites(project_id,function_identity,site_identity,root_identity,"
+            "resolved_leaf_type_identity,source_ordinal) "
+            "SELECT ?,function_identity,function_identity||':high-symbol-global:'||create_index,entity_id,'',create_index "
+            "FROM global_uses;",
+            std::array<std::string, 4>{project_id_, progress->front()[0], cursor, project_id_});
+        if (!insert_sites)
+            return std::unexpected(insert_sites.error());
+        const bool has_more = artifact_page->size() > artifact_count;
+        const auto updated = connection_->execute_cached(
+            "UPDATE dependency_global_symbol_migration SET cursor_function_identity=?,complete=?,updated_at_ms=? "
+            "WHERE project_id=? AND complete=0;",
+            std::array<std::string, 4>{cursor, has_more ? "0" : "1", now, project_id_});
+        if (!updated)
+            return std::unexpected(updated.error());
+        if (*updated != 1)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Cached global-dependency migration cursor changed concurrently"));
+        if (!has_more) {
+            const auto activated = connection_->execute_cached(
+                "UPDATE dependency_backfill_state SET extractor_version=2,updated_at_ms=? WHERE project_id=? "
+                "AND extractor_version=1;",
+                std::array<std::string, 2>{now, project_id_});
+            if (!activated)
+                return std::unexpected(activated.error());
+        }
+        if (const auto committed = transaction->commit(); !committed)
+            return std::unexpected(committed.error());
+        return CachedGlobalDependencyMigrationPage{static_cast<std::uint32_t>(artifact_count),
+                                                    static_cast<std::uint64_t>(*insert_edges), !has_more};
+    }
+
     /// Stages one bounded set of stable function identities before queue insertion and cursor advancement.
     /// @param owner Current process that holds the project backfill lease.
     /// @param functions Function ID/fingerprint pairs returned by the pinned keyset page; external functions are omitted.
@@ -1630,7 +1817,10 @@ private:
                 "cursor_function_identity TEXT NOT NULL,total_functions INTEGER NOT NULL,enumeration_complete INTEGER "
                 "NOT NULL CHECK(enumeration_complete IN (0,1)),registry_initialized INTEGER NOT NULL DEFAULT 0 "
                 "CHECK(registry_initialized IN (0,1)),lease_owner TEXT NOT NULL,lease_expires_at_ms INTEGER "
-                "NOT NULL,updated_at_ms INTEGER NOT NULL);");
+                "NOT NULL,updated_at_ms INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS dependency_global_symbol_migration(project_id TEXT PRIMARY KEY,"
+                "cursor_function_identity TEXT NOT NULL,complete INTEGER NOT NULL CHECK(complete IN (0,1)),"
+                "updated_at_ms INTEGER NOT NULL);");
             !schema)
             return std::unexpected(schema.error());
         const auto version = connection_->query_text_rows(
