@@ -3491,7 +3491,7 @@ private:
             // Publishing now makes imported headers and globals visible as soon as the project window opens; the
             // explicit background mode also starts the existing low-priority decompilation pass for migrated functions.
             outcome.stage = "materialize_generated_source_tree";
-            const auto generated_tree = source_rpc_.source_tree(true, true);
+            const auto generated_tree = source_rpc_.source_tree(true, true, true);
             std::size_t generated_type_header_count{};
             for (const auto& file : generated_tree.at("files").array())
                 if (file.at("kind").string() == "type-header")

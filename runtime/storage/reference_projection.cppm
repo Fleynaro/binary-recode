@@ -130,88 +130,112 @@ namespace core = recode::core;
 [[nodiscard]] core::Result<void> persist_reference_rows(SqliteConnection& connection,
                                                         const core::events::EventEnvelope& event,
                                                         const core::events::AnalyzerReferenceSet& rows,
-                                                        std::string_view set_id) {
-    std::unordered_map<std::string, std::int64_t> address_space_ids;
-    const auto resolve_space_id = [&](std::string_view name) -> core::Result<std::int64_t> {
-        const auto found = address_space_ids.find(std::string{name});
-        if (found != address_space_ids.end())
-            return found->second;
-        const auto created = ensure_reference_address_space_id(connection, name);
-        if (!created)
-            return std::unexpected(created.error());
-        address_space_ids.emplace(std::string{name}, *created);
-        return *created;
-    };
-    for (std::size_t row_index = 0; row_index < rows.references.size(); ++row_index) {
-        const auto& reference = rows.references[row_index];
-        // Ordinary fallthrough is implied by adjacent instruction addresses; only an explicit user override is a
-        // meaningful materialized reference and therefore survives this projection.
-        if (reference.kind == core::ReferenceKind::fallthrough &&
-            reference.origin != core::ReferenceOrigin::user_defined)
-            continue;
-        const auto source_space_id = resolve_space_id(reference.source.space.name());
-        if (!source_space_id)
-            return std::unexpected(source_space_id.error());
-        std::int64_t target_space_id{};
-        if (reference.target) {
-            const auto resolved_target_space_id = resolve_space_id(reference.target->space.name());
-            if (!resolved_target_space_id)
-                return std::unexpected(resolved_target_space_id.error());
-            target_space_id = *resolved_target_space_id;
+                                                        std::string_view set_id,
+                                                        std::uint64_t order_index_offset = 0U) {
+    // A conservative 24-row ceiling stays below SQLite's historic 999-variable default for all 38 columns while
+    // replacing millions of per-reference statement steps with bounded multi-row inserts.
+    constexpr std::size_t columns_per_reference{38U};
+    constexpr std::size_t preferred_batch_rows{24U};
+    const auto bind_limit = connection.variable_limit();
+    if (bind_limit < columns_per_reference)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::projection_failure,
+            "SQLite bind-variable limit is too small for one materialized reference"));
+    const auto batch_limit = std::min(preferred_batch_rows, bind_limit / columns_per_reference);
+    std::array<std::string, preferred_batch_rows + 1U> insert_sql_by_row_count;
+    const auto insert_sql = [&](std::size_t row_count) -> const std::string& {
+        auto& sql = insert_sql_by_row_count[row_count];
+        if (!sql.empty())
+            return sql;
+        sql = "INSERT INTO references_projection(set_id,entity_id,producer_id,resource_scope,producer_version,"
+              "read_set_fingerprint,source_space_id,source_address,source_address_key,target_space_id,target_address,"
+              "target_address_key,target_entity,operand_index,kind,origin,location_kind,offset_present,"
+              "reference_offset,shift_present,reference_shift,location_name,primary_reference,source_reference,"
+              "flow_override_present,flow_override_space,flow_override_address,flow_override_kind,"
+              "flow_override_target_present,flow_override_target_space,flow_override_target_address,stack_offset,"
+              "external,entry_point,access,provenance,order_sequence,order_index) VALUES ";
+        for (std::size_t row{}; row < row_count; ++row) {
+            if (row != 0U)
+                sql.push_back(',');
+            sql.append("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         }
-        const bool flow_present = reference.flow_override.has_value();
-        const bool flow_target_present = flow_present && reference.flow_override->target.has_value();
-        std::vector<SqliteParameter> values{
-            std::string{set_id},
-            reference.id.value(),
-            rows.producer_id,
-            rows.scope,
-            rows.producer_version,
-            rows.read_set_fingerprint,
-            *source_space_id,
-            std::to_string(reference.source.offset),
-            packed_reference_address_key(reference.source.offset),
-            target_space_id,
-            reference.target ? std::to_string(reference.target->offset) : std::string{},
-            reference.target ? packed_reference_address_key(reference.target->offset) : std::vector<std::byte>{},
-            reference.target_entity ? reference.target_entity->value() : std::string{},
-            reference.operand_index ? std::to_string(*reference.operand_index) : std::string{},
-            std::to_string(std::to_underlying(reference.kind)),
-            std::string{core::reference_origin_name(reference.origin)},
-            std::string{core::reference_location_kind_name(reference.location_kind)},
-            static_cast<std::int64_t>(reference.offset.has_value()),
-            reference.offset ? std::to_string(*reference.offset) : std::string{},
-            static_cast<std::int64_t>(reference.shift.has_value()),
-            reference.shift ? std::to_string(*reference.shift) : std::string{},
-            reference.location_name,
-            static_cast<std::int64_t>(reference.primary),
-            static_cast<std::int64_t>(reference.source_reference),
-            static_cast<std::int64_t>(flow_present),
-            flow_present ? reference.flow_override->address.space.name() : std::string{},
-            flow_present ? std::to_string(reference.flow_override->address.offset) : std::string{},
-            flow_present ? reference.flow_override->kind : std::string{},
-            static_cast<std::int64_t>(flow_target_present),
-            flow_target_present ? reference.flow_override->target->space.name() : std::string{},
-            flow_target_present ? std::to_string(reference.flow_override->target->offset) : std::string{},
-            reference.stack_offset ? std::to_string(*reference.stack_offset) : std::string{},
-            static_cast<std::int64_t>(reference.external),
-            static_cast<std::int64_t>(reference.entry_point),
-            std::to_string(std::to_underlying(reference.access)),
-            reference.provenance};
-        values.push_back(sqlite_integer_or_text(std::to_string(event.global_sequence)));
-        values.push_back(sqlite_integer_or_text(std::to_string(row_index)));
-        if (const auto inserted = connection.execute_cached(
-                "INSERT INTO references_projection(set_id,entity_id,producer_id,resource_scope,producer_version,"
-                "read_set_fingerprint,source_space_id,source_address,source_address_key,target_space_id,target_address,"
-                "target_address_key,target_entity,operand_index,kind,origin,location_kind,offset_present,"
-                "reference_offset,shift_present,reference_shift,location_name,primary_reference,source_reference,"
-                "flow_override_present,flow_override_space,flow_override_address,flow_override_kind,"
-                "flow_override_target_present,flow_override_target_space,flow_override_target_address,stack_offset,"
-                "external,entry_point,access,provenance,order_sequence,order_index) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
-                values);
-            !inserted)
-            return std::unexpected(inserted.error());
+        sql.push_back(';');
+        return sql;
+    };
+    for (std::size_t batch_start{}; batch_start < rows.references.size(); batch_start += batch_limit) {
+        const auto batch_end = std::min(rows.references.size(), batch_start + batch_limit);
+        std::vector<SqliteParameter> values;
+        values.reserve((batch_end - batch_start) * columns_per_reference);
+        std::size_t inserted_rows{};
+        for (std::size_t row_index = batch_start; row_index < batch_end; ++row_index) {
+            const auto& reference = rows.references[row_index];
+            // Ordinary fallthrough is implied by adjacent instruction addresses; only an explicit user override is a
+            // meaningful materialized reference and therefore survives this projection.
+            if (reference.kind == core::ReferenceKind::fallthrough &&
+                reference.origin != core::ReferenceOrigin::user_defined)
+                continue;
+            if (row_index > std::numeric_limits<std::uint64_t>::max() - order_index_offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Reference ordering index exceeds its supported range"));
+            const auto source_space_id = ensure_reference_address_space_id(connection, reference.source.space.name());
+            if (!source_space_id)
+                return std::unexpected(source_space_id.error());
+            std::int64_t target_space_id{};
+            if (reference.target) {
+                const auto resolved_target_space_id =
+                    ensure_reference_address_space_id(connection, reference.target->space.name());
+                if (!resolved_target_space_id)
+                    return std::unexpected(resolved_target_space_id.error());
+                target_space_id = *resolved_target_space_id;
+            }
+            const bool flow_present = reference.flow_override.has_value();
+            const bool flow_target_present = flow_present && reference.flow_override->target.has_value();
+            values.emplace_back(std::string{set_id});
+            values.emplace_back(reference.id.value());
+            values.emplace_back(rows.producer_id);
+            values.emplace_back(rows.scope);
+            values.emplace_back(rows.producer_version);
+            values.emplace_back(rows.read_set_fingerprint);
+            values.emplace_back(*source_space_id);
+            values.emplace_back(std::to_string(reference.source.offset));
+            values.emplace_back(packed_reference_address_key(reference.source.offset));
+            values.emplace_back(target_space_id);
+            values.emplace_back(reference.target ? std::to_string(reference.target->offset) : std::string{});
+            values.emplace_back(reference.target ? packed_reference_address_key(reference.target->offset)
+                                                 : std::vector<std::byte>{});
+            values.emplace_back(reference.target_entity ? reference.target_entity->value() : std::string{});
+            values.emplace_back(reference.operand_index ? std::to_string(*reference.operand_index) : std::string{});
+            values.emplace_back(std::to_string(std::to_underlying(reference.kind)));
+            values.emplace_back(std::string{core::reference_origin_name(reference.origin)});
+            values.emplace_back(std::string{core::reference_location_kind_name(reference.location_kind)});
+            values.emplace_back(static_cast<std::int64_t>(reference.offset.has_value()));
+            values.emplace_back(reference.offset ? std::to_string(*reference.offset) : std::string{});
+            values.emplace_back(static_cast<std::int64_t>(reference.shift.has_value()));
+            values.emplace_back(reference.shift ? std::to_string(*reference.shift) : std::string{});
+            values.emplace_back(reference.location_name);
+            values.emplace_back(static_cast<std::int64_t>(reference.primary));
+            values.emplace_back(static_cast<std::int64_t>(reference.source_reference));
+            values.emplace_back(static_cast<std::int64_t>(flow_present));
+            values.emplace_back(flow_present ? reference.flow_override->address.space.name() : std::string{});
+            values.emplace_back(flow_present ? std::to_string(reference.flow_override->address.offset) : std::string{});
+            values.emplace_back(flow_present ? reference.flow_override->kind : std::string{});
+            values.emplace_back(static_cast<std::int64_t>(flow_target_present));
+            values.emplace_back(flow_target_present ? reference.flow_override->target->space.name() : std::string{});
+            values.emplace_back(flow_target_present ? std::to_string(reference.flow_override->target->offset)
+                                                    : std::string{});
+            values.emplace_back(reference.stack_offset ? std::to_string(*reference.stack_offset) : std::string{});
+            values.emplace_back(static_cast<std::int64_t>(reference.external));
+            values.emplace_back(static_cast<std::int64_t>(reference.entry_point));
+            values.emplace_back(std::to_string(std::to_underlying(reference.access)));
+            values.emplace_back(reference.provenance);
+            values.emplace_back(sqlite_integer_or_text(std::to_string(event.global_sequence)));
+            values.emplace_back(sqlite_integer_or_text(std::to_string(order_index_offset + row_index)));
+            ++inserted_rows;
+        }
+        if (inserted_rows != 0U) {
+            if (const auto inserted = connection.execute_cached(insert_sql(inserted_rows), values); !inserted)
+                return std::unexpected(inserted.error());
+        }
     }
     return {};
 }
@@ -236,15 +260,18 @@ namespace core = recode::core;
 /// @param event The single durable snapshot event that owns the complete imported relationship set.
 /// @param reference One validated provider-neutral relation decoded from the migration snapshot object.
 /// @return Success after the indexed reference row is inserted, or a persistence diagnostic.
-[[nodiscard]] core::Result<void> persist_migration_reference(
-    SqliteConnection& connection, const core::events::EventEnvelope& event, core::Reference reference) {
+[[nodiscard]] core::Result<void> persist_migration_references(
+    SqliteConnection& connection, const core::events::EventEnvelope& event,
+    std::vector<core::Reference> references, std::uint64_t order_index_offset) {
+    if (references.empty())
+        return {};
     core::events::AnalyzerReferenceSet rows;
     rows.scope = event.event_id.value();
     rows.producer_id = "project_migration";
     rows.producer_version = "1";
     rows.read_set_fingerprint = event.event_id.value();
-    rows.references.push_back(std::move(reference));
-    return persist_reference_rows(connection, event, rows, {});
+    rows.references = std::move(references);
+    return persist_reference_rows(connection, event, rows, {}, order_index_offset);
 }
 
 /// Atomically replaces one producer/resource reference materialization from its complete durable event.

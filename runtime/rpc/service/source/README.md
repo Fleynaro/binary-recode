@@ -50,9 +50,13 @@ missing `.cpp` or `.h` outputs are reconstructed synchronously from that input
 instead of creating a publication-only task row. Presentation schema upgrades
 also rebuild from the retained native input, so updated source rendering takes
 effect without rerunning native decompilation.
-GZF migration explicitly publishes this tree before its RPC completes, creates
-the stable `types`, `functions`, and `globals` roots, stages the project-local
-Patch SDK, and starts background generation for the imported function inventory.
+GZF migration explicitly publishes the shared type and global headers before
+its RPC completes, creates the stable `types`, `functions`, and `globals` roots,
+stages the project-local Patch SDK, and starts background generation for the
+imported function inventory. Its internal first publication counts eligible
+functions without copying each snapshot or building an editor-facing list of
+hundreds of thousands of pending function files; a later editor tree request
+can build the normal detailed inventory when needed.
 Each datatype binding renders to its own category-preserving header; a shared
 identity-to-header index keeps cross-type include resolution bounded as the type
 catalog grows. Pointer and array wrapper headers document their canonical type

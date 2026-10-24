@@ -124,6 +124,7 @@ public:
                                               std::string{model_id}};
         const auto rows = connection_->query_text_rows_without_span(
             "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "AND json_extract(payload_json,'$.model.id') IS NOT NULL "
             "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;",
             values);
         if (!rows) {

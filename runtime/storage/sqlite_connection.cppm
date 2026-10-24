@@ -912,6 +912,13 @@ public:
         return execute_cached_impl(sql, values);
     }
 
+    /// Reports SQLite's effective bind-variable ceiling for the active connection.
+    /// @return Maximum bind parameter index accepted by SQLite before the statement must be split into batches.
+    [[nodiscard]] std::size_t variable_limit() const {
+        const std::scoped_lock lock{statement_mutex_};
+        return static_cast<std::size_t>(std::max(0, sqlite3_limit(handle_, SQLITE_LIMIT_VARIABLE_NUMBER, -1)));
+    }
+
     /// Returns one unsigned integer column from a parameterized query.
     /// @param sql SQL statement to prepare or execute.
     /// @param values Ordered values supplied to the encoder or query.

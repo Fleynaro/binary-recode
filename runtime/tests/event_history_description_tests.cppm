@@ -52,6 +52,45 @@ namespace event_store = recode::runtime::event_store;
 
 } // namespace
 
+/// Verifies the low-allocation migration envelope scanner preserves nested JSON and rejects malformed payloads.
+TEST(RuntimeInfrastructureTest, MigrationSnapshotEntityScannerKeepsRawPayloadAndValidatesStructure) {
+    constexpr std::string_view valid_line{
+        R"({"record":"entity","schema_version":1,"kind":"function","source_id":"fn-1","payload":{"name":"qsort","nested":[{"value":"brace } inside string"}]}})"};
+    const auto parsed = storage::migration_projection_detail::parse_migration_snapshot_entity(valid_line);
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    EXPECT_EQ(parsed->kind, "function");
+    EXPECT_EQ(parsed->source_id, "fn-1");
+    EXPECT_EQ(parsed->payload_json,
+              R"({"name":"qsort","nested":[{"value":"brace } inside string"}]})");
+
+    constexpr std::string_view malformed_line{
+        R"({"record":"entity","schema_version":1,"kind":"function","source_id":"fn-1","payload":{"nested":[}})"};
+    EXPECT_FALSE(storage::migration_projection_detail::parse_migration_snapshot_entity(malformed_line));
+}
+
+/// Verifies saved-memory records larger than the former 16 MiB cap remain parseable within the explicit memory ceiling.
+TEST(RuntimeInfrastructureTest, MigrationSnapshotEntityScannerAcceptsLargeSavedBytesRecords) {
+    constexpr std::size_t previous_record_limit{16U * 1024U * 1024U};
+    constexpr std::size_t large_payload_bytes{previous_record_limit + 1U};
+    std::string line{
+        R"({"record":"entity","schema_version":1,"kind":"memory_file_bytes","source_id":"file-bytes:1","payload":{"bytes_hex":")"};
+    line.append(large_payload_bytes, 'a');
+    line.append(R"("}})");
+
+    EXPECT_GT(line.size(), previous_record_limit);
+    EXPECT_TRUE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(line.size()));
+    EXPECT_TRUE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(
+        storage::migration_projection_detail::maximum_migration_snapshot_record_bytes));
+    EXPECT_FALSE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(
+        storage::migration_projection_detail::maximum_migration_snapshot_record_bytes + 1U));
+
+    const auto parsed = storage::migration_projection_detail::parse_migration_snapshot_entity(line);
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    EXPECT_EQ(parsed->kind, "memory_file_bytes");
+    EXPECT_EQ(parsed->source_record_bytes, line.size());
+    EXPECT_EQ(parsed->payload_json.size(), large_payload_bytes + std::string_view{R"({"bytes_hex":""})"}.size());
+}
+
 /// Verifies type-history prose reports stable-ID member edits and remains tied to event order during replay.
 TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChanges) {
     const auto directory = temporary_event_history_path("type-diff");
@@ -251,6 +290,15 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMaterializeInSqlite) {
     const auto large_event = append_event_history_event(**opened_log, projection_store, *large_draft);
     ASSERT_TRUE(large_event);
     ASSERT_GT(large_event->payload.size(), 65536U);
+    const auto large_projection_rows = (*connection)->query_text_rows(
+        "SELECT COUNT(*),MIN(order_index),MAX(order_index) FROM references_projection WHERE resource_scope='resource-c';");
+    ASSERT_TRUE(large_projection_rows) << (large_projection_rows ? "" : large_projection_rows.error().message);
+    ASSERT_EQ(large_projection_rows->size(), 1U);
+    ASSERT_EQ(large_projection_rows->front().size(), 3U);
+    EXPECT_EQ(large_projection_rows->front()[0], "1200");
+    EXPECT_EQ(large_projection_rows->front()[1], "0");
+    EXPECT_EQ(large_projection_rows->front()[2], "1199")
+        << "Multi-row SQLite batches must keep every relation and its source order";
     const auto large_detail = projection_store.event_history_detail(
         large_event->event_id.value(), large_event->global_sequence);
     ASSERT_TRUE(large_detail);

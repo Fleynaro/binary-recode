@@ -34,6 +34,153 @@ namespace storage_objects = recode::runtime::storage::objects;
 
 namespace migration_projection_detail {
 
+/// Bounds a single normalized record while allowing large saved-memory/file-byte entities from binary migrations.
+inline constexpr std::size_t maximum_migration_snapshot_record_bytes{512U * 1024U * 1024U};
+
+/// Checks whether one complete NDJSON record fits the migration's explicit per-record memory budget.
+/// @param record_bytes Exact UTF-8 byte count of one record, excluding its line terminator.
+/// @return True when the record fits the fixed 512 MiB ceiling used by the streaming projection reader.
+[[nodiscard]] inline constexpr bool migration_snapshot_record_size_is_supported(std::size_t record_bytes) noexcept {
+    return record_bytes <= maximum_migration_snapshot_record_bytes;
+}
+
+/// Exposes the stable envelope fields and exact payload slice of one migration snapshot entity line.
+struct MigrationSnapshotEntityView final {
+    /// Provider-neutral family key stored in the migration entity projection.
+    std::string kind;
+    /// Stable source identity retained for paging and re-import idempotency.
+    std::string source_id;
+    /// Validated JSON object bytes borrowed from the current NDJSON line.
+    std::string_view payload_json;
+    /// Source-line size used to enforce the migration reference batch's byte ceiling.
+    std::size_t source_record_bytes{};
+};
+
+/// Finds the closing quote of one JSON string token without interpreting escaped quotes as terminators.
+/// @param line Complete migration snapshot line being scanned.
+/// @param start Index of the opening quote.
+/// @return One-past-the-closing-quote index, or a corruption error for an invalid or incomplete token.
+[[nodiscard]] inline core::Result<std::size_t> migration_json_string_end(std::string_view line, std::size_t start) {
+    if (start >= line.size() || line[start] != '"')
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Migration snapshot entity contains an invalid string field"));
+    for (std::size_t index = start + 1U; index < line.size(); ++index) {
+        if (line[index] == '\\') {
+            if (++index >= line.size())
+                break;
+            continue;
+        }
+        if (line[index] == '"')
+            return index + 1U;
+        if (static_cast<unsigned char>(line[index]) < 0x20U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Migration snapshot entity contains an invalid string field"));
+    }
+    return std::unexpected(core::Error::make(
+        core::DiagnosticCode::event_corrupt, "Migration snapshot entity contains an unterminated string field"));
+}
+
+/// Locates the end of one JSON object payload while respecting nested arrays, objects, and escaped string content.
+/// @param line Complete entity line whose payload starts at `start`.
+/// @param start Index of the payload object's opening brace.
+/// @return One-past-the-payload-object index, or a corruption error for incomplete structure.
+[[nodiscard]] inline core::Result<std::size_t> migration_json_object_end(std::string_view line, std::size_t start) {
+    if (start >= line.size() || line[start] != '{')
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Migration snapshot entity payload must be a JSON object"));
+    std::size_t object_depth{};
+    std::size_t array_depth{};
+    bool in_string{};
+    bool escaped{};
+    for (std::size_t index = start; index < line.size(); ++index) {
+        const auto value = line[index];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (value == '\\') {
+                escaped = true;
+            } else if (value == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (value == '"') {
+            in_string = true;
+        } else if (value == '{') {
+            ++object_depth;
+        } else if (value == '}') {
+            if (object_depth == 0U)
+                break;
+            --object_depth;
+            if (object_depth == 0U && array_depth == 0U)
+                return index + 1U;
+        } else if (value == '[') {
+            ++array_depth;
+        } else if (value == ']') {
+            if (array_depth == 0U)
+                break;
+            --array_depth;
+        }
+    }
+    return std::unexpected(core::Error::make(
+        core::DiagnosticCode::event_corrupt, "Migration snapshot entity payload is incomplete"));
+}
+
+/// Parses and validates the fixed compact entity envelope without allocating a JSON DOM for its payload.
+/// @param line Exact entity line emitted by the migration snapshot writer, excluding its newline terminator.
+/// @return Decoded family and source identity plus a view of validated payload bytes, or a corruption diagnostic.
+[[nodiscard]] inline core::Result<MigrationSnapshotEntityView>
+parse_migration_snapshot_entity(std::string_view line) {
+    constexpr std::string_view prefix{"{\"record\":\"entity\",\"schema_version\":1,\"kind\":"};
+    if (!line.starts_with(prefix))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Migration snapshot entity envelope has an unsupported schema"));
+    std::size_t cursor = prefix.size();
+    const auto decode_string = [&](std::size_t start) -> core::Result<std::pair<std::string, std::size_t>> {
+        const auto end = migration_json_string_end(line, start);
+        if (!end)
+            return std::unexpected(end.error());
+        try {
+            auto parsed = nlohmann::json::parse(line.substr(start, *end - start));
+            if (!parsed.is_string())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot entity identity must be a string"));
+            return std::pair{parsed.get<std::string>(), *end};
+        } catch (const nlohmann::json::exception&) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "Migration snapshot entity identity is malformed JSON"));
+        }
+    };
+    const auto kind = decode_string(cursor);
+    if (!kind)
+        return std::unexpected(kind.error());
+    cursor = kind->second;
+    constexpr std::string_view source_marker{",\"source_id\":"};
+    if (!line.substr(cursor).starts_with(source_marker))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Migration snapshot entity source identity is missing"));
+    cursor += source_marker.size();
+    const auto source_id = decode_string(cursor);
+    if (!source_id)
+        return std::unexpected(source_id.error());
+    cursor = source_id->second;
+    constexpr std::string_view payload_marker{",\"payload\":"};
+    if (!line.substr(cursor).starts_with(payload_marker))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Migration snapshot entity payload is missing"));
+    cursor += payload_marker.size();
+    const auto payload_end = migration_json_object_end(line, cursor);
+    if (!payload_end || *payload_end + 1U != line.size() || line[*payload_end] != '}')
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Migration snapshot entity envelope is malformed"));
+    const auto payload = line.substr(cursor, *payload_end - cursor);
+    // Reference projection decodes this JSON into its typed model below, so avoid parsing those records twice.
+    if (kind->first != "reference" && !nlohmann::json::accept(payload))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Migration snapshot entity payload is malformed JSON"));
+    return MigrationSnapshotEntityView{std::move(kind->first), std::move(source_id->first), payload, line.size()};
+}
+
 /// Parses normalized hexadecimal addresses into their saved project address space.
 /// @param value Address text emitted by a migration reader, including an optional named-space prefix.
 /// @return A typed address for valid hexadecimal keys, or no value for a non-addressable external key.
@@ -428,12 +575,13 @@ public:
             "object_byte_length TEXT NOT NULL,entity_counts_json TEXT NOT NULL,source_metadata_json TEXT NOT NULL,"
             "sequence INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS migration_imports_by_sequence ON migration_imports(project_id,sequence DESC);"
+            // The primary key already orders (project,event,kind,source_id), so a second family-order index would
+            // duplicate every imported entity. Model-ID lookup remains indexed only for rows that carry that field.
             "CREATE TABLE IF NOT EXISTS migration_entities(project_id TEXT NOT NULL,event_id TEXT NOT NULL,"
             "kind TEXT NOT NULL,source_id TEXT NOT NULL,payload_json TEXT NOT NULL,"
             "PRIMARY KEY(project_id,event_id,kind,source_id));"
-            "CREATE INDEX IF NOT EXISTS migration_entities_by_kind ON migration_entities(project_id,kind,source_id);"
             "CREATE INDEX IF NOT EXISTS migration_entities_by_model_id ON migration_entities(project_id,event_id,kind,"
-            "json_extract(payload_json,'$.model.id'));"
+            "json_extract(payload_json,'$.model.id')) WHERE json_extract(payload_json,'$.model.id') IS NOT NULL;"
             "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
             "start_address TEXT NOT NULL, start_key TEXT NOT NULL, end_address TEXT NOT NULL, end_key TEXT NOT NULL, "
             "type_state INTEGER NOT NULL, type TEXT NOT NULL, display TEXT NOT NULL, value_state INTEGER NOT NULL, "
@@ -1827,6 +1975,16 @@ private:
                     core::DiagnosticCode::event_corrupt, "Migration entity count manifest exceeds its supported range"));
             expected_entity_count += expected;
         }
+        // The import is one transaction, so these disposable query indexes can be rebuilt once from the completed
+        // rows instead of paying their maintenance cost for every one of millions of imported entities.
+        if (const auto dropped = connection_->execute(
+                "DROP INDEX IF EXISTS migration_entities_by_kind;"
+                "DROP INDEX IF EXISTS migration_entities_by_model_id;"
+                "DROP INDEX IF EXISTS references_projection_owner;"
+                "DROP INDEX IF EXISTS references_projection_source_key;"
+                "DROP INDEX IF EXISTS references_projection_target_key;");
+            !dropped)
+            return std::unexpected(dropped.error());
         if (const auto cleared = clear_migration_reference_projection(*connection_); !cleared)
             return std::unexpected(cleared.error());
 
@@ -1838,7 +1996,7 @@ private:
         projection_span.attribute("recode.migration.entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
             expected_entity_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         constexpr std::uint64_t chunk_size = 1024U * 1024U;
-        constexpr std::size_t maximum_record_bytes = 16U * 1024U * 1024U;
+        constexpr auto maximum_record_bytes = migration_projection_detail::maximum_migration_snapshot_record_bytes;
         const auto projection_started_at = std::chrono::steady_clock::now();
         auto last_projection_log = projection_started_at;
         std::map<std::string, std::uint64_t> observed_counts;
@@ -1857,6 +2015,17 @@ private:
         constexpr std::size_t maximum_projection_batch_bytes{4U * 1024U * 1024U};
         std::vector<PendingMigrationRow> pending_rows;
         pending_rows.reserve(maximum_projection_batch_rows);
+        // Reference rows are decoded in a bounded buffer, then inserted with variable-limit-aware multi-row SQL.
+        // Both row and byte caps keep working memory independent of archive size while avoiding per-edge SQLite calls.
+        constexpr std::size_t maximum_reference_batch_rows{512U};
+        constexpr std::size_t maximum_reference_batch_bytes{4U * 1024U * 1024U};
+        std::vector<core::Reference> pending_references;
+        pending_references.reserve(maximum_reference_batch_rows);
+        std::size_t pending_reference_bytes{};
+        std::uint64_t first_reference_order_index{};
+        std::uint64_t reference_projection_row_count{};
+        std::uint64_t reference_projection_batch_count{};
+        auto last_reference_projection_log = std::chrono::steady_clock::now();
         std::size_t pending_row_bytes{};
         std::uint64_t projection_batch_count{};
         std::string pending_line;
@@ -1887,6 +2056,46 @@ private:
                                             static_cast<std::int64_t>(std::min<std::uint64_t>(
                                                 iterator.value().get<std::uint64_t>(),
                                                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
+        const auto flush_reference_batch = [&]() -> core::Result<void> {
+            if (pending_references.empty())
+                return {};
+            const auto rows_in_batch = static_cast<std::uint64_t>(std::ranges::count_if(
+                pending_references, [](const auto& reference) {
+                    return reference.kind != core::ReferenceKind::fallthrough ||
+                           reference.origin == core::ReferenceOrigin::user_defined;
+                }));
+            const auto persisted = persist_migration_references(
+                *connection_, event, std::move(pending_references), first_reference_order_index);
+            pending_references.clear();
+            pending_references.reserve(maximum_reference_batch_rows);
+            pending_reference_bytes = 0U;
+            if (!persisted)
+                return persisted;
+            reference_projection_row_count += rows_in_batch;
+            ++reference_projection_batch_count;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_reference_projection_log >= std::chrono::seconds{3}) {
+                telemetry::log_required(
+                    telemetry::Severity::info, "storage", "GZF migration reference projection progress",
+                    std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}},
+                               telemetry::Field{"recode.migration.reference_rows_completed",
+                                                static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                    reference_projection_row_count,
+                                                    static_cast<std::uint64_t>(
+                                                        std::numeric_limits<std::int64_t>::max())))},
+                               telemetry::Field{"recode.migration.reference_batches_completed",
+                                                static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                    reference_projection_batch_count,
+                                                    static_cast<std::uint64_t>(
+                                                        std::numeric_limits<std::int64_t>::max())))},
+                               telemetry::Field{"recode.migration.snapshot_entities_completed",
+                                                static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                    entity_count, static_cast<std::uint64_t>(
+                                                                     std::numeric_limits<std::int64_t>::max())))}});
+                last_reference_projection_log = now;
+            }
+            return {};
+        };
         const auto flush_entity_batch = [&]() -> core::Result<void> {
             if (pending_rows.empty())
                 return {};
@@ -1919,62 +2128,71 @@ private:
             pending_row_bytes = 0U;
             return {};
         };
-        const auto persist_line = [&](std::string_view line) -> core::Result<void> {
-            if (line.empty())
+        const auto persist_entity = [&](migration_projection_detail::MigrationSnapshotEntityView entity)
+            -> core::Result<void> {
+            const auto& kind = entity.kind;
+            const auto& source_id = entity.source_id;
+            if (completion_seen)
                 return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains an empty record"));
-            nlohmann::json record;
-            try {
-                record = nlohmann::json::parse(line);
-            } catch (const nlohmann::json::exception&) {
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains malformed JSON"));
-            }
-            if (!record.is_object() || !record.contains("record") || !record["record"].is_string() ||
-                !record.contains("schema_version") || !record["schema_version"].is_number_unsigned() ||
-                record["schema_version"].get<std::uint64_t>() != 1U)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Migration snapshot record schema is unsupported"));
-            const auto& record_kind = record["record"].get_ref<const std::string&>();
-            if (record_kind == "complete") {
-                if (completion_seen || !record.contains("entity_count") ||
-                    !record["entity_count"].is_number_unsigned())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::event_corrupt, "Migration snapshot completion marker is malformed"));
-                if (const auto flushed = flush_entity_batch(); !flushed)
-                    return flushed;
-                declared_count = record["entity_count"].get<std::uint64_t>();
-                completion_seen = true;
-                return {};
-            }
-            if (record_kind != "entity" || completion_seen || !record.contains("kind") ||
-                !record.contains("source_id") || !record.contains("payload") || !record["kind"].is_string() ||
-                !record["source_id"].is_string() || !record["payload"].is_object())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::event_corrupt, "Migration snapshot entity envelope is incomplete"));
-            const auto& kind = record["kind"].get_ref<const std::string&>();
-            const auto& source_id = record["source_id"].get_ref<const std::string&>();
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains data after its completion marker"));
             if (kind.empty() || kind.size() > 128U || source_id.empty() || source_id.size() > 1024U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Migration snapshot entity identity exceeds its limits"));
-            auto payload = record["payload"].dump();
-            if (kind == "reference") {
-                auto reference = migration_projection_detail::decode_migration_reference(record["payload"], source_id);
-                if (!reference)
-                    return std::unexpected(reference.error());
-                if (const auto projected = persist_migration_reference(*connection_, event, std::move(*reference));
-                    !projected)
-                    return std::unexpected(projected.error());
-            }
-            const auto row_bytes = kind.size() + source_id.size() + payload.size();
-            if (!pending_rows.empty() &&
-                (pending_rows.size() >= maximum_projection_batch_rows ||
-                 row_bytes > maximum_projection_batch_bytes - pending_row_bytes)) {
-                if (const auto flushed = flush_entity_batch(); !flushed)
+            if (kind != "reference") {
+                if (const auto flushed = flush_reference_batch(); !flushed)
                     return flushed;
             }
-            pending_row_bytes += row_bytes;
-            pending_rows.push_back(PendingMigrationRow{kind, source_id, std::move(payload)});
+            if (kind == "reference") {
+                if (!pending_references.empty() &&
+                    (pending_references.size() >= maximum_reference_batch_rows ||
+                     pending_reference_bytes >= maximum_reference_batch_bytes ||
+                     entity.source_record_bytes > maximum_reference_batch_bytes - pending_reference_bytes)) {
+                    if (const auto flushed = flush_reference_batch(); !flushed)
+                        return flushed;
+                }
+                if (pending_references.empty())
+                    first_reference_order_index = entity_count;
+                nlohmann::json reference_payload;
+                try {
+                    reference_payload = nlohmann::json::parse(entity.payload_json);
+                } catch (const nlohmann::json::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Migration reference payload is malformed JSON"));
+                }
+                auto reference = migration_projection_detail::decode_migration_reference(reference_payload, source_id);
+                if (!reference)
+                    return std::unexpected(reference.error());
+                pending_references.push_back(std::move(*reference));
+                pending_reference_bytes += entity.source_record_bytes;
+            }
+            if (entity.payload_json.size() > maximum_projection_batch_bytes) {
+                // Large saved-byte entities must not be copied into a second owning string or retained beside a
+                // normal batch. SQLite copies these transient views during the single synchronous statement step.
+                if (const auto flushed = flush_entity_batch(); !flushed)
+                    return flushed;
+                constexpr std::string_view insert_sql{
+                    "INSERT INTO migration_entities(project_id,event_id,kind,source_id,payload_json) VALUES "
+                    "(?,?,?,?,?) ON CONFLICT(project_id,event_id,kind,source_id) DO UPDATE SET "
+                    "payload_json=excluded.payload_json;"};
+                const std::array<SqliteParameter, 5U> values{
+                    SqliteTextView{project_->value()}, SqliteTextView{event.event_id.value()},
+                    SqliteTextView{kind}, SqliteTextView{source_id}, SqliteTextView{entity.payload_json}};
+                const auto inserted = connection_->execute_cached(insert_sql, values);
+                if (!inserted)
+                    return std::unexpected(inserted.error());
+                ++projection_batch_count;
+            } else {
+                std::string payload{entity.payload_json};
+                const auto row_bytes = kind.size() + source_id.size() + payload.size();
+                if (!pending_rows.empty() &&
+                    (pending_rows.size() >= maximum_projection_batch_rows ||
+                     row_bytes > maximum_projection_batch_bytes - pending_row_bytes)) {
+                    if (const auto flushed = flush_entity_batch(); !flushed)
+                        return flushed;
+                }
+                pending_row_bytes += row_bytes;
+                pending_rows.push_back(PendingMigrationRow{kind, source_id, std::move(payload)});
+            }
             ++observed_counts[kind];
             ++entity_count;
             if (pending_row_bytes >= maximum_projection_batch_bytes ||
@@ -2031,6 +2249,39 @@ private:
             }
             return {};
         };
+        const auto persist_line = [&](std::string_view line) -> core::Result<void> {
+            if (line.empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains an empty record"));
+            constexpr std::string_view entity_prefix{"{\"record\":\"entity\",\"schema_version\":1,\"kind\":"};
+            if (line.starts_with(entity_prefix)) {
+                auto entity = migration_projection_detail::parse_migration_snapshot_entity(line);
+                if (!entity)
+                    return std::unexpected(entity.error());
+                return persist_entity(std::move(*entity));
+            }
+            nlohmann::json record;
+            try {
+                record = nlohmann::json::parse(line);
+            } catch (const nlohmann::json::exception&) {
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot contains malformed JSON"));
+            }
+            if (!record.is_object() || !record.contains("record") || !record["record"].is_string() ||
+                !record.contains("schema_version") || !record["schema_version"].is_number_unsigned() ||
+                record["schema_version"].get<std::uint64_t>() != 1U ||
+                record["record"].get_ref<const std::string&>() != "complete" || completion_seen ||
+                !record.contains("entity_count") || !record["entity_count"].is_number_unsigned())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "Migration snapshot completion marker is malformed"));
+            if (const auto flushed = flush_reference_batch(); !flushed)
+                return flushed;
+            if (const auto flushed = flush_entity_batch(); !flushed)
+                return flushed;
+            declared_count = record["entity_count"].get<std::uint64_t>();
+            completion_seen = true;
+            return {};
+        };
         while (offset < object_length) {
             const auto length = std::min(chunk_size, object_length - offset);
             const auto bytes = object_store_->read_range(reference, offset, length);
@@ -2070,6 +2321,8 @@ private:
             if (const auto persisted = persist_line(pending_line); !persisted)
                 return persisted;
         }
+        if (const auto flushed = flush_reference_batch(); !flushed)
+            return flushed;
         if (const auto flushed = flush_entity_batch(); !flushed)
             return flushed;
         for (auto iterator = expected_counts.begin(); iterator != expected_counts.end(); ++iterator) {
@@ -2083,6 +2336,44 @@ private:
             expected_counts.size() != observed_counts.size())
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::event_corrupt, "Migration snapshot is incomplete or its entity totals disagree"));
+        const auto index_rebuild_started_at = std::chrono::steady_clock::now();
+        telemetry::log_required(
+            telemetry::Severity::info, "storage", "GZF migration query-index rebuild started",
+            std::array{telemetry::Field{"recode.migration.phase", std::string{"projection_index_rebuild"}},
+                       telemetry::Field{"recode.migration.entity_count_completed",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            entity_count, static_cast<std::uint64_t>(
+                                                             std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.reference_rows_completed",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            reference_projection_row_count, static_cast<std::uint64_t>(
+                                                                               std::numeric_limits<std::int64_t>::max())))}});
+        if (const auto indexed = connection_->execute(
+                "CREATE INDEX IF NOT EXISTS migration_entities_by_model_id ON migration_entities(project_id,event_id,kind,"
+                "json_extract(payload_json,'$.model.id')) WHERE json_extract(payload_json,'$.model.id') IS NOT NULL;"
+                "CREATE INDEX IF NOT EXISTS references_projection_owner ON "
+                "references_projection(producer_id,resource_scope,set_id);"
+                "CREATE INDEX IF NOT EXISTS references_projection_source_key ON "
+                "references_projection(source_space_id,source_address_key,order_sequence,order_index,entity_id,kind);"
+                "CREATE INDEX IF NOT EXISTS references_projection_target_key ON "
+                "references_projection(target_space_id,target_address_key,order_sequence,order_index,entity_id,kind);");
+            !indexed)
+            return std::unexpected(indexed.error());
+        const auto index_rebuild_duration_ms = std::chrono::duration<double, std::milli>(
+                                                   std::chrono::steady_clock::now() - index_rebuild_started_at)
+                                                   .count();
+        telemetry::log_required(
+            telemetry::Severity::info, "storage", "GZF migration query-index rebuild completed",
+            std::array{telemetry::Field{"recode.migration.phase", std::string{"projection_index_rebuild"}},
+                       telemetry::Field{"recode.migration.index_rebuild_duration_ms", index_rebuild_duration_ms},
+                       telemetry::Field{"recode.migration.entity_count_completed",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            entity_count, static_cast<std::uint64_t>(
+                                                             std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.reference_rows_completed",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            reference_projection_row_count, static_cast<std::uint64_t>(
+                                                                               std::numeric_limits<std::int64_t>::max())))}});
         projection_span.attribute("recode.migration.projected_entity_count", static_cast<std::int64_t>(std::min<
             std::uint64_t>(entity_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         projection_span.attribute("recode.migration.snapshot_bytes_read", static_cast<std::int64_t>(std::min<std::uint64_t>(
@@ -2090,6 +2381,15 @@ private:
         projection_span.attribute("recode.migration.projection_batch_count", static_cast<std::int64_t>(std::min<
             std::uint64_t>(projection_batch_count,
                            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        projection_span.attribute("recode.migration.reference_projection_row_count",
+                                  static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                      reference_projection_row_count,
+                                      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        projection_span.attribute("recode.migration.reference_projection_batch_count",
+                                  static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                      reference_projection_batch_count,
+                                      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        projection_span.attribute("recode.migration.index_rebuild_duration_ms", index_rebuild_duration_ms);
         projection_span.attribute("recode.migration.duration_ms", std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - projection_started_at).count());
         projection_span.result("completed");
@@ -2112,6 +2412,15 @@ private:
                                         static_cast<std::int64_t>(std::min<std::uint64_t>(
                                             object_length,
                                             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.reference_rows_completed",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            reference_projection_row_count, static_cast<std::uint64_t>(
+                                                                               std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.reference_batches_completed",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            reference_projection_batch_count, static_cast<std::uint64_t>(
+                                                                               std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.index_rebuild_duration_ms", index_rebuild_duration_ms},
                        telemetry::Field{"recode.migration.duration_ms",
                                         std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - projection_started_at).count()}});
