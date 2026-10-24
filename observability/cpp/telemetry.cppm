@@ -79,6 +79,8 @@ private:
     RequiredErrorCaptureScope* previous_{};
     /// Number of required ERROR paths encountered in this scope.
     std::uint64_t count_{};
+    /// Whether this scope participates in duplicate-error suppression while telemetry is enabled.
+    bool active_{};
 };
 
 /// Retains a mandatory structured log record observed during a synchronous diagnostics contract test.
@@ -309,19 +311,23 @@ public:
 private:
     /// Opaque state retaining the attached context and previous operation ID until scope exit.
     std::shared_ptr<void> state_;
+    /// Prior logical operation ID retained inline when only operation correlation is active.
+    core::OperationId disabled_previous_operation_id_;
+    /// Whether this disabled-mode scope changed the thread-local operation ID.
+    bool disabled_operation_id_changed_{};
 };
 
 /// Owns one active OpenTelemetry span and restores its parent context on destruction.
 class Span final {
 public:
     /// Starts a span under the current context or the supplied captured parent.
-    /// @param name Name to resolve, look up, or assign.
+    /// @param name Span name; the view needs to remain valid only until construction returns.
     /// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
     /// @param kind Telemetry span kind assigned when the span is created.
-    /// @param component Telemetry component name used for filtering and attribution.
+    /// @param component Component name; the view needs to remain valid only until construction returns.
     /// @param parent Captured parent telemetry context for the new span.
-    explicit Span(std::string name, core::OperationId operation_id = {}, SpanKind kind = SpanKind::internal,
-                  std::string component = {}, const ContextSnapshot* parent = nullptr);
+    explicit Span(std::string_view name, const core::OperationId& operation_id = {}, SpanKind kind = SpanKind::internal,
+                  std::string_view component = {}, const ContextSnapshot* parent = nullptr);
 
     /// Ends the span after restoring its parent context.
     ~Span();
@@ -404,12 +410,17 @@ public:
 private:
     /// Opaque span lifecycle state and active context token held for the span lifetime.
     std::shared_ptr<void> state_;
+    /// Prior logical operation ID retained inline when telemetry spans are disabled.
+    core::OperationId disabled_previous_operation_id_;
+    /// Whether this disabled-mode span changed the thread-local operation ID.
+    bool disabled_operation_id_changed_{};
 };
 
-/// Initializes the process-wide OTLP providers and logging filters without making startup depend on export.
+/// Initializes providers unless the process or local dotenv file disables backend telemetry.
 /// @param default_service_name Service name used when no telemetry override is configured.
 /// @param environment_file Preferred `.env` path beside the backend executable; an empty path uses the current
-/// working directory. Explicit process environment variables take precedence over this file.
+/// working directory. Explicit process environment variables take precedence over this file. A truthy
+/// `RECODE_DISABLE_TELEMETRY` value leaves all providers uninitialized.
 void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {}) noexcept;
 
 /// Flushes and shuts down configured exporters before process exit.
@@ -461,8 +472,9 @@ void shutdown() noexcept;
 /// @param source Validation and provenance outcome for the logical operation ID.
 [[nodiscard]] std::string_view operation_id_source_name(OperationIdSource source) noexcept;
 
-/// Returns the operation ID currently active on this thread.
-[[nodiscard]] core::OperationId current_operation_id();
+/// Returns a borrowed reference to the operation ID currently active on this thread.
+/// @return Thread-local value that remains valid until its enclosing telemetry operation changes or restores it.
+[[nodiscard]] const core::OperationId& current_operation_id() noexcept;
 
 /// Emits a structured OTel log record with current operation and span correlation.
 /// @param severity Minimum log severity or severity assigned to this record.
@@ -593,8 +605,10 @@ private:
     std::atomic_uint64_t diagnostic_count_{};
 };
 
-/// Holds only the two dotenv settings consumed by the backend logging filter.
-struct DotEnvLoggingConfiguration {
+/// Holds only dotenv settings consumed by backend telemetry initialization.
+struct DotEnvTelemetryConfiguration {
+    /// Optional switch that prevents all backend telemetry providers from starting.
+    std::optional<std::string> disable_telemetry;
     /// Optional global minimum severity parsed from the local dotenv file.
     std::optional<std::string> global_level;
     /// Optional per-component severity overrides parsed from the local dotenv file.
@@ -613,11 +627,11 @@ struct DotEnvLoggingConfiguration {
     return value.substr(first, last - first + 1U);
 }
 
-/// Loads bounded logging keys from a local dotenv file without importing unrelated or secret settings.
+/// Loads the backend telemetry switch and bounded logging keys without importing unrelated or secret settings.
 /// @param preferred_file Executable-adjacent dotenv path, or empty to start from the current working directory.
-/// @return The last valid values for RECODE_LOG_LEVEL and RECODE_LOG_LEVELS, if present.
-[[nodiscard]] DotEnvLoggingConfiguration
-read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
+/// @return The last values for RECODE_DISABLE_TELEMETRY, RECODE_LOG_LEVEL, and RECODE_LOG_LEVELS, if present.
+[[nodiscard]] DotEnvTelemetryConfiguration
+read_dotenv_telemetry_configuration(const std::filesystem::path& preferred_file) {
     std::vector<std::filesystem::path> candidates;
     if (!preferred_file.empty())
         candidates.push_back(preferred_file);
@@ -629,7 +643,7 @@ read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
             candidates.push_back(working_file);
     }
 
-    DotEnvLoggingConfiguration configuration;
+    DotEnvTelemetryConfiguration configuration;
     for (std::size_t candidate_index = 0; candidate_index < candidates.size(); ++candidate_index) {
         const auto& candidate = candidates[candidate_index];
         std::error_code existence_error;
@@ -661,13 +675,16 @@ read_dotenv_logging_configuration(const std::filesystem::path& preferred_file) {
                 ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\'')))
                 value = value.substr(1U, value.size() - 2U);
             if (value.size() > 4096U) {
-                if (key == "RECODE_LOG_LEVEL" || key == "RECODE_LOG_LEVELS")
-                    std::cerr << "ReCode telemetry ignored an oversized logging setting in .env.\n";
+                if (key == "RECODE_DISABLE_TELEMETRY" || key == "RECODE_LOG_LEVEL" || key == "RECODE_LOG_LEVELS")
+                    std::cerr << "ReCode telemetry ignored an oversized setting in .env.\n";
                 continue;
             }
 
             // The executable-adjacent file wins when it defines a key; the working-directory file fills gaps only.
-            if (key == "RECODE_LOG_LEVEL" && (candidate_index == 0U || !configuration.global_level))
+            if (key == "RECODE_DISABLE_TELEMETRY" &&
+                (candidate_index == 0U || !configuration.disable_telemetry))
+                configuration.disable_telemetry = std::string(value);
+            else if (key == "RECODE_LOG_LEVEL" && (candidate_index == 0U || !configuration.global_level))
                 configuration.global_level = std::string(value);
             else if (key == "RECODE_LOG_LEVELS" && (candidate_index == 0U || !configuration.component_levels))
                 configuration.component_levels = std::string(value);
@@ -740,6 +757,9 @@ struct State {
     /// Optional configured threshold for a WARN on repeated decompiler action-group work.
     double restart_amplification_threshold{};
 };
+
+/// Is set once during startup so disabled instrumentation avoids provider lookup and per-span allocation.
+std::atomic_bool backend_telemetry_disabled{};
 
 /// Returns the one process-wide telemetry state shared by all instrumented services.
 State& state() {
@@ -1477,25 +1497,31 @@ void parse_resource_attributes(std::string_view configured, otel::sdk::resource:
 
 } // namespace
 
-/// Installs a zero-allocation error counter on the current thread.
-RequiredErrorCaptureScope::RequiredErrorCaptureScope() : previous_(active_required_error_capture_scope) {
+/// Installs a zero-allocation error counter unless backend telemetry is disabled.
+RequiredErrorCaptureScope::RequiredErrorCaptureScope() {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return;
+    previous_ = active_required_error_capture_scope;
+    active_ = true;
     active_required_error_capture_scope = this;
 }
 
 /// Restores the enclosing error counter without changing the observed total.
 RequiredErrorCaptureScope::~RequiredErrorCaptureScope() {
-    if (active_required_error_capture_scope == this)
+    if (active_ && active_required_error_capture_scope == this)
         active_required_error_capture_scope = previous_;
 }
 
 /// Reports whether a nested boundary already emitted a mandatory ERROR record.
 /// @return Whether any required error was observed before the owning boundary caught the failure.
 bool RequiredErrorCaptureScope::observed() const noexcept {
-    return count_ != 0U;
+    return active_ && count_ != 0U;
 }
 
 /// Counts a mandatory ERROR record before provider availability or severity filters are checked.
 void RequiredErrorCaptureScope::record() noexcept {
+    if (!active_)
+        return;
     for (RequiredErrorCaptureScope* scope = this; scope != nullptr; scope = scope->previous_)
         ++scope->count_;
 }
@@ -1619,6 +1645,14 @@ std::string ContextSnapshot::traceparent() const {
 }
 
 ContextScope::ContextScope(const ContextSnapshot& snapshot) {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed)) {
+        if (snapshot.operation_id_ != active_operation_id()) {
+            disabled_previous_operation_id_ = std::move(active_operation_id());
+            active_operation_id() = snapshot.operation_id_;
+            disabled_operation_id_changed_ = true;
+        }
+        return;
+    }
     auto scope = std::make_shared<ContextState>();
     scope->previous_operation_id = active_operation_id();
     scope->previous_diagnostic_capture = active_diagnostic_capture_state;
@@ -1636,18 +1670,37 @@ ContextScope::ContextScope(const ContextSnapshot& snapshot) {
 /// Releases resources owned by the traced operation.
 ContextScope::~ContextScope() {
     state_.reset();
+    if (disabled_operation_id_changed_)
+        active_operation_id() = std::move(disabled_previous_operation_id_);
 }
 
-ContextScope::ContextScope(ContextScope&& other) noexcept : state_(std::move(other.state_)) {}
+ContextScope::ContextScope(ContextScope&& other) noexcept
+    : state_(std::move(other.state_)), disabled_previous_operation_id_(std::move(other.disabled_previous_operation_id_)),
+      disabled_operation_id_changed_(std::exchange(other.disabled_operation_id_changed_, false)) {}
 
-Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std::string component,
+Span::Span(std::string_view name, const core::OperationId& operation_id, SpanKind kind, std::string_view component,
            const ContextSnapshot* parent) {
+    const auto install_operation_id = [this, &operation_id] {
+        if (!operation_id.empty() && operation_id != active_operation_id()) {
+            disabled_previous_operation_id_ = std::move(active_operation_id());
+            active_operation_id() = operation_id;
+            disabled_operation_id_changed_ = true;
+        }
+    };
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed)) {
+        install_operation_id();
+        return;
+    }
     initialize("recode-backend");
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed)) {
+        install_operation_id();
+        return;
+    }
     auto& current = state();
     if (!current.tracer)
         return;
 
-    const core::OperationId effective_id = operation_id.empty() ? active_operation_id() : operation_id;
+    const auto& effective_id = operation_id.empty() ? active_operation_id() : operation_id;
     auto span_state = std::make_shared<SpanState>();
     span_state->capture_enabled = active_span_capture_state != nullptr;
     if (span_state->capture_enabled)
@@ -1662,7 +1715,8 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
     span_state->previous_operation_id = active_operation_id();
     if (!effective_id.empty()) {
         span_state->operation_id_changed = effective_id != active_operation_id();
-        active_operation_id() = effective_id;
+        if (span_state->operation_id_changed)
+            active_operation_id() = effective_id;
     }
 
     const auto context = parent != nullptr && parent->context_
@@ -1699,15 +1753,21 @@ Span::Span(std::string name, core::OperationId operation_id, SpanKind kind, std:
 
 /// Releases resources owned by the traced operation.
 Span::~Span() {
-    state_.reset();
+    end();
 }
 
 /// Ends a measured stage before its owning scope exits so later work cannot inflate its duration.
 void Span::end() noexcept {
     state_.reset();
+    if (disabled_operation_id_changed_) {
+        active_operation_id() = std::move(disabled_previous_operation_id_);
+        disabled_operation_id_changed_ = false;
+    }
 }
 
-Span::Span(Span&& other) noexcept : state_(std::move(other.state_)) {}
+Span::Span(Span&& other) noexcept
+    : state_(std::move(other.state_)), disabled_previous_operation_id_(std::move(other.disabled_previous_operation_id_)),
+      disabled_operation_id_changed_(std::exchange(other.disabled_operation_id_changed_, false)) {}
 
 /// Reports whether the telemetry handle is backed by an active SDK object.
 bool Span::valid() const noexcept {
@@ -2020,7 +2080,7 @@ std::string Span::trace_id() const {
     return format_trace_id(static_cast<SpanState*>(state_.get())->span->GetContext().trace_id());
 }
 
-/// Initializes the OpenTelemetry providers using process settings or local dotenv logging settings.
+/// Initializes providers unless the process or local dotenv file disables backend telemetry.
 /// @param default_service_name Service name used when no telemetry override is configured.
 /// @param environment_file Preferred dotenv file beside the backend executable; an empty path uses the current
 /// working directory. Explicit process environment variables take precedence over this file.
@@ -2028,7 +2088,26 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
     auto& current = state();
     try {
         std::call_once(current.initialize_once, [&current, default_service_name, &environment_file] {
-            const auto dotenv = read_dotenv_logging_configuration(environment_file);
+            const auto dotenv = read_dotenv_telemetry_configuration(environment_file);
+            const char* process_disable_telemetry = std::getenv("RECODE_DISABLE_TELEMETRY");
+            const auto disable_telemetry = process_disable_telemetry != nullptr
+                                               ? std::string_view{process_disable_telemetry}
+                                               : dotenv.disable_telemetry
+                                                     ? std::string_view{*dotenv.disable_telemetry}
+                                                     : std::string_view{};
+            const auto equals_ascii_case_insensitive = [](std::string_view value, std::string_view expected) {
+                return value.size() == expected.size() &&
+                       std::equal(value.begin(), value.end(), expected.begin(), [](unsigned char left, unsigned char right) {
+                           return std::tolower(left) == std::tolower(right);
+                       });
+            };
+            if (disable_telemetry == "1" || equals_ascii_case_insensitive(disable_telemetry, "true") ||
+                equals_ascii_case_insensitive(disable_telemetry, "yes") ||
+                equals_ascii_case_insensitive(disable_telemetry, "on")) {
+                // Avoid constructing providers or starting exporter threads when operators opt out at startup.
+                backend_telemetry_disabled.store(true, std::memory_order_relaxed);
+                return;
+            }
             const char* process_level = std::getenv("RECODE_LOG_LEVEL");
             const char* process_levels = std::getenv("RECODE_LOG_LEVELS");
             const auto configured_level = process_level != nullptr ? std::string_view{process_level}
@@ -2253,6 +2332,8 @@ void initialize(std::string_view default_service_name, const std::filesystem::pa
 
 /// Flushes telemetry providers and releases their process-owned resources.
 void shutdown() noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return;
     auto& current = state();
     try {
         const auto flush_and_shutdown = [](std::string_view provider_name, auto& provider) {
@@ -2290,7 +2371,11 @@ void shutdown() noexcept {
 /// Returns the bounded restart-amplification warning threshold loaded during telemetry initialization.
 /// @return The configured ratio threshold, or zero when restart warnings are disabled.
 double decompiler_restart_amplification_threshold() noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return 0.0;
     initialize("recode-backend");
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return 0.0;
     return state().restart_amplification_threshold;
 }
 
@@ -2318,6 +2403,11 @@ core::OperationId make_operation_id() {
 /// Captures the active trace context and logical operation identity.
 /// @param operation_id Logical operation identity used to correlate this work across asynchronous execution boundaries.
 ContextSnapshot capture_context(core::OperationId operation_id) {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed)) {
+        if (operation_id.empty())
+            operation_id = active_operation_id();
+        return ContextSnapshot{{}, std::move(operation_id)};
+    }
     if (operation_id.empty())
         operation_id = active_operation_id();
     auto context = std::make_shared<otel::context::Context>(otel::context::RuntimeContext::GetCurrent());
@@ -2326,6 +2416,8 @@ ContextSnapshot capture_context(core::OperationId operation_id) {
 
 /// Creates an empty parent token so independent queued operations never inherit a bulk caller's trace.
 ContextSnapshot create_root_context(core::OperationId operation_id) {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return ContextSnapshot{{}, std::move(operation_id)};
     auto context = std::make_shared<otel::context::Context>();
     return ContextSnapshot{std::move(context), std::move(operation_id)};
 }
@@ -2355,6 +2447,11 @@ ContextExtraction extract_context_diagnostic(std::string_view traceparent, std::
                                                               : OperationIdSource::generated_invalid;
     if (operation_id_regenerated)
         operation_id = make_operation_id();
+
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return {ContextSnapshot{{}, std::move(operation_id)}, TraceContextDisposition::absent,
+                TraceparentDisposition::absent, TracestateDisposition::absent, operation_id_source,
+                operation_id_regenerated};
 
     const bool traceparent_oversized = traceparent.size() > 256U;
     const bool tracestate_oversized = tracestate.size() > 512U;
@@ -2455,7 +2552,7 @@ std::string_view operation_id_source_name(OperationIdSource source) noexcept {
 }
 
 /// Returns the logical operation identity active on this thread.
-core::OperationId current_operation_id() {
+const core::OperationId& current_operation_id() noexcept {
     return active_operation_id();
 }
 
@@ -2467,6 +2564,8 @@ core::OperationId current_operation_id() {
 /// @param required Whether this record is a mandatory user-visible diagnostic that bypasses severity filters.
 static void emit_log(Severity severity, std::string_view component, std::string_view message,
                      std::span<const Field> fields, bool required) noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return;
     auto& current = state();
     if (!required && !enabled(severity, component))
         return;
@@ -2562,6 +2661,8 @@ void log(Severity severity, std::string_view component, std::string_view message
 /// @param fields Structured diagnostic identity and bounded contextual details.
 void log_required(Severity severity, std::string_view component, std::string_view message,
                   std::span<const Field> fields) noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return;
     if (severity == Severity::error && active_required_error_capture_scope != nullptr)
         active_required_error_capture_scope->record();
     emit_log(severity, component, message, fields, true);
@@ -2574,6 +2675,8 @@ void log_required(Severity severity, std::string_view component, std::string_vie
 /// @param error Typed diagnostic returned by the failed operation.
 void log_diagnostic(Severity severity, std::string_view component, std::string_view stage,
                     const core::Error& error) noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return;
     log(severity, component, "Operation returned a diagnostic",
         std::array{Field{"recode.error.stage", std::string{stage}},
                    Field{"recode.error.code", std::string{core::diagnostic_code_name(error.code)}},
@@ -2586,6 +2689,8 @@ void log_diagnostic(Severity severity, std::string_view component, std::string_v
 /// @param severity Minimum log severity or severity assigned to this record.
 /// @param component Telemetry component name used for filtering and attribution.
 bool enabled(Severity severity, std::string_view component) noexcept {
+    if (backend_telemetry_disabled.load(std::memory_order_relaxed))
+        return false;
     try {
         const auto& current = state();
         return current.logger &&

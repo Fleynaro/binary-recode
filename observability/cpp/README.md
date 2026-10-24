@@ -42,6 +42,17 @@ parent trace without sharing SDK internals across module boundaries. Backend
 tracer/logger/meter instrumentation scope is `recode.backend`; the existing
 `recode.runtime.*` operation metric names remain stable for query compatibility.
 
+`RECODE_DISABLE_TELEMETRY=1` (also `true`, `yes`, or `on`, case-insensitive)
+disables backend spans, structured telemetry logs, and metrics before any SDK
+provider or exporter thread is created. The hot span path checks one process-wide
+atomic flag and returns before allocating span state; OTel context capture and
+shutdown flushing are skipped while logical operation-ID propagation remains
+available for task and RPC correlation. Ordinary log call arguments are still
+evaluated at their C++ call sites before the facade can discard them. The switch
+is read once at backend startup from the process environment, then the
+executable-adjacent `.env`, then the working-directory `.env`; restart the
+backend after changing it. It does not disable extension-host telemetry.
+
 The OTLP span processor defaults to a 32,768-record queue, a one-second export
 schedule, and batches of up to 1,024 spans so bursts of nested decompiler stages
 do not immediately exhaust the SDK's 2,048-record default. The standard
@@ -52,8 +63,8 @@ when only the queue size is overridden, the default batch is capped to fit it.
 ## Build and tests
 
 Run `build.bat observability` for the focused library build and
-`build.bat observability --test` for its tests. The focused CTest entry is
-`recode_observability_tests`; runtime worker restoration remains covered by
+`build.bat observability --test` for its tests. The focused CTest entries are
+`recode_observability_tests` and `recode_observability_disabled_tests`; runtime worker restoration remains covered by
 `build.bat runtime --test`. The OpenTelemetry dependency is resolved through
 CMake and the vcpkg manifest. The module does not require formatting or static
 analysis as part of normal validation.

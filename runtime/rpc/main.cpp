@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
         if (!executable_path_error)
             environment_file = executable_path.parent_path() / ".env";
     }
-    // Resolve telemetry before service construction so its one-time filter snapshot includes local configuration.
+    // Resolve backend telemetry before service construction so its kill switch and local logging settings apply.
     initialize("recode-backend", environment_file);
     const auto function_generation_configuration = source::load_function_generation_configuration(environment_file);
     const auto sqlite_configuration = storage::load_sqlite_runtime_configuration(environment_file);

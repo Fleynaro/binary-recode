@@ -80,8 +80,8 @@ if /I "%MODE%"=="runtime" (
     goto mode_selected
 )
 if /I "%MODE%"=="observability" (
-    set "BUILD_TARGET=recode_observability_tests"
-    set "TEST_FILTER=^recode_observability_tests$"
+    set "BUILD_TARGET=recode_observability_tests recode_observability_disabled_tests"
+    set "TEST_FILTER=^(recode_observability_tests|recode_observability_disabled_tests)$"
     goto mode_selected
 )
 if /I "%MODE%"=="patch" (
