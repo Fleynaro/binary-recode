@@ -1283,7 +1283,8 @@ struct SpanState {
 void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
     if (!span.capture_enabled || active_span_capture_state == nullptr)
         return;
-    if (!(field.key.starts_with("recode.rpc.") || field.key.starts_with("recode.decompiler.") ||
+    if (!(field.key.starts_with("recode.rpc.") || field.key.starts_with("recode.storage.") ||
+          field.key.starts_with("recode.decompiler.") ||
           field.key.starts_with("recode.function.") ||
           field.key.starts_with("recode.result") || field.key.starts_with("recode.error.")))
         return;

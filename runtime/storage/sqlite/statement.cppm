@@ -86,7 +86,10 @@ public:
         if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite text parameter exceeds the supported size"));
-        const auto result = sqlite3_bind_text(statement_, static_cast<int>(index), value.data(),
+        // SQLite treats a null data pointer as SQL NULL even when the byte count is zero; bind a stable empty-string
+        // pointer so borrowed empty values remain TEXT and continue satisfying NOT NULL projection columns.
+        const auto* data = value.empty() ? "" : value.data();
+        const auto result = sqlite3_bind_text(statement_, static_cast<int>(index), data,
                                               static_cast<int>(value.size()), SQLITE_TRANSIENT);
         if (result != SQLITE_OK)
             return std::unexpected(make_error(database_, "Unable to bind SQLite text parameter"));

@@ -446,6 +446,44 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     EXPECT_EQ(projection.current_revision(), revision_before_invalid);
 }
 
+/// Verifies a large complete reference slice survives runtime-sized multi-row SQLite inserts without truncation.
+TEST(SoftwareModelReferenceProjection, PersistsReferenceSlicesLargerThanLegacyStatementBatches) {
+    constexpr std::string_view producer{"legacy.data-scalar-reference-profile"};
+    constexpr std::uint32_t reference_count{600U};
+    const auto project = core::ProjectId{"large-reference-insert-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto source = core::Address{ram, 0x9000U};
+    std::vector<core::Reference> references;
+    references.reserve(reference_count);
+    for (std::uint32_t index{}; index < reference_count; ++index) {
+        references.push_back(make_analyzer_reference(
+            "large-reference-resource", producer, source, core::Address{ram, 0x10000U + index},
+            core::ReferenceKind::data, core::ReferenceAccess::read, index));
+    }
+    const auto draft = core::events::analyzer_reference_set_state_changed(
+        project, "large-reference-resource", std::string{producer}, "legacy-reference-profile.v1:large",
+        "readset-large", references, core::CorrelationId{"large-reference-insert"});
+    ASSERT_TRUE(draft) << (draft ? "" : draft.error().message);
+
+    const auto directory = reference_test_directory("large-reference-insert");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+    const auto event = commit_envelope(std::move(*draft), 1U);
+    const auto applied = persist_and_apply(*projection_store, projection, event);
+    ASSERT_TRUE(applied) << (applied ? "" : applied.error().message);
+
+    EXPECT_EQ(projection.reference_count_from(source), reference_count);
+    const auto projected = projection.references_from(source);
+    ASSERT_EQ(projected.size(), reference_count);
+    const auto first = std::ranges::find(projected, references.front().id, &core::Reference::id);
+    ASSERT_NE(first, projected.end());
+    EXPECT_EQ(first->target, references.front().target);
+    const auto last = std::ranges::find(projected, references.back().id, &core::Reference::id);
+    ASSERT_NE(last, projected.end());
+    EXPECT_EQ(last->target, references.back().target);
+}
+
 /// Verifies multipart rows stay hidden until a digest-complete manifest atomically activates the owner scope.
 TEST(SoftwareModelReferenceProjection, MultipartReferenceManifestKeepsOldRowsVisibleUntilComplete) {
     constexpr std::string_view producer{"legacy.data-scalar-reference-profile"};

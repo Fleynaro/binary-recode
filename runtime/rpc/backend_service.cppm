@@ -1524,8 +1524,15 @@ private:
         query_state_.functions = query->functions();
         // The compact migration event projects source entities separately so source-only fields remain lossless.
         // Materialize the shared function view from that projection when this project has no native function events.
-        if (query_state_.functions.empty() && !project_state_.descriptor.migrationFormat.empty())
+        if (query_state_.functions.empty() && !project_state_.descriptor.migrationFormat.empty()) {
+            telemetry::Span migrated_functions_span{"rpc.backend.refresh_model.migrated_functions",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "project"};
             query_state_.functions = migrated_function_snapshots(*query);
+            migrated_functions_span.attribute("recode.migration.function_count",
+                                               static_cast<std::int64_t>(query_state_.functions.size()));
+            migrated_functions_span.result("loaded");
+        }
         for (auto& function : query_state_.functions) {
             if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
                 rename != source_state_.function_renames.end())
@@ -1551,8 +1558,15 @@ private:
             query_state_.memory_regions = migrated_memory_region_snapshots(*query);
         std::ranges::sort(query_state_.memory_regions,
                           [](const auto& left, const auto& right) { return left.range.start < right.range.start; });
-        if (query_state_.instructions.empty() && !project_state_.descriptor.migrationFormat.empty())
+        if (query_state_.instructions.empty() && !project_state_.descriptor.migrationFormat.empty()) {
+            telemetry::Span migrated_instructions_span{"rpc.backend.refresh_model.migrated_instructions",
+                                                       telemetry::current_operation_id(),
+                                                       telemetry::SpanKind::internal, "project"};
             query_state_.instructions = migrated_instruction_snapshots(*query);
+            migrated_instructions_span.attribute("recode.migration.instruction_count",
+                                                  static_cast<std::int64_t>(query_state_.instructions.size()));
+            migrated_instructions_span.result("loaded");
+        }
         query_state_.symbols = query->symbols();
         if (query_state_.symbols.empty() && !project_state_.descriptor.migrationFormat.empty())
             query_state_.symbols = migrated_symbol_snapshots(*query);
@@ -2027,7 +2041,7 @@ private:
         std::optional<std::size_t> expected_total;
         while (!expected_total || offset < *expected_total) {
             const auto page = query.migration_entity_page("function", offset,
-                                                          core::contracts::maximum_project_model_enumeration_page_size);
+                                                          core::contracts::maximum_migration_entity_page_size);
             if (!page)
                 throw RpcError{-32001, "Unable to read imported function records: " + page.error().message};
             if (page->kind != "function" || page->format_id != project_state_.descriptor.migrationFormat ||
@@ -2155,10 +2169,12 @@ private:
     migrated_instruction_snapshots(const core::contracts::IProjectQuery& query) const {
         std::vector<core::Instruction> result;
         std::size_t offset{};
+        std::size_t last_reported_offset{};
         std::optional<std::size_t> expected_total;
+        const auto hydration_started = std::chrono::steady_clock::now();
         while (!expected_total || offset < *expected_total) {
             const auto page = query.migration_entity_page("instruction", offset,
-                                                          core::contracts::maximum_project_model_enumeration_page_size);
+                                                          core::contracts::maximum_migration_entity_page_size);
             if (!page)
                 throw RpcError{-32001, "Unable to read imported instruction records: " + page.error().message};
             if (page->kind != "instruction" || page->format_id != project_state_.descriptor.migrationFormat ||
@@ -2250,6 +2266,23 @@ private:
             if (page->entities.size() > *expected_total - offset)
                 throw RpcError{-32001, "The imported instruction page exceeds its declared total."};
             offset += page->entities.size();
+            if (offset - last_reported_offset >= 262'144U || offset == *expected_total) {
+                const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - hydration_started).count();
+                telemetry::log_required(
+                    telemetry::Severity::info, "project", "Migrated instruction model hydration progress",
+                    std::array{telemetry::Field{"recode.migration.phase", std::string{"project_model_hydration"}},
+                               telemetry::Field{"recode.migration.entity_kind", std::string{"instruction"}},
+                               telemetry::Field{"recode.migration.entity_count_completed",
+                                                static_cast<std::int64_t>(offset)},
+                               telemetry::Field{"recode.migration.entity_count_total",
+                                                static_cast<std::int64_t>(*expected_total)},
+                               telemetry::Field{"recode.migration.page_size",
+                                                static_cast<std::int64_t>(
+                                                    core::contracts::maximum_migration_entity_page_size)},
+                               telemetry::Field{"recode.migration.elapsed_ms", elapsed_ms}});
+                last_reported_offset = offset;
+            }
         }
         return result;
     }
@@ -2479,7 +2512,7 @@ private:
         std::optional<std::size_t> expected_total;
         while (!expected_total || offset < *expected_total) {
             const auto page = query.migration_entity_page("symbol", offset,
-                                                          core::contracts::maximum_project_model_enumeration_page_size);
+                                                          core::contracts::maximum_migration_entity_page_size);
             if (!page)
                 throw RpcError{-32001, "Unable to read imported symbol records: " + page.error().message};
             if (page->kind != "symbol" || page->format_id != project_state_.descriptor.migrationFormat ||
@@ -2814,6 +2847,13 @@ private:
         artifact.architecture_hint = project_state_.descriptor.architecture;
         artifact.primary = true;
         project::ProjectConfig config;
+        // A migration publishes one multi-gigabyte immutable snapshot; Zstd level 1 shortens its CPU-heavy write
+        // while the object store retains its fixed one-megabyte segment buffer and verifies the same content digest.
+        config.object_store_zstd_compression_level = migrated_project ? 1 : 3;
+        // Larger leaves reduce SQLite B-tree page churn for the address-ordered multi-million-row import; the
+        // projection is disposable, so this applies only before a newly migrated project's database is created.
+        if (migrated_project)
+            config.sqlite_page_size_bytes = 16U * 1024U;
         config.id = core::ProjectId{project_state_.descriptor.id};
         config.directory = std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "runtime";
         config.primary_artifact = std::move(artifact);
@@ -3331,9 +3371,9 @@ private:
         snapshot_line.reserve(1024U);
         const core::contracts::MigrationEntityHandler accept = [&](core::contracts::MigrationEntity entity)
             -> core::Result<void> {
-            // MigrationEntity's contract requires one JSON object; registered providers build it with their typed
-            // serializers, and the durable snapshot reader validates every record during projection application.
-            // Avoid a second parse here because a six-million-instruction archive would repeat it for every row.
+            // Migration providers serialize typed entity values into JSON objects before invoking this handler.
+            // Keep the payload opaque here: parsing each of millions of records only to serialize it again would
+            // duplicate the provider's work and stall projection, while Projected references decode their fields.
             if (entity.kind == "program") {
                 JsonValue payload;
                 try {

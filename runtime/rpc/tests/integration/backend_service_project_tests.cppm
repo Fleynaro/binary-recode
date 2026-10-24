@@ -119,6 +119,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
     const auto database = storage::SqliteConnection::open_readonly(projection_path);
     ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
     const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
+    const std::array<std::string, 1U> migration_table{"migration_entities"};
+    const auto clustered_migration_table = (*database)->scalar_u64(
+        "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?;", migration_table);
+    ASSERT_TRUE(clustered_migration_table.has_value())
+        << (clustered_migration_table ? "" : clustered_migration_table.error().message);
+    EXPECT_EQ(*clustered_migration_table, 1U);
+    const auto page_size = (*database)->scalar_u64("PRAGMA page_size;");
+    ASSERT_TRUE(page_size.has_value()) << (page_size ? "" : page_size.error().message);
+    EXPECT_EQ(*page_size, 16U * 1024U);
+    const auto journal_mode = (*database)->query_text_rows("PRAGMA journal_mode;");
+    ASSERT_TRUE(journal_mode.has_value()) << (journal_mode ? "" : journal_mode.error().message);
+    ASSERT_EQ(journal_mode->size(), 1U);
+    ASSERT_EQ(journal_mode->front().size(), 1U);
+    EXPECT_EQ(journal_mode->front().front(), "wal");
     const auto projected_total =
         (*database)->scalar_u64("SELECT COUNT(*) FROM migration_entities WHERE project_id=?;", project_id);
     ASSERT_TRUE(projected_total.has_value()) << (projected_total ? "" : projected_total.error().message);

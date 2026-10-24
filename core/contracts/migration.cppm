@@ -56,7 +56,7 @@ struct MigrationEntity final {
     std::string kind;
     /// Stable source identity scoped to the original source snapshot.
     std::string source_id;
-    /// Versioned common entity record encoded as one UTF-8 JSON object.
+    /// Versioned common entity record encoded by the provider as one valid UTF-8 JSON object.
     std::string payload_json;
 };
 

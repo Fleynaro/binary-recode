@@ -22,6 +22,10 @@ struct ProjectConfig {
     core::ProjectId id;
     /// Filesystem directory that owns this project's durable data.
     std::filesystem::path directory;
+    /// Zstandard level for newly published immutable objects; migration projects may choose a faster bounded codec pass.
+    int object_store_zstd_compression_level{3};
+    /// Optional page size requested before creating the disposable SQLite projection database.
+    std::optional<std::uint32_t> sqlite_page_size_bytes;
     /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
     /// Project-local verified materialization used to read the pinned input during this session.

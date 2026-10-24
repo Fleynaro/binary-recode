@@ -77,6 +77,9 @@ struct ProjectModelEnumeration final {
 /// Maximum number of owned project rows a provider may return in one enumeration page.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{64U};
 
+/// Maximum owned migration records returned by one internal import page; callers still retain only bounded slices.
+inline constexpr std::size_t maximum_migration_entity_page_size{4096U};
+
 /// Maximum row count a whole-collection currentness fingerprint may normalize.
 inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
 
@@ -1093,7 +1096,7 @@ public:
     /// Returns one bounded page of preserved normalized entities from the latest migration import.
     /// @param kind Stable normalized source entity family, such as `function` or `memory_chunk`.
     /// @param offset Zero-based source-identity position requested from the provider.
-    /// @param limit Maximum entity count; implementations must cap it at the shared project-model page limit.
+    /// @param limit Maximum entity count; implementations must cap it at the migration-record page limit.
     /// @return Import identity, exact family total, and bounded common-format entities, or a storage diagnostic.
     [[nodiscard]] virtual Result<MigrationEntityPage>
     migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const {

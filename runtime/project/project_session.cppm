@@ -443,6 +443,7 @@ public:
         // segments so replayable history does not duplicate multi-gigabyte JSON snapshots on disk.
         storage_objects::ObjectStoreOptions object_store_options;
         object_store_options.codec = storage_objects::ObjectCodec::zstd_frame;
+        object_store_options.zstd_compression_level = config.object_store_zstd_compression_level;
         object_store_options.maximum_object_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
         auto object_store = storage_objects::ObjectStore::open(
             config.directory / "objects", object_store_options);
@@ -460,10 +461,27 @@ public:
         storage::SqliteConnectionOptions sqlite_options;
         sqlite_options.memory_database = sqlite_configuration.ram_mode;
         sqlite_options.mmap_enabled = sqlite_configuration.mmap_enabled;
+        if (config.sqlite_page_size_bytes && !sqlite_configuration.ram_mode) {
+            const auto projection_path = config.directory / "projection.sqlite";
+            std::error_code projection_status_error;
+            const bool projection_exists = std::filesystem::exists(projection_path, projection_status_error);
+            if (projection_status_error) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to inspect the SQLite projection before opening it",
+                    "Verify that the project directory is readable and the projection path is accessible.");
+                return fail_open("sqlite_inspect", diagnostic);
+            }
+            // Page-size PRAGMA is only valid before a database receives schema pages; preserve existing projects.
+            if (!projection_exists)
+                sqlite_options.page_size_bytes = config.sqlite_page_size_bytes;
+        }
         auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
             config.directory / "projection.sqlite", std::move(sqlite_options), *object_store, *log);
         telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "project"};
+        if (config.sqlite_page_size_bytes)
+            sqlite_span.attribute("recode.storage.sqlite.requested_page_size_bytes",
+                                  static_cast<std::int64_t>(*config.sqlite_page_size_bytes));
         if (const auto opened = projection_store->open(config.id); !opened) {
             sqlite_span.fail(opened.error().message);
             return fail_open("sqlite_open", opened.error());

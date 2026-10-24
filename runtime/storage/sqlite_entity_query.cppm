@@ -122,10 +122,18 @@ public:
         }
         const std::vector<std::string> values{project_.value(), imports->front().front(), std::string{kind},
                                               std::string{model_id}};
+        // The large-import partial index intentionally contains only type descriptors and file bindings, the two
+        // model families resolved by current callers. Keep that predicate visible to SQLite's partial-index planner;
+        // less common future kinds retain the generic query semantics through the fallback statement.
+        const bool indexed_model_family = kind == "data_type" || kind == "data_type_file";
         const auto rows = connection_->query_text_rows_without_span(
-            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
-            "AND json_extract(payload_json,'$.model.id') IS NOT NULL "
-            "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;",
+            indexed_model_family
+                ? "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+                  "AND kind IN ('data_type','data_type_file') AND json_extract(payload_json,'$.model.id') IS NOT NULL "
+                  "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;"
+                : "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+                  "AND json_extract(payload_json,'$.model.id') IS NOT NULL "
+                  "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;",
             values);
         if (!rows) {
             span.fail(rows.error(), "select_migration_model");
@@ -219,7 +227,7 @@ public:
         span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
         span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
         if (!connection_ || kind.empty() || kind.size() > 128U || limit == 0U ||
-            limit > contracts::maximum_project_model_enumeration_page_size ||
+            limit > contracts::maximum_migration_entity_page_size ||
             offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Migration entity page is outside its supported bounds");

@@ -825,7 +825,7 @@ public:
     /// Reads one bounded page from the latest migration snapshot using the provider-neutral entity envelope.
     /// @param kind Stable normalized entity family recorded by the migration provider.
     /// @param offset Zero-based source-identity position requested from the pinned project revision.
-    /// @param limit Maximum records requested, bounded by the common project-model page size.
+    /// @param limit Maximum records requested, bounded by the migration-record page size.
     /// @return Import identity and normalized entities, or a query, bounds, or projection-integrity error.
     [[nodiscard]] core::Result<core::contracts::MigrationEntityPage>
     migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const override {
@@ -2538,7 +2538,7 @@ private:
         std::optional<std::string> expected_format;
         while (!expected_total || offset < *expected_total) {
             const auto page = query.migration_entity_page(
-                "function", offset, core::contracts::maximum_project_model_enumeration_page_size);
+                "function", offset, core::contracts::maximum_migration_entity_page_size);
             if (!page)
                 return std::unexpected(page.error());
             if (page->kind != "function" || page->offset != offset ||

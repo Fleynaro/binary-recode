@@ -132,17 +132,17 @@ namespace core = recode::core;
                                                         const core::events::AnalyzerReferenceSet& rows,
                                                         std::string_view set_id,
                                                         std::uint64_t order_index_offset = 0U) {
-    // A conservative 24-row ceiling stays below SQLite's historic 999-variable default for all 38 columns while
-    // replacing millions of per-reference statement steps with bounded multi-row inserts.
+    // Stay within the active connection's bind-variable limit and cap each temporary parameter batch at 512 rows.
+    // This replaces SQLite's historic 999-variable assumption without growing projection working memory with the set.
     constexpr std::size_t columns_per_reference{38U};
-    constexpr std::size_t preferred_batch_rows{24U};
+    constexpr std::size_t maximum_batch_rows{512U};
     const auto bind_limit = connection.variable_limit();
     if (bind_limit < columns_per_reference)
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::projection_failure,
             "SQLite bind-variable limit is too small for one materialized reference"));
-    const auto batch_limit = std::min(preferred_batch_rows, bind_limit / columns_per_reference);
-    std::array<std::string, preferred_batch_rows + 1U> insert_sql_by_row_count;
+    const auto batch_limit = std::min(maximum_batch_rows, bind_limit / columns_per_reference);
+    std::array<std::string, maximum_batch_rows + 1U> insert_sql_by_row_count;
     const auto insert_sql = [&](std::size_t row_count) -> const std::string& {
         auto& sql = insert_sql_by_row_count[row_count];
         if (!sql.empty())
@@ -190,12 +190,14 @@ namespace core = recode::core;
             }
             const bool flow_present = reference.flow_override.has_value();
             const bool flow_target_present = flow_present && reference.flow_override->target.has_value();
-            values.emplace_back(std::string{set_id});
-            values.emplace_back(reference.id.value());
-            values.emplace_back(rows.producer_id);
-            values.emplace_back(rows.scope);
-            values.emplace_back(rows.producer_version);
-            values.emplace_back(rows.read_set_fingerprint);
+            // The source rows and owner metadata outlive this synchronous SQLite step; views avoid six duplicate
+            // string allocations per edge while SQLite's SQLITE_TRANSIENT binding still takes its own copy.
+            values.emplace_back(SqliteTextView{set_id});
+            values.emplace_back(SqliteTextView{reference.id.value()});
+            values.emplace_back(SqliteTextView{rows.producer_id});
+            values.emplace_back(SqliteTextView{rows.scope});
+            values.emplace_back(SqliteTextView{rows.producer_version});
+            values.emplace_back(SqliteTextView{rows.read_set_fingerprint});
             values.emplace_back(*source_space_id);
             values.emplace_back(std::to_string(reference.source.offset));
             values.emplace_back(packed_reference_address_key(reference.source.offset));
@@ -203,31 +205,37 @@ namespace core = recode::core;
             values.emplace_back(reference.target ? std::to_string(reference.target->offset) : std::string{});
             values.emplace_back(reference.target ? packed_reference_address_key(reference.target->offset)
                                                  : std::vector<std::byte>{});
-            values.emplace_back(reference.target_entity ? reference.target_entity->value() : std::string{});
+            values.emplace_back(SqliteTextView{reference.target_entity
+                                                   ? std::string_view{reference.target_entity->value()}
+                                                   : std::string_view{}});
             values.emplace_back(reference.operand_index ? std::to_string(*reference.operand_index) : std::string{});
             values.emplace_back(std::to_string(std::to_underlying(reference.kind)));
-            values.emplace_back(std::string{core::reference_origin_name(reference.origin)});
-            values.emplace_back(std::string{core::reference_location_kind_name(reference.location_kind)});
+            values.emplace_back(SqliteTextView{core::reference_origin_name(reference.origin)});
+            values.emplace_back(SqliteTextView{core::reference_location_kind_name(reference.location_kind)});
             values.emplace_back(static_cast<std::int64_t>(reference.offset.has_value()));
             values.emplace_back(reference.offset ? std::to_string(*reference.offset) : std::string{});
             values.emplace_back(static_cast<std::int64_t>(reference.shift.has_value()));
             values.emplace_back(reference.shift ? std::to_string(*reference.shift) : std::string{});
-            values.emplace_back(reference.location_name);
+            values.emplace_back(SqliteTextView{reference.location_name});
             values.emplace_back(static_cast<std::int64_t>(reference.primary));
             values.emplace_back(static_cast<std::int64_t>(reference.source_reference));
             values.emplace_back(static_cast<std::int64_t>(flow_present));
-            values.emplace_back(flow_present ? reference.flow_override->address.space.name() : std::string{});
+            values.emplace_back(SqliteTextView{flow_present ? reference.flow_override->address.space.name()
+                                                            : std::string_view{}});
             values.emplace_back(flow_present ? std::to_string(reference.flow_override->address.offset) : std::string{});
-            values.emplace_back(flow_present ? reference.flow_override->kind : std::string{});
+            values.emplace_back(SqliteTextView{flow_present ? std::string_view{reference.flow_override->kind}
+                                                            : std::string_view{}});
             values.emplace_back(static_cast<std::int64_t>(flow_target_present));
-            values.emplace_back(flow_target_present ? reference.flow_override->target->space.name() : std::string{});
+            values.emplace_back(SqliteTextView{flow_target_present
+                                                   ? reference.flow_override->target->space.name()
+                                                   : std::string_view{}});
             values.emplace_back(flow_target_present ? std::to_string(reference.flow_override->target->offset)
                                                     : std::string{});
             values.emplace_back(reference.stack_offset ? std::to_string(*reference.stack_offset) : std::string{});
             values.emplace_back(static_cast<std::int64_t>(reference.external));
             values.emplace_back(static_cast<std::int64_t>(reference.entry_point));
             values.emplace_back(std::to_string(std::to_underlying(reference.access)));
-            values.emplace_back(reference.provenance);
+            values.emplace_back(SqliteTextView{reference.provenance});
             values.emplace_back(sqlite_integer_or_text(std::to_string(event.global_sequence)));
             values.emplace_back(sqlite_integer_or_text(std::to_string(order_index_offset + row_index)));
             ++inserted_rows;
