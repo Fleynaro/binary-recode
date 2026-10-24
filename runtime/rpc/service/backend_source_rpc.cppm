@@ -1537,6 +1537,23 @@ public:
             context_.source_state.repository.set_generated_global_symbols(std::move(collected));
             symbols = context_.source_state.repository.generated_global_symbols();
         }
+        if (!symbols || !symbols->contains(std::string{symbol_id})) {
+            // A nonempty snapshot can predate a symbol first discovered in a later source artifact. Repair only that
+            // entry from the exact project identity or the bounded artifact LRU; never walk all project functions.
+            auto recovered = project_global_symbol(query, symbol_id);
+            if (!recovered)
+                recovered = context_.source_state.repository.find_cached_global_symbol(symbol_id);
+            if (recovered) {
+                auto expanded = symbols ? *symbols : std::map<std::string, GeneratedGlobalSymbol>{};
+                apply_global_symbol_overlays(expanded);
+                expanded.insert_or_assign(std::string{symbol_id}, std::move(*recovered));
+                apply_global_symbol_overlays(expanded);
+                symbols.reset();
+                context_.source_state.repository.set_generated_global_symbols(std::move(expanded));
+                symbols = context_.source_state.repository.generated_global_symbols();
+                span.attribute("recode.source.global_header.inventory_repaired", true);
+            }
+        }
         if (!symbols || !symbols->contains(std::string{symbol_id}))
             throw RpcError{-32001, "The selected global is not present in the generated symbol inventory."};
 
@@ -1774,6 +1791,12 @@ public:
             // The project symbol is authoritative for its identity; artifact-only discoveries still fill absent IDs.
             symbols.insert_or_assign(canonical.id, std::move(canonical));
         }
+        apply_global_symbol_overlays(symbols);
+    }
+
+    /// Applies process-local global name and type choices to one detached declaration map.
+    /// @param symbols Mutable inventory whose overlays must match the files published for the current source version.
+    void apply_global_symbol_overlays(std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
         for (auto& [symbol_id, symbol] : symbols) {
             if (const auto rename = context_.source_state.global_renames.find(symbol_id);
                 rename != context_.source_state.global_renames.end())
@@ -1790,43 +1813,29 @@ public:
     /// @return Global declarations from process-local artifact handles and previously retained entries.
     [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
     collect_generated_global_symbols() const {
-        std::map<std::string, GeneratedGlobalSymbol> symbols;
-        // Retain symbols gathered in earlier queue batches after their heavier function artifacts leave the LRU.
-        if (const auto retained = context_.source_state.repository.generated_global_symbols())
-            symbols = *retained;
-        for (const auto& function : context_.query_state.functions) {
-            auto artifact = context_.source_state.repository.find_artifact(source_artifact_cache_key(function));
-            if (!artifact)
-                continue;
-            for (const auto& source_symbol : artifact->globals) {
-                auto symbol = source_symbol;
-                if (const auto type = context_.source_state.global_type_overrides.find(symbol.id);
-                    type != context_.source_state.global_type_overrides.end())
-                    symbol.type_id = type->second;
-                else if (symbol.type_id.empty())
-                    symbol.type_id = primitive_global_type_id(symbol.size);
-                const auto [existing, inserted] = symbols.try_emplace(symbol.id, std::move(symbol));
-                if (!inserted) {
-                    if (const auto type = context_.source_state.global_type_overrides.find(source_symbol.id);
-                        type != context_.source_state.global_type_overrides.end())
-                        existing->second.type_id = type->second;
-                    else if (!source_symbol.type_id.empty())
-                        existing->second.type_id = source_symbol.type_id;
-                }
-            }
-        }
-        // Process-local edits apply to retained symbols too, including when their source artifacts have been evicted.
-        for (auto& [symbol_id, symbol] : symbols) {
-            if (const auto rename = context_.source_state.global_renames.find(symbol_id);
-                rename != context_.source_state.global_renames.end())
-                symbol.name = rename->second.second;
-            if (const auto type = context_.source_state.global_type_overrides.find(symbol_id);
-                type != context_.source_state.global_type_overrides.end())
-                symbol.type_id = type->second;
-            else if (symbol.type_id.empty())
-                symbol.type_id = primitive_global_type_id(symbol.size);
-        }
+        // The repository's artifact LRU is capped at 128 entries and 64 MiB, so source inventory recovery is
+        // independent of the project's potentially much larger function list.
+        auto symbols = context_.source_state.repository.collect_cached_global_symbols();
+        apply_global_symbol_overlays(symbols);
         return symbols;
+    }
+
+    /// Resolves a canonical typed global by its exact indexed project identity.
+    /// @param query Pinned current query used for symbol and type lookup.
+    /// @param symbol_id Stable ID selected by the source editor.
+    /// @return Typed project declaration when present, or no value for artifact-only globals.
+    [[nodiscard]] std::optional<GeneratedGlobalSymbol>
+    project_global_symbol(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                          std::string_view symbol_id) const {
+        const auto symbol = query ? query->symbol_by_identity(symbol_id) : std::nullopt;
+        if (!symbol || symbol->kind != core::SymbolKind::data || !symbol->address || !symbol->data_type ||
+            symbol->name.empty())
+            return std::nullopt;
+        std::uint32_t size{};
+        if (const auto type = query->data_type(symbol->data_type->value()); type)
+            size = type->size;
+        return GeneratedGlobalSymbol{symbol->id.value(), symbol->name, symbol->data_type->value(),
+                                     symbol->address->space.name(), symbol->address->offset, size};
     }
 
     /// Converts a half-open source range into the wire representation shared by

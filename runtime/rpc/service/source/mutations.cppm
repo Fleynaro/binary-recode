@@ -125,9 +125,11 @@ public:
                     throw RpcError{-32602, "A global variable requires a concrete object data type"};
                 context.global_type_overrides[id] = target;
                 ++context.source_revision;
-                // Queue only functions that read this global; their durable tasks apply the session type overlay.
+                // Publish while the source artifact that exposed this global can still repair a stale header cache.
+                // Queue only functions that read it afterward; the durable tasks apply the session type overlay.
+                auto result = context.publish_global_header(id);
                 context.enqueue_global_symbol_dependents(id);
-                return context.publish_global_header(id);
+                return result;
             }
             if (target_kind == "return-type") {
                 for (const auto& function : context.functions) {
@@ -727,10 +729,11 @@ public:
                     current == context.global_renames.end() ? known->second : current->second.first, name};
                 found_symbol = true;
                 ++context.source_revision;
-                // The reverse dependency index replaces file-content scans, and the queue publisher applies the new
-                // overlay when it regenerates only functions that reference this stable global identity.
+                // Publish before fanout invalidates the cached artifact that may be the only source of this global's
+                // declaration metadata. The reverse-index queue then regenerates only functions that use this ID.
+                auto result = context.publish_global_header(id);
                 context.enqueue_global_symbol_dependents(id);
-                return context.publish_global_header(id);
+                return result;
             }
             if (!found_symbol) {
                 for (const auto& function : context.functions) {
