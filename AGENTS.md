@@ -15,6 +15,13 @@
 - Disk space may be exchanged for speed or lower RAM use, for example through SQLite projection data or bounded on-disk intermediates, but keep the resulting storage growth reasonable and account for cleanup and lifecycle behavior.
 - Before adopting an optimization, state the expected speed benefit and its RAM and disk costs at the large-binary baseline. Prefer measured results or defensible estimates over assumptions, and include focused validation for both performance and resource bounds when the change affects them.
 
+## Responsive Backend RPC Mutations
+
+- Treat user-triggered RPC operations during reverse engineering as interactive operations. Common mutations such as renaming a symbol, changing a data type, or editing another individual analysis record must complete quickly even for a large binary; their synchronous work must be bounded by the changed records and other small, directly affected state, not by the total number of functions, instructions, or references.
+- Apply individual mutations incrementally. Update only the affected SQLite projection rows, index entries, and cache entries. Do not rebuild indexes in bulk, invalidate the entire cache, scan or reprocess the whole binary, or perform other binary-wide work to apply one user edit. Preserve correctness with targeted invalidation and appropriately scoped transactions.
+- Keep long-running work such as function decompilation, broad reanalysis, or bulk index construction out of the synchronous RPC request. Enqueue that work through the task queue/background worker and return promptly with the task or operation identifier through the existing asynchronous RPC contract; do not wait for the queued work before responding.
+- For every new or changed user-facing RPC mutation, explain its expected cost in terms of the directly affected data, identify any synchronous work that could grow with project size, and validate that ordinary mutations remain responsive at the large-binary planning baseline (approximately 200,000 functions, 10 million instructions, and 500,000 references). Use focused latency measurements or representative query-plan and workload evidence when the size independence is not clear from the implementation.
+
 ## Task Execution Reports
 
 - Every agent must create and maintain an English Markdown execution report for every non-trivial task, including investigation-only, implementation, debugging, review, and documentation tasks.
