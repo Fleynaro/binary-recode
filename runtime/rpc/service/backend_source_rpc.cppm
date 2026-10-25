@@ -59,7 +59,7 @@ struct BackendSourceRpcContext final {
     BackendListingState& listing_state;
     /// Source overlays, generation status, and generated-artifact repository owned by BackendService.
     BackendSourceState& source_state;
-    /// Validated startup threshold and provenance for automatic function-source generation.
+    /// Validated startup count cap and provenance for automatic function-source generation.
     const source::FunctionGenerationConfiguration& generation_configuration;
     /// Backend-owned worker slot whose lifetime outlives this persistent service collaborator.
     std::jthread& generation_worker;
@@ -590,7 +590,8 @@ private:
     /// @throws RpcError when any metadata page is incomplete, has the wrong row family, or cannot be read.
     [[nodiscard]] std::shared_ptr<const SourceProjectMetadata> source_project_metadata(
         const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-        bool build_global_symbol_intervals = true, bool build_source_type_spellings = true) const {
+        bool build_global_symbol_intervals = true, bool build_source_type_spellings = true,
+        std::string_view project_id_override = {}, std::string_view project_root_override = {}) const {
         telemetry::Span span{"source.project_metadata.snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
         if (!query) {
@@ -599,8 +600,10 @@ private:
             span.fail(error, "missing_query");
             throw RpcError{-32001, error.message};
         }
-        const auto project_id = context_.project_state.descriptor.id;
-        const auto project_root = context_.project_state.descriptor.rootPath;
+        const auto project_id = project_id_override.empty() ? context_.project_state.descriptor.id
+                                                             : std::string{project_id_override};
+        const auto project_root = project_root_override.empty() ? context_.project_state.descriptor.rootPath
+                                                                 : std::string{project_root_override};
         const auto revision = query->current_revision().value;
         span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision));
         span.attribute("recode.source.metadata.build_global_symbol_intervals", build_global_symbol_intervals);
@@ -937,7 +940,7 @@ public:
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
-        std::scoped_lock publication_lock{context_.source_publication_mutex};
+        const bool owns_state_lock = state_lock.owns_lock();
         if (!context_.project_state.facade) {
             const auto error = core::Error::make(core::DiagnosticCode::project_closed,
                                                  "No project is open for initial source-header publication");
@@ -959,9 +962,40 @@ public:
                 span.fail(error, "snapshot_unavailable");
                 return std::unexpected(error);
             }
-            const auto metadata = source_project_metadata(query);
+            const auto project_id = context_.project_state.descriptor.id;
+            const auto project_root = context_.project_state.descriptor.rootPath;
+            const auto source_revision = source_version();
+            // Metadata construction walks the full imported type/symbol catalog. Pin all project identity first,
+            // then let interactive workspace/search RPCs acquire the backend state lock during that indexed scan.
+            if (owns_state_lock)
+                state_lock.unlock();
+            const auto metadata = source_project_metadata(query, false, false, project_id, project_root);
             const auto text_context = generated_source_text_context(project_query, metadata, true, true);
-            const auto root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
+            if (owns_state_lock) {
+                state_lock.lock();
+                if (context_.project_state.descriptor.id != project_id ||
+                    context_.project_state.descriptor.rootPath != project_root || source_version() != source_revision) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The active project changed while source metadata was being prepared for header publication");
+                    span.fail(diagnostic, "project_changed_during_metadata_snapshot");
+                    return std::unexpected(diagnostic);
+                }
+            }
+            // Preserve the normal state-lock -> publication-lock order for user mutations. A task publisher that
+            // bypassed the state lock to satisfy an RPC waiting on its task still takes only the publication lock.
+            std::unique_lock publication_lock{context_.source_publication_mutex};
+            const auto root = std::filesystem::path{project_root} / "recode";
+            auto globals = collect_generated_global_symbols();
+            merge_project_global_symbols(globals, *metadata);
+            context_.source_state.repository.set_generated_global_symbols(globals);
+            const auto global_source = generated_global_file(globals, project_query, metadata);
+
+            // The immutable query and metadata snapshot now contain every input needed for publication. Release the
+            // backend state lock before rendering/writing tens of thousands of imported headers, so workspace and
+            // search RPCs can continue while startup decompilation waits behind this publication barrier.
+            if (owns_state_lock)
+                state_lock.unlock();
             std::size_t rendered_type_count{};
             std::size_t written_type_file_count{};
             std::uint64_t type_file_bytes{};
@@ -1005,10 +1039,6 @@ public:
                 type_file_bytes += source_text.size();
             }
 
-            auto globals = collect_generated_global_symbols();
-            merge_project_global_symbols(globals, *metadata);
-            context_.source_state.repository.set_generated_global_symbols(globals);
-            const auto global_source = generated_global_file(globals, project_query, metadata);
             const auto global_path = root / source::GeneratedSourceRepository::global_header_relative_path();
             std::error_code error;
             std::filesystem::create_directories(global_path.parent_path(), error);
@@ -1028,11 +1058,22 @@ public:
                 return std::unexpected(diagnostic);
             }
             const auto header_fingerprint = type_header_tree_fingerprint(
-                root, context_.project_state.descriptor.id, source_version(), metadata->data_type_files,
-                metadata->data_types);
+                root, project_id, source_revision, metadata->data_type_files, metadata->data_types);
             {
                 const std::scoped_lock fingerprint_lock{context_.source_state.type_header_fingerprint_mutex};
                 context_.source_state.type_header_fingerprint = header_fingerprint;
+            }
+            publication_lock.unlock();
+            if (owns_state_lock) {
+                state_lock.lock();
+                if (context_.project_state.descriptor.id != project_id ||
+                    context_.project_state.descriptor.rootPath != project_root || source_version() != source_revision) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The active project changed while initial generated headers were being published");
+                    span.fail(diagnostic, "project_changed_during_publication");
+                    return std::unexpected(diagnostic);
+                }
             }
             span.attribute("recode.source.headers.type_count", static_cast<std::int64_t>(rendered_type_count));
             span.attribute("recode.source.headers.type_file_count", static_cast<std::int64_t>(written_type_file_count));

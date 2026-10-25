@@ -637,15 +637,19 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsWorkersForSharedCacheHeadr
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
-/// Verifies automatic whole-project task admission is disabled above the configured count and at zero.
+/// Verifies startup admission consumes exactly the remaining function-count budget and treats size_t max as unbounded.
 TEST(ProjectRuntimeTest, InitialDecompilationAdmissionHonorsConfiguredFunctionLimit) {
-    EXPECT_FALSE(should_queue_initial_decompilation(501U, 500U));
-    EXPECT_TRUE(should_queue_initial_decompilation(500U, 500U));
-    EXPECT_FALSE(should_queue_initial_decompilation(1U, 0U));
+    EXPECT_EQ(remaining_automatic_decompilation_admissions(500U, 0U), 500U);
+    EXPECT_EQ(remaining_automatic_decompilation_admissions(500U, 499U), 1U);
+    EXPECT_EQ(remaining_automatic_decompilation_admissions(500U, 500U), 0U);
+    EXPECT_EQ(remaining_automatic_decompilation_admissions(0U, 0U), 0U);
+    EXPECT_EQ(remaining_automatic_decompilation_admissions(
+                  (std::numeric_limits<std::size_t>::max)(), 700U),
+              (std::numeric_limits<std::size_t>::max)());
 }
 
-/// Verifies a project above the automatic limit is fully indexed without queuing every function.
-TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionLimit) {
+/// Verifies a project above the automatic cap is fully indexed while only the configured number enters the queue.
+TEST(ProjectRuntimeTest, BackfillCapsAutomaticFunctionAdmission) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
                          "data" / "test_analyzers_integration_core.exe";
     const auto specification =
@@ -696,11 +700,15 @@ TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionL
             std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
     EXPECT_TRUE(enumeration_complete) << "The dependency index scan must finish even when task admission is deferred";
+    const auto backfill_progress = session->runtime_dependency_backfill_progress();
+    ASSERT_TRUE(backfill_progress) << (backfill_progress ? "" : backfill_progress.error().message);
+    ASSERT_TRUE(backfill_progress->has_value());
+    EXPECT_EQ(backfill_progress->value().automatic_admission_count, 1U);
     const auto counts = session->runtime_task_counts();
     ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
     EXPECT_EQ(counts->pending + counts->running + counts->retry_wait + counts->completed + counts->failed +
                   counts->cancelled + counts->superseded,
-              0U) << "A project over its configured automatic function limit must not receive bulk decompilation tasks";
+              1U) << "A function-count cap of one must admit exactly one automatic decompilation task";
 
     session->close();
     session.reset();

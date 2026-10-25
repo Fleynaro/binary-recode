@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
     if (function_generation_configuration.invalid_override) {
         // Do not log the malformed raw value; the fixed key and fallback are sufficient for local repair.
         telemetry::log(telemetry::Severity::warning, "rpc",
-                       "Invalid automatic function-generation limit; the default threshold will be used",
+                       "Invalid automatic function-generation limit; the default count cap will be used",
                        std::array{telemetry::Field{"recode.configuration.key",
                                                     std::string{source::automatic_function_generation_limit_environment_variable}},
                                   telemetry::Field{"recode.configuration.source",

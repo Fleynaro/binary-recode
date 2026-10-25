@@ -343,6 +343,38 @@ TEST(RuntimeTaskQueue, CoalescesPendingRequestsAndQueuesRunningSuccessors) {
     EXPECT_EQ(next->value().input_fingerprint, "input-6");
 }
 
+/// Verifies a user-selected function moves ahead of lower-priority automatic work already waiting in the lane.
+TEST(RuntimeTaskQueue, SelectedFunctionPromotesExistingAutomaticTask) {
+    ScopedTaskQueueDirectory directory{"interactive-promotion"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 2U));
+
+    const task_queue::TaskRequest automatic_request{"decompilation", "decompile_function", "function:auto",
+                                                    "function:auto", "{}", "input:auto", 1U, 20, std::nullopt};
+    const task_queue::TaskRequest other_request{"decompilation", "decompile_function", "function:other",
+                                                "function:other", "{}", "input:other", 1U, 10, std::nullopt};
+    const std::array initial_requests{automatic_request, other_request};
+    const auto initial = (*store)->enqueue_page(initial_requests);
+    ASSERT_TRUE(initial) << (initial ? "" : initial.error().message);
+    ASSERT_EQ(initial->size(), 2U);
+
+    auto selected_request = automatic_request;
+    selected_request.priority = 0;
+    const auto promoted = (*store)->enqueue_page(std::span{&selected_request, 1U});
+    ASSERT_TRUE(promoted) << (promoted ? "" : promoted.error().message);
+    ASSERT_EQ(promoted->size(), 1U);
+    EXPECT_TRUE(promoted->front().coalesced);
+    EXPECT_EQ(promoted->front().task_id, initial->front().task_id);
+
+    const auto claimed = (*store)->claim_next("decompilation", "interactive-worker", std::chrono::seconds{30});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    EXPECT_EQ(claimed->value().function_identity, "function:auto");
+    EXPECT_EQ(claimed->value().task_id, initial->front().task_id)
+        << "The selected function should be claimed before the other task that still has automatic priority";
+}
+
 /// Verifies failed handlers remain inspectable and retry only after the configured due time is promoted.
 TEST(RuntimeTaskQueue, RetryTransitionsAreDurableAndBounded) {
     ScopedTaskQueueDirectory directory{"retry"};

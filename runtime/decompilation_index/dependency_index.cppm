@@ -320,6 +320,8 @@ struct DependencyBackfillProgress final {
     std::string cursor_function_identity;
     /// Number of non-external function identities materialized in the backfill registry.
     std::uint64_t total_functions{};
+    /// Function identities already considered against the project's automatic-generation cap.
+    std::uint64_t automatic_admission_count{};
     /// Whether at least one complete project enumeration has populated the durable registry.
     bool registry_initialized{};
     /// Whether enumeration has reached the end for the stored project revision.
@@ -1212,27 +1214,30 @@ public:
         std::scoped_lock lock{mutex_};
         const auto rows = connection_->query_text_rows(
             "SELECT extractor_version,project_revision,cursor_last_modified_at,cursor_function_identity,total_functions,"
-            "enumeration_complete,registry_initialized,lease_expires_at_ms FROM dependency_backfill_state WHERE project_id=?;",
+            "automatic_admission_count,enumeration_complete,registry_initialized,lease_expires_at_ms "
+            "FROM dependency_backfill_state WHERE project_id=?;",
             std::array<std::string, 1>{project_id_});
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::optional<DependencyBackfillProgress>{};
-        if (rows->front().size() != 8U)
+        if (rows->front().size() != 9U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Dependency backfill progress row has an invalid shape"));
         const auto version = dependency_index_detail::parse_u64(rows->front()[0], "backfill extractor version");
         const auto revision = dependency_index_detail::parse_u64(rows->front()[1], "backfill project revision");
         const auto total = dependency_index_detail::parse_u64(rows->front()[4], "backfill function count");
-        const auto complete = dependency_index_detail::parse_u64(rows->front()[5], "backfill completion flag");
-        const auto initialized = dependency_index_detail::parse_u64(rows->front()[6], "backfill registry flag");
-        const auto expiry = dependency_index_detail::parse_i64(rows->front()[7], "backfill lease expiry");
-        if (!version || !revision || !total || !complete || !initialized || !expiry || *complete > 1U ||
+        const auto admitted = dependency_index_detail::parse_u64(rows->front()[5], "backfill automatic admission count");
+        const auto complete = dependency_index_detail::parse_u64(rows->front()[6], "backfill completion flag");
+        const auto initialized = dependency_index_detail::parse_u64(rows->front()[7], "backfill registry flag");
+        const auto expiry = dependency_index_detail::parse_i64(rows->front()[8], "backfill lease expiry");
+        if (!version || !revision || !total || !admitted || !complete || !initialized || !expiry || *complete > 1U ||
             *initialized > 1U ||
             *version > std::numeric_limits<std::uint32_t>::max())
             return std::unexpected(!version ? version.error()
                                    : !revision ? revision.error()
                                    : !total    ? total.error()
+                                   : !admitted ? admitted.error()
                                    : !complete ? complete.error()
                                    : !initialized ? initialized.error()
                                    : !expiry   ? expiry.error()
@@ -1250,6 +1255,7 @@ public:
         }
         progress.cursor_function_identity = rows->front()[3];
         progress.total_functions = *total;
+        progress.automatic_admission_count = *admitted;
         progress.registry_initialized = *initialized == 1U;
         progress.enumeration_complete = *complete == 1U;
         progress.lease_active = *expiry > now_milliseconds();
@@ -1500,14 +1506,16 @@ public:
     /// @param last_modified_at Timestamp from the last function search row, absent only for an empty first page.
     /// @param function_identity Stable entity ID paired with the timestamp cursor.
     /// @param enumeration_complete Whether the pinned search returned the final page for this revision.
+    /// @param admitted_function_count New local function identities considered against the automatic cap on this page.
     /// @return Success or a conflict/storage diagnostic that leaves the prior cursor intact.
     [[nodiscard]] core::Result<void> advance_backfill(std::string_view owner,
                                                       std::optional<std::uint64_t> last_modified_at,
                                                       std::string_view function_identity,
-                                                      bool enumeration_complete) {
+                                                      bool enumeration_complete,
+                                                      std::uint64_t admitted_function_count = 0U) {
+        constexpr auto sqlite_maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         if (owner.empty() || (last_modified_at.has_value() != !function_identity.empty()) ||
-            (last_modified_at && *last_modified_at >
-                                     static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+            (last_modified_at && *last_modified_at > sqlite_maximum) || admitted_function_count > sqlite_maximum)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Dependency backfill cursor has an invalid keyset shape"));
         std::scoped_lock lock{mutex_};
@@ -1546,13 +1554,15 @@ public:
         const auto advanced = connection_->execute_cached(
             "UPDATE dependency_backfill_state SET cursor_last_modified_at=NULLIF(?,''),cursor_function_identity=?,"
             "total_functions=(SELECT count(*) FROM dependency_backfill_functions WHERE project_id=? AND status<>'removed'),"
+            "automatic_admission_count=automatic_admission_count+CAST(? AS INTEGER),"
             "enumeration_complete=CAST(? AS INTEGER),registry_initialized=CASE WHEN CAST(? AS INTEGER)=1 THEN 1 "
             "ELSE registry_initialized END,lease_owner=CASE WHEN CAST(? AS INTEGER)=1 THEN '' ELSE lease_owner END,"
             "lease_expires_at_ms=CASE WHEN CAST(? AS INTEGER)=1 THEN 0 ELSE CAST(? AS INTEGER) END,"
             "updated_at_ms=CAST(? AS INTEGER) "
             "WHERE project_id=? AND lease_owner=? AND lease_expires_at_ms>CAST(? AS INTEGER) AND enumeration_complete=0;",
-            std::array<std::string, 12>{last_modified_at ? std::to_string(*last_modified_at) : std::string{},
+            std::array<std::string, 13>{last_modified_at ? std::to_string(*last_modified_at) : std::string{},
                                         std::string(function_identity), project_id_,
+                                        std::to_string(admitted_function_count),
                                         enumeration_complete ? "1" : "0", enumeration_complete ? "1" : "0",
                                         enumeration_complete ? "1" : "0", enumeration_complete ? "1" : "0",
                                         std::to_string(now + 5 * 60 * 1000), std::to_string(now), project_id_,
@@ -1818,7 +1828,9 @@ private:
                 "status,function_identity);"
                 "CREATE TABLE IF NOT EXISTS dependency_backfill_state(project_id TEXT PRIMARY KEY,extractor_version "
                 "INTEGER NOT NULL,project_revision INTEGER NOT NULL,cursor_last_modified_at INTEGER,"
-                "cursor_function_identity TEXT NOT NULL,total_functions INTEGER NOT NULL,enumeration_complete INTEGER "
+                "cursor_function_identity TEXT NOT NULL,total_functions INTEGER NOT NULL,"
+                "automatic_admission_count INTEGER NOT NULL DEFAULT 0 CHECK(automatic_admission_count>=0),"
+                "enumeration_complete INTEGER "
                 "NOT NULL CHECK(enumeration_complete IN (0,1)),registry_initialized INTEGER NOT NULL DEFAULT 0 "
                 "CHECK(registry_initialized IN (0,1)),lease_owner TEXT NOT NULL,lease_expires_at_ms INTEGER "
                 "NOT NULL,updated_at_ms INTEGER NOT NULL);"
@@ -1836,13 +1848,14 @@ private:
                 dependency_index_detail::parse_u64(version->front().front(), "dependency schema version");
             if (!stored)
                 return std::unexpected(stored.error());
-            if (*stored > 5U)
+            if (*stored > 6U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::projection_failure, "Runtime dependency schema is not supported",
                     "Back up the project and open it with a backend that supports this sidecar version."));
-            if (*stored == 5U)
+            if (*stored == 6U)
                 return {};
-            if (*stored < 4U) {
+            auto current_version = *stored;
+            if (current_version < 4U) {
                 const auto columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_functions);");
                 if (!columns)
                     return std::unexpected(columns.error());
@@ -1850,7 +1863,7 @@ private:
                     return row.size() > 1U && row[1] == "last_seen_project_revision";
                 });
                 if (!has_last_seen_revision) {
-                    const auto altered = connection_->execute_cached(
+                    const auto altered = connection_->execute(
                         "ALTER TABLE dependency_backfill_functions ADD COLUMN last_seen_project_revision INTEGER NOT NULL "
                         "DEFAULT 0;");
                     if (!altered)
@@ -1863,7 +1876,7 @@ private:
                     return row.size() > 1U && row[1] == "registry_initialized";
                 });
                 if (!has_registry_flag) {
-                    const auto altered = connection_->execute_cached(
+                    const auto altered = connection_->execute(
                         "ALTER TABLE dependency_backfill_state ADD COLUMN registry_initialized INTEGER NOT NULL DEFAULT 0 "
                         "CHECK(registry_initialized IN (0,1));");
                     if (!altered)
@@ -1873,11 +1886,13 @@ private:
                     "UPDATE runtime_schema_versions SET version='4' WHERE component='dependency_index';");
                 if (!migrated)
                     return std::unexpected(migrated.error());
+                current_version = 4U;
             }
 
             // Version 5 adds a durable terminal state. SQLite cannot widen the old CHECK constraint in place, so copy
             // the small function registry transactionally and restore its covering index before recording the version.
-            if (const auto rebuilt = connection_->execute(
+            if (current_version < 5U) {
+                if (const auto rebuilt = connection_->execute(
                     "DROP INDEX IF EXISTS dependency_backfill_uncovered;"
                     "ALTER TABLE dependency_backfill_functions RENAME TO dependency_backfill_functions_v4;"
                     "CREATE TABLE dependency_backfill_functions(project_id TEXT NOT NULL,function_identity TEXT NOT NULL,"
@@ -1891,12 +1906,36 @@ private:
                     "CREATE INDEX dependency_backfill_uncovered ON dependency_backfill_functions(project_id,status,"
                     "function_identity);"
                     "UPDATE runtime_schema_versions SET version='5' WHERE component='dependency_index';");
-                !rebuilt)
-                return std::unexpected(rebuilt.error());
+                    !rebuilt)
+                    return std::unexpected(rebuilt.error());
+                current_version = 5U;
+            }
+
+            // Version 6 persists the automatic-admission count with the cursor so interrupted startup scans cannot
+            // exceed their configured function cap after the next process resumes the same project revision.
+            if (current_version < 6U) {
+                const auto state_columns = connection_->query_text_rows("PRAGMA table_info(dependency_backfill_state);");
+                if (!state_columns)
+                    return std::unexpected(state_columns.error());
+                const bool has_admission_count = std::ranges::any_of(*state_columns, [](const auto& row) {
+                    return row.size() > 1U && row[1] == "automatic_admission_count";
+                });
+                if (!has_admission_count) {
+                    const auto altered = connection_->execute(
+                        "ALTER TABLE dependency_backfill_state ADD COLUMN automatic_admission_count INTEGER NOT NULL "
+                        "DEFAULT 0 CHECK(automatic_admission_count>=0);");
+                    if (!altered)
+                        return std::unexpected(altered.error());
+                }
+                const auto migrated = connection_->execute_cached(
+                    "UPDATE runtime_schema_versions SET version='6' WHERE component='dependency_index';");
+                if (!migrated)
+                    return std::unexpected(migrated.error());
+            }
             return {};
         }
         if (const auto recorded = connection_->execute_cached(
-                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','5');");
+                "INSERT INTO runtime_schema_versions(component,version) VALUES('dependency_index','6');");
             !recorded)
             return std::unexpected(recorded.error());
         return {};

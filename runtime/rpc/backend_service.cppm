@@ -147,7 +147,7 @@ class BackendService final {
 public:
     /// Starts one process-wide runtime core and selects debugger, source-generation, and SQLite policies.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
-    /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
+    /// @param function_generation_configuration Validated startup count cap loaded from the backend environment.
     /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
@@ -181,7 +181,7 @@ public:
           }) {}
 
     /// Starts the standard backend with explicitly resolved source-generation and SQLite policies.
-    /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
+    /// @param function_generation_configuration Validated startup count cap loaded from the backend environment.
     /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
     explicit BackendService(source::FunctionGenerationConfiguration function_generation_configuration,
                             storage::SqliteRuntimeConfiguration sqlite_configuration = {})

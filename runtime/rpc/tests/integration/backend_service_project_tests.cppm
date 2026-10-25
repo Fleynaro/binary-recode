@@ -189,8 +189,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
     source::FunctionGenerationConfiguration migration_generation_configuration;
-    // Exercise migration above its automatic limit: import must finish with an empty function queue, while the
-    // selected decompiler requests below must still work and the explicit test sweep can opt into all functions.
+    // Exercise migration above its automatic cap: initialization must admit only one function, while selected
+    // decompiler requests below still share the durable queue and the explicit test sweep can opt into all functions.
     migration_generation_configuration.automatic_full_generation_limit = 1U;
     BackendService migration_service{migration_generation_configuration};
     telemetry::DiagnosticCaptureScope migration_logs;
@@ -617,7 +617,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto queue_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     while (!migration_queue_status.at("backfill").at("enumerationComplete").boolean() &&
            std::chrono::steady_clock::now() < queue_deadline) {
-        // Wait for the inventory pass before asserting no automatic work was admitted above the configured limit.
+        // Wait for the inventory pass before checking that admission obeyed its configured count cap.
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
         migration_queue_status = checked_migration_rpc("initial queue status", "taskQueue/status", object({}));
     }
@@ -664,15 +664,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         }
         FAIL() << diagnostics;
     }
-    EXPECT_EQ(migration_queue_status.at("counts").at("pending").integer(), 0)
-        << "Migration above the automatic function limit must leave no pending decompilation tasks: "
-        << migration_queue_status.stringify();
-    EXPECT_EQ(migration_queue_status.at("counts").at("running").integer(), 0)
-        << "Migration above the automatic function limit must not start function decompilation: "
-        << migration_queue_status.stringify();
-    EXPECT_EQ(migration_queue_status.at("counts").at("completed").integer(), 0)
-        << "Migration above the automatic function limit must not complete bulk decompilation tasks: "
-        << migration_queue_status.stringify();
+    const auto& initial_counts = migration_queue_status.at("counts");
+    EXPECT_EQ(initial_counts.at("pending").integer() + initial_counts.at("running").integer() +
+                  initial_counts.at("retryWait").integer() + initial_counts.at("completed").integer() +
+                  initial_counts.at("failed").integer() + initial_counts.at("cancelled").integer() +
+                  initial_counts.at("superseded").integer(),
+              1) << "A count cap of one must admit exactly one initial function task: "
+                 << migration_queue_status.stringify();
     telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = checked_migration_rpc("initial function decompilation",
         "decompiler/get", object({{"functionId", first_function_result.at("id").string()}}));

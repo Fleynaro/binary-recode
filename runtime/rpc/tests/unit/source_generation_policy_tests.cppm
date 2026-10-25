@@ -68,6 +68,18 @@ TEST(SourceTreeGenerationPolicy, ProcessEnvironmentOverridesDotenvValues) {
     EXPECT_FALSE(configuration.invalid_override);
 }
 
+/// Verifies the documented `None` environment value means no automatic function-count cap.
+TEST(SourceTreeGenerationPolicy, NoneMeansUnlimitedAutomaticGeneration) {
+    const auto configuration = source::resolve_function_generation_configuration(
+        "None", "RECODE_AUTO_FUNCTION_GENERATION_LIMIT=1\n", std::nullopt);
+
+    EXPECT_EQ(configuration.automatic_full_generation_limit, (std::numeric_limits<std::size_t>::max)());
+    EXPECT_EQ(configuration.source, source::FunctionGenerationLimitSource::process_environment);
+    EXPECT_FALSE(configuration.invalid_override);
+    EXPECT_TRUE(source::should_generate_all_functions(100'000U, false,
+                                                      configuration.automatic_full_generation_limit));
+}
+
 /// Verifies the working-directory dotenv is used when the executable-adjacent file has no setting.
 TEST(SourceTreeGenerationPolicy, UsesWorkingDirectoryDotenvWhenExecutableDotenvOmitsTheSetting) {
     const auto configuration = source::resolve_function_generation_configuration(

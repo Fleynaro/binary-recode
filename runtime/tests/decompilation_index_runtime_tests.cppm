@@ -407,7 +407,7 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     const auto first_staged = (*index)->stage_backfill_functions("worker:first", first_page);
     ASSERT_TRUE(first_staged) << (first_staged ? "" : first_staged.error().message);
     EXPECT_EQ(*first_staged, (std::vector<std::string>{"function:consumer"}));
-    ASSERT_TRUE((*index)->advance_backfill("worker:first", 200U, "function:consumer", false));
+    ASSERT_TRUE((*index)->advance_backfill("worker:first", 200U, "function:consumer", false, 1U));
 
     auto reopened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:backfill");
     ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
@@ -423,6 +423,7 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     ASSERT_TRUE(resumed_progress->has_value());
     EXPECT_EQ(resumed_progress->value().cursor_last_modified_at, 200U);
     EXPECT_EQ(resumed_progress->value().cursor_function_identity, "function:consumer");
+    EXPECT_EQ(resumed_progress->value().automatic_admission_count, 1U);
 
     const std::array<std::pair<std::string, std::string>, 1> second_page{
         std::pair<std::string, std::string>{"function:missing", "input:1"}};
@@ -431,8 +432,12 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     EXPECT_EQ(*second_staged, (std::vector<std::string>{"function:missing"}));
     auto [artifact, dependencies] = make_nested_generation(41U);
     ASSERT_TRUE((*reopened)->publish(std::move(artifact), std::move(dependencies)));
-    const auto finished = (*reopened)->advance_backfill("worker:second", 100U, "function:missing", true);
+    const auto finished = (*reopened)->advance_backfill("worker:second", 100U, "function:missing", true, 2U);
     ASSERT_TRUE(finished) << (finished ? "" : finished.error().message);
+    const auto finished_progress = (*reopened)->backfill_progress();
+    ASSERT_TRUE(finished_progress) << (finished_progress ? "" : finished_progress.error().message);
+    ASSERT_TRUE(finished_progress->has_value());
+    EXPECT_EQ(finished_progress->value().automatic_admission_count, 3U);
     const auto reconciled = (*reopened)->reconcile_coverage(5U);
     ASSERT_TRUE(reconciled) << (reconciled ? "" : reconciled.error().message);
 
@@ -459,6 +464,8 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     ASSERT_TRUE(reset_progress) << (reset_progress ? "" : reset_progress.error().message);
     ASSERT_TRUE(reset_progress->has_value());
     EXPECT_EQ(reset_progress->value().project_revision, 6U);
+    EXPECT_EQ(reset_progress->value().automatic_admission_count, 3U)
+        << "A projection revision restarts the scan but does not replenish the project's automatic generation cap";
     EXPECT_TRUE(reset_progress->value().registry_initialized);
     EXPECT_FALSE(reset_progress->value().cursor_last_modified_at.has_value());
     const auto unchanged_scan = (*reopened)->stage_backfill_functions("worker:second", first_page);
@@ -474,6 +481,48 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     const auto unknown = (*reopened)->coverage();
     ASSERT_TRUE(unknown);
     EXPECT_FALSE(unknown->complete);
+}
+
+/// Verifies an existing schema-version-5 sidecar receives the durable automatic-admission counter on reopen.
+TEST(RuntimeDependencyIndex, SchemaVersionFiveAddsAutomaticAdmissionCount) {
+    ScopedDependencyIndexDirectory directory{"backfill-schema-upgrade"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    {
+        auto index = decompilation_index::SqliteDependencyIndex::open(database_path, "project:schema-upgrade");
+        ASSERT_TRUE(index) << (index ? "" : index.error().message);
+        const auto claimed = (*index)->claim_backfill("worker:first", 7U, 1U);
+        ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+        ASSERT_TRUE(*claimed);
+        ASSERT_TRUE((*index)->release_backfill("worker:first"));
+    }
+
+    {
+        auto connection = recode::runtime::storage::SqliteConnection::open(database_path);
+        ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
+        ASSERT_TRUE((*connection)->execute(
+            "ALTER TABLE dependency_backfill_state DROP COLUMN automatic_admission_count;"));
+        ASSERT_TRUE((*connection)->execute(
+            "UPDATE runtime_schema_versions SET version='5' WHERE component='dependency_index';"));
+    }
+
+    auto upgraded = decompilation_index::SqliteDependencyIndex::open(database_path, "project:schema-upgrade");
+    ASSERT_TRUE(upgraded) << (upgraded ? "" : upgraded.error().message);
+    const auto claimed = (*upgraded)->claim_backfill("worker:after-upgrade", 7U, 1U);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(*claimed);
+    const auto progress = (*upgraded)->backfill_progress();
+    ASSERT_TRUE(progress) << (progress ? "" : progress.error().message);
+    ASSERT_TRUE(progress->has_value());
+    EXPECT_EQ(progress->value().automatic_admission_count, 0U);
+
+    auto version_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(version_connection) << (version_connection ? "" : version_connection.error().message);
+    const auto schema_version = (*version_connection)->query_text_rows(
+        "SELECT version FROM runtime_schema_versions WHERE component='dependency_index';");
+    ASSERT_TRUE(schema_version) << (schema_version ? "" : schema_version.error().message);
+    ASSERT_EQ(schema_version->size(), 1U);
+    ASSERT_EQ(schema_version->front().size(), 1U);
+    EXPECT_EQ(schema_version->front().front(), "6");
 }
 
 /// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.

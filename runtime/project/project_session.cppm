@@ -1676,9 +1676,10 @@ private:
                     const auto page = snapshot->project_model_function_text_search_page(request);
                     if (!page)
                         throw std::runtime_error(page.error().message);
-                    const bool automatic_decompilation_admission_allowed =
-                        should_queue_initial_decompilation(page->total_count,
-                                                             config_.automatic_decompilation_function_limit);
+                    const auto automatic_admission_slots = remaining_automatic_decompilation_admissions(
+                        config_.automatic_decompilation_function_limit,
+                        progress->value().automatic_admission_count);
+                    const bool automatic_decompilation_admission_allowed = automatic_admission_slots != 0U;
                     if (!admission_policy_logged_revision || *admission_policy_logged_revision != revision) {
                         telemetry::log(telemetry::Severity::info, "dependency_backfill",
                                        automatic_decompilation_admission_allowed
@@ -1689,7 +1690,13 @@ private:
                                                                    static_cast<std::int64_t>(page->total_count)},
                                                   telemetry::Field{"recode.decompilation.automatic_limit",
                                                                    static_cast<std::int64_t>(
-                                                                       config_.automatic_decompilation_function_limit)},
+                                                                        std::min<std::uint64_t>(
+                                                                            config_.automatic_decompilation_function_limit,
+                                                                            static_cast<std::uint64_t>(
+                                                                                std::numeric_limits<std::int64_t>::max())))},
+                                                   telemetry::Field{"recode.decompilation.automatic_limit_unbounded",
+                                                                    config_.automatic_decompilation_function_limit ==
+                                                                        (std::numeric_limits<std::size_t>::max)()},
                                                   telemetry::Field{"recode.decompilation.initial_admission_allowed",
                                                                    automatic_decompilation_admission_allowed}});
                         admission_policy_logged_revision = revision;
@@ -1711,12 +1718,20 @@ private:
                     const auto unresolved = dependency_index_->stage_backfill_functions(lease_owner, staged_functions);
                     if (!unresolved)
                         throw std::runtime_error(unresolved.error().message);
-                    // Keep completed, unchanged functions reusable across ordinary project revisions; only changed or
-                    // previously incomplete identities receive a new durable task.
+                    // Count stable local identities against the project cap even if a fast worker completes them
+                    // before cursor advancement. Only unresolved identities inside the admitted prefix need tasks.
+                    std::unordered_set<std::string_view> unresolved_identities;
+                    unresolved_identities.reserve(unresolved->size());
+                    for (const auto& identity : *unresolved)
+                        unresolved_identities.insert(identity);
                     std::vector<task_queue::TaskRequest> requests;
-                    if (automatic_decompilation_admission_allowed) {
-                        requests.reserve(unresolved->size());
-                        for (const auto& identity : *unresolved) {
+                    const auto admitted_this_page = automatic_decompilation_admission_allowed
+                                                        ? std::min(staged_functions.size(), automatic_admission_slots)
+                                                        : 0U;
+                    requests.reserve(std::min(unresolved->size(), admitted_this_page));
+                    for (std::size_t index = 0U; index < admitted_this_page; ++index) {
+                        const auto& identity = staged_functions[index].first;
+                        if (unresolved_identities.contains(identity)) {
                             requests.push_back(task_queue::TaskRequest{
                                 .queue_name = "decompilation",
                                 .task_kind = "decompile_function",
@@ -1736,8 +1751,6 @@ private:
                         const auto enqueued = task_queue_->enqueue_page(requests);
                         if (!enqueued)
                             throw std::runtime_error(enqueued.error().message);
-                        if (task_dispatcher_)
-                            task_dispatcher_->wake();
                     }
 
                     const bool enumeration_complete = page->rows.size() < page_size;
@@ -1748,13 +1761,26 @@ private:
                         cursor_identity = page->rows.back().function.key.entity.value();
                     }
                     if (const auto advanced = dependency_index_->advance_backfill(
-                            lease_owner, cursor_timestamp, cursor_identity, enumeration_complete);
+                            lease_owner, cursor_timestamp, cursor_identity, enumeration_complete, admitted_this_page);
                         !advanced)
                         throw std::runtime_error(advanced.error().message);
+                    if (!requests.empty() && task_dispatcher_)
+                        task_dispatcher_->wake();
                     page_span.attribute("recode.backfill.page.total_functions",
                                         static_cast<std::int64_t>(page->total_count));
                     page_span.attribute("recode.backfill.page.automatic_admission_allowed",
                                         automatic_decompilation_admission_allowed);
+                    page_span.attribute("recode.backfill.page.automatic_admissions_remaining",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            automatic_admission_slots, static_cast<std::uint64_t>(
+                                                                           std::numeric_limits<std::int64_t>::max()))));
+                    page_span.attribute("recode.backfill.page.automatic_admissions_total",
+                                        static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                            progress->value().automatic_admission_count + admitted_this_page,
+                                            static_cast<std::uint64_t>(
+                                                std::numeric_limits<std::int64_t>::max()))));
+                    page_span.attribute("recode.backfill.page.automatic_admissions_selected",
+                                        static_cast<std::int64_t>(admitted_this_page));
                     page_span.attribute("recode.backfill.page.returned_functions",
                                         static_cast<std::int64_t>(page->rows.size()));
                     page_span.attribute("recode.backfill.page.enqueued_functions",

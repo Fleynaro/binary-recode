@@ -14,17 +14,17 @@ export namespace recode::runtime::rpc::service::source {
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 
-/// Default maximum project function count for automatic full-source generation after analysis.
+/// Default maximum number of functions admitted for automatic source generation after analysis.
 /// Zero keeps project-wide decompilation opt-in so opening Search cannot compete with a background source sweep.
 inline constexpr std::size_t automatic_function_generation_limit{0U};
 
-/// Environment setting that overrides the default automatic full-generation threshold.
+/// Environment setting that overrides the default automatic-generation count cap.
 inline constexpr std::string_view automatic_function_generation_limit_environment_variable{
     "RECODE_AUTO_FUNCTION_GENERATION_LIMIT"};
 
-/// Identifies where the active automatic function-generation threshold was read.
+/// Identifies where the active automatic function-generation count cap was read.
 enum class FunctionGenerationLimitSource {
-    /// The default threshold applies because no override was configured.
+    /// The default count cap applies because no override was configured.
     default_value,
     /// The override was supplied directly in the backend process environment.
     process_environment,
@@ -34,13 +34,13 @@ enum class FunctionGenerationLimitSource {
     working_directory_dotenv,
 };
 
-/// Carries the validated generation threshold and its startup configuration provenance.
+/// Carries the validated function-count cap and its startup configuration provenance.
 struct FunctionGenerationConfiguration final {
-    /// Number of analyzed functions permitted for automatic full-source generation; defaults to zero (disabled).
+    /// Maximum number of functions admitted for automatic generation; size_t max means unlimited, zero disables it.
     std::size_t automatic_full_generation_limit{automatic_function_generation_limit};
     /// Configuration source selected by process-environment and dotenv precedence.
     FunctionGenerationLimitSource source{FunctionGenerationLimitSource::default_value};
-    /// True when the selected override was malformed and the default threshold was restored.
+    /// True when the selected override was malformed and the safe default cap was restored.
     bool invalid_override{};
 };
 
@@ -113,11 +113,13 @@ struct FunctionGenerationConfiguration final {
     return configured_value;
 }
 
-/// Parses a nonnegative base-10 function count threshold without accepting signs or trailing text.
+/// Parses a nonnegative base-10 function-count cap, or the literal `None` for unlimited automatic generation.
 /// @param value Configured decimal value after dotenv quote removal.
-/// @return The threshold when the complete value fits `std::size_t`, or no value for malformed input.
+/// @return The count cap (size_t max for `None`), or no value for malformed input.
 [[nodiscard]] std::optional<std::size_t> parse_function_generation_limit(std::string_view value) noexcept {
     value = trim_generation_setting(value);
+    if (value == "None")
+        return (std::numeric_limits<std::size_t>::max)();
     // Reject signs, separators, and suffixes so a typo cannot silently enable unbounded automatic work.
     if (value.empty() || value.find_first_not_of("0123456789") != std::string_view::npos)
         return std::nullopt;
@@ -145,7 +147,7 @@ struct FunctionGenerationConfiguration final {
 /// @param process_override Optional raw process-environment value, which takes precedence when present.
 /// @param executable_dotenv Optional contents of the executable-adjacent `.env` file.
 /// @param working_directory_dotenv Optional contents of the current-working-directory `.env` file.
-/// @return The validated threshold, selected source, and whether a malformed override fell back to zero.
+/// @return The validated count cap, selected source, and whether a malformed override fell back to zero.
 [[nodiscard]] FunctionGenerationConfiguration resolve_function_generation_configuration(
     std::optional<std::string_view> process_override, std::optional<std::string_view> executable_dotenv,
     std::optional<std::string_view> working_directory_dotenv) noexcept {
@@ -166,13 +168,13 @@ struct FunctionGenerationConfiguration final {
         return {};
 
     const auto parsed = parse_function_generation_limit(*configured_value);
-    // Malformed explicit values fall back safely instead of being interpreted as a huge permissive threshold.
+    // Malformed explicit values fall back safely rather than accidentally enabling unbounded automatic work.
     if (!parsed)
         return FunctionGenerationConfiguration{automatic_function_generation_limit, source, true};
     return FunctionGenerationConfiguration{*parsed, source, false};
 }
 
-/// Loads the function-generation threshold from the backend environment and its two supported dotenv locations.
+/// Loads the function-generation cap from the backend environment and its two supported dotenv locations.
 /// @param preferred_file Executable-adjacent `.env` path, or an empty path when none is known.
 /// @return The validated configuration; unreadable or absent files are treated as not defining the setting.
 [[nodiscard]] FunctionGenerationConfiguration load_function_generation_configuration(
@@ -207,8 +209,8 @@ struct FunctionGenerationConfiguration final {
 /// Decides whether a source-tree request may generate every function in the project.
 /// @param function_count Number of analyzed functions represented by the requested source tree.
 /// @param generate_all True when the user explicitly requested full project generation.
-/// @param automatic_limit Configured maximum function count for automatic full generation.
-/// @return True for automatic generation at or below the limit, or for any explicit full-generation request.
+/// @param automatic_limit Maximum project function count allowed for automatic whole-project recovery.
+/// @return True when the complete inventory is within the count cap, the cap is unlimited, or generation is explicit.
 [[nodiscard]] constexpr bool should_generate_all_functions(std::size_t function_count,
                                                            bool generate_all,
                                                            std::size_t automatic_limit =
