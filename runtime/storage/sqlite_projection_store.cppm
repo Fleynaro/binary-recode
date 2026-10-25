@@ -2634,10 +2634,11 @@ private:
                 sqlite_integer_or_text(field("string_value")), sqlite_integer_or_text(field("selection")),
                 field("provenance")};
             const std::vector<SqliteParameter> identity_values{field("id")};
-            // Remove the old postings before replacing their external-content row so FTS5 can read the prior text.
+            // Remove old postings only for rows that had an FTS entry; FTS5 reads external content to tokenize deletes.
             entity_result = execute_entity(
                 "DELETE FROM data_object_string_search_fts WHERE rowid="
-                "(SELECT rowid FROM data_objects WHERE entity_id=?);",
+                "(SELECT rowid FROM data_objects WHERE entity_id=? AND string_value=1 "
+                "AND (display<>'' OR value<>''));",
                 identity_values);
             if (entity_result)
                 entity_result = execute_entity(
@@ -2660,7 +2661,8 @@ private:
             const std::vector<SqliteParameter> values{field("id")};
             entity_result = execute_entity(
                 "DELETE FROM data_object_string_search_fts WHERE rowid="
-                "(SELECT rowid FROM data_objects WHERE entity_id=?);",
+                "(SELECT rowid FROM data_objects WHERE entity_id=? AND string_value=1 "
+                "AND (display<>'' OR value<>''));",
                 values);
             if (entity_result)
                 entity_result = execute_entity("DELETE FROM data_objects WHERE entity_id=?;", values);

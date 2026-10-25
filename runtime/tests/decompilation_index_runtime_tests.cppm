@@ -202,7 +202,7 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameI
         directory.path() / "runtime.sqlite", "project:no-code");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     const auto completed = (*index)->complete_no_code_task(
-        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code", "input:5", 5U,
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code", "input:5", "input:5", 5U,
         claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
     ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
     EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
@@ -235,6 +235,68 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameI
     const auto restored = (*reopened)->has_no_code_result("function:no-code", "input:5");
     ASSERT_TRUE(restored) << (restored ? "" : restored.error().message);
     EXPECT_TRUE(*restored);
+}
+
+/// Verifies identity-scoped refresh tasks can record no-code status using the worker's current input fingerprint.
+TEST(RuntimeDependencyIndex, NoCodeDispositionAcceptsAnUnfingerprintedRefreshTask) {
+    ScopedDependencyIndexDirectory directory{"no-code-unfingerprinted-refresh"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code-refresh",
+                                     "function:no-code-refresh", R"({"schemaVersion":1})", "", 7U, 0,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code-refresh", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code-refresh");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-refresh", "", "current:7", 7U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "completed");
+    const auto disposition = (*index)->has_no_code_result("function:no-code-refresh", "current:7");
+    ASSERT_TRUE(disposition) << (disposition ? "" : disposition.error().message);
+    EXPECT_TRUE(*disposition);
+}
+
+/// Verifies a no-code task for stale inputs is completed as superseded without storing a result for new inputs.
+TEST(RuntimeDependencyIndex, NoCodeDispositionSupersedesAStaleFingerprint) {
+    ScopedDependencyIndexDirectory directory{"no-code-stale-refresh"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code-stale",
+                                     "function:no-code-stale", R"({"schemaVersion":1})", "old:4", 4U, 0,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code-stale", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code-stale");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-stale", "old:4", "current:5", 5U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::superseded);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "superseded");
+    const auto disposition = (*index)->has_no_code_result("function:no-code-stale", "current:5");
+    ASSERT_TRUE(disposition) << (disposition ? "" : disposition.error().message);
+    EXPECT_FALSE(*disposition);
 }
 
 /// Verifies a newer generation queued during source publication prevents the older task from writing files.
@@ -412,6 +474,70 @@ TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
     const auto unknown = (*reopened)->coverage();
     ASSERT_TRUE(unknown);
     EXPECT_FALSE(unknown->complete);
+}
+
+/// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.
+TEST(RuntimeDependencyIndex, CachedGlobalDependencyMigrationResumesWithoutRequeueingFunctions) {
+    ScopedDependencyIndexDirectory directory{"cached-global-migration"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:cached-global-migration");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto claimed = (*index)->claim_backfill("worker:migration", 5U, 1U);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(*claimed);
+    const std::array<std::pair<std::string, std::string>, 2> functions{{
+        {"function:a", "input:a"}, {"function:b", "input:b"}}};
+    const auto staged = (*index)->stage_backfill_functions("worker:migration", functions);
+    ASSERT_TRUE(staged) << (staged ? "" : staged.error().message);
+    ASSERT_EQ(staged->size(), 2U);
+
+    const auto artifact_json =
+        R"json({"rpcBuildInput":{"varnodes":[{"createIndex":10,"space":"ram","offset":"4660","name":"first"},{"createIndex":11,"space":"ram","offset":"4660","name":"first"},{"createIndex":12,"space":"register","offset":"4660","name":"reg"},{"createIndex":13,"space":"ram","offset":"4661","name":""}]}})json";
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        auto [artifact, dependencies] = make_nested_generation(100U + i, "field:inner.field2", functions[i].second, 5U);
+        artifact.function_identity = functions[i].first;
+        artifact.artifact_json = artifact_json;
+        dependencies.function_identity = functions[i].first;
+        const auto published = (*index)->publish(std::move(artifact), std::move(dependencies));
+        ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    }
+    ASSERT_TRUE((*index)->advance_backfill("worker:migration", 200U, "function:b", true));
+    const auto old_global = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1234", ""}, {}, 10U);
+    ASSERT_TRUE(old_global) << (old_global ? "" : old_global.error().message);
+    EXPECT_TRUE(old_global->function_identities.empty());
+
+    const auto first_page = (*index)->migrate_cached_global_dependencies_page(1U);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    EXPECT_EQ(first_page->artifact_count, 1U);
+    EXPECT_EQ(first_page->dependency_count, 1U);
+    EXPECT_FALSE(first_page->complete);
+    const auto second_page = (*index)->migrate_cached_global_dependencies_page(1U);
+    ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
+    EXPECT_EQ(second_page->artifact_count, 1U);
+    EXPECT_EQ(second_page->dependency_count, 1U);
+    EXPECT_TRUE(second_page->complete);
+
+    const auto migrated_global = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1234", ""}, {}, 10U);
+    ASSERT_TRUE(migrated_global) << (migrated_global ? "" : migrated_global.error().message);
+    EXPECT_EQ(migrated_global->function_identities, (std::vector<std::string>{"function:a", "function:b"}));
+    const auto sites = (*index)->access_sites("function:a");
+    ASSERT_TRUE(sites) << (sites ? "" : sites.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*sites, [](const auto& site) {
+        return site.site_identity == "function:a:high-symbol-global:10" &&
+               site.root_identity == "global.ram.0x1234" && site.source_ordinal == 10U;
+    }));
+
+    const auto progress = (*index)->backfill_progress();
+    ASSERT_TRUE(progress) << (progress ? "" : progress.error().message);
+    ASSERT_TRUE(progress->has_value());
+    EXPECT_EQ(progress->value().extractor_version, 2U);
+    EXPECT_TRUE(progress->value().enumeration_complete);
+    const auto no_rebuild = (*index)->claim_backfill("worker:migration", 5U, 2U);
+    ASSERT_TRUE(no_rebuild) << (no_rebuild ? "" : no_rebuild.error().message);
+    EXPECT_FALSE(*no_rebuild) << "The cached migration must preserve completed function coverage";
 }
 
 /// Verifies exact deep-field lookup, unresolved address-backed global lookup, and the full nested path round-trip.

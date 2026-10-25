@@ -99,12 +99,9 @@ if(WIN32)
     add_executable(recode_runtime_patch_debuggee fixtures/runtime_patch_debuggee.cpp)
     target_compile_features(recode_runtime_patch_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_debuggee PRIVATE UNICODE _UNICODE)
-    # Preserve the fixture's simple unoptimized code shape; source-level debugger coverage opts into its PDB separately.
-    target_compile_options(recode_runtime_patch_debuggee PRIVATE /Od /Ob0 /Oy-)
-    if(NOT RECODE_DISABLE_PDB)
-        target_compile_options(recode_runtime_patch_debuggee PRIVATE /Zi)
-        target_link_options(recode_runtime_patch_debuggee PRIVATE /DEBUG:FULL)
-    endif()
+    # Keep PDBs for this small debugger fixture even in globally PDB-free builds; one RPC test needs its source data.
+    target_compile_options(recode_runtime_patch_debuggee PRIVATE /Od /Ob0 /Oy- /Zi)
+    target_link_options(recode_runtime_patch_debuggee PRIVATE /DEBUG:FULL)
 
     add_library(recode_runtime_patch_test_dll SHARED)
     target_sources(recode_runtime_patch_test_dll PRIVATE
@@ -115,12 +112,9 @@ if(WIN32)
     target_link_libraries(recode_runtime_patch_test_dll PRIVATE ReCode::PatchSDK)
     target_compile_features(recode_runtime_patch_test_dll PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_test_dll PRIVATE UNICODE _UNICODE)
-    # Keep the fixture's unoptimized code shape; opt into its PDB only when the build allows PDB output.
-    target_compile_options(recode_runtime_patch_test_dll PRIVATE /Od /Ob0 /Oy-)
-    if(NOT RECODE_DISABLE_PDB)
-        target_compile_options(recode_runtime_patch_test_dll PRIVATE /Zi)
-        target_link_options(recode_runtime_patch_test_dll PRIVATE /DEBUG:FULL)
-    endif()
+    # This injected module also needs source symbols for the PDB boundary test; keep the exception fixture-local.
+    target_compile_options(recode_runtime_patch_test_dll PRIVATE /Od /Ob0 /Oy- /Zi)
+    target_link_options(recode_runtime_patch_test_dll PRIVATE /DEBUG:FULL)
 
     add_library(recode_runtime_patch_analyzer_test_dll SHARED)
     target_sources(recode_runtime_patch_analyzer_test_dll PRIVATE

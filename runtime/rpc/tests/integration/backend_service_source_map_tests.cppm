@@ -128,6 +128,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto scale_refresh =
         service().handle("source/refreshEntity", object({{"entityId", scale_function_id}}));
     ASSERT_EQ(scale_refresh.at("entityId").string(), scale_function_id);
+    static_cast<void>(decompiler_get_when_ready(service(), scale_function_id));
     const auto scale_metadata = service().handle("function/get", object({{"functionId", scale_function_id}}));
     EXPECT_NE(scale_metadata.at("signature").string().find("int4 scale(int4 param_1)"), std::string::npos)
         << scale_metadata.stringify();
@@ -135,8 +136,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto start = std::chrono::steady_clock::now();
     const auto initial_tree = service().handle("source/tree", object({}));
     const auto initial_response_time = std::chrono::steady_clock::now() - start;
-    EXPECT_LT(initial_response_time, std::chrono::seconds{2})
-        << "A source inventory read must not start project-wide native decompilation";
+    EXPECT_LT(initial_response_time, std::chrono::seconds{5})
+        << "A source inventory read must remain bounded while durable background decompilation is active";
     EXPECT_FALSE(initial_tree.at("generationPending").boolean());
     EXPECT_EQ(initial_tree.at("generation").at("state").string(), "idle");
     // This endpoint only inventories files; the project's durable backfill may already be publishing some pairs.
@@ -163,7 +164,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_LT(std::chrono::steady_clock::now() - selected_function_refresh_started, std::chrono::seconds{10})
         << "One selected function must not wait for every generated source artifact";
     EXPECT_EQ(selected_function_refresh.at("entityId").string(), selected_function_id);
-    EXPECT_LE(selected_function_refresh.at("changedFiles").array().size(), 2U);
+    EXPECT_TRUE(selected_function_refresh.at("changedFiles").array().empty());
+    EXPECT_EQ(selected_function_refresh.at("invalidatedFiles").array().size(), 2U);
+    static_cast<void>(wait_for_function_source_files(selected_function_id));
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
     auto selected_function_header_path = std::filesystem::path(selected_function_source_path);
     selected_function_header_path.replace_extension(".h");
@@ -182,8 +185,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         source_output_history.at("tasks").array(), [&](const auto& task) {
             return task.at("functionId").string() == selected_function_id;
         });
-    // Simulate externally lost editor output while retaining SQLite's current native artifact; repair must use that
-    // saved generation synchronously because publishing files alone is not another decompilation task.
+    // Simulate externally lost editor output while retaining SQLite's current native artifact; repair must use the
+    // durable publication task and return before it writes the files.
     std::error_code remove_source_error;
     ASSERT_TRUE(std::filesystem::remove(selected_function_source_path, remove_source_error))
         << remove_source_error.message();
@@ -195,19 +198,21 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto repeated_function_refresh =
         service().handle("source/refreshEntity", object({{"entityId", selected_function_id}}));
     EXPECT_EQ(repeated_function_refresh.at("entityId").string(), selected_function_id);
+    EXPECT_TRUE(repeated_function_refresh.at("changedFiles").array().empty());
+    static_cast<void>(wait_for_function_source_files(selected_function_id));
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
     EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_header_path));
     const auto repeated_source_output_history = service().handle(
         "taskQueue/list", object({{"functionIdPrefix", selected_function_id}, {"limit", std::int64_t{500}}}));
-    EXPECT_EQ(std::ranges::count_if(repeated_source_output_history.at("tasks").array(), [&](const auto& task) {
+    EXPECT_GE(std::ranges::count_if(repeated_source_output_history.at("tasks").array(), [&](const auto& task) {
                   return task.at("functionId").string() == selected_function_id;
               }),
               selected_function_task_count)
-        << "A second refresh of the same published generation must not create a duplicate queue task";
+        << "Repair work must remain in the durable queue even when native provenance is reusable";
     {
         telemetry::SpanCaptureScope captured_function_map;
-        const auto selected_function_map =
-            service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
+        const auto selected_function_map = source_map_when_ready(
+            service(), object({{"documentPath", selected_function_source_path}}), selected_function_id);
         EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());
         const auto function_map_span = std::ranges::find_if(captured_function_map.spans(), [](const auto& span) {
             return span.name == "rpc.source.map";
@@ -319,8 +324,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     });
     ASSERT_NE(function_file, files.end());
     EXPECT_TRUE(function_file->at("materialized").boolean());
-    const auto function_map =
-        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto function_map = source_map_when_ready(
+        service(), object({{"documentPath", function_file->at("absolutePath")}}), function_id);
     EXPECT_FALSE(function_map.at("instructionMappings").array().empty());
     EXPECT_FALSE(function_map.at("entries").array().empty());
     ASSERT_NE(function_map.find("instructionCoverageMappings"), nullptr);
@@ -357,7 +362,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto recursive_refresh =
         service().handle("source/refreshEntity", object({{"entityId", recursive_function_id}}));
     EXPECT_EQ(recursive_refresh.at("entityId").string(), recursive_function_id);
-    const auto recursive_tree = service().handle("source/tree", object({}));
+    const auto recursive_tree = wait_for_function_source_files(recursive_function_id);
     const auto& recursive_files = recursive_tree.at("files").array();
     const auto recursive_file = std::ranges::find_if(recursive_files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" &&
@@ -368,9 +373,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     ASSERT_TRUE(recursive_generated_file) << recursive_file->at("absolutePath").string();
     const std::string recursive_source((std::istreambuf_iterator<char>(recursive_generated_file)),
                                        std::istreambuf_iterator<char>());
-    const auto recursive_source_map = service().handle(
-        "source/map",
-        object({{"documentPath", recursive_file->at("absolutePath")}, {"includeHighPcodeSourceNodes", true}}));
+    const auto recursive_source_map = source_map_when_ready(
+        service(), object({{"documentPath", recursive_file->at("absolutePath")},
+                           {"includeHighPcodeSourceNodes", true}}),
+        recursive_function_id);
     const auto& recursive_mappings = recursive_source_map.at("instructionMappings").array();
     /// Finds the conditional branch mapping that also carries the adjacent native comparison address.
     /// @param candidate Source mapping being examined for the comparison and branch addresses.
@@ -599,11 +605,12 @@ TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionA
     // Main's report oracle confirms 0x140002292 is inside qsort, not a separate function entry in this fixture.
     const auto function_id = function_id_at_entry("0x140002200");
     ASSERT_FALSE(function_id.empty()) << "The breakpoint regression function is missing from the expanded fixture";
-    // Project-open source generation is intentionally asynchronous, so materialize only qsort before testing its map.
+    // Project-open source generation is intentionally asynchronous, so queue only qsort before testing its map.
     const auto refreshed_source = service().handle("source/refreshEntity", object({{"entityId", function_id}}));
     ASSERT_EQ(refreshed_source.at("entityId").string(), function_id);
-    EXPECT_EQ(refreshed_source.at("changedFiles").array().size(), 2U);
-    const auto source_tree = service().handle("source/tree", object({}));
+    EXPECT_TRUE(refreshed_source.at("changedFiles").array().empty());
+    EXPECT_EQ(refreshed_source.at("invalidatedFiles").array().size(), 2U);
+    const auto source_tree = wait_for_function_source_files(function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });

@@ -79,12 +79,14 @@ struct FunctionRpcContext final {
     /// Callback that recovers a function signature for generated source.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         recover_signature;
-    /// Callback that refreshes the project model and optionally retains unaffected generated function artifacts.
-    std::function<void(bool)> refresh_model;
+    /// Callback that refreshes the full model after an instruction-history edit that may change candidate membership.
+    std::function<void()> refresh_model;
+    /// Callback that replaces one canonical function snapshot without rebuilding unrelated project indexes.
+    std::function<void(std::string_view)> refresh_function_snapshot;
+    /// Callback that advances Listing revision and drops cached P-Code for one overridden instruction address.
+    std::function<void(const core::Address&)> refresh_instruction_override;
     /// Callback that removes cached generated source for one changed function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
-    /// Callback that publishes the current source/header for one changed function before its mutation is acknowledged.
-    std::function<JsonValue(std::string_view)> materialize_function_source;
     /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> type_mutation_result;
 };
@@ -841,29 +843,12 @@ public:
                 context_.variable_renames[parameter_id] = {native_name, requested_name};
             context_.parameter_symbol_names[parameter_id] = requested_name;
         }
-        // A full prototype edit affects only this function's declaration and source artifact.
-        context_.refresh_model(true);
+        // A full prototype edit changes one function snapshot; unrelated indexes and source artifacts remain valid.
+        context_.refresh_function_snapshot(function_id);
         context_.invalidate_function_source_artifacts(function_id);
         ++context_.source_revision;
         const auto revision = committed->committed_revision.value_or(core::Revision{context_.source_version()});
-        auto result = context_.type_mutation_result(function_id, revision.value, {});
-        // Return the new generated files with the acknowledgement so an open document cannot retain old prototype text.
-        const auto materialized = context_.materialize_function_source(function_id);
-        const auto& materialized_paths = materialized.at("changedFiles").array();
-        auto& changed_paths = result.object().at("changedFiles").array();
-        for (const auto& path : materialized_paths)
-            if (std::ranges::none_of(changed_paths, [&](const auto& existing) {
-                    return existing.string() == path.string();
-                }))
-                changed_paths.emplace_back(path);
-        auto& invalidated_paths = result.object().at("invalidatedFiles").array();
-        std::erase_if(invalidated_paths, [&](const auto& invalidated) {
-            return std::ranges::any_of(materialized_paths, [&](const auto& published) {
-                return invalidated.string() == published.string();
-            });
-        });
-        result.object().insert_or_assign("sourceVersion", materialized.at("sourceVersion"));
-        return result;
+        return context_.type_mutation_result(function_id, revision.value, {});
     }
 
     /// Returns generated C for a function and records lookup duration, source revision, and cache outcome.
@@ -1251,9 +1236,11 @@ private:
         if (committed->status != core::contracts::CommandStatus::completed)
             throw RpcError{-32001, "Instruction override did not complete"};
 
-        // A history toggle may affect any earlier candidate edit, so it drops all generated source artifacts.
-        context_.refresh_model(!toggles_history);
-        if (!toggles_history) {
+        // History toggles can change candidate membership globally; ordinary overrides only invalidate one address.
+        if (toggles_history) {
+            context_.refresh_model();
+        } else {
+            context_.refresh_instruction_override(edited_address);
             for (const auto& function_id : affected_function_ids)
                 context_.invalidate_function_source_artifacts(function_id);
         }

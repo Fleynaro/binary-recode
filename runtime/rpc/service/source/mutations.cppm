@@ -28,8 +28,6 @@ using recode::runtime::rpc::protocol::required_string;
 struct SourceMutationContext final {
     /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
-    /// Root of the generated project workspace used to find already-published function source during rename.
-    std::filesystem::path project_root;
     /// Text representing the project ID in this source mutation context.
     std::string project_id;
     /// Projected function records owned or indexed by this value.
@@ -58,14 +56,14 @@ struct SourceMutationContext final {
     std::uint64_t& source_revision;
     /// Generated-source repository that owns artifact caching and lookup.
     GeneratedSourceRepository& repository;
-    /// Stable identities whose generated function files were already published to the project tree.
-    std::set<std::string>& materialized_function_ids;
-    /// Callback that refreshes the project model using the requested preservation option.
-    std::function<void(bool)> refresh_model;
+    /// Callback that refreshes one canonical function snapshot after a scoped persisted source edit.
+    std::function<void(std::string_view)> refresh_function_snapshot;
+    /// Callback that publishes the current shared global header after one process-local global type overlay changes.
+    std::function<JsonValue(std::string_view)> publish_global_header;
     /// Callback that invalidates cached generated artifacts for a function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
-    /// Callback that immediately decompiles and publishes one changed function's current source.
-    std::function<JsonValue(std::string_view)> materialize_function_source;
+    /// Callback that queues indexed callers after a process-local global overlay changes.
+    std::function<void(std::string_view)> enqueue_global_symbol_dependents;
     /// Callback that retrieves a pinned generated source and mapping handle for a function.
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that resolves the signature used to render a function declaration.
@@ -77,8 +75,6 @@ struct SourceMutationContext final {
     std::function<std::optional<std::uint64_t>(std::string_view, std::set<std::string>&)> integer_bitfield_type_width;
     /// Callback that returns the current generated-source version.
     std::function<std::uint64_t()> source_version;
-    /// Callback that returns the current generated-source tree.
-    std::function<JsonValue()> source_tree;
     /// Callback that builds a stable cache key for a function source artifact.
     std::function<std::string(const core::FunctionSnapshot&)> source_artifact_cache_key;
     /// Callback that finds an identifier within a bounded source range.
@@ -129,19 +125,10 @@ public:
                     throw RpcError{-32602, "A global variable requires a concrete object data type"};
                 context.global_type_overrides[id] = target;
                 ++context.source_revision;
-                // The symbol inventory remains valid; only its rendered type and global header are changing.
-                context.refresh_model(true);
-                auto result = type_mutation_result(context, id, context.source_version(), target);
-                // Keep notifications unique if the assigned type file is already in the impact set.
-                /// Appends the shared generated global header only if type impact did not already include it.
-                const auto append_global_header = [&](std::string_view key) {
-                    auto& paths = result.object().at(std::string{key}).array();
-                    if (std::ranges::none_of(paths,
-                                             [](const auto& path) { return path.string() == "globals/default.h"; }))
-                        paths.emplace_back("globals/default.h");
-                };
-                append_global_header("changedFiles");
-                append_global_header("invalidatedFiles");
+                // Publish while the source artifact that exposed this global can still repair a stale header cache.
+                // Queue only functions that read it afterward; the durable tasks apply the session type overlay.
+                auto result = context.publish_global_header(id);
+                context.enqueue_global_symbol_dependents(id);
                 return result;
             }
             if (target_kind == "return-type") {
@@ -165,13 +152,10 @@ public:
                         throw RpcError{-32602, committed.error().message};
                     if (committed->status != core::contracts::CommandStatus::completed)
                         throw RpcError{-32001, "Function return type assignment did not complete"};
-                    // Return-type edits change one function's declaration, so keep unrelated native decompilations
-                    // and generated artifacts reusable while the affected function is rebuilt below.
-                    context.refresh_model(true);
+                    // Return-type edits change one function's declaration, so update only its canonical snapshot.
+                    context.refresh_function_snapshot(owner_type_id);
                     context.invalidate_function_source_artifacts(owner_type_id);
                     ++context.source_revision;
-                    // Publish the new prototype immediately so an existing editor document cannot keep the old header.
-                    static_cast<void>(context.materialize_function_source(owner_type_id));
                     const auto revision =
                         committed->committed_revision.value_or(core::Revision{context.source_version()});
                     return type_mutation_result(context, id, revision.value, owner_type_id);
@@ -218,14 +202,10 @@ public:
                         throw RpcError{-32602, committed.error().message};
                     if (committed->status != core::contracts::CommandStatus::completed)
                         throw RpcError{-32001, "Function parameter type assignment did not complete"};
-                    // The committed signature belongs to this function alone; invalidating its artifacts avoids
-                    // making the next source-tree request decompile every unchanged function again.
-                    context.refresh_model(true);
+                    // The committed signature belongs to this function alone; refresh only its projected snapshot.
+                    context.refresh_function_snapshot(function_id);
                     context.invalidate_function_source_artifacts(function_id);
                     ++context.source_revision;
-                    // A persisted parameter type must reach existing generated files when whole-project generation is
-                    // disabled by the runtime's automatic-generation limit.
-                    static_cast<void>(context.materialize_function_source(function_id));
                     const auto revision =
                         committed->committed_revision.value_or(core::Revision{context.source_version()});
                     return type_mutation_result(context, id, revision.value, function_id);
@@ -358,28 +338,11 @@ public:
                 span.attribute("recode.local_type.signature_preserved",
                                context.local_type_signature_overrides.contains(function_id));
                 ++context.source_revision;
-                context.refresh_model(true);
+                context.refresh_function_snapshot(function_id);
                 context.invalidate_function_source_artifacts(function_id);
+                // The durable mutation hook has queued this function's source output; return its two invalidated
+                // paths now so the editor can refresh after the worker publishes the new text.
                 auto result = type_mutation_result(context, id, context.source_version(), target);
-                // A background source pass can leave the open function marked unmaterialized; publish this one
-                // interactive edit before acknowledging it so the editor never keeps showing the pre-edit C text.
-                const auto materialized = context.materialize_function_source(function_id);
-                const auto& materialized_paths = materialized.at("changedFiles").array();
-                auto& changed_paths = result.object().at("changedFiles").array();
-                for (const auto& path : materialized_paths)
-                    if (std::ranges::none_of(changed_paths, [&](const auto& existing) {
-                            return existing.string() == path.string();
-                        }))
-                        changed_paths.emplace_back(path);
-                auto& invalidated_paths = result.object().at("invalidatedFiles").array();
-                std::erase_if(invalidated_paths, [&](const auto& invalidated) {
-                    return std::ranges::any_of(materialized_paths, [&](const auto& published) {
-                        return invalidated.string() == published.string();
-                    });
-                });
-                result.object().insert_or_assign("sourceVersion", materialized.at("sourceVersion"));
-                span.attribute("recode.local_type.materialized_file_count",
-                               static_cast<std::int64_t>(materialized_paths.size()));
                 span.result("applied");
                 telemetry::log(telemetry::Severity::info, "source", "Local variable type override applied",
                                std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
@@ -583,8 +546,8 @@ public:
                     throw RpcError{-32602, committed.error().message};
                 if (committed->status != core::contracts::CommandStatus::completed)
                     throw RpcError{-32001, "Function comment assignment did not complete"};
-                // Function and parameter comments change one prototype, so preserve other functions' source artifacts.
-                context.refresh_model(true);
+                // Function and parameter comments change one prototype snapshot only.
+                context.refresh_function_snapshot(function_id);
                 context.invalidate_function_source_artifacts(function_id);
                 ++context.source_revision;
                 const auto revision = committed->committed_revision.value_or(core::Revision{context.source_version()});
@@ -629,21 +592,12 @@ public:
                                 return candidate.id != id && candidate.name == name;
                             }))
                             throw RpcError{-32602, "A field with that name already exists in the type"};
-                        const auto old_field_name = field->name;
-                        // Existing generated files may outlive their cached artifacts, so use the published source to
-                        // identify exactly which openable function outputs need to be rewritten after this field edit.
-                        const auto materialized_users =
-                            materialized_functions_referencing_identifier(context, old_field_name);
                         field->name = name;
                         const auto owner_type_id = type.id;
                         const auto revision = context.facade->upsert_data_type(std::move(type));
                         if (!revision)
                             throw RpcError{-32001, revision.error().message};
-                        auto result = type_mutation_result(context, id, revision->value, owner_type_id);
-                        for (const auto& function_id : materialized_users)
-                            merge_materialized_function_files(
-                                result, context.materialize_function_source(function_id));
-                        return result;
+                        return type_mutation_result(context, id, revision->value, owner_type_id);
                     }
                     const auto enum_value = std::ranges::find_if(
                         type.enum_values, [&](const auto& candidate) { return candidate.id == id; });
@@ -694,11 +648,8 @@ public:
                 context.parameter_symbol_names[id] = name;
                 found_symbol = true;
                 ++context.source_revision;
-                context.refresh_model(true);
+                context.refresh_function_snapshot(owner_function_id);
                 context.invalidate_function_source_artifacts(owner_function_id);
-                // Publish the edited function synchronously so a disabled whole-project generation pass cannot leave
-                // the open generated-source document showing its previous parameter spelling.
-                static_cast<void>(context.materialize_function_source(owner_function_id));
             }
             if (const auto known = context.local_symbol_names.find(id); known != context.local_symbol_names.end()) {
                 telemetry::Span span{"source.local_symbol.rename", telemetry::current_operation_id(),
@@ -758,11 +709,8 @@ public:
                 context.local_symbol_names[id] = name;
                 found_symbol = true;
                 ++context.source_revision;
-                context.refresh_model(true);
+                context.refresh_function_snapshot(function_id);
                 context.invalidate_function_source_artifacts(function_id);
-                // A single interactive rename must refresh its function even when automatic project generation is
-                // disabled; otherwise the tree may report a deferred artifact while the editor keeps stale text.
-                static_cast<void>(context.materialize_function_source(function_id));
                 span.result("applied");
                 telemetry::log(telemetry::Severity::info, "source", "Local variable renamed",
                                std::array{telemetry::Field{"recode.symbol.kind", std::string{"local"}}});
@@ -777,48 +725,15 @@ public:
                 if (duplicate)
                     throw RpcError{-32602, "A global variable with that name already exists"};
                 const auto current = context.global_renames.find(id);
-                const auto old_name = current == context.global_renames.end() ? known->second : current->second.second;
-                std::vector<std::pair<std::string, bool>> affected_functions;
-                for (const auto& function : context.functions) {
-                    const auto function_id = function.key.entity.value();
-                    // The in-memory materialized set can be cleared by a model refresh even though the generated
-                    // editor file remains on disk, so rename propagation uses the physical output as its authority.
-                    const auto source_path = context.project_root / "recode" /
-                                             GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-                    std::error_code source_error;
-                    const bool was_materialized = std::filesystem::is_regular_file(source_path, source_error);
-                    const auto artifact = context.repository.find_artifact(context.source_artifact_cache_key(function));
-                    const bool artifact_references_global =
-                        artifact && std::ranges::any_of(artifact->globals, [&](const auto& global) {
-                            return global.id == id;
-                        });
-                    bool published_source_references_global = false;
-                    if (was_materialized) {
-                        const auto source_path = context.project_root / "recode" /
-                                                 GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-                        std::ifstream source_file(source_path, std::ios::binary);
-                        if (source_file) {
-                            const std::string source_text((std::istreambuf_iterator<char>(source_file)),
-                                                          std::istreambuf_iterator<char>());
-                            published_source_references_global =
-                                context.find_identifier(source_text, old_name, 0U).has_value();
-                        }
-                    }
-                    if (artifact_references_global || published_source_references_global)
-                        affected_functions.emplace_back(function_id, was_materialized);
-                }
                 context.global_renames[id] = {
                     current == context.global_renames.end() ? known->second : current->second.first, name};
                 found_symbol = true;
                 ++context.source_revision;
-                // Keep the generated global inventory available while changing only sources that reference this ID.
-                context.refresh_model(true);
-                for (const auto& [function_id, was_materialized] : affected_functions) {
-                    context.invalidate_function_source_artifacts(function_id);
-                    if (was_materialized) {
-                        static_cast<void>(context.materialize_function_source(function_id));
-                    }
-                }
+                // Publish before fanout invalidates the cached artifact that may be the only source of this global's
+                // declaration metadata. The reverse-index queue then regenerates only functions that use this ID.
+                auto result = context.publish_global_header(id);
+                context.enqueue_global_symbol_dependents(id);
+                return result;
             }
             if (!found_symbol) {
                 for (const auto& function : context.functions) {
@@ -839,7 +754,7 @@ public:
                         if (committed->status != core::contracts::CommandStatus::completed)
                             throw RpcError{-32001, "Function rename did not complete"};
                         context.function_renames.erase(id);
-                        context.refresh_model(false);
+                        context.refresh_function_snapshot(id);
                         ++context.source_revision;
                         break;
                     }
@@ -861,11 +776,8 @@ public:
                         context.variable_renames.erase(id);
                         found_symbol = true;
                         ++context.source_revision;
-                        context.refresh_model(true);
+                        context.refresh_function_snapshot(owner_function_id);
                         context.invalidate_function_source_artifacts(owner_function_id);
-                        // This fallback handles variables absent from the pre-indexed symbol map; keep its published
-                        // source behavior identical to the normal stable-ID local rename path above.
-                        static_cast<void>(context.materialize_function_source(owner_function_id));
                         break;
                     }
                     if (function.signature) {
@@ -885,11 +797,8 @@ public:
                             context.parameter_symbol_names[id] = name;
                             found_symbol = true;
                             ++context.source_revision;
-                            context.refresh_model(true);
+                            context.refresh_function_snapshot(owner_function_id);
                             context.invalidate_function_source_artifacts(owner_function_id);
-                            // The canonical signature has changed, so publish its one function immediately instead
-                            // of depending on whole-project background generation to rewrite the open source file.
-                            static_cast<void>(context.materialize_function_source(owner_function_id));
                             break;
                         }
                     }
@@ -898,20 +807,11 @@ public:
             if (!found_symbol)
                 throw RpcError{-32602, "Unknown generated symbol: " + id};
         }
-        const auto tree = context.source_tree();
-        std::vector<std::string> changed;
         const auto parameter_separator = id.find(".parameter.");
         const auto local_separator = id.find(".local.");
         const auto owner_separator = parameter_separator != std::string::npos ? parameter_separator : local_separator;
         const auto owner_id = owner_separator == std::string::npos ? std::string{} : id.substr(0, owner_separator);
         const bool scoped_variable_rename = operation == "rename" && owner_separator != std::string::npos;
-        for (const auto& file : tree.at("files").array())
-            if (file.at("entityId").string() == id || file.at("entityId").string() == owner_id ||
-                (operation == "rename" && !scoped_variable_rename &&
-                 file.at("kind").string().starts_with("function-")) ||
-                (operation == "rename" && file.at("kind").string() == "global-header" &&
-                 context.global_symbol_names.contains(id)))
-                changed.push_back(file.at("relativePath").string());
 
         if (scoped_variable_rename && telemetry::enabled(telemetry::Severity::trace, "decompiler")) {
             const auto owner = std::ranges::find(context.functions, owner_id,
@@ -957,7 +857,8 @@ public:
                             telemetry::Field{"recode.symbol.id", id},
                             telemetry::Field{"recode.symbol.old_name", old_name},
                             telemetry::Field{"recode.symbol.new_name", new_name},
-                            telemetry::Field{"recode.source.version", tree.at("sourceVersion").integer()},
+                            telemetry::Field{"recode.source.version",
+                                             static_cast<std::int64_t>(context.source_version())},
                             telemetry::Field{"recode.source.snapshot_bytes", static_cast<std::int64_t>(source.size())},
                             telemetry::Field{"recode.source.snapshot_truncated", truncated},
                             telemetry::Field{"recode.source.new_name_present",
@@ -972,60 +873,44 @@ public:
                 }
             }
         }
+
+        if (scoped_variable_rename) {
+            const auto owner = std::ranges::find(context.functions, owner_id,
+                                                 [](const auto& function) { return function.key.entity.value(); });
+            if (owner == context.functions.end())
+                throw RpcError{-32001, "The renamed function variable's owner is not present in the project snapshot"};
+
+            // Parameter and local edits invalidate one generated pair; their persisted event already queued the owner.
+            telemetry::Span span{"source.function_mutation.response", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "source"};
+            span.attribute("recode.source.mutation.response_scope", "single_function");
+            span.attribute("recode.source.mutation.response_file_count", std::int64_t{2});
+            ArtifactChangeSet changes;
+            changes.invalidated_files = {
+                GeneratedSourceRepository::function_source_relative_path(*owner, ".cpp").generic_string(),
+                GeneratedSourceRepository::function_source_relative_path(*owner, ".h").generic_string()};
+            changes.source_version = context.source_version();
+            auto result = changes.to_json().object();
+            result.emplace("entityId", id);
+            span.result("targeted_files");
+            return JsonValue{std::move(result)};
+        }
+
         ArtifactChangeSet changes;
-        changes.changed_files = std::move(changed);
-        for (const auto& path : tree.at("removedFiles").array())
-            changes.removed_files.push_back(path.string());
-        changes.invalidated_files = changes.removed_files;
-        changes.source_version = static_cast<std::uint64_t>(tree.at("sourceVersion").integer());
+        const auto owner = std::ranges::find(context.functions, id,
+                                             [](const auto& function) { return function.key.entity.value(); });
+        if (owner != context.functions.end()) {
+            changes.invalidated_files = {
+                GeneratedSourceRepository::function_source_relative_path(*owner, ".cpp").generic_string(),
+                GeneratedSourceRepository::function_source_relative_path(*owner, ".h").generic_string()};
+        }
+        changes.source_version = context.source_version();
         auto result = changes.to_json().object();
         result.emplace("entityId", id);
         return JsonValue{std::move(result)};
     }
 
 private:
-    /// Finds published function sources that contain one exact identifier token before a symbol or field rename.
-    /// @param context Lock-scoped project state containing the project root, file inventory, and token matcher.
-    /// @param identifier Existing source spelling whose generated occurrences must be refreshed.
-    /// @return Stable function IDs for materialized files that contain the identifier.
-    [[nodiscard]] static std::vector<std::string>
-    materialized_functions_referencing_identifier(const SourceMutationContext& context, std::string_view identifier) {
-        std::vector<std::string> function_ids;
-        for (const auto& function : context.functions) {
-            const auto function_id = function.key.entity.value();
-            const auto source_path = context.project_root / "recode" /
-                                     GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-            std::ifstream source_file(source_path, std::ios::binary);
-            if (!source_file)
-                continue;
-            const std::string source_text((std::istreambuf_iterator<char>(source_file)),
-                                          std::istreambuf_iterator<char>());
-            if (context.find_identifier(source_text, identifier, 0U))
-                function_ids.push_back(function_id);
-        }
-        return function_ids;
-    }
-
-    /// Merges one function materialization's file publication into a semantic mutation response.
-    /// @param result Type mutation response whose changed/invalidated file lists should reflect the latest writes.
-    /// @param materialized Result returned after writing one function source and header.
-    static void merge_materialized_function_files(JsonValue& result, const JsonValue& materialized) {
-        const auto& materialized_paths = materialized.at("changedFiles").array();
-        auto& changed_paths = result.object().at("changedFiles").array();
-        for (const auto& path : materialized_paths)
-            if (std::ranges::none_of(changed_paths, [&](const auto& existing) {
-                    return existing.string() == path.string();
-                }))
-                changed_paths.emplace_back(path);
-        auto& invalidated_paths = result.object().at("invalidatedFiles").array();
-        std::erase_if(invalidated_paths, [&](const auto& invalidated) {
-            return std::ranges::any_of(materialized_paths, [&](const auto& published) {
-                return invalidated.string() == published.string();
-            });
-        });
-        result.object().insert_or_assign("sourceVersion", materialized.at("sourceVersion"));
-    }
-
     /// Commits one selected local-variable description while retaining only previously committed peers.
     /// @param context Synchronous mutation context with the open project facade and canonical revision query.
     /// @param function Owner function whose current committed variable set is the replacement base.

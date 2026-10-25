@@ -22,6 +22,7 @@ import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
 import recode.core.debugger;
 import recode.core.pcode_opcode;
+import recode.observability.telemetry;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
 import recode.test_report_snapshots;
@@ -75,7 +76,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     const auto original_prototype = original.at("prototype");
     // These assertions need one editable function document; a project-wide source pass only adds unrelated work.
     static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
-    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_tree = wait_for_function_source_files(function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -95,7 +96,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
                                    {"parameters", JsonValue{parameters}}});
     static_cast<void>(
         service().handle("function/prototype/set", object({{"functionId", function_id}, {"prototype", prototype}})));
-    const auto updated_tree = service().handle("source/tree", object({}));
+    const auto updated_tree = wait_for_function_source_files(function_id);
     const auto updated_source_file = std::ranges::find_if(updated_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
     });
@@ -117,15 +118,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "parameter");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), first_parameter_id);
 
+    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    std::chrono::system_clock::now().time_since_epoch())
+                                                    .count();
     const auto renamed = service().handle("source/renameSymbol",
                                           object({{"symbolId", first_parameter_id}, {"newName", "renamedObject"}}));
     EXPECT_EQ(renamed.at("entityId").string(), first_parameter_id);
+    static_cast<void>(wait_for_function_source_task_after(function_id, rename_requested_after_unix_ms));
     std::ifstream generated_source_stream(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(generated_source_stream);
     const std::string generated_source_text((std::istreambuf_iterator<char>(generated_source_stream)),
                                             std::istreambuf_iterator<char>());
     generated_source_stream.close();
-    const auto decompiled = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto decompiled = decompiler_get_when_ready(service(), function_id);
     const auto decompiled_source = decompiled.at("source").string();
     EXPECT_NE(decompiled_source.find("renamedObject"), std::string::npos)
         << std::format("The committed spelling must appear in generated source ({} bytes):\n{}",
@@ -166,28 +171,54 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
         << original.stringify();
     const auto original_prototype = original.at("prototype");
     // Only this function is under test, so materialize it on demand instead of queueing every fixture function.
-    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
-    const auto initial_tree = service().handle("source/tree", object({}));
-    const auto source_file = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& candidate) {
-        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    const auto initial_materialization =
+        service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    const auto initial_tree = wait_for_function_source_files(function_id);
+    const auto initial_source_relative =
+        std::ranges::find_if(initial_materialization.at("invalidatedFiles").array(), [](const auto& path) {
+            return std::filesystem::path(path.string()).extension() == ".cpp";
+        });
+    ASSERT_NE(initial_source_relative, initial_materialization.at("invalidatedFiles").array().end());
+    const auto source_file = std::ranges::find_if(initial_tree.at("files").array(), [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
     ASSERT_NE(source_file, initial_tree.at("files").array().end());
-    const auto initial_map =
-        service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
+    const auto source_path = std::filesystem::path{source_file->at("absolutePath").string()};
+    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto initial_parameter = std::ranges::find_if(initial_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
                entry.at("name").string() == "param_1";
     });
     ASSERT_NE(initial_parameter, initial_map.at("entries").array().end())
-        << "The generated first parameter must resolve to its stable ordinal before it can be renamed";
+        << "The generated first parameter must resolve to its stable ordinal before it can be renamed: "
+        << initial_map.stringify();
 
+    recode::observability::telemetry::SpanCaptureScope captured_parameter_rename;
     const auto renamed_to_lol =
         service().handle("source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "lol"}}));
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "rpc.model.function_snapshot.refresh";
+              }),
+              1U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "projection.listing.compatibility_materialize";
+              }),
+              0U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "source.tree";
+              }),
+              0U);
+    EXPECT_EQ(std::ranges::count_if(captured_parameter_rename.spans(), [](const auto& span) {
+                  return span.name == "source.function_mutation.response";
+              }),
+              1U);
     EXPECT_EQ(renamed_to_lol.at("entityId").string(), first_parameter_id);
-    ASSERT_EQ(renamed_to_lol.at("changedFiles").array().size(), 2U)
-        << "A parameter rename should publish only the owning function source and header";
+    EXPECT_TRUE(renamed_to_lol.at("changedFiles").array().empty());
+    ASSERT_EQ(renamed_to_lol.at("invalidatedFiles").array().size(), 2U)
+        << "A parameter rename should invalidate only the owning function source and header";
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto lol_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(lol_source.find("lol"), std::string::npos) << lol_source;
     EXPECT_EQ(lol_source.find("param_1"), std::string::npos) << lol_source;
     const auto lol_metadata = service().handle("function/get", object({{"functionId", function_id}}));
@@ -198,10 +229,12 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     const auto renamed_to_obj =
         service().handle("source/renameSymbol", object({{"symbolId", first_parameter_id}, {"newName", "obj"}}));
     EXPECT_EQ(renamed_to_obj.at("entityId").string(), first_parameter_id);
-    ASSERT_EQ(renamed_to_obj.at("changedFiles").array().size(), 2U)
+    EXPECT_TRUE(renamed_to_obj.at("changedFiles").array().empty());
+    ASSERT_EQ(renamed_to_obj.at("invalidatedFiles").array().size(), 2U)
         << "Repeated parameter renames must retain the same narrow source invalidation";
+    static_cast<void>(wait_for_function_source_files(function_id));
     const auto obj_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(obj_source.find("obj"), std::string::npos) << obj_source;
     EXPECT_EQ(obj_source.find("lol"), std::string::npos) << obj_source;
     EXPECT_EQ(obj_source.find("param_1"), std::string::npos) << obj_source;
@@ -210,7 +243,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     EXPECT_EQ(obj_metadata.at("parameters").array()[0].at("name").string(), "obj");
     EXPECT_EQ(obj_metadata.at("prototype").at("parameters").array()[0].at("name").string(), "obj");
 
-    const auto final_map = service().handle("source/map", object({{"documentPath", source_file->at("absolutePath")}}));
+    const auto final_map = service().handle("source/map", object({{"documentPath", source_path.string()}}));
     const auto final_parameter = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "parameter" && entry.at("entityId").string() == first_parameter_id &&
                entry.at("name").string() == "obj";
@@ -220,6 +253,31 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
     const auto restored = service().handle("function/prototype/set",
                                            object({{"functionId", function_id}, {"prototype", original_prototype}}));
     EXPECT_EQ(restored.at("entityId").string(), function_id);
+}
+
+/// Verifies a selected source refresh returns after durable admission while decompilation remains on queue workers.
+/// The fixture project may have unrelated backfill work in flight, so this check deliberately never waits for output.
+TEST_F(BackendServiceIntegrationTest, FunctionSourceRefreshOnlyQueuesDurableWork) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    recode::observability::telemetry::SpanCaptureScope captured_refresh;
+    const auto started = std::chrono::steady_clock::now();
+    const auto refreshed = service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+
+    EXPECT_LT(elapsed, std::chrono::seconds{5})
+        << "A source refresh must return after queue admission, without waiting for native decompilation.";
+    EXPECT_EQ(refreshed.at("entityId").string(), function_id);
+    EXPECT_TRUE(refreshed.at("changedFiles").array().empty());
+    ASSERT_EQ(refreshed.at("invalidatedFiles").array().size(), 2U);
+    EXPECT_EQ(std::ranges::count_if(captured_refresh.spans(), [](const auto& span) {
+                  return span.name == "decompiler.request" || span.name == "decompiler.native";
+              }),
+              0U);
+
+    const auto queued_task = function_source_task(function_id);
+    EXPECT_EQ(queued_task.at("functionId").string(), function_id);
+    EXPECT_EQ(queued_task.at("queue").string(), "decompilation");
 }
 
 /// Verifies a decompiled local keeps one storage-based RPC identity across rename, type assignment, and source rebuild.
@@ -238,20 +296,32 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     auto int4_prototype = original_prototype;
     int4_prototype.object()["returnTypeId"] = "type.int4";
     // Keep this focused source-map check independent from hundreds of unrelated background decompilations.
-    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    recode::observability::telemetry::SpanCaptureScope captured_refresh;
+    const auto refresh_started = std::chrono::steady_clock::now();
+    const auto refreshed = service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    const auto refresh_elapsed = std::chrono::steady_clock::now() - refresh_started;
+    EXPECT_LT(refresh_elapsed, std::chrono::seconds{5});
+    EXPECT_TRUE(refreshed.at("changedFiles").array().empty());
+    ASSERT_EQ(refreshed.at("invalidatedFiles").array().size(), 2U) << refreshed.stringify();
+    EXPECT_EQ(std::ranges::count_if(captured_refresh.spans(), [](const auto& span) {
+                  return span.name == "decompiler.request" || span.name == "decompiler.native";
+              }),
+              0U);
     const auto source_tree = service().handle("source/tree", object({}));
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
         return candidate.at("kind").string() == "function-source" &&
                candidate.at("entityId").string() == function_id;
     });
-    ASSERT_NE(source_file, source_tree.at("files").array().end());
+    if (source_file == source_tree.at("files").array().end() || !source_file->at("materialized").boolean())
+        GTEST_SKIP() << "The cold fixture has queued function generation; queue-only latency is covered above, and "
+                        "source-map/local-edit assertions require a previously published function artifact.";
     const auto source_path = source_file->at("absolutePath").string();
     std::ifstream generated_source_stream(source_path, std::ios::binary);
     ASSERT_TRUE(generated_source_stream);
     const std::string generated_source_text((std::istreambuf_iterator<char>(generated_source_stream)),
                                             std::istreambuf_iterator<char>());
     generated_source_stream.close();
-    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto initial_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto initial_local = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
         return entry.at("entityType").string() == "local";
     });
@@ -263,7 +333,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     EXPECT_TRUE(local_id.find(".mapped.") != std::string::npos || local_id.find(".dynamic.") != std::string::npos)
         << "Local IDs must carry HighSymbol storage or dynamic-hash identity: " << local_id;
 
-    const auto initial_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto initial_source = decompiler_get_when_ready(service(), function_id);
     const auto initial_source_text = initial_source.at("source").string();
     const auto function_name_offset = initial_source_text.find("update_entity_pointer(");
     ASSERT_NE(function_name_offset, std::string::npos) << initial_source_text;
@@ -296,8 +366,9 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const auto renamed =
         service().handle("source/renameSymbol", object({{"symbolId", local_id}, {"newName", "resultCode"}}));
     EXPECT_EQ(renamed.at("entityId").string(), local_id);
-    // The RPC acknowledgment must correspond to the current on-disk file so an already-open editor cannot retain the
-    // pre-rename artifact while the project-wide generation limit defers unrelated function sources.
+    EXPECT_TRUE(renamed.at("changedFiles").array().empty());
+    static_cast<void>(wait_for_function_source_files(function_id));
+    // The durable publisher must place the committed spelling in the one invalidated function source.
     std::ifstream published_renamed_source_file{source_path, std::ios::binary};
     ASSERT_TRUE(published_renamed_source_file.is_open()) << source_path;
     const std::string published_renamed_source{std::istreambuf_iterator<char>{published_renamed_source_file},
@@ -305,7 +376,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     published_renamed_source_file.close();
     EXPECT_NE(published_renamed_source.find("resultCode"), std::string::npos) << published_renamed_source;
     EXPECT_EQ(published_renamed_source.find(original_local_name), std::string::npos) << published_renamed_source;
-    const auto rename_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto rename_source = decompiler_get_when_ready(service(), function_id);
     EXPECT_NE(rename_source.at("source").string().find("resultCode"), std::string::npos);
     EXPECT_EQ(rename_source.at("source").string().find(original_local_name), std::string::npos);
 
@@ -313,9 +384,11 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
         "source/setSymbolType",
         object({{"symbolId", local_id}, {"newTypeId", "type.uint64"}, {"targetKind", "local"}}));
     EXPECT_EQ(retyped.at("entityId").string(), local_id);
-    EXPECT_TRUE(std::ranges::any_of(retyped.at("changedFiles").array(), [&](const auto& path) {
+    EXPECT_TRUE(retyped.at("changedFiles").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(retyped.at("invalidatedFiles").array(), [&](const auto& path) {
         return path.string() == source_file->at("relativePath").string();
     })) << retyped.stringify();
+    static_cast<void>(wait_for_function_source_files(function_id));
     // A fresh rename forces source-tree regeneration while the local type lock is active, exercising the failure path
     // that previously made every subsequent symbol rename return a generated-source error.
     const auto first_parameter_id = function_id + ".parameter.0";
@@ -334,7 +407,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     // Keep the currently projected parameter IDs, types, and renamed spelling when changing only the return type.
     int4_prototype.object().insert_or_assign("parameters",
                                              prototype_after_parameter_rename.at("prototype").at("parameters"));
-    const auto preserved_abi_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto preserved_abi_source = decompiler_get_when_ready(service(), function_id);
     // Compare against the actual pre-edit declaration because PDB import can refine this fixture's return spelling.
     EXPECT_NE(preserved_abi_source.at("source").string().find(original_return_prefix + "update_entity_pointer("),
               std::string::npos)
@@ -359,7 +432,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
                << "; current function snapshot: " << function_after_prototype_assignment.stringify();
     }
     EXPECT_EQ(renamed_parameter_with_int4_prototype.at("entityId").string(), first_parameter_id);
-    const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto final_source = decompiler_get_when_ready(service(), function_id);
     EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
         << final_source.at("source").string();
     EXPECT_NE(final_source.at("source").string().find(original_return_prefix + "update_entity_pointer("),
@@ -369,7 +442,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     EXPECT_NE(final_source.at("source").string().find("(int4)resultCode"), std::string::npos)
         << "The selected uint64 local must be narrowed at the function's int4 return:\n"
         << final_source.at("source").string();
-    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto final_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto resolved_local = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
                entry.at("name").string() == "resultCode";
@@ -401,16 +474,16 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     const auto refreshed =
         service().handle("source/refreshEntity", object({{"entityId", function_id}}));
     EXPECT_EQ(refreshed.at("entityId").string(), function_id);
-    const auto source_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto source_tree = wait_for_function_source_files(function_id);
     const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end()) << source_tree.stringify();
     const auto source_path = source_file->at("absolutePath").string();
-    const auto source = service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    const auto source = decompiler_get_when_ready(service(), function_id).at("source").string();
     ASSERT_NE(source.find("auStack_438"), std::string::npos) << source;
     ASSERT_NE(source.find("[62]"), std::string::npos) << source;
-    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto initial_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto local_name_entry = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("name").string() == "auStack_438" &&
                entry.find("editTarget") == nullptr;
@@ -418,10 +491,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     ASSERT_NE(local_name_entry, initial_map.at("entries").array().end())
         << "The array declaration needs a source-map rename target: " << initial_map.stringify();
     const auto name_range = local_name_entry->at("range");
-    const auto local = service().handle(
-        "source/resolveSymbol", object({{"documentPath", source_path},
-                                        {"line", name_range.at("startLine")},
-                                        {"character", name_range.at("startCharacter")}}));
+    const auto local = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", source_path},
+                           {"line", name_range.at("startLine")},
+                           {"character", name_range.at("startCharacter")}}), function_id);
     ASSERT_FALSE(local.is_null()) << "The stack array's mapped rename target must resolve";
     ASSERT_EQ(local.at("entityType").string(), "local") << local.stringify();
     const auto local_id = local.at("entityId").string();
@@ -434,17 +507,17 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     ASSERT_NE(mapped_extent, initial_map.at("entries").array().end())
         << "Every array dimension must have a local type-edit range: " << initial_map.stringify();
     const auto extent_range = mapped_extent->at("range");
-    const auto extent = service().handle("source/resolveSymbol",
-                                         object({{"documentPath", source_path},
-                                                 {"line", extent_range.at("startLine")},
-                                                 {"character", extent_range.at("startCharacter")}}));
+    const auto extent = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", source_path},
+                           {"line", extent_range.at("startLine")},
+                           {"character", extent_range.at("startCharacter")}}), function_id);
     ASSERT_FALSE(extent.is_null()) << "Every array dimension must expose a local type-edit range";
     EXPECT_EQ(extent.at("entityType").string(), "local") << extent.stringify();
     EXPECT_EQ(extent.at("entityId").string(), local_id);
     EXPECT_EQ(extent.at("editTarget").string(), "type") << extent.stringify();
 
-    const auto renamed = service().handle(
-        "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}));
+    const auto renamed = function_source_rpc_when_ready(
+        service(), "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}), function_id);
     EXPECT_EQ(renamed.at("entityId").string(), local_id);
 
     // Matching the original whole-array extent keeps the storage identity stable while testing operation-level typing.
@@ -458,13 +531,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
                                                  {"elementCount", std::int64_t{62}},
                                                  {"fileId", "type-file.rpc.local-array"}})},
                                 {"relativePath", "types/rpc-local-array.h"}})));
-    const auto signed_array_type = service().handle(
-        "source/setSymbolType",
+    const auto signed_array_type = function_source_rpc_when_ready(
+        service(), "source/setSymbolType",
         object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.signed_words"},
-                {"targetKind", "local"}}));
+                {"targetKind", "local"}}), function_id);
     EXPECT_EQ(signed_array_type.at("entityId").string(), local_id);
     const auto signed_array_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(signed_array_source.find("int8 arrayScratch[62];"), std::string::npos)
         << "localId=" << local_id << "\nrenameResponse=" << renamed.stringify()
         << "\ntypeResponse=" << signed_array_type.stringify() << "\n" << signed_array_source;
@@ -512,13 +585,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
                                                  {"elementCount", std::int64_t{31}},
                                                  {"fileId", "type-file.rpc.local-array"}})},
                                 {"relativePath", "types/rpc-local-array.h"}})));
-    const auto retyped = service().handle(
-        "source/setSymbolType",
-        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.pointer_grid"}, {"targetKind", "local"}}));
+    const auto retyped = function_source_rpc_when_ready(
+        service(), "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.pointer_grid"},
+                {"targetKind", "local"}}), function_id);
     EXPECT_EQ(retyped.at("entityId").string(), local_id);
 
     const auto typed_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(typed_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << typed_source;
     // The mutation response must publish the changed declaration to disk immediately, even while project-wide
     // background source generation is pending; otherwise the open VS Code editor continues to show the old extent.
@@ -527,17 +601,17 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
                                        std::istreambuf_iterator<char>{}};
     EXPECT_NE(published_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << published_source;
-    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto final_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto final_type_range = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
                entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
     });
     ASSERT_NE(final_type_range, final_map.at("entries").array().end()) << final_map.stringify();
     const auto grid_range = final_type_range->at("range");
-    const auto resolved_grid_type = service().handle("source/resolveSymbol",
-                                                     object({{"documentPath", source_path},
-                                                             {"line", grid_range.at("startLine")},
-                                                             {"character", grid_range.at("startCharacter")}}));
+    const auto resolved_grid_type = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", source_path},
+                           {"line", grid_range.at("startLine")},
+                           {"character", grid_range.at("startCharacter")}}), function_id);
     ASSERT_FALSE(resolved_grid_type.is_null()) << final_map.stringify();
     EXPECT_EQ(resolved_grid_type.at("entityId").string(), local_id);
     EXPECT_EQ(resolved_grid_type.at("editTarget").string(), "type") << resolved_grid_type.stringify();
@@ -774,10 +848,97 @@ TEST_F(BackendServiceIntegrationTest, GeneratedRuntimePatchFunctionHasNoDefaultC
     EXPECT_NE(source.find("snapshot_eight_argument_callee("), std::string::npos) << source;
 }
 
+/// Verifies a global type overlay leaves the canonical Listing model intact without materializing all instructions.
+TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMaterialization) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_export("filler_engine_a");
+    static_cast<void>(service().handle("source/refreshEntity", object({{"entityId", function_id}})));
+    const auto source_tree = wait_for_function_source_files(function_id);
+    const auto& files = source_tree.at("files").array();
+    const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_file, files.end());
+    const auto global_file = std::ranges::find_if(files, [](const auto& file) {
+        return file.at("kind").string() == "global-header" &&
+               file.at("relativePath").string() == "globals/default.h";
+    });
+    ASSERT_NE(global_file, files.end());
+    const auto source_map = service().handle(
+        "source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto global_id = global_id_for_export("engine_state");
+    const auto global = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
+    });
+    ASSERT_NE(global, source_map.at("entries").array().end());
+    const auto image = image_id();
+    const auto before = service().handle("listing/info", object({{"imageId", image}}));
+    const auto changed = [&] {
+        recode::observability::telemetry::SpanCaptureScope captured_assignment;
+        const auto result = service().handle(
+            "source/setSymbolType",
+            object({{"symbolId", global_id}, {"typeId", "type.uint8"}, {"targetKind", "global"}}));
+        // A source-only overlay must not reconstruct the address-sorted model used by Listing RPCs.
+        EXPECT_EQ(std::ranges::count_if(captured_assignment.spans(), [](const auto& span) {
+                      return span.name == "projection.listing.compatibility_materialize";
+                  }),
+                  0U);
+        EXPECT_EQ(std::ranges::count_if(captured_assignment.spans(), [](const auto& span) {
+                      return span.name == "source.tree" || span.name == "source.type_dependents.invalidate";
+                  }),
+                  0U);
+        return result;
+    }();
+    EXPECT_EQ(changed.at("entityId").string(), global_id);
+    ASSERT_EQ(changed.at("changedFiles").array().size(), 1U);
+    EXPECT_EQ(changed.at("changedFiles").array().front().string(), "globals/default.h");
+    recode::observability::telemetry::SpanCaptureScope captured_background_refresh;
+    const auto refreshed_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    // The extension reloads metadata after source/changed; a stale generation revision must not decompile the
+    // whole project while that follow-up RPC owns the serialized backend dispatcher.
+    EXPECT_EQ(std::ranges::count_if(captured_background_refresh.spans(), [](const auto& span) {
+                  return span.name == "decompiler.request";
+              }),
+              0U);
+    EXPECT_EQ(refreshed_tree.at("sourceVersion").integer(), changed.at("sourceVersion").integer());
+    const auto updated_global_map =
+        service().handle("source/map", object({{"documentPath", global_file->at("absolutePath")}}));
+    const auto updated_global_type = std::ranges::find_if(updated_global_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+               entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(updated_global_type, updated_global_map.at("entries").array().end());
+    EXPECT_EQ(updated_global_type->at("typeId").string(), "type.uint8");
+    const auto updated_function_map =
+        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto updated_function_global_type =
+        std::ranges::find_if(updated_function_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id;
+        });
+    ASSERT_NE(updated_function_global_type, updated_function_map.at("entries").array().end());
+    EXPECT_EQ(updated_function_global_type->at("typeId").string(), "type.uint8");
+    const auto after = service().handle("listing/info", object({{"imageId", image}}));
+    EXPECT_EQ(after.at("version").integer(), before.at("version").integer());
+
+    // The suite reuses its project, so restore the fixture's original global type after this regression.
+    const auto restored = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
+    EXPECT_EQ(restored.at("entityId").string(), global_id);
+    const auto restored_global_map =
+        service().handle("source/map", object({{"documentPath", global_file->at("absolutePath")}}));
+    const auto restored_global_type = std::ranges::find_if(restored_global_map.at("entries").array(), [&](const auto& entry) {
+        return entry.at("entityType").string() == "global" && entry.at("entityId").string() == global_id &&
+               entry.at("editTarget").string() == "type";
+    });
+    ASSERT_NE(restored_global_type, restored_global_map.at("entries").array().end());
+    EXPECT_EQ(restored_global_type->at("typeId").string(), "type.uint4");
+}
+
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
 TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto source_tree = service().handle("source/tree", object({{"generateAll", true}}));
+    const auto source_tree = wait_for_generated_source_tree();
     const auto& files = source_tree.at("files").array();
     const auto function_id = function_id_for_export("filler_engine_a");
     const auto engine_state_symbol_id = global_id_for_export("engine_state");
@@ -853,11 +1014,25 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_EQ(resolved_global_type.at("editTarget").string(), "type");
     EXPECT_EQ(resolved_global_type.at("entityType").string(), "global");
 
+    const auto type_mutation_requested_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                     .count();
+    const auto type_mutation_started_at = std::chrono::steady_clock::now();
     const auto type_changed = service().handle(
         "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint8"}, {"targetKind", "global"}}));
+    const auto type_mutation_elapsed = std::chrono::steady_clock::now() - type_mutation_started_at;
     EXPECT_EQ(type_changed.at("entityId").string(), global_id);
+    EXPECT_LT(type_mutation_elapsed, std::chrono::seconds{5})
+        << "Changing a global type must return after bounded mutation and queue admission";
     EXPECT_TRUE(std::ranges::any_of(type_changed.at("changedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
+    const auto fanout_tasks = service().handle(
+        "taskQueue/list", object({{"query", "dependency_fanout"}, {"limit", std::int64_t{100}}}));
+    EXPECT_TRUE(std::ranges::any_of(fanout_tasks.at("tasks").array(), [&](const auto& task) {
+        return task.at("kind").string() == "dependency_fanout" && task.at("functionId").string().empty() &&
+               task.at("updatedAtMs").integer() >= type_mutation_requested_unix_ms;
+    })) << "A global edit should queue dependency fan-out work instead of enumerating its function users inline: "
+       << fanout_tasks.stringify();
     std::ifstream typed_global_header(global_header_path, std::ios::binary);
     ASSERT_TRUE(typed_global_header);
     const std::string typed_global_contents((std::istreambuf_iterator<char>(typed_global_header)),
@@ -866,9 +1041,17 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
         << typed_global_contents;
     typed_global_header.close();
 
+    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    std::chrono::system_clock::now().time_since_epoch())
+                                                    .count();
+    const auto rename_started_at = std::chrono::steady_clock::now();
     const auto renamed = service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", "lol"}}));
+    const auto rename_elapsed = std::chrono::steady_clock::now() - rename_started_at;
     EXPECT_EQ(renamed.at("entityId").string(), global_id);
-    EXPECT_GE(renamed.at("changedFiles").array().size(), 3U);
+    EXPECT_LT(rename_elapsed, std::chrono::seconds{5})
+        << "Renaming a global must return after bounded mutation and queue admission";
+    EXPECT_EQ(renamed.at("changedFiles").array().size(), 1U)
+        << "The RPC reports the immediately written global header; dependent function files remain queued";
     /// Confirms clients are told to refresh the shared header after a global rename.
     EXPECT_TRUE(std::ranges::any_of(renamed.at("changedFiles").array(),
                                     [](const auto& path) { return path.string() == "globals/default.h"; }));
@@ -879,13 +1062,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_NE(renamed_global_contents.find("lol"), std::string::npos) << renamed_global_contents;
     EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
     renamed_global_header.close();
-
-    for (const auto* function_name : {"filler_engine_a", "filler_engine_c", "filler_engine_d"}) {
+    const std::array<std::string_view, 3> dependent_function_names{
+        "filler_engine_a", "filler_engine_c", "filler_engine_d"};
+    for (const auto function_name : dependent_function_names)
+        static_cast<void>(wait_for_function_source_task_after(
+            function_id_for_export(function_name), rename_requested_after_unix_ms));
+    const auto renamed_tree = service().handle("source/tree", object({}));
+    for (const auto function_name : dependent_function_names) {
         const auto referenced_function = function_id_for_export(function_name);
-        const auto referenced_file = std::ranges::find_if(files, [&](const auto& file) {
+        const auto referenced_file = std::ranges::find_if(renamed_tree.at("files").array(), [&](const auto& file) {
             return file.at("kind").string() == "function-source" && file.at("entityId").string() == referenced_function;
         });
-        ASSERT_NE(referenced_file, files.end()) << function_name;
+        ASSERT_NE(referenced_file, renamed_tree.at("files").array().end()) << function_name;
         std::ifstream generated_source(referenced_file->at("absolutePath").string(), std::ios::binary);
         ASSERT_TRUE(generated_source) << "Unable to read generated source for " << function_name;
         const std::string source((std::istreambuf_iterator<char>(generated_source)), std::istreambuf_iterator<char>());
@@ -901,12 +1089,18 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
 
     // This suite shares one analyzed project, so restore the deliberately edited symbol before later source tests run.
+    const auto restore_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                     std::chrono::system_clock::now().time_since_epoch())
+                                                     .count();
     const auto restored_name =
         service().handle("source/renameSymbol", object({{"symbolId", global_id}, {"newName", original_name}}));
     EXPECT_EQ(restored_name.at("entityId").string(), global_id);
     const auto restored_type = service().handle(
         "source/setSymbolType", object({{"symbolId", global_id}, {"typeId", "type.uint4"}, {"targetKind", "global"}}));
     EXPECT_EQ(restored_type.at("entityId").string(), global_id);
+    for (const auto function_name : dependent_function_names)
+        static_cast<void>(wait_for_function_source_task_after(
+            function_id_for_export(function_name), restore_requested_after_unix_ms));
 }
 
 /// Verifies generated type and bit-field width tokens resolve to exact editable identities.

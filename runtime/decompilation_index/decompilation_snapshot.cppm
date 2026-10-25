@@ -777,6 +777,25 @@ public:
             }
         }
 
+        // Native HighSymbols preserve address-backed globals even when the imported reference projection has no
+        // XREF row for a LOAD/STORE. Index those stable identities from the same structured snapshot used by source
+        // generation, so a later global rename/type edit can enqueue only actual users.
+        std::set<std::string, std::less<>> indexed_global_identities;
+        for (const auto& varnode : decompilation.varnode_provenance) {
+            if (varnode.space != "ram" || varnode.high_variable_name.empty())
+                continue;
+            // Keep this wire identity aligned with GeneratedFunctionArtifactBuilder::global_symbol_id.
+            const auto global_identity =
+                std::format("global.{}.0x{:X}", varnode.space, varnode.offset);
+            if (!indexed_global_identities.insert(global_identity).second)
+                continue;
+            const auto site_identity =
+                function_identity + ":high-symbol-global:" + std::to_string(varnode.create_index);
+            const DependencyAccessSite site{site_identity, global_identity, {}, {}, varnode.create_index};
+            dependencies.dependencies.push_back(FunctionDependency{
+                {DependencyEntityKind::global_symbol, global_identity, {}}, "high_symbol_global", site});
+        }
+
         const auto field_facts = DecompilationDependencyExtractor::extract_source_field_paths(
             function_identity, decompilation.c_source, types, variable_types);
         if (!field_facts)

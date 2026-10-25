@@ -84,7 +84,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
         },
         -32602, "must be positive");
 
-    const auto decompiler = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto decompiler = decompiler_get_when_ready(service(), function_id);
     EXPECT_EQ(decompiler.at("functionId").string(), function_id);
     EXPECT_FALSE(decompiler.at("source").string().empty());
     EXPECT_EQ(decompiler.at("language").string(), "c");
@@ -159,7 +159,8 @@ TEST_F(BackendServiceIntegrationTest, CfgQuerySplitsConditionalBranchAndMapsOwne
 TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnownFunction) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("recursive_score");
-    const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    const auto response = high_pcode_get_when_ready(service(), object({{"functionId", function_id}}));
 
     ASSERT_EQ(response.at("functionId").string(), function_id);
     EXPECT_EQ(response.at("mode").string(), "full");
@@ -282,8 +283,8 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
             EXPECT_TRUE(operation_ids.contains(operation.string()));
     }
 
-    const auto simplified =
-        service().handle("highPcode/get", object({{"functionId", function_id}, {"mode", "simplified"}}));
+    const auto simplified = high_pcode_get_when_ready(
+        service(), object({{"functionId", function_id}, {"mode", "simplified"}}));
     EXPECT_EQ(simplified.at("mode").string(), "simplified");
     EXPECT_EQ(simplified.at("highControlFlowBlocks").array().size(), high_blocks.size());
     EXPECT_EQ(simplified.at("highControlFlowEdges").array().size(), high_edges.size());
@@ -315,8 +316,9 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
             EXPECT_TRUE(simplified_operation_ids.contains(operation.at("id").string()));
 
     const auto edge_label_function_id = function_id_for_export("update_entity_pointer");
-    const auto edge_label_graph =
-        service().handle("highPcode/get", object({{"functionId", edge_label_function_id}, {"mode", "simplified"}}));
+    static_cast<void>(decompiler_get_when_ready(service(), edge_label_function_id));
+    const auto edge_label_graph = high_pcode_get_when_ready(
+        service(), object({{"functionId", edge_label_function_id}, {"mode", "simplified"}}));
     ASSERT_NE(edge_label_graph.find("edgeOnlyValueIds"), nullptr);
     ASSERT_FALSE(edge_label_graph.at("edgeOnlyValueIds").array().empty());
     std::unordered_map<std::string, const JsonValue*> edge_label_values;
@@ -347,7 +349,8 @@ TEST_F(BackendServiceIntegrationTest, HighPcodeQueryExposesStructuredSsaForKnown
 TEST_F(BackendServiceIntegrationTest, HighPcodeValuesExposeDebuggerSymbolStorage) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_export("filler_engine_a");
-    const auto response = service().handle("highPcode/get", object({{"functionId", function_id}}));
+    static_cast<void>(decompiler_get_when_ready(service(), function_id));
+    const auto response = high_pcode_get_when_ready(service(), object({{"functionId", function_id}}));
     const auto& values = response.at("values").array();
     const auto engine_state_symbol_id = global_id_for_export("engine_state");
     const auto global = std::ranges::find_if(values, [&engine_state_symbol_id](const auto& value) {
@@ -622,14 +625,29 @@ TEST_F(BackendServiceIntegrationTest, ListingChangeTypePersistsAndDecoratesMappe
                                    {"relativePath", "types/rpc-listing-header.h"}}));
         stage = "checking the created type identity";
         ASSERT_NE(type.find("entityId"), nullptr) << type.stringify();
+        stage = "reading Listing version before the typed-data edit";
+        const auto before_mutation_info = rpc("listing/info", object({{"imageId", image}}));
         stage = "assigning the type to the PE header";
-        const auto mutation = rpc(
-            "listing/data/setType",
-            object({{"imageId", image}, {"address", header_address}, {"typeId", type.at("entityId").string()}}));
+        const auto mutation = [&] {
+            recode::observability::telemetry::SpanCaptureScope captured_type_assignment;
+            const auto result = rpc(
+                "listing/data/setType",
+                object({{"imageId", image}, {"address", header_address}, {"typeId", type.at("entityId").string()}}));
+            const auto compatibility_materializations = std::ranges::count_if(
+                captured_type_assignment.spans(), [](const auto& span) {
+                    return span.name == "projection.listing.compatibility_materialize";
+                });
+            EXPECT_EQ(compatibility_materializations, 0)
+                << "a one-address data-type edit must not materialize all instruction rows";
+            return result;
+        }();
         stage = "checking the mutation response";
         ASSERT_NE(mutation.find("entityId"), nullptr) << mutation.stringify();
         EXPECT_EQ(mutation.at("entityId").string(), "listing.data.ram." +
                                                          std::format("{:x}", std::stoull(header_address, nullptr, 0)));
+        stage = "checking Listing version after the typed-data edit";
+        const auto after_mutation_info = rpc("listing/info", object({{"imageId", image}}));
+        EXPECT_GT(after_mutation_info.at("version").integer(), before_mutation_info.at("version").integer());
 
         stage = "reading the typed Listing page";
         const auto page = rpc("listing/range", object({{"imageId", image}, {"startPosition", std::int64_t{0}},

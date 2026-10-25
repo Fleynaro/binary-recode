@@ -168,7 +168,9 @@ public:
               .state_mutex = mutex_,
               .queued_task_waiters = queued_task_waiters_,
               .source_publication_mutex = source_publication_mutex_,
-              .refresh_model = [this](bool preserve) { refresh_model(preserve); },
+              .refresh_function_snapshot = [this](std::string_view function_id) {
+                  refresh_function_snapshot(function_id);
+              },
               .entity_last_modified = [this](std::string_view id) { return entity_last_modified(id); },
               .invalidate_function_source_artifacts =
                   [this](std::string_view id) { invalidate_function_source_artifacts(id); },
@@ -656,7 +658,6 @@ private:
                 .instructions = query_state_.instructions,
                 .function_index_by_entry = query_state_.function_index_by_entry,
                 .function_instruction_indices = query_state_.function_instruction_indices,
-                .queued_task_waiters = queued_task_waiters_,
                 .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& {
                     return find_function(id);
                 },
@@ -1495,9 +1496,123 @@ private:
         });
     }
 
-    /// Refreshes indexed views from one canonical query revision without retaining its SQLite readers between RPCs.
-    /// @param preserve_source_artifacts Keeps cached generated source for unaffected functions after a scoped mutation.
-    void refresh_model(bool preserve_source_artifacts = false) {
+    /// Applies process-local function and variable spellings to one canonical snapshot before it enters RPC state.
+    /// @param function Function snapshot read from the pinned canonical projection.
+    /// @post The stable function, parameter, and variable identities retain their current editor-visible names.
+    void apply_function_source_overlays(core::FunctionSnapshot& function) const {
+        if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
+            rename != source_state_.function_renames.end())
+            function.name = rename->second.second;
+        if (function.signature)
+            for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                const auto id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                if (const auto rename = source_state_.variable_renames.find(id);
+                    rename != source_state_.variable_renames.end())
+                    function.signature->parameters[index].name = rename->second.second;
+            }
+        for (auto& variable : function.variables)
+            if (const auto rename = source_state_.variable_renames.find(variable.id.value());
+                rename != source_state_.variable_renames.end())
+                variable.name = rename->second.second;
+    }
+
+    /// Replaces one canonical function snapshot while preserving every unrelated indexed view and artifact.
+    /// @param function_id Stable identity of the function whose signature, variables, comments, or name changed.
+    /// @throws RpcError when the projection cannot resolve the function or a structural change requires full reindexing.
+    void refresh_function_snapshot(std::string_view function_id) {
+        telemetry::Span span{"rpc.model.function_snapshot.refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.rpc.model.updated_function_count", std::int64_t{1});
+        if (!project_state_.facade)
+            throw RpcError{-32001, "Cannot refresh a function snapshot because no project is open."};
+        const auto live_query = project_state_.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Cannot refresh a function snapshot because the project query is unavailable."};
+        auto projected = query->function_by_identity(function_id);
+        if (!projected)
+            throw RpcError{-32000, "Unable to read the updated function snapshot: " + projected.error().message};
+        if (!projected->has_value())
+            throw RpcError{-32001, "The updated function is absent from the current project projection."};
+        auto function = std::move(projected->value());
+        apply_function_source_overlays(function);
+
+        // Function mutations handled here must preserve entry and body membership; changing either would invalidate
+        // Listing indices and needs the lifecycle rebuild path instead of silently leaving stale ownership indexes.
+        const auto order = [](const core::FunctionSnapshot& left, const core::FunctionSnapshot& right) {
+            if (left.key.entry != right.key.entry)
+                return left.key.entry < right.key.entry;
+            return left.key.entity.value() < right.key.entity.value();
+        };
+        const auto existing = std::lower_bound(query_state_.functions.begin(), query_state_.functions.end(), function,
+                                               order);
+        const bool same_identity = existing != query_state_.functions.end() &&
+                                   existing->key.entity.value() == function.key.entity.value();
+        bool same_body = same_identity;
+        if (same_identity) {
+            const auto& old_ranges = existing->body.ranges();
+            const auto& new_ranges = function.body.ranges();
+            same_body = old_ranges.size() == new_ranges.size() &&
+                        std::ranges::equal(old_ranges, new_ranges, [](const auto& left, const auto& right) {
+                            return left.start == right.start && left.end == right.end;
+                        });
+        }
+        if (!same_body) {
+            telemetry::log(telemetry::Severity::warning, "rpc",
+                           "A scoped function mutation changed model membership; rebuilding canonical indexes",
+                           std::array{telemetry::Field{"recode.rpc.model.refresh_reason",
+                                                       std::string{"function_body_or_identity_changed"}}});
+            refresh_model();
+            span.attribute("recode.rpc.model.full_refresh_fallback", true);
+            span.result("full_refresh_fallback");
+            return;
+        }
+
+        // Metadata-only edits leave body membership unchanged. Reuse its already-derived CFG and instruction starts;
+        // rebuilding blocks here would scan the complete instruction snapshot for one edited function.
+        if (!function.listing_state_stale && !existing->listing_state_stale) {
+            function.instruction_starts = std::move(existing->instruction_starts);
+            function.blocks = std::move(existing->blocks);
+            span.attribute("recode.rpc.model.reused_basic_block_count",
+                           static_cast<std::int64_t>(function.blocks.size()));
+        } else {
+            span.attribute("recode.rpc.model.reused_basic_block_count", std::int64_t{0});
+        }
+        *existing = std::move(function);
+        query_state_.project_query = live_query;
+        listing_state_.listing_version = query->current_revision().value;
+        span.attribute("recode.rpc.model.full_refresh_fallback", false);
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(query->current_revision().value));
+        span.result("updated_one_function");
+    }
+
+    /// Updates the Listing revision and evicts one address's low-P-Code DTO after a routine instruction override.
+    /// @param address Program address whose candidate P-Code changed.
+    /// @throws RpcError when the active project query cannot provide a current revision.
+    void refresh_instruction_override(const core::Address& address) {
+        telemetry::Span span{"rpc.model.instruction_override.refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.rpc.model.updated_instruction_count", std::int64_t{1});
+        if (!project_state_.facade)
+            throw RpcError{-32001, "Cannot refresh an instruction override because no project is open."};
+        const auto live_query = project_state_.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Cannot refresh an instruction override because the project query is unavailable."};
+        const auto cache_key = address_string(address);
+        if (const auto cached = query_state_.instruction_pcode_cache.find(cache_key);
+            cached != query_state_.instruction_pcode_cache.end()) {
+            query_state_.instruction_pcode_cache_order.erase(cached->second.recent_position);
+            query_state_.instruction_pcode_cache.erase(cached);
+        }
+        query_state_.project_query = live_query;
+        listing_state_.listing_version = query->current_revision().value;
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(query->current_revision().value));
+        span.result("updated_one_instruction");
+    }
+
+    /// Rebuilds all indexed views after a lifecycle or candidate-membership change, then releases derived source caches.
+    void refresh_model() {
         query_state_.project_query.reset();
         query_state_.instructions.clear();
         query_state_.memory_regions.clear();
@@ -1526,22 +1641,8 @@ private:
         // Materialize the shared function view from that projection when this project has no native function events.
         if (query_state_.functions.empty() && !project_state_.descriptor.migrationFormat.empty())
             query_state_.functions = migrated_function_snapshots(*query);
-        for (auto& function : query_state_.functions) {
-            if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
-                rename != source_state_.function_renames.end())
-                function.name = rename->second.second;
-            if (function.signature)
-                for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
-                    const auto id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                    if (const auto rename = source_state_.variable_renames.find(id);
-                        rename != source_state_.variable_renames.end())
-                        function.signature->parameters[index].name = rename->second.second;
-                }
-            for (auto& variable : function.variables)
-                if (const auto rename = source_state_.variable_renames.find(variable.id.value());
-                    rename != source_state_.variable_renames.end())
-                    variable.name = rename->second.second;
-        }
+        for (auto& function : query_state_.functions)
+            apply_function_source_overlays(function);
         query_state_.instructions = query->instructions();
         query_state_.memory_regions = query->memory_regions();
         // Only loader-owned PE image regions are section boundaries; debugger/trace ranges are a separate feature.
@@ -1587,14 +1688,10 @@ private:
         }
         for (std::size_t index = 0; index < query_state_.instructions.size(); ++index)
             query_state_.instruction_index_by_address.try_emplace(query_state_.instructions[index].key.address, index);
-        if (!preserve_source_artifacts) {
-            source_state_.repository.clear_artifacts();
-            source_state_.recovered_function_signatures.clear();
-            source_state_.materialized_function_ids.clear();
-        }
-        // Scoped source edits retain the global inventory; full model replacement clears derived state with artifacts.
-        if (!preserve_source_artifacts)
-            source_state_.repository.clear_generated_global_symbols();
+        source_state_.repository.clear_artifacts();
+        source_state_.recovered_function_signatures.clear();
+        source_state_.materialized_function_ids.clear();
+        source_state_.repository.clear_generated_global_symbols();
         rebuild_listing_rows();
         // Keep the document identity and revision current even while a newly opened project has no decoded rows yet.
         // Listing callers use these values to request the first page and to detect stale background snapshots.
@@ -2878,6 +2975,10 @@ private:
             [this](const auto& function, const auto& artifact) {
                 return source_rpc_.publish_queued_function_source(function, artifact);
             });
+        project_state_.facade->set_generated_source_function_invalidator(
+            [this](std::span<const std::string> function_ids) {
+                source_rpc_.invalidate_queued_function_sources(function_ids);
+            });
         project_state_.facade->set_generated_project_headers_publisher(
             [this] { return source_rpc_.publish_project_headers(); });
         // Reopened migrated projects rebuild their native memory/decoder context before queue admission.
@@ -3775,13 +3876,13 @@ private:
                 [this, project_query](const core::FunctionSnapshot& function, std::string_view source) {
                     return source_rpc_.function_signature_for_source(function, source, project_query);
                 },
-            .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
+            .refresh_model = [this] { refresh_model(); },
+            .refresh_function_snapshot =
+                [this](std::string_view function_id) { refresh_function_snapshot(function_id); },
+            .refresh_instruction_override =
+                [this](const core::Address& address) { refresh_instruction_override(address); },
             .invalidate_function_source_artifacts =
                 [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
-            .materialize_function_source = [this](std::string_view function_id) {
-                // Interactive signature edits must republish their own source without starting project-wide work.
-                return source_rpc_.refresh_source_entity(object({{"entityId", std::string{function_id}}}));
-            },
             .type_mutation_result =
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
                     return source_rpc_.type_mutation_result(std::move(id), revision, std::move(affected_type_id));
@@ -4674,8 +4775,9 @@ private:
                            static_cast<std::int64_t>(revision_retry_count));
             span.attribute("recode.listing.data_type.kind", listing_data_type_kind(type->kind));
             span.attribute("recode.listing.data_type.size", static_cast<std::int64_t>(type->size));
-            // The selected type changes the logical data interpretation; rebuild bounded row indexes at its revision.
-            refresh_model(true);
+            // The live SQLite query decorates typed rows on demand; this event does not change cached code or symbols.
+            if (committed->committed_revision)
+                listing_state_.listing_version = committed->committed_revision->value;
             span.result("committed");
             return object({{"entityId", data_object_id},
                            {"changedFiles", JsonValue::Array{}},

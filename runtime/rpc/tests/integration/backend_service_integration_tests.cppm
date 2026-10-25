@@ -149,7 +149,7 @@ protected:
             test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
             test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal") ||
             test_name.starts_with("ListingMaterializesDenseInstructions") || test_name.starts_with("DependentLookup") ||
-            test_name == "SnapshotTargetMetadataRetainsUndefinedEightAbiWidth" ||
+            test_name == "SnapshotTargetMetadataUsesPdbRecoveredMemberAbi" ||
             test_name == "GeneratedFunctionParameterRenameUsesStableSourceMapIdentity" ||
             test_name == "RepeatedImplicitParameterRenamePreservesCanonicalName" ||
             test_name == "GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity" ||
@@ -252,23 +252,425 @@ protected:
     /// @return A refreshed generated-source tree whose function artifacts have been materialized.
     /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
     [[nodiscard]] static JsonValue wait_for_generated_source_tree() {
-        const auto initial_tree = service().handle(
+        return wait_for_generated_source_tree(service());
+    }
+
+    /// Waits for the asynchronous source worker owned by an explicit backend service.
+    /// @param backend Backend whose project should materialize its generated source artifacts.
+    /// @param timeout Maximum time allowed for queued source work to finish.
+    /// @return A refreshed generated-source tree whose function artifacts have been materialized.
+    /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
+    [[nodiscard]] static JsonValue wait_for_generated_source_tree(BackendService& backend,
+                                                                 std::chrono::seconds timeout = std::chrono::seconds{60}) {
+        const auto initial_tree = backend.handle(
             "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
         // A completed or unanalyzed project has no queued worker to wait for, so preserve its current manifest.
         if (!initial_tree.at("generationPending").boolean())
             return initial_tree;
 
-        auto status = service().handle("source/tree/status", object({}));
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+        auto status = backend.handle("source/tree/status", object({}));
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         // Poll only this asynchronous boundary; source-tree queries are intentionally nonblocking.
         while ((status.at("state").string() == "queued" || status.at("state").string() == "running") &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds{25});
-            status = service().handle("source/tree/status", object({}));
+            status = backend.handle("source/tree/status", object({}));
         }
         if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
             throw std::runtime_error("Generated source worker did not complete successfully: " + status.stringify());
-        return service().handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+        return backend.handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    }
+
+    /// Waits until the durable publisher has written one function's invalidated source pair.
+    /// @param function_id Stable identity of the function whose source output must become current.
+    /// @return A source-tree snapshot reporting the selected function source as materialized.
+    /// @throws std::runtime_error If the function is absent or queue publication does not finish in time.
+    [[nodiscard]] static JsonValue wait_for_function_source_files(std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        JsonValue last_task_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_task_page = service().handle(
+                "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
+            const JsonValue* latest_task = nullptr;
+            for (const auto& task : last_task_page.at("tasks").array()) {
+                if (task.at("functionId").string() != function_id ||
+                    task.at("kind").string() != "decompile_function")
+                    continue;
+                if (latest_task == nullptr || task.at("taskId").integer() > latest_task->at("taskId").integer())
+                    latest_task = &task;
+            }
+            if (latest_task != nullptr) {
+                const auto task_status = latest_task->at("status").string();
+                if (task_status == "pending" || task_status == "running" || task_status == "retry_wait") {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    continue;
+                }
+                if (task_status == "failed" || task_status == "cancelled" || task_status == "superseded")
+                    throw std::runtime_error("Latest source task ended as " + task_status + ": " +
+                                             latest_task->stringify());
+            }
+            auto tree = service().handle("source/tree", object({}));
+            const auto source_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-source" &&
+                       file.at("entityId").string() == function_id;
+            });
+            if (source_file == tree.at("files").array().end())
+                throw std::runtime_error("Generated source inventory does not contain function " +
+                                         std::string{function_id});
+            if (source_file->at("materialized").boolean())
+                return tree;
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        const auto source_status = service().handle("source/tree/status", object({}));
+        const auto queue_status = service().handle("taskQueue/status", object({}));
+        throw std::runtime_error("Timed out waiting for durable source publication for " +
+                                 std::string{function_id} + "; source status=" + source_status.stringify() +
+                                 "; queue status=" + queue_status.stringify() + "; function tasks=" +
+                                 last_task_page.stringify());
+    }
+
+    /// Confirms a source refresh has a durable queue record without waiting for its asynchronous worker.
+    /// @param function_id Stable identity of the function whose generated files were requested.
+    /// @return Queue record for the selected function after source refresh admission.
+    /// @throws std::runtime_error when the RPC returns without retaining the requested work in task history.
+    [[nodiscard]] static JsonValue function_source_task(std::string_view function_id) {
+        const auto page = service().handle(
+            "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
+        const auto task = std::ranges::find_if(page.at("tasks").array(), [&](const auto& candidate) {
+            return candidate.at("functionId").string() == function_id;
+        });
+        if (task == page.at("tasks").array().end())
+            throw std::runtime_error("No durable queue record exists for function " + std::string{function_id} +
+                                     ": " + page.stringify());
+        return *task;
+    }
+
+    /// Waits for a dependent function task updated after an asynchronous source mutation to publish both files.
+    /// @param function_id Stable function identity whose generated source should reflect the mutation.
+    /// @param updated_after_unix_ms Lower bound captured immediately before the mutation RPC.
+    /// @return The completed durable source task that ran after the mutation was requested.
+    /// @throws std::runtime_error when the bounded wait expires or the latest matching task fails.
+    [[nodiscard]] static JsonValue wait_for_function_source_task_after(std::string_view function_id,
+                                                                       std::int64_t updated_after_unix_ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        JsonValue last_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_page = service().handle(
+                "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}},
+                                          {"limit", std::int64_t{100}}}));
+            const JsonValue* latest = nullptr;
+            for (const auto& task : last_page.at("tasks").array()) {
+                if (task.at("functionId").string() != function_id ||
+                    task.at("kind").string() != "decompile_function" ||
+                    task.at("updatedAtMs").integer() < updated_after_unix_ms)
+                    continue;
+                if (latest == nullptr || task.at("taskId").integer() > latest->at("taskId").integer())
+                    latest = &task;
+            }
+            if (latest != nullptr) {
+                const auto status = latest->at("status").string();
+                if (status == "completed")
+                    return *latest;
+                if (status == "failed" || status == "cancelled")
+                    throw std::runtime_error("Dependent source task ended as " + status + ": " + latest->stringify());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for a post-mutation source task for " +
+                                 std::string{function_id} + ": " + last_page.stringify());
+    }
+
+    /// Waits for the latest durable decompilation task for one function to reach a terminal outcome.
+    /// @param backend Backend that received the original request.
+    /// @param function_id Stable function identity whose decompilation task is pending.
+    /// @param deadline Shared bounded deadline for the caller's retry loop.
+    /// @throws std::runtime_error if the task fails or does not complete before the deadline.
+    static void wait_for_decompilation_task(BackendService& backend, std::string_view function_id,
+                                            std::chrono::steady_clock::time_point deadline) {
+        JsonValue last_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_page = backend.handle("taskQueue/list", object({{"limit", std::int64_t{100}},
+                                                                   {"status", "all"},
+                                                                   {"functionIdPrefix", std::string{function_id}}}));
+            const JsonValue* newest_task{};
+            for (const auto& candidate : last_page.at("tasks").array()) {
+                if (candidate.at("functionId").string() != function_id ||
+                    candidate.at("kind").string() != "decompile_function")
+                    continue;
+                if (newest_task == nullptr || candidate.at("taskId").integer() > newest_task->at("taskId").integer())
+                    newest_task = &candidate;
+            }
+            if (newest_task != nullptr) {
+                const auto status = newest_task->at("status").string();
+                if (status == "completed")
+                    return;
+                if (status == "failed" || status == "cancelled" || status == "superseded") {
+                    const auto* task_error = newest_task->find("lastError");
+                    const auto detail = task_error != nullptr && task_error->is_string() ? task_error->string() : status;
+                    throw std::runtime_error("Decompilation task for " + std::string{function_id} + " ended as " +
+                                             detail);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for the decompilation task for " + std::string{function_id} +
+                                 ": " + last_page.stringify());
+    }
+
+    /// Extracts the function identity from the backend's documented asynchronous-source response.
+    /// @param message RPC error text returned while a generated-source artifact is pending.
+    /// @return Stable function ID when the error describes queued source generation; empty otherwise.
+    [[nodiscard]] static std::optional<std::string> queued_function_id(std::string_view message,
+                                                                      std::string_view queued_prefix) {
+        if (!message.starts_with(queued_prefix))
+            return std::nullopt;
+        message.remove_prefix(queued_prefix.size());
+        const auto end = message.find_first_of(" \t\r\n");
+        const auto function_id = message.substr(0U, end);
+        constexpr std::string_view identity_prefix{"function-"};
+        const auto is_decimal = [](std::string_view value) {
+            return !value.empty() && std::ranges::all_of(value, [](char character) {
+                       return character >= '0' && character <= '9';
+                   });
+        };
+        if (function_id.starts_with(identity_prefix) && is_decimal(function_id.substr(identity_prefix.size())))
+            return std::string{function_id};
+
+        constexpr std::string_view imported_identity_prefix{"function:"};
+        if (!function_id.starts_with(imported_identity_prefix))
+            return std::nullopt;
+        const auto imported_identity = function_id.substr(imported_identity_prefix.size());
+        const auto separator = imported_identity.find(':');
+        if (separator == std::string_view::npos)
+            return std::nullopt;
+        const auto address = imported_identity.substr(0U, separator);
+        if (!address.starts_with("0x") || address.size() <= 2U ||
+            !std::ranges::all_of(address.substr(2U), [](char character) {
+                return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                       (character >= 'A' && character <= 'F');
+            }) ||
+            !is_decimal(imported_identity.substr(separator + 1U)))
+            return std::nullopt;
+        return std::string{function_id};
+    }
+
+    /// Extracts the function identity from a generated-source queue response.
+    /// @param message RPC error text returned while a generated-source artifact is pending.
+    /// @return Stable function ID when the documented queue response is present; empty otherwise.
+    [[nodiscard]] static std::optional<std::string> queued_source_function_id(std::string_view message) {
+        return queued_function_id(message, "Function source is queued for asynchronous generation: ");
+    }
+
+    /// Waits for the durable worker when a nonblocking decompiler read reports that source was queued.
+    /// @param backend Backend that received the original decompiler request.
+    /// @param function_id Stable function identity whose decompiler document is requested.
+    /// @return The completed decompiler document after its queued task publishes the artifact.
+    /// @throws std::exception for any failure other than the documented asynchronous-pending response.
+    [[nodiscard]] static JsonValue decompiler_get_when_ready(BackendService& backend,
+                                                              std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("decompiler/get", object({{"functionId", std::string{function_id}}}));
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for generated decompiler source for " +
+                                 std::string{function_id} + ": " + last_pending_error);
+    }
+
+    /// Retries a function source-map read after its documented asynchronous artifact-generation response.
+    /// @param backend Backend that received the original source-map request.
+    /// @param params Source-map request containing the generated document path.
+    /// @param function_id Stable identity of the function represented by that document.
+    /// @return The resolved map after the function's durable artifact is available.
+    /// @throws std::exception for failures other than the asynchronous-pending response.
+    [[nodiscard]] static JsonValue source_map_when_ready(BackendService& backend, const JsonValue& params,
+                                                         std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("source/map", params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for the generated source map for " + std::string{function_id} +
+                                 ": " + last_pending_error);
+    }
+
+    /// Retries a generated function symbol-resolution request while its asynchronous artifact is pending.
+    /// @param backend Backend that received the original source-symbol request.
+    /// @param params Source-symbol request containing the document path and cursor position.
+    /// @param function_id Stable identity of the function represented by that document.
+    /// @return The resolved source symbol after its function artifact is available.
+    /// @throws std::exception for failures other than the asynchronous-pending response.
+    [[nodiscard]] static JsonValue source_resolve_symbol_when_ready(BackendService& backend, const JsonValue& params,
+                                                                    std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("source/resolveSymbol", params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting to resolve a generated source symbol for " +
+                                 std::string{function_id} + ": " + last_pending_error);
+    }
+
+    /// Retries one single-function RPC after the documented generated-source pending response.
+    /// @param backend Backend that received the original request.
+    /// @param method RPC method that reads or mutates the selected function's generated source state.
+    /// @param params Original RPC parameters, replayed only after the prior call failed before source became ready.
+    /// @param function_id Stable identity of the function whose source task is pending.
+    /// @return The RPC response once the function's durable artifact is available.
+    /// @throws std::exception for failures other than the asynchronous-pending response.
+    [[nodiscard]] static JsonValue function_source_rpc_when_ready(BackendService& backend, std::string_view method,
+                                                                  const JsonValue& params,
+                                                                  std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle(method, params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for function source before " + std::string{method} + " on " +
+                                 std::string{function_id} + ": " + last_pending_error);
+    }
+
+    /// Retries a High-Pcode read only after its requested function's durable task has completed.
+    /// @param backend Backend that received the request.
+    /// @param params Single-function `highPcode/get` request.
+    /// @return The completed High-Pcode graph.
+    /// @throws std::exception for non-pending failures, task failures, or timeout.
+    [[nodiscard]] static JsonValue high_pcode_get_when_ready(BackendService& backend, const JsonValue& params) {
+        const auto* requested_function = params.find("functionId");
+        if (requested_function == nullptr || !requested_function->is_string())
+            throw std::invalid_argument("The test helper requires a single-function highPcode/get request");
+        const auto& function_id = requested_function->string();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("highPcode/get", params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for the High-Pcode graph for " + function_id + ": " +
+                                 last_pending_error);
+    }
+
+    /// Retries a snapshot capture after its target or a directly called function is queued for decompilation.
+    /// @param backend Backend that owns the trace and snapshot project.
+    /// @param params Single-target `traceTestSnapshot/create` request.
+    /// @return Snapshot capture result after the target's durable decompilation has completed.
+    /// @throws std::exception for non-pending RPC failures, failed queue work, or timeout.
+    [[nodiscard]] static JsonValue trace_test_snapshot_create_when_ready(BackendService& backend,
+                                                                         const JsonValue& params) {
+        const auto* requested_function = params.find("functionId");
+        if (requested_function == nullptr || !requested_function->is_string())
+            throw std::invalid_argument("The test helper only retries single-function snapshot requests");
+
+        const auto& function_id = requested_function->string();
+        constexpr std::string_view queued_target_message{
+            "The function snapshot is queued for asynchronous decompilation"};
+        constexpr std::string_view queued_callee_prefix{
+            "Snapshot callee graph is queued for asynchronous decompilation: "};
+        const auto pending_function_id = [&](const JsonValue& result) -> std::optional<std::string> {
+            const auto* targets = result.find("targets");
+            if (targets == nullptr || !targets->is_array())
+                return std::nullopt;
+            for (const auto& target : targets->array()) {
+                const auto* status = target.find("status");
+                const auto* diagnostics = target.find("diagnostics");
+                if (status == nullptr || !status->is_string() || status->string() != "failed" ||
+                    diagnostics == nullptr || !diagnostics->is_array())
+                    continue;
+                for (const auto& diagnostic : diagnostics->array()) {
+                    const auto* message = diagnostic.find("message");
+                    if (message == nullptr || !message->is_string())
+                        continue;
+                    if (message->string().find(queued_target_message) != std::string::npos)
+                        return std::string{function_id};
+                    if (const auto queued_id = queued_function_id(message->string(), queued_callee_prefix))
+                        return queued_id;
+                }
+            }
+            return std::nullopt;
+        };
+
+        // Schema preparation consumes the already published decompiler artifact. Waiting first avoids reopening and
+        // replaying the trace for each pending response from traceTestSnapshot/create.
+        static_cast<void>(decompiler_get_when_ready(backend, function_id));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        JsonValue result;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                result = backend.handle("traceTestSnapshot/create", params);
+            } catch (const std::exception& error) {
+                const auto queued_id = queued_source_function_id(error.what());
+                if (!queued_id)
+                    throw;
+                wait_for_decompilation_task(backend, *queued_id, deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                continue;
+            }
+            const auto queued_id = pending_function_id(result);
+            if (!queued_id)
+                return result;
+            wait_for_decompilation_task(backend, *queued_id, deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Snapshot decompilation remained queued before capture for " + function_id +
+                                 ": " + result.stringify());
+    }
+
+    /// Waits for preceding test cases' decompilation work so a fresh analyzer read can admit its listing scope.
+    /// The RPC integration fixture shares one service across cases; background workers from a source-generation case
+    /// can otherwise pin enough listing chunks to starve the next case's sequential analysis read.
+    /// @throws std::runtime_error If queued work does not drain before the bounded wait expires.
+    static void wait_for_background_decompilation_to_drain() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{120};
+        JsonValue last_status;
+        do {
+            last_status = service().handle("taskQueue/status", object({}));
+            const auto& counts = last_status.at("counts");
+            if (counts.at("pending").integer() == 0 && counts.at("running").integer() == 0 &&
+                counts.at("retryWait").integer() == 0 && !last_status.at("backfill").at("leaseActive").boolean())
+                return;
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("Timed out waiting for earlier RPC decompilation tasks to drain: " +
+                                 last_status.stringify());
     }
 
     /// Runs the shared native-facts profile once without coupling general RPC queries to DIA COM registration.
@@ -279,6 +681,7 @@ protected:
             return analysis_error_.empty();
         analysis_error_.clear();
         try {
+            wait_for_background_decompilation_to_drain();
             const auto catalog = service().handle("analysis/catalog", object({}));
             JsonValue::Array analyzer_ids;
             for (const auto& analyzer : catalog.array()) {
@@ -326,6 +729,7 @@ protected:
                 return true;
             auto pdb_path = fixture_path_;
             pdb_path.replace_extension(".pdb");
+            wait_for_background_decompilation_to_drain();
             analysis_result_ = start_analysis_when_idle(
                 object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
                         {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()},

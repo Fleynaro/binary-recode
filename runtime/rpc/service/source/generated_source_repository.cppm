@@ -513,6 +513,54 @@ public:
         return generated_global_symbols_;
     }
 
+    /// Finds one global declaration in the bounded function-artifact LRU without scanning the project function list.
+    /// @param symbol_id Stable generated global identity to recover from a cached artifact.
+    /// @return The newest cached declaration that mentions the identity, or no value after LRU eviction.
+    [[nodiscard]] std::optional<GeneratedGlobalSymbol>
+    find_cached_global_symbol(std::string_view symbol_id) const {
+        std::vector<GeneratedArtifactHandle> artifacts;
+        {
+            const std::scoped_lock lock{mutex_};
+            artifacts.reserve(recent_artifact_keys_.size());
+            for (const auto& key : recent_artifact_keys_)
+                if (const auto artifact = artifacts_.find(key); artifact != artifacts_.end())
+                    artifacts.push_back(make_artifact_handle(artifact->second));
+        }
+        // The LRU is deliberately capped at 128 artifacts and 64 MiB; this lookup never scales with project size.
+        for (const auto& artifact : artifacts) {
+            const auto found = std::ranges::find(artifact->globals, symbol_id, &GeneratedGlobalSymbol::id);
+            if (found != artifact->globals.end())
+                return *found;
+        }
+        return std::nullopt;
+    }
+
+    /// Copies the retained global snapshot and merges declarations from the bounded function-artifact LRU.
+    /// @return A transient global inventory containing retained symbols and currently cached artifact discoveries.
+    [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol> collect_cached_global_symbols() const {
+        GeneratedGlobalSymbolsHandle retained;
+        std::vector<GeneratedArtifactHandle> artifacts;
+        {
+            const std::scoped_lock lock{mutex_};
+            retained = generated_global_symbols_;
+            artifacts.reserve(recent_artifact_keys_.size());
+            for (const auto& key : recent_artifact_keys_)
+                if (const auto artifact = artifacts_.find(key); artifact != artifacts_.end())
+                    artifacts.push_back(make_artifact_handle(artifact->second));
+        }
+
+        std::map<std::string, GeneratedGlobalSymbol> symbols;
+        if (retained)
+            symbols = *retained;
+        for (const auto& artifact : artifacts)
+            for (const auto& symbol : artifact->globals) {
+                const auto [existing, inserted] = symbols.try_emplace(symbol.id, symbol);
+                if (!inserted && !symbol.type_id.empty())
+                    existing->second.type_id = symbol.type_id;
+            }
+        return symbols;
+    }
+
     /// Replaces the cached global-symbol view after a source artifact scan.
     /// @param symbols Complete symbol map derived from the current generated function artifacts.
     /// @throws RpcError when the aggregate symbol view exceeds its configured budget.

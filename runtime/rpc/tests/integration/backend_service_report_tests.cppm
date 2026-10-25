@@ -100,6 +100,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
 
     // Selecting only these functions guarantees fresh decompilation requests and keeps the test independent of the
     // much larger whole-corpus report-generation batch.
+    for (const auto& function_id : function_ids)
+        static_cast<void>(decompiler_get_when_ready(service(), function_id.string()));
     const auto generated =
         service().handle("function/reports/generate", object({{"functionIds", JsonValue{std::move(function_ids)}}}));
     ASSERT_EQ(generated.at("generatedFunctionCount").integer(),
@@ -124,9 +126,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     }
 
     // The same RPC path must replace a native FUN_<address> declaration when the project knows the real function name.
+    const auto named_function_id = function_id_at_entry("0x140002AB4");
+    static_cast<void>(decompiler_get_when_ready(service(), named_function_id));
     const auto named_function = service().handle(
         "function/reports/generate",
-        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x140002AB4")}}}));
+        object({{"functionIds", JsonValue::Array{named_function_id}}}));
     ASSERT_EQ(named_function.at("generatedFunctionCount").integer(), 1) << named_function.stringify();
     const auto& named_markdown = named_function.at("reports").array().front().at("markdown").string();
     const auto c_fence_start = named_markdown.find("```c", named_markdown.find("## Decompiled C"));
@@ -139,9 +143,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     EXPECT_EQ(named_c_source.find("FUN_140002AB4("), std::string_view::npos) << named_markdown;
 
     // The eight-argument fixture wraps its native declaration, so this RPC check protects name propagation across lines.
+    const auto multiline_named_function_id = function_id_at_entry("0x140001BF0");
+    static_cast<void>(decompiler_get_when_ready(service(), multiline_named_function_id));
     const auto multiline_named_function = service().handle(
         "function/reports/generate",
-        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x140001BF0")}}}));
+        object({{"functionIds", JsonValue::Array{multiline_named_function_id}}}));
     ASSERT_EQ(multiline_named_function.at("generatedFunctionCount").integer(), 1)
         << multiline_named_function.stringify();
     const auto& multiline_named_markdown = multiline_named_function.at("reports").array().front().at("markdown").string();
@@ -167,9 +173,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
 
     // This larger function ends in an imported tail branch, but its own zero-parameter ABI is not TerminateProcess's
     // ABI. Its two values must remain sourced from the caller body until an imported prototype is available.
+    const auto watson_id = function_id_at_entry("0x14000299C");
+    static_cast<void>(decompiler_get_when_ready(service(), watson_id));
     const auto watson = service().handle(
         "function/reports/generate",
-        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x14000299C")}}}));
+        object({{"functionIds", JsonValue::Array{watson_id}}}));
     ASSERT_EQ(watson.at("generatedFunctionCount").integer(), 1) << watson.stringify();
     ASSERT_EQ(watson.at("reports").array().size(), 1U);
     const auto& watson_markdown = watson.at("reports").array().front().at("markdown").string();
@@ -195,6 +203,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
         static_cast<void>(expected_non_void_return);
         crt_function_ids.emplace_back(function_id_at_entry(address));
     }
+    for (const auto& function_id : crt_function_ids)
+        static_cast<void>(decompiler_get_when_ready(service(), function_id.string()));
     const auto crt_reports = service().handle(
         "function/reports/generate", object({{"functionIds", JsonValue{std::move(crt_function_ids)}}}));
     ASSERT_EQ(crt_reports.at("generatedFunctionCount").integer(),
@@ -297,6 +307,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
     JsonValue::Array member_function_ids;
     for (const auto& member : member_namespaces)
         member_function_ids.emplace_back(function_id_at_entry(std::get<0>(member)));
+    for (const auto& function_id : member_function_ids)
+        static_cast<void>(decompiler_get_when_ready(service(), function_id.string()));
     const auto member_reports = service().handle(
         "function/reports/generate", object({{"functionIds", JsonValue{std::move(member_function_ids)}}}));
     ASSERT_EQ(member_reports.at("generatedFunctionCount").integer(), 3) << member_reports.stringify();
@@ -366,9 +378,11 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesNamedExpo
     ASSERT_TRUE(queue_has_started_work(queue))
         << "Initial dependency backfill did not release decompilation workers: " << queue.stringify();
 
+    const auto target_function_id = function_id_at_entry("0x140001000");
+    static_cast<void>(decompiler_get_when_ready(service(), target_function_id));
     const auto report = service().handle(
         "function/reports/generate",
-        object({{"functionIds", JsonValue::Array{function_id_at_entry("0x140001000")}}}));
+        object({{"functionIds", JsonValue::Array{target_function_id}}}));
     ASSERT_EQ(report.at("generatedFunctionCount").integer(), 1) << report.stringify();
     ASSERT_EQ(report.at("reports").array().size(), 1U);
     const auto& markdown = report.at("reports").array().front().at("markdown").string();

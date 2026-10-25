@@ -433,14 +433,35 @@ TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTo
                                                                                  *removed_string_search));
     EXPECT_EQ(removed_string_search->total_count, 0U);
     EXPECT_TRUE(removed_string_search->matches.empty());
+
+    // Replacing an ordinary typed object must not ask FTS5 to delete a posting that was never indexed.
+    auto updated_selected_value = selected_value;
+    updated_selected_value.type = core::DataTypeId{"u64"};
+    updated_selected_value.display = "u64";
+    const auto update_selected = core::events::data_object_state_changed(project, updated_selected_value, correlation);
+    const auto updated = coordinator.commit(project, std::span{&update_selected, 1U});
+    ASSERT_TRUE(updated) << (updated ? "" : updated.error().message);
+    const auto after_update_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::data_objects}, 0U, 8U);
+    ASSERT_TRUE(after_update_page) << (after_update_page ? "" : after_update_page.error().message);
+    ASSERT_EQ(after_update_page->total_count, 1U);
+    const auto* updated_rows = std::get_if<std::vector<core::DataObject>>(&after_update_page->rows);
+    ASSERT_NE(updated_rows, nullptr);
+    ASSERT_EQ(updated_rows->size(), 1U);
+    EXPECT_EQ(updated_rows->front().type, core::DataTypeId{"u64"});
+    EXPECT_EQ(updated_rows->front().display, "u64");
+
+    // Removing the same non-string object exercises the matching FTS guard on the tombstone path.
+    const auto remove_selected = core::events::data_object_removed(project, updated_selected_value.id, correlation,
+                                                                    "remove-typed-data-candidate-b");
+    const auto selected_removed = coordinator.commit(project, std::span{&remove_selected, 1U});
+    ASSERT_TRUE(selected_removed) << (selected_removed ? "" : selected_removed.error().message);
     const auto after_removal = projection->data_objects();
-    ASSERT_EQ(after_removal.size(), 1U);
-    EXPECT_EQ(after_removal.front().id, selected_value.id);
+    EXPECT_TRUE(after_removal.empty());
     const auto rebuilt = coordinator.rebuild(project);
     ASSERT_TRUE(rebuilt) << (rebuilt ? "" : rebuilt.error().message);
     const auto after_replay = projection->data_objects();
-    ASSERT_EQ(after_replay.size(), 1U);
-    EXPECT_EQ(after_replay.front().id, selected_value.id);
+    EXPECT_TRUE(after_replay.empty());
     storage::SqliteEntityQuery replayed_query{*string_connection, *event_log, project, projection->current_revision()};
     const auto replayed_string_search = replayed_query.string_text_search_page(string_search_request);
     ASSERT_TRUE(replayed_string_search) << (replayed_string_search ? "" : replayed_string_search.error().message);

@@ -217,6 +217,12 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchPdbDebuggingCrossesTheInjected
     const std::filesystem::path library{RECODE_RUNTIME_PATCH_DLL_PATH};
     const std::filesystem::path executable_source{RECODE_RUNTIME_PATCH_DEBUGGEE_SOURCE_PATH};
     const std::filesystem::path library_source{RECODE_RUNTIME_PATCH_DLL_SOURCE_PATH};
+    auto executable_pdb = executable;
+    executable_pdb.replace_extension(".pdb");
+    auto library_pdb = library;
+    library_pdb.replace_extension(".pdb");
+    if (!std::filesystem::is_regular_file(executable_pdb) || !std::filesystem::is_regular_file(library_pdb))
+        GTEST_SKIP() << "Native PDB debugger coverage requires PDB output; this build has no fixture PDBs";
     ASSERT_TRUE(std::filesystem::is_regular_file(executable)) << executable;
     ASSERT_TRUE(std::filesystem::is_regular_file(library)) << library;
     ASSERT_TRUE(std::filesystem::is_regular_file(executable_source)) << executable_source;

@@ -104,6 +104,28 @@ protected:
         }
     }
 
+    /// Waits for full source-tree generation before comparing every report's C section with its oracle snapshot.
+    /// @return The completed source manifest.
+    /// @throws std::runtime_error If queued generation fails or does not finish within five minutes.
+    [[nodiscard]] recode::runtime::rpc::JsonValue wait_for_generated_source_tree() {
+        auto tree = service().handle(
+            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
+        if (!tree.at("generationPending").boolean())
+            return tree;
+
+        auto status = service().handle("source/tree/status", recode::runtime::rpc::object({}));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+        while ((status.at("state").string() == "queued" || status.at("state").string() == "running") &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            status = service().handle("source/tree/status", recode::runtime::rpc::object({}));
+        }
+        if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
+            throw std::runtime_error("Full native function source generation did not complete: " + status.stringify());
+        return service().handle(
+            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    }
+
     /// Owns the project image used for both the PE and its adjacent analyzer PDB.
     std::filesystem::path fixture_path_;
     /// Owns persistent runtime state until the backend is destroyed during teardown.
@@ -299,6 +321,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto analysis = start_analysis_when_idle(
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
+    static_cast<void>(wait_for_generated_source_tree());
     const auto reports = service().handle("function/reports/generate", object({}));
     const auto workspace = service().handle("workspace/load", object({}));
     const auto& image = workspace.at("image");

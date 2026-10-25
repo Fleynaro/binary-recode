@@ -67,6 +67,40 @@ TEST(RuntimeRpcGeneratedSourceRepository, CachesArtifactsAndInvalidatesOneFuncti
     EXPECT_TRUE(repository.contains_artifact("FUN_10000:7"));
 }
 
+/// Verifies global declarations can be recovered from the bounded artifact LRU when the retained inventory is stale.
+TEST(RuntimeRpcGeneratedSourceRepository, RecoversGlobalsFromBoundedArtifactCache) {
+    source::GeneratedSourceRepository repository;
+    const source::GeneratedGlobalSymbol stale_only_symbol{"global.ram.0x2000", "later_global", "type.uint4", "ram",
+                                                          0x2000U, 4U};
+    const auto artifact = repository.get_or_create_artifact("FUN_2000:source", [&] {
+        source::GeneratedFunctionArtifact value;
+        value.globals.push_back(stale_only_symbol);
+        return value;
+    });
+    ASSERT_TRUE(artifact);
+
+    std::map<std::string, source::GeneratedGlobalSymbol> incomplete_inventory;
+    incomplete_inventory.emplace(
+        "global.ram.0x1000",
+        source::GeneratedGlobalSymbol{"global.ram.0x1000", "existing_global", "type.uint4", "ram", 0x1000U, 4U});
+    repository.set_generated_global_symbols(std::move(incomplete_inventory));
+
+    const auto recovered = repository.find_cached_global_symbol(stale_only_symbol.id);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->name, stale_only_symbol.name);
+    EXPECT_EQ(recovered->type_id, stale_only_symbol.type_id);
+
+    const auto merged = repository.collect_cached_global_symbols();
+    ASSERT_EQ(merged.size(), 2U);
+    EXPECT_TRUE(merged.contains(stale_only_symbol.id));
+    EXPECT_TRUE(merged.contains("global.ram.0x1000"));
+
+    repository.set_generated_global_symbols(merged);
+    const auto repaired = repository.generated_global_symbols();
+    ASSERT_TRUE(repaired);
+    EXPECT_TRUE(repaired->contains(stale_only_symbol.id));
+}
+
 /// Verifies concurrent report readers can publish independent immutable artifacts through one bounded repository.
 TEST(RuntimeRpcGeneratedSourceRepository, PublishesIndependentArtifactsConcurrently) {
     source::GeneratedSourceRepository repository;

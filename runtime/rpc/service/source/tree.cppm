@@ -277,8 +277,6 @@ struct SourceTreeContext final {
     SourceTreeGenerationStatus function_generation;
     /// Renders one type file from its bound canonical descriptor sequence.
     std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
-    /// Queues and awaits missing function source/header pairs when this request can materialize them.
-    std::function<void()> prepare_function_artifacts;
     /// Reports whether a native/presentation artifact exists for diagnostics when files are unexpectedly missing.
     std::function<bool(const core::FunctionSnapshot&)> function_artifact_available;
     /// Reports whether the function source and header pair was already published to disk.
@@ -327,7 +325,7 @@ public:
                 }
             }
         } outcome_guard{span, failure_stage};
-        if (!context.render_type_file || !context.prepare_function_artifacts || !context.function_artifact_available ||
+        if (!context.render_type_file || !context.function_artifact_available ||
             !context.function_files_materialized || !context.prepare_global_source)
             throw std::logic_error("Generated source-tree callbacks are not configured");
 
@@ -414,9 +412,6 @@ public:
         append_removed(removed_files, GeneratedSourceRepository::remove_stale_files(
                                           root, globals_root, global_extensions, active_global_paths, false));
 
-        // Background startup snapshots must not turn an RPC response into a project-wide decompilation barrier.
-        if (!context.function_materialization_pending && !context.function_files_are_current)
-            context.prepare_function_artifacts();
         const auto global_relative_path = GeneratedSourceRepository::global_header_relative_path();
         const auto global_source_path = root / global_relative_path;
         const bool current_global_file =

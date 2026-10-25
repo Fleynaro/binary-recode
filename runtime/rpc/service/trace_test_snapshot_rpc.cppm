@@ -38,7 +38,7 @@ namespace generated_source = recode::runtime::rpc::service::source;
 /// Supplies short-lived borrowed project facts and backend-owned path/function adapters to snapshot RPC handling.
 /// The context is valid only while BackendService holds its serialized request and state locks.
 struct TraceTestSnapshotRpcContext final {
-    /// Shared project facade used for queries, instruction decoding, and decompilation during the request.
+    /// Shared project facade used for queries, instruction decoding, and durable queue admission during the request.
     std::shared_ptr<api::ProjectFacade>& facade;
     /// Active generated-source root used to constrain test and snapshot output paths.
     const std::string& project_root;
@@ -56,8 +56,6 @@ struct TraceTestSnapshotRpcContext final {
     const std::map<core::Address, std::size_t>& function_index_by_entry;
     /// Ordered instruction positions owned by each function in the canonical query snapshot.
     const std::vector<std::vector<std::size_t>>& function_instruction_indices;
-    /// Shared publication waiter count used while this lock-held RPC waits for queued decompilation results.
-    std::atomic_uint32_t& queued_task_waiters;
     /// Backend function lookup that preserves the RPC layer's stable unknown-function diagnostic.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Backend path validator that rejects traces outside the active project's finalized trace catalog.
@@ -994,22 +992,31 @@ private:
         return context;
     }
 
-    /// Loads one complete native snapshot from the durable queue without bypassing generation fencing.
+    /// Loads an already-persisted native snapshot or requests queue work without waiting for decompilation.
     /// @param function Current function snapshot whose native artifact is required for snapshot analysis.
-    /// @return Restored native evidence or a queue, publication, or schema diagnostic.
+    /// @return Restored native evidence or a pending/queue/publication/schema diagnostic.
     [[nodiscard]] core::Result<core::Decompilation>
     durable_decompilation(const core::FunctionSnapshot& function) const {
         if (!context_.facade)
             return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "Snapshot generation requires an open project"));
-        // A publishing task must borrow this request's immutable backend snapshot rather than wait on the state lock
-        // held by the RPC that cannot finish until this durable decompilation returns.
-        QueuedTaskWaiterGuard waiter{context_.queued_task_waiters};
-        const auto artifact = context_.facade->materialize_durable_artifact(function.key.entity.value());
+        const auto artifact = context_.facade->durable_artifact(function.key.entity.value());
         if (!artifact)
             return std::unexpected(artifact.error());
+        if (!artifact->has_value()) {
+            // Snapshot RPCs can initiate native work, but they must return control to the backend while the durable
+            // worker performs it; callers can retry after the task publishes its artifact.
+            const std::vector<std::string> function_ids{function.key.entity.value()};
+            const auto queued = context_.facade->enqueue_decompilation_refresh({}, function_ids, false, false, 0);
+            if (!queued)
+                return std::unexpected(queued.error());
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "The function snapshot is queued for asynchronous decompilation",
+                "Retry snapshot generation after the function task completes."));
+        }
         try {
-            const auto envelope = JsonValue::parse(artifact->artifact_json);
+            const auto envelope = JsonValue::parse(artifact->value().artifact_json);
             return generated_source::GeneratedFunctionArtifactBuilder::restore_from_durable(function, envelope);
         } catch (const std::exception& error) {
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
@@ -1024,7 +1031,7 @@ private:
     /// @param query Immutable project view used to resolve a callee entry to its current function identity.
     /// @return Number of callees whose complete graphs were attached; unresolved callees retain ABI-only schemas.
     /// @sideeffects Requests durable queue work for callees and records bounded telemetry for fallback cases.
-    [[nodiscard]] std::size_t attach_snapshot_callee_decompilations(
+    [[nodiscard]] core::Result<std::size_t> attach_snapshot_callee_decompilations(
         test_snapshots::HighPcodeSnapshotContext& context, const snapshot_facts::SnapshotTargetFacts& target,
         const core::Decompilation& decompilation,
         const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
@@ -1056,6 +1063,12 @@ private:
                 continue;
             auto graph = durable_decompilation(*function);
             if (!graph) {
+                if (graph.error().message == "The function snapshot is queued for asynchronous decompilation")
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Snapshot callee graph is queued for asynchronous decompilation: " +
+                            function->key.entity.value(),
+                        "Retry snapshot generation after the function task completes."));
                 telemetry::log(telemetry::Severity::warning, "rpc",
                                "Snapshot callee graph is unavailable; retaining its ABI-only schema",
                                std::array{telemetry::Field{"recode.snapshot.callee_rva",
@@ -1097,7 +1110,9 @@ private:
         auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id());
         if (!context)
             return std::unexpected(context.error());
-        static_cast<void>(attach_snapshot_callee_decompilations(*context, target, *decompiled, query));
+        const auto attached = attach_snapshot_callee_decompilations(*context, target, *decompiled, query);
+        if (!attached)
+            return std::unexpected(attached.error());
         return snapshot_service.prepare(*decompiled, std::move(*context));
     }
 

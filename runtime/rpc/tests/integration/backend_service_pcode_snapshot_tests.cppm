@@ -51,9 +51,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesAndStart
     ASSERT_FALSE(error) << error.message();
 
     const auto trace_path = project_snapshot_trace(project_root_);
-    const auto capture = service().handle(
-        "traceTestSnapshot/create",
-        object({{"tracePath", trace_path.string()}, {"functionId", function_id}, {"limit", std::int64_t{1}}}));
+    const auto capture = trace_test_snapshot_create_when_ready(
+        service(), object({{"tracePath", trace_path.string()}, {"functionId", function_id}, {"limit", std::int64_t{1}}}));
     ASSERT_EQ(capture.at("targets").array().size(), 1U) << capture.stringify();
     const auto& target = capture.at("targets").array().front();
     ASSERT_EQ(target.at("status").string(), "created") << target.stringify();
@@ -129,9 +128,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesMutualRe
     ASSERT_FALSE(error) << error.message();
 
     const auto trace_path = project_snapshot_trace(project_root_);
-    const auto capture = service().handle(
-        "traceTestSnapshot/create",
-        object({{"tracePath", trace_path.string()}, {"functionId", function_id}, {"limit", std::int64_t{64}}}));
+    const auto capture = trace_test_snapshot_create_when_ready(
+        service(), object({{"tracePath", trace_path.string()}, {"functionId", function_id}, {"limit", std::int64_t{64}}}));
     ASSERT_EQ(capture.at("targets").array().size(), 1U) << capture.stringify();
     const auto& target = capture.at("targets").array().front();
     ASSERT_EQ(target.at("status").string(), "created") << target.stringify();
@@ -182,9 +180,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationAndPcodeVmExecutesScaleLea
     ASSERT_FALSE(error) << error.message();
 
     const auto trace_path = project_snapshot_trace(project_root_);
-    const auto capture = service().handle(
-        "traceTestSnapshot/create",
-        object({{"tracePath", trace_path.string()}, {"functionId", function_id}, {"limit", std::int64_t{64}}}));
+    const auto capture = trace_test_snapshot_create_when_ready(
+        service(), object({{"tracePath", trace_path.string()}, {"functionId", function_id}, {"limit", std::int64_t{64}}}));
     ASSERT_EQ(capture.at("targets").array().size(), 1U) << capture.stringify();
     const auto& target = capture.at("targets").array().front();
     ASSERT_EQ(target.at("status").string(), "created") << target.stringify();
