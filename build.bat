@@ -219,6 +219,11 @@ if /I "%MODE%"=="shared_function_body" (
     set "TEST_FILTER=^analyzer_shared_function_body_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="analyzer_execution_trace" (
+    set "BUILD_TARGET=analyzer_execution_trace_tests"
+    set "TEST_FILTER=^analyzer_execution_trace_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="function_start_search" (
     set "BUILD_TARGET=analyzer_function_start_search analyzer_function_start_search_tests"
     set "TEST_FILTER=^analyzer_function_start_search_tests$"
@@ -355,8 +360,8 @@ if /I "%MODE%"=="x86_constant_reference" (
     goto mode_selected
 )
 if /I "%MODE%"=="analyzer" (
-    set "BUILD_TARGET=analyzer_aggressive_instruction_finder_tests analyzer_apply_data_archives_tests analyzer_ascii_strings_tests analyzer_call_convention_id_tests analyzer_call_fixup_installer_tests analyzer_condense_filler_bytes_tests analyzer_create_address_tables_tests analyzer_decompiler_parameter_id_tests analyzer_decompiler_switch_analysis_tests analyzer_demangler_microsoft_tests analyzer_disassemble_entry_points_tests analyzer_embedded_media_tests analyzer_external_entry_references_tests analyzer_function_id_tests analyzer_function_start_search_tests analyzer_non_returning_functions_known_tests analyzer_non_returning_functions_discovered_tests analyzer_pdb_msdia_tests analyzer_pdb_universal_tests analyzer_reference_tests analyzer_scalar_operand_references_tests analyzer_shared_return_calls_tests analyzer_shared_function_body_tests analyzer_stack_tests analyzer_subroutine_references_tests analyzer_variadic_tests analyzer_winparams_tests analyzer_windows_resource_reference_tests analyzer_x86_constant_reference_tests analyzer_constant_propagation_tests analyzer_data_reference_tests analyzer_global_integration_tests"
-    set "TEST_FILTER=^analyzer_(aggressive_instruction_finder|apply_data_archives|ascii_strings|call_convention_id|call_fixup_installer|condense_filler_bytes|create_address_tables|decompiler_parameter_id|decompiler_switch_analysis|demangler_microsoft|disassemble_entry_points|embedded_media|external_entry_references|function_id|function_start_search|non_returning_functions_known|non_returning_functions_discovered|pdb_msdia|pdb_universal|reference|scalar_operand_references|shared_return_calls|shared_function_body|stack|subroutine_references|variadic_function_signature_override|windows_pe_x86_propagate_external_parameters|windows_resource_reference|x86_constant_reference|constant_propagation|data_reference|global_integration)_tests$"
+    set "BUILD_TARGET=analyzer_aggressive_instruction_finder_tests analyzer_apply_data_archives_tests analyzer_ascii_strings_tests analyzer_call_convention_id_tests analyzer_call_fixup_installer_tests analyzer_condense_filler_bytes_tests analyzer_create_address_tables_tests analyzer_decompiler_parameter_id_tests analyzer_decompiler_switch_analysis_tests analyzer_demangler_microsoft_tests analyzer_disassemble_entry_points_tests analyzer_embedded_media_tests analyzer_external_entry_references_tests analyzer_function_id_tests analyzer_function_start_search_tests analyzer_non_returning_functions_known_tests analyzer_non_returning_functions_discovered_tests analyzer_pdb_msdia_tests analyzer_pdb_universal_tests analyzer_reference_tests analyzer_scalar_operand_references_tests analyzer_shared_return_calls_tests analyzer_shared_function_body_tests analyzer_execution_trace_tests analyzer_stack_tests analyzer_subroutine_references_tests analyzer_variadic_tests analyzer_winparams_tests analyzer_windows_resource_reference_tests analyzer_x86_constant_reference_tests analyzer_constant_propagation_tests analyzer_data_reference_tests analyzer_global_integration_tests"
+    set "TEST_FILTER=^analyzer_(aggressive_instruction_finder|apply_data_archives|ascii_strings|call_convention_id|call_fixup_installer|condense_filler_bytes|create_address_tables|decompiler_parameter_id|decompiler_switch_analysis|demangler_microsoft|disassemble_entry_points|embedded_media|external_entry_references|function_id|function_start_search|non_returning_functions_known|non_returning_functions_discovered|pdb_msdia|pdb_universal|reference|scalar_operand_references|shared_return_calls|shared_function_body|execution_trace|stack|subroutine_references|variadic_function_signature_override|windows_pe_x86_propagate_external_parameters|windows_resource_reference|x86_constant_reference|constant_propagation|data_reference|global_integration)_tests$"
     goto mode_selected
 )
 if /I "%MODE%"=="analyzer_global_integration" (
@@ -475,6 +480,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="data_reference" set "BUILD_TARGET=analyzer_data_reference"
     if /I "%MODE%"=="disassemble_entry_points" set "BUILD_TARGET=analyzer_disassemble_entry_points"
     if /I "%MODE%"=="shared_function_body" set "BUILD_TARGET=analyzer_shared"
+    if /I "%MODE%"=="analyzer_execution_trace" set "BUILD_TARGET=analyzer_execution_trace_tests"
     if /I "%MODE%"=="function_start_search" set "BUILD_TARGET=analyzer_function_start_search"
     if /I "%MODE%"=="non_returning_functions_known" set "BUILD_TARGET=analyzer_non_returning_functions_known"
     if /I "%MODE%"=="non_returning_functions_discovered" set "BUILD_TARGET=analyzer_non_returning_functions_discovered"

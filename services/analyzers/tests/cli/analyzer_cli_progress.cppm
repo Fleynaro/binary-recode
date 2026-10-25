@@ -1335,7 +1335,7 @@ private:
         std::cout << "│ Stage: " << message_ << '\n';
         std::cout << "├─ ENTITY COUNTS ──────────────────────────────────────────────────────────────┤\n";
         print_artifact_line("instructions", "functions", "references", "data_items");
-        print_artifact_line("strings", "symbols", "stack_variables");
+        print_artifact_line("strings", "symbols", "stack_variables", "constants");
         if (disassembly_progress_) {
             const auto& work = *disassembly_progress_;
             std::cout << "│ DISASSEMBLY  seeds " << work.seeds_completed << '/' << work.seed_count

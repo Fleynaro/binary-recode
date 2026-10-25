@@ -78,6 +78,24 @@ summary contains the timeout diagnostic and marks live analyzer, entity, and ora
 than reading them unsafely.
 Long entry-point and no-return scans poll cancellation inside their work loops.
 
+## Native analyzer JSONL traces
+
+Set `RECODE_ANALYZER_JSONL_TRACE_DIR` to opt in. Each analysis pass creates a unique `run-*` folder containing the shared
+`analyzer-invocations.jsonl` start/finish stream and one detail JSONL file for every scheduler and `analysis_ended`
+callback. The final `summary.json` records each trace directory and total invocation count; the CLI prints these paths
+at completion. Unset the environment variable to keep tracing disabled.
+
+~~~powershell
+$env:RECODE_ANALYZER_JSONL_TRACE_DIR = 'build\analyzer-traces'
+.\build\analyzer_cli.exe --exe services\analyzers\tests\data\test_analyzers_integration.exe `
+  --config minimal --no-oracle --summary-json build\analyzer-trace-summary.json
+~~~
+
+The shared runtime README documents the schema, record types, and current granularity in
+[`../../shared/README.md#jsonl-execution-traces`](../../shared/README.md#jsonl-execution-traces). Traces preserve event
+addresses and grow with callback, mutation, and progress volume, so use them for focused comparisons and remove old
+run folders when they are no longer needed.
+
 ## Optional analyzer phase cache
 
 The phase cache is opt-in. With `RECODE_ANALYZER_PHASE_CACHE` unset or set to `0`, the manager uses its legacy

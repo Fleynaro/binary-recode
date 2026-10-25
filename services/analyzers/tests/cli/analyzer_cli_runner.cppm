@@ -1025,6 +1025,11 @@ private:
             {"cancelled", result.cancelled},
             {"executed_analyzer_count", result.executed_analyzers.size()},
             {"executed_analyzers", result.executed_analyzers},
+            {"analyzer_jsonl_trace", {
+                {"enabled", !result.jsonl_trace_directory.empty()},
+                {"directory", result.jsonl_trace_directory},
+                {"invocation_count", result.jsonl_trace_invocation_count},
+            }},
             {"analyzer_phase_cache", {
                 {"enabled", result.cache_enabled},
                 {"restored", result.cache_restored},
@@ -1203,6 +1208,28 @@ private:
             {"total_write_milliseconds", cache_write_milliseconds},
             {"per_run", std::move(phase_cache_runs)},
         };
+        nlohmann::json jsonl_trace_runs = nlohmann::json::array();
+        std::size_t jsonl_trace_invocation_count{};
+        for (const auto& run : runs) {
+            if (!run.contains("analyzer_jsonl_trace") || !run["analyzer_jsonl_trace"].is_object()) {
+                continue;
+            }
+            const auto& trace = run["analyzer_jsonl_trace"];
+            if (!trace.value("enabled", false)) {
+                continue;
+            }
+            jsonl_trace_invocation_count += trace.value("invocation_count", std::size_t{});
+            jsonl_trace_runs.push_back({
+                {"run", run.value("run", 0U)},
+                {"directory", trace.value("directory", std::string{})},
+                {"invocation_count", trace.value("invocation_count", std::size_t{})},
+            });
+        }
+        const nlohmann::json jsonl_trace_summary{
+            {"enabled", !jsonl_trace_runs.empty()},
+            {"invocation_count", jsonl_trace_invocation_count},
+            {"per_run", std::move(jsonl_trace_runs)},
+        };
         return {
             {"schema_version", 1},
             {"status", status},
@@ -1220,6 +1247,7 @@ private:
                 {"require_all_functions", configuration_.require_all_functions},
             }},
             {"strings_oracle", strings_oracle_summary},
+            {"analyzer_jsonl_trace", jsonl_trace_summary},
             {"analyzer_phase_cache", phase_cache_summary},
             {"telemetry_enabled", !configuration_.telemetry_disabled},
             {"repeat_count_requested", configuration_.repeat_count},
@@ -1278,6 +1306,16 @@ private:
                       << cache.value("cached_invocation_count", 0U) << " cached calls, "
                       << cache.value("total_restore_milliseconds", std::uint64_t{}) << " ms restore, "
                       << cache.value("total_write_milliseconds", std::uint64_t{}) << " ms write\n";
+        }
+        if (summary.contains("analyzer_jsonl_trace") && summary["analyzer_jsonl_trace"].is_object() &&
+            summary["analyzer_jsonl_trace"].value("enabled", false)) {
+            const auto& trace = summary["analyzer_jsonl_trace"];
+            std::cout << "  Analyzer JSONL traces: " << trace.value("invocation_count", 0U)
+                      << " callback invocations across " << trace["per_run"].size() << " run(s)\n";
+            for (const auto& run : trace["per_run"]) {
+                std::cout << "    Run " << run.value("run", 0U) << ": "
+                          << run.value("directory", std::string{}) << '\n';
+            }
         }
         if (!configuration_.strings_oracle_path.empty() && summary.contains("strings_oracle") &&
             summary["strings_oracle"].is_object()) {

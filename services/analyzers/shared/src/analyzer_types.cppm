@@ -818,6 +818,10 @@ struct AnalysisResult {
     std::string cache_key;
     /// Path to the versioned phase cache files when caching was enabled.
     std::string cache_directory;
+    /// Run-specific directory containing the opt-in native analyzer JSONL traces, empty when disabled.
+    std::string jsonl_trace_directory;
+    /// Number of queued analyzer and finalization callback invocations written to the JSONL trace.
+    std::size_t jsonl_trace_invocation_count{};
     /// Time spent reading and rebuilding state from the cache, in milliseconds.
     std::uint64_t cache_restore_milliseconds{};
     /// Time spent serializing the phase checkpoint, in milliseconds.

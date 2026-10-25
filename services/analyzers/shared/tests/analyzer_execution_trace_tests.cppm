@@ -1,0 +1,170 @@
+module;
+
+#include <gtest/gtest.h>
+
+export module analyzer_execution_trace_tests;
+
+import analyzer_base;
+import analyzer_execution_trace;
+import analyzer_manager;
+import analyzer_test_support;
+import std;
+
+namespace recode::analyzer::tests {
+namespace {
+
+class ScopedEnvironmentValue final {
+public:
+    explicit ScopedEnvironmentValue(std::string name, std::optional<std::string> value)
+        : name_(std::move(name)) {
+        if (const char* previous = std::getenv(name_.c_str()); previous != nullptr) {
+            previous_value_ = previous;
+        }
+        static_cast<void>(_putenv_s(name_.c_str(), value ? value->c_str() : ""));
+    }
+
+    ~ScopedEnvironmentValue() {
+        static_cast<void>(_putenv_s(name_.c_str(), previous_value_ ? previous_value_->c_str() : ""));
+    }
+
+private:
+    std::string name_;
+    std::optional<std::string> previous_value_;
+};
+
+class ScopedDirectoryCleanup final {
+public:
+    explicit ScopedDirectoryCleanup(std::filesystem::path path) : path_(std::move(path)) {}
+
+    ~ScopedDirectoryCleanup() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+private:
+    std::filesystem::path path_;
+};
+
+class JsonlTraceProbeAnalyzer final : public Analyzer {
+public:
+    explicit JsonlTraceProbeAnalyzer(Address entry) : entry_(entry) {}
+
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return AnalyzerDescriptor{"JSONL Trace Probe", 0, {EventKind::memory_added}, {}};
+    }
+
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken&) override {
+        ASSERT_FALSE(events.empty());
+        EXPECT_EQ(events.front().kind, EventKind::memory_added);
+        context.report_function_candidate_decision(entry_, "JSONL Trace Probe", "accepted", "fixture_probe");
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "JSONL Trace Probe",
+            .phase = "probe traversal",
+            .completed = 1U,
+            .total = 1U,
+            .instructions_examined = 2U,
+            .references_examined = 3U,
+            .functions_examined = 4U,
+            .is_final = true,
+        });
+        EXPECT_TRUE(context.create_function(entry_, "jsonl_trace_probe"));
+    }
+
+private:
+    Address entry_{};
+};
+
+[[nodiscard]] std::vector<std::string> read_lines(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    EXPECT_TRUE(input.good()) << path.string();
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(input, line)) {
+        lines.push_back(std::move(line));
+        line.clear();
+    }
+    return lines;
+}
+
+TEST(AnalyzerExecutionTraceTest, CapturesInputsMutationsDecisionsProgressAndOutputs) {
+    const auto token = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+    const auto trace_root = std::filesystem::temp_directory_path() /
+                            std::format("recode-analyzer-jsonl-test-{}", token);
+    [[maybe_unused]] const ScopedDirectoryCleanup trace_cleanup{trace_root};
+    ScopedEnvironmentValue trace_environment{"RECODE_ANALYZER_JSONL_TRACE_DIR", trace_root.string()};
+    auto context = load_shared_fixture("body_ranges");
+    const auto owner = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name == "body_overlap_owner";
+    });
+    ASSERT_NE(owner, context.image().exported_symbols().end());
+
+    std::size_t existing_mutation_callbacks{};
+    std::size_t existing_candidate_callbacks{};
+    std::size_t existing_progress_callbacks{};
+    context.set_event_observer([&](const AnalysisContext&, const AnalysisMutation&) {
+        ++existing_mutation_callbacks;
+    });
+    context.set_function_candidate_decision_handler(
+        [&](Address, std::string_view, std::string_view, std::string_view, std::optional<Address>) {
+            ++existing_candidate_callbacks;
+        });
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot&) {
+        ++existing_progress_callbacks;
+    });
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<JsonlTraceProbeAnalyzer>(owner->address_va));
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed) << (result.errors.empty() ? "" : result.errors.front());
+    ASSERT_FALSE(result.jsonl_trace_directory.empty());
+    ASSERT_EQ(result.jsonl_trace_invocation_count, 2U)
+        << "one scheduled analyzer callback and one analysis-ended lifecycle callback are traced";
+    EXPECT_GT(existing_mutation_callbacks, 0U);
+    EXPECT_GT(existing_candidate_callbacks, 0U);
+    EXPECT_GT(existing_progress_callbacks, 0U);
+
+    const std::filesystem::path run_directory{result.jsonl_trace_directory};
+    const auto invocation_lines = read_lines(run_directory / "analyzer-invocations.jsonl");
+    ASSERT_EQ(invocation_lines.size(), result.jsonl_trace_invocation_count * 2U);
+    EXPECT_NE(invocation_lines.front().find("\"record_type\":\"analyzer_invocation_started\""),
+              std::string::npos);
+    EXPECT_NE(invocation_lines.front().find("\"kind\":\"memory_added\""), std::string::npos);
+    EXPECT_NE(invocation_lines.front().find("\"addresses\":[\"0x"), std::string::npos);
+    EXPECT_NE(invocation_lines[1].find("\"record_type\":\"analyzer_invocation_finished\""),
+              std::string::npos);
+    EXPECT_NE(invocation_lines[1].find("\"output_events\":"), std::string::npos);
+    EXPECT_EQ(invocation_lines[1].find("\"invocation_id\""),
+              invocation_lines[1].rfind("\"invocation_id\""));
+
+    std::vector<std::filesystem::path> detail_files;
+    for (const auto& item : std::filesystem::directory_iterator(run_directory / "details")) {
+        if (item.is_regular_file() && item.path().extension() == ".jsonl") {
+            detail_files.push_back(item.path());
+        }
+    }
+    ASSERT_EQ(detail_files.size(), result.jsonl_trace_invocation_count);
+    std::ranges::sort(detail_files);
+    const auto probe_lines = read_lines(detail_files.front());
+    EXPECT_GE(probe_lines.size(), 5U);
+    EXPECT_NE(probe_lines.front().find("\"record_type\":\"invocation_started\""), std::string::npos);
+    EXPECT_TRUE(std::ranges::any_of(probe_lines, [](const std::string& line) {
+        return line.find("\"record_type\":\"mutation\"") != std::string::npos &&
+               line.find("\"event_kind\":\"function_added\"") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(probe_lines, [](const std::string& line) {
+        return line.find("\"record_type\":\"function_candidate_decision\"") != std::string::npos &&
+               line.find("fixture_probe") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(probe_lines, [](const std::string& line) {
+        return line.find("\"record_type\":\"work_progress\"") != std::string::npos &&
+               line.find("probe traversal") != std::string::npos;
+    }));
+    EXPECT_NE(probe_lines.back().find("\"record_type\":\"invocation_finished\""), std::string::npos);
+}
+
+} // namespace
+} // namespace recode::analyzer::tests

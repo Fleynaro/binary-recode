@@ -10,7 +10,6 @@ export module analyzer_cli_config;
 // Explicitly import the model providers used by exported option fields so MSVC's Ninja module scan orders their IFCs
 // before this profile module is compiled; the target also links ReCode::Core for these public value types.
 import recode.core;
-import recode.core.struct_field;
 import analyzer_types;
 import std;
 

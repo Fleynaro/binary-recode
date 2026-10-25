@@ -9,7 +9,6 @@ export module analyzer_cli_oracle;
 
 // Explicit model imports make the module providers used by analyzer_context visible to MSVC's dependency scanner.
 import recode.core;
-import recode.core.struct_field;
 import analyzer_context;
 import analyzer_types;
 import recode.observability.telemetry;

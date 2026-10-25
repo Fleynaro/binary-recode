@@ -4,7 +4,7 @@ This module owns the common analysis model and event-driven scheduler used by ev
 
 ## Navigation
 
-- [`CMakeLists.txt`](CMakeLists.txt) contributes all shared modules to `ReCode::AnalyzerShared` and includes [`test_support/`](test_support/) and [`tests/`](tests/). The local [`build.bat`](build.bat) selects the focused root `shared_function_body` build and test mode.
+- [`CMakeLists.txt`](CMakeLists.txt) contributes all shared modules to `ReCode::AnalyzerShared` and includes [`test_support/`](test_support/) and [`tests/`](tests/). The root [`build.bat`](../../../build.bat) provides focused `shared_function_body` and `analyzer_execution_trace` test modes.
 
 - [`src/analyzer_types.cppm`](src/analyzer_types.cppm) defines the observable address, listing (including pointer targets and read/write reference access), function (including namespace-aware primary labels, pre-carving `FunctionCandidateProposal` evidence, call-fixup identity/fall-through metadata, and symbol/signature source priority), exact decoded-byte evidence, machine-independent decoder identity, event, option, result, per-analyzer progress metrics, and bounded flow-work progress values. `AnalysisOptions::call_fixup_rules` carries explicit compiler-spec target-to-payload mappings into built-in analyzer registration without making the value model parse XML. The dedicated `function_name_changed` event separates primary-name updates from generic body/signature changes so name-dependent analyzers can subscribe narrowly. Per-instruction traversal epochs avoid allocating a visited-tree node for every disassembly step, and body-walk epochs let a flow walk reuse decoded instruction records as visited marks; deterministic edge order preserves the body result. Progress metrics preserve callback duration, event/address traffic, and signed net artifact-family cardinality changes without claiming in-place refinements as new entities. It re-exports [`../../pe_loader`](../../pe_loader) and [`../../sleigh_runtime`](../../sleigh_runtime).
 - [`src/analyzer_cancellation_token.cppm`](src/analyzer_cancellation_token.cppm) defines `CancellationToken` with atomic cooperative cancellation state.
@@ -26,11 +26,62 @@ This module owns the common analysis model and event-driven scheduler used by ev
 - Full image analysis carries inclusive initialized-memory ranges alongside point seeds in `AnalysisEvent`; range metadata survives coalescing so EntryPointAnalyzer can decode functions without an entry instruction throughout newly imported blocks and repair one-byte bodies. Explicit seed-only analysis leaves those ranges empty.
 - `AnalysisContext::instruction_range_overlaps` is the shared inclusive code-conflict query used by data producers and Function Start candidate validation. Ordinary non-overlapping listings need only ordered neighbors; permissive direct instruction insertion lazily groups exact intervals into every 4 KiB page they intersect, and page buckets only narrow candidates before the exact interval test. Data Reference telemetry records fallback index size, query count, and build time.
 - [`src/analyzer_manager.cppm`](src/analyzer_manager.cppm) defines `AutoAnalysisManager` and its deterministic event scheduler. Initial memory seeds include every initialized mapped region so data analyzers receive read-only and non-executable storage as well as code. Event coalescing preserves first-seen address order while using address indexes for repeated event families and a unique-address append path for newly added code. Its best-effort progress snapshots accumulate analyzer callback and finalization duration, input/output event records, per-invocation input addresses, and per-family entity collection deltas; observer failures remain isolated from analysis. Exact function/reference-derived totals are maintained at their mutation boundaries and read in constant time, preventing progress attribution from rescanning the growing context around each analyzer callback. Built-in feature registration is supplied by [`../analyzer_builtin.cpp`](../analyzer_builtin.cpp) through the aggregate target adapter to avoid a module import cycle.
+- [`src/analyzer_execution_trace.cppm`](src/analyzer_execution_trace.cppm) writes opt-in schema-versioned JSONL traces when `RECODE_ANALYZER_JSONL_TRACE_DIR` is nonempty. Each run gets a unique folder with `analyzer-invocations.jsonl` and one `details/<invocation>_<analyzer>.jsonl` file for every scheduled analyzer and `analysis_ended` callback. The shared stream writes exact input/output event batches, address lists, cache-queue selection, and before/after artifact counts. Detail streams record committed mutation addresses, candidate decisions, and the analyzer's existing bounded work-progress checkpoints. The manager composes trace observers with existing oracle/CLI callbacks and restores them after the run. Trace writes stream directly to disk; they do not retain whole-run collections. File count and disk use grow with callback and event volume, so this is an opt-in diagnostic for runs whose trace output is needed.
 - The shared analyzer target uses [`../../../observability/cpp/telemetry.cppm`](../../../observability/cpp/telemetry.cppm) for aggregate profile and per-analyzer spans; hot event/address loops are represented by counts rather than per-item spans.
 - [`test_support/analyzer_test_support.cppm`](test_support/analyzer_test_support.cppm) contains shared GoogleTest fixture helpers and test analyzers.
 
 - [`tests/function_body_tests.cppm`](tests/function_body_tests.cppm) verifies shared `AnalysisContext` body and CFG behavior, exact range-only benchmark storage and overlap ownership, retained and count-only candidate proposals, candidate survival and producer provenance before overlap carving, duplicate-entry and overlap handling, late-decoded jump-target repair, exact fall-through across decoded gaps and overlapping instruction starts, synchronized function-entry index removal, indexed reference deduplication across flow overrides, exact incremental artifact totals across metadata/reference mutations and function removal, scheduler event-address coalescing, thunk and flow repair (including snapshot-before-target nested-thunk repair, Ghidra-compatible one-byte register handling, accepted in-place RAM arithmetic, imported indirect thunk resolution, rejection of unknown wide-register inputs, unresolved ordinary data-jump handling, a lower-address shared return, and preservation of the ordinary referring-body guard), executable IAT-slot exclusion, AMD64 chained runtime-function seeding, flow through provider rows, and directional overlap ownership, source priority, strings, signatures, and shared returns; its dedicated PE/oracle is under [`tests/data/`](tests/data/).
 - [`GHIDRA_PORT.md`](GHIDRA_PORT.md) records the original Java behavior, transferred contracts, deviations, risks, and validation for the shared listing/function model.
+
+## JSONL execution traces
+
+Tracing is disabled unless `RECODE_ANALYZER_JSONL_TRACE_DIR` is set to a directory. For example, from the repository
+root:
+
+~~~powershell
+$env:RECODE_ANALYZER_JSONL_TRACE_DIR = 'build\analyzer-traces'
+.\build\analyzer_cli.exe --exe services\analyzers\tests\data\test_analyzers_integration.exe `
+  --config minimal --no-oracle --summary-json build\analyzer-trace-summary.json
+~~~
+
+Each analysis pass creates a unique `run-<epoch-ms>-<suffix>` directory under that root:
+
+~~~text
+run-.../
+  analyzer-invocations.jsonl
+  details/
+    00000001_<analyzer>.jsonl
+    00000002_<analyzer>.jsonl
+~~~
+
+The shared stream has a start row and a finish row for every scheduler or `analysis_ended` callback. The rows share
+`invocation_id`; a start row records the analyzer name, priority, trigger and callback methods, cache-phase choice,
+exact input events/address batches, and aggregate artifact counts before execution. The finish row records the callback
+outcome, duration, exact events queued by that callback, artifact counts afterward, and committed mutation counts.
+Addresses are hexadecimal strings so JSON readers do not lose precision above 2^53.
+
+The matching detail file starts with `invocation_started` and ends with `invocation_finished`. In between, records use
+one of these types:
+
+- `mutation`: committed context event kind, address, mutation sequence, and removal state.
+- `function_candidate_decision`: candidate entry, producer, accepted/rejected/deferred/observed outcome, reason, and
+  conflicting owner when present.
+- `work_progress`: the analyzer's bounded phase checkpoint and completed/total, instruction, reference, and function
+  counts.
+
+Every row has `schema_version`, `run_id`, `invocation_id`, and a per-file `sequence`. JSONL is append-only during the
+run, so an interrupted run still leaves earlier complete rows readable. If tracing cannot be initialized or a write
+fails, the analysis result contains a trace error and the summary points to the partial run directory. The CLI summary
+includes a run-to-directory list and total callback count when tracing is enabled. Existing OpenTelemetry records and
+oracle differential reports are unchanged.
+
+Run the focused writer/manager integration test with `cmd /c build.bat analyzer_execution_trace --test` from the
+repository root. The complete analyzer mode includes this test as well.
+
+This first native trace version records observable scheduler inputs/outputs and context decisions, plus the progress
+checkpoints analyzers already publish. It does not dump every instruction visit: adding those would require explicit
+analyzer-specific step reports and would substantially increase trace volume. Keep the option off for ordinary analysis;
+large binaries can produce many detail rows and a large shared address stream.
 
 - Each decoded `InstructionRecord` retains its `code_added` mutation sequence and the analysis-run generation in which Reference last consumed its source callback; each `Reference` retains the sequence when that edge entered the context. Shared Return uses the separate timestamps to reconstruct callback-visible facts, while Reference replays x86 edges added during the current run and leaves sources from earlier manual phases alone. The context cache schema is version 7 so checkpoints without these fields are rejected; the manager cache key includes the same schema version.
 

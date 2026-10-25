@@ -2889,6 +2889,15 @@ public:
         event_observer_ = std::move(observer);
     }
 
+    /// Temporarily replaces the synchronous observer for committed context mutations.
+    /// @param observer New observer to receive mutations before scheduler dispatch.
+    /// @return The observer that was previously installed.
+    [[nodiscard]] AnalysisMutationObserver exchange_event_observer(AnalysisMutationObserver observer) {
+        AnalysisMutationObserver previous = std::move(event_observer_);
+        event_observer_ = std::move(observer);
+        return previous;
+    }
+
     /// Returns the analyzer whose callback currently owns synchronous context mutations.
     /// @return Stable analyzer display name during a manager callback, or an empty view outside analyzer execution.
     /// @sideeffects None; the returned view remains valid until the manager changes or clears the active analyzer.
@@ -2917,6 +2926,16 @@ public:
     /// @sideeffects Replaces the context's current diagnostic callback; an empty handler disables decision tracing.
     void set_function_candidate_decision_handler(FunctionCandidateDecisionHandler handler) {
         function_candidate_decision_handler_ = std::move(handler);
+    }
+
+    /// Temporarily replaces the observer for function-candidate decisions.
+    /// @param handler New decision observer.
+    /// @return The observer that was previously installed.
+    [[nodiscard]] FunctionCandidateDecisionHandler
+    exchange_function_candidate_decision_handler(FunctionCandidateDecisionHandler handler) {
+        FunctionCandidateDecisionHandler previous = std::move(function_candidate_decision_handler_);
+        function_candidate_decision_handler_ = std::move(handler);
+        return previous;
     }
 
     /// Reports one function candidate decision while keeping diagnostic failures outside analysis semantics.
@@ -2958,6 +2977,16 @@ public:
     /// @param handler Callback receiving phase and bounded work counts; an empty callback disables reporting.
     void set_analyzer_work_progress_handler(AnalyzerWorkProgressHandler handler) {
         analyzer_work_progress_handler_ = std::move(handler);
+    }
+
+    /// Temporarily replaces the observer for bounded analyzer-internal progress checkpoints.
+    /// @param handler New progress observer.
+    /// @return The observer that was previously installed.
+    [[nodiscard]] AnalyzerWorkProgressHandler
+    exchange_analyzer_work_progress_handler(AnalyzerWorkProgressHandler handler) {
+        AnalyzerWorkProgressHandler previous = std::move(analyzer_work_progress_handler_);
+        analyzer_work_progress_handler_ = std::move(handler);
+        return previous;
     }
 
     /// Replaces the optional address filter used by analyzers to publish targeted decision diagnostics.

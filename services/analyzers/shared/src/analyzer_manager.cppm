@@ -6,6 +6,7 @@ export module analyzer_manager;
 import analyzer_base;
 import analyzer_cancellation_token;
 import analyzer_context;
+import analyzer_execution_trace;
 import analyzer_registry;
 import analyzer_types;
 import recode.observability.telemetry;
@@ -214,6 +215,34 @@ private:
         counts.flow_overrides = statistics.flow_overrides;
         counts.external_no_return_symbols = statistics.external_no_return_symbols;
         return counts;
+    }
+
+    /// Converts analyzer scheduler counts into a stable JSONL artifact-family order.
+    [[nodiscard]] static std::array<AnalyzerTraceArtifactCount, 23>
+    trace_artifact_counts(const ArtifactCounts& counts) {
+        return {{{"instructions", static_cast<std::uint64_t>(counts.instructions)},
+                 {"functions", static_cast<std::uint64_t>(counts.functions)},
+                 {"references", static_cast<std::uint64_t>(counts.references)},
+                 {"data", static_cast<std::uint64_t>(counts.data)},
+                 {"symbols", static_cast<std::uint64_t>(counts.symbols)},
+                 {"stack_facts", static_cast<std::uint64_t>(counts.stack_facts)},
+                 {"constants", static_cast<std::uint64_t>(counts.constants)},
+                 {"bookmarks", static_cast<std::uint64_t>(counts.bookmarks)},
+                 {"address_tables", static_cast<std::uint64_t>(counts.address_tables)},
+                 {"embedded_media", static_cast<std::uint64_t>(counts.embedded_media)},
+                 {"pdb_symbols", static_cast<std::uint64_t>(counts.pdb_symbols)},
+                 {"pdb_types", static_cast<std::uint64_t>(counts.pdb_types)},
+                 {"archives", static_cast<std::uint64_t>(counts.archives)},
+                 {"external_entries", static_cast<std::uint64_t>(counts.external_entries)},
+                 {"strings", static_cast<std::uint64_t>(counts.strings)},
+                 {"function_start_candidates", static_cast<std::uint64_t>(counts.candidate_starts)},
+                 {"named_functions", static_cast<std::uint64_t>(counts.named_functions)},
+                 {"committed_signatures", static_cast<std::uint64_t>(counts.committed_signatures)},
+                 {"no_return_functions", static_cast<std::uint64_t>(counts.no_return_functions)},
+                 {"thunk_functions", static_cast<std::uint64_t>(counts.thunk_functions)},
+                 {"functions_with_stack_frames", static_cast<std::uint64_t>(counts.functions_with_stack_frames)},
+                 {"flow_overrides", static_cast<std::uint64_t>(counts.flow_overrides)},
+                 {"external_no_return_symbols", static_cast<std::uint64_t>(counts.external_no_return_symbols)}}};
     }
 
     /// Adds one scheduled analyzer callback's duration, event traffic, and net artifact changes to its row.
@@ -478,6 +507,48 @@ public:
         };
 
         AnalysisResult result;
+        std::unique_ptr<AnalyzerJsonlTrace> jsonl_trace;
+        std::unique_ptr<AnalyzerJsonlTraceObserverScope> jsonl_trace_observers;
+        try {
+            jsonl_trace = AnalyzerJsonlTrace::from_environment();
+            if (jsonl_trace) {
+                jsonl_trace_observers =
+                    std::make_unique<AnalyzerJsonlTraceObserverScope>(context_, *jsonl_trace);
+                result.jsonl_trace_directory = jsonl_trace->run_directory().string();
+                analysis_span.attribute("recode.analysis.jsonl_trace.enabled", true);
+                telemetry::log(telemetry::Severity::info, "analyzer", "Native analyzer JSONL tracing enabled",
+                               std::array{telemetry::Field{"recode.analysis.jsonl_trace.schema_version",
+                                                           std::int64_t{1}}});
+            } else {
+                analysis_span.attribute("recode.analysis.jsonl_trace.enabled", false);
+            }
+        } catch (const std::exception& error) {
+            result.errors.push_back(std::string{"Analyzer JSONL trace setup failed: "} + error.what());
+            analysis_span.fail("Analyzer JSONL trace setup failed");
+            telemetry::log(telemetry::Severity::error, "analyzer", "Native analyzer JSONL trace setup failed",
+                           std::array{telemetry::Field{"recode.analysis.jsonl_trace.exception_category",
+                                                       std::string{"std.exception"}}});
+            analysis_span.result("error");
+            return result;
+        }
+        bool trace_failure_reported = false;
+        const auto collect_trace_result = [&] {
+            if (!jsonl_trace) {
+                return;
+            }
+            result.jsonl_trace_directory = jsonl_trace->run_directory().string();
+            result.jsonl_trace_invocation_count = jsonl_trace->invocation_count();
+            if (const auto& failure = jsonl_trace->failure_message(); failure && !trace_failure_reported) {
+                result.errors.push_back("Analyzer JSONL tracing failed: " + *failure);
+                result.completed = false;
+                trace_failure_reported = true;
+                telemetry::log(telemetry::Severity::error, "analyzer", "Native analyzer JSONL trace write failed",
+                               std::array{telemetry::Field{"recode.analysis.jsonl_trace.exception_category",
+                                                           std::string{"io_error"}}});
+            }
+            analysis_span.attribute("recode.analysis.jsonl_trace.invocation_count",
+                                    static_cast<std::int64_t>(jsonl_trace->invocation_count()));
+        };
         if (cancellation_.is_cancelled()) {
             result.cancelled = true;
             analysis_span.attribute("recode.analysis.cancelled", true);
@@ -509,6 +580,7 @@ public:
                 }
             }
             cancellation_.reset();
+            collect_trace_result();
             return result;
         }
         // Descriptors are immutable after registration. Snapshot them once so million-event dispatch does not
@@ -569,6 +641,7 @@ public:
                 }
             }
             cancellation_.reset();
+            collect_trace_result();
             return result;
         }
         constexpr std::size_t event_kind_slots = static_cast<std::size_t>(EventKind::function_body_changed) + 1U;
@@ -1467,13 +1540,43 @@ public:
             // Proposal attribution must name the analyzer that observed the candidate before legacy carving.
             context_.active_analyzer_name_ = task.name;
             auto analyzer_callback_started = std::chrono::steady_clock::now();
+            std::uint64_t jsonl_invocation_id{};
+            bool jsonl_invocation_finished{};
+            std::vector<AnalysisEvent> added;
+            std::vector<AnalysisEvent> removed;
+            const auto finish_jsonl_invocation = [&](std::string_view outcome, std::string_view error = {}) {
+                if (!jsonl_trace || jsonl_invocation_id == 0U || jsonl_invocation_finished) {
+                    return;
+                }
+                const auto after_counts = artifact_counts(context_);
+                const auto trace_counts = trace_artifact_counts(after_counts);
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - analyzer_callback_started)
+                                         .count();
+                jsonl_trace->finish_invocation(context_.pending_events_, trace_counts,
+                                               static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed)),
+                                               outcome, error);
+                jsonl_invocation_finished = true;
+            };
             try {
-                std::vector<AnalysisEvent> added;
-                std::vector<AnalysisEvent> removed;
                 for (const auto& event : events) {
                     (event.removed ? removed : added).push_back(event);
                 }
                 analyzer_callback_started = std::chrono::steady_clock::now();
+                if (jsonl_trace) {
+                    const std::vector<EventKind> triggers(descriptor.triggers.begin(), descriptor.triggers.end());
+                    std::vector<std::string_view> callback_methods;
+                    if (!added.empty()) {
+                        callback_methods.emplace_back("analyze");
+                    }
+                    if (!removed.empty()) {
+                        callback_methods.emplace_back("removed");
+                    }
+                    const auto trace_counts = trace_artifact_counts(artifacts_before);
+                    jsonl_invocation_id = jsonl_trace->begin_invocation(
+                        task.name, descriptor.priority, triggers, callback_methods, events, input_addresses.size(),
+                        trace_counts, cache_preferred_task);
+                }
                 if (!added.empty()) {
                     registry_.analyzers()[task.index]->analyze(context_, added, cancellation_);
                 }
@@ -1545,6 +1648,9 @@ public:
                 analyzer_span.attribute("recode.analysis.state_changed", changed);
                 analyzer_span.attribute("recode.analysis.cancelled", cancellation_.is_cancelled());
                 analyzer_span.result(cancellation_.is_cancelled() ? "cancelled" : changed ? "ok_with_changes" : "no_state_changes");
+                finish_jsonl_invocation(cancellation_.is_cancelled()
+                                            ? "cancelled"
+                                            : changed ? "completed_with_changes" : "completed_no_changes");
                 // Disabled analyzers can still receive a no-op scheduler callback, but that must not look like work.
                 if (progress_entry != analyzer_progress.end() &&
                     progress_entry->state == AnalyzerProgressState::completed) {
@@ -1573,6 +1679,7 @@ public:
                 }
                 analyzer_span.fail("Legacy analyzer threw an exception");
                 analyzer_span.exception("std.exception", "Analyzer exception details are omitted from telemetry");
+                finish_jsonl_invocation("failed", error.what());
                 telemetry::log(telemetry::Severity::error, "analyzer", "Legacy analyzer failed",
                                std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
                                           telemetry::Field{"recode.analysis.exception_category", std::string{"std.exception"}}});
@@ -1592,6 +1699,7 @@ public:
                 }
                 analyzer_span.fail("Legacy analyzer failed with an unknown exception");
                 analyzer_span.exception("unknown", "Unknown exception details are omitted from telemetry");
+                finish_jsonl_invocation("failed", "unknown exception");
                 telemetry::log(telemetry::Severity::error, "analyzer", "Legacy analyzer failed with an unknown exception",
                                std::array{telemetry::Field{"recode.analysis.analyzer_id", task.name},
                                           telemetry::Field{"recode.analysis.exception_category", std::string{"unknown"}}});
@@ -1628,7 +1736,8 @@ public:
                          "Finishing analyzer lifecycle callbacks");
         result.completed = !result.cancelled && result.errors.empty();
         for (const auto& analyzer : registry_.analyzers()) {
-            const auto analyzer_name = analyzer->descriptor().name;
+            const auto descriptor = analyzer->descriptor();
+            const auto& analyzer_name = descriptor.name;
             const auto progress_entry = std::ranges::find(analyzer_progress, analyzer_name,
                                                           &AnalyzerProgressEntry::id);
             telemetry::Span finalization_span{"analysis.legacy_analyzer.finalization",
@@ -1636,7 +1745,31 @@ public:
                                               "analyzer"};
             finalization_span.attribute("recode.analysis.analyzer_id", analyzer_name);
             const auto finalization_started = std::chrono::steady_clock::now();
+            std::uint64_t jsonl_invocation_id{};
+            bool jsonl_invocation_finished{};
+            const auto finish_jsonl_finalization = [&](std::string_view outcome, std::string_view error = {}) {
+                if (!jsonl_trace || jsonl_invocation_id == 0U || jsonl_invocation_finished) {
+                    return;
+                }
+                const auto after_counts = artifact_counts(context_);
+                const auto trace_counts = trace_artifact_counts(after_counts);
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - finalization_started)
+                                         .count();
+                jsonl_trace->finish_invocation(context_.pending_events_, trace_counts,
+                                               static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed)),
+                                               outcome, error);
+                jsonl_invocation_finished = true;
+            };
             try {
+                if (jsonl_trace) {
+                    const std::vector<EventKind> triggers(descriptor.triggers.begin(), descriptor.triggers.end());
+                    constexpr std::array<std::string_view, 1> callback_methods{"analysis_ended"};
+                    const auto before_counts = artifact_counts(context_);
+                    const auto trace_counts = trace_artifact_counts(before_counts);
+                    jsonl_invocation_id = jsonl_trace->begin_invocation(
+                        analyzer_name, descriptor.priority, triggers, callback_methods, {}, 0U, trace_counts, false);
+                }
                 analyzer->analysis_ended(context_, result.cancelled);
                 const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;
                 if (progress_entry != analyzer_progress.end() &&
@@ -1644,6 +1777,7 @@ public:
                     add_progress_duration(*progress_entry, finalization_elapsed);
                 }
                 finalization_span.result("ok");
+                finish_jsonl_finalization(result.cancelled ? "completed_after_cancel" : "completed");
             } catch (const std::exception& error) {
                 const auto finalization_elapsed = std::chrono::steady_clock::now() - finalization_started;
                 finalization_span.fail("Analyzer finalization callback failed");
@@ -1658,6 +1792,7 @@ public:
                     if (!analyzer_stage_was_disabled)
                         add_progress_duration(*progress_entry, finalization_elapsed);
                 }
+                finish_jsonl_finalization("failed", error.what());
                 result.errors.push_back(analyzer_name + ": analysis-ended: " + error.what());
                 result.completed = false;
                 telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
@@ -1678,6 +1813,7 @@ public:
                     if (!analyzer_stage_was_disabled)
                         add_progress_duration(*progress_entry, finalization_elapsed);
                 }
+                finish_jsonl_finalization("failed", "unknown exception");
                 result.errors.push_back(analyzer_name + ": analysis-ended: unknown exception");
                 result.completed = false;
                 telemetry::log(telemetry::Severity::error, "analyzer", "Analyzer end callback failed",
@@ -1687,6 +1823,7 @@ public:
                                                            std::string{"unknown"}}});
             }
         }
+        collect_trace_result();
         publish_progress(AnalysisProgressPhase::finalizing, "analyzer_results_ready",
                          "Analyzer stages are complete; collecting their results");
         cancellation_.reset();

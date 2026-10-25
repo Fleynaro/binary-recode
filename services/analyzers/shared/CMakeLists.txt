@@ -13,6 +13,7 @@ target_sources(analyzer_shared
             src/analyzer_cancellation_token.cppm
             src/analyzer_base.cppm
             src/analyzer_context.cppm
+            src/analyzer_execution_trace.cppm
             src/analyzer_registry.cppm
             src/analyzer_manager.cppm
             src/non_returning_support.cppm
