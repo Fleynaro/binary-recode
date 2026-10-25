@@ -942,9 +942,11 @@ public:
     /// @param generate_all Explicitly bypasses the automatic project-size limit for queued function generation.
     /// @param omit_function_inventory Publishes shared headers and observes migration backfill without building a
     /// project-wide function-file list.
+    /// @param generation_finalizer Allows the background observer to publish the final manifest before reporting
+    /// generation complete.
     /// @return Canonical generated file inventory and current function-generation progress.
     [[nodiscard]] JsonValue source_tree(bool background_generation = false, bool generate_all = false,
-                                        bool omit_function_inventory = false) {
+                                        bool omit_function_inventory = false, bool generation_finalizer = false) {
         telemetry::Span span{"source.tree", telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
         const auto source_tree_started_at = std::chrono::steady_clock::now();
         if (!context_.project_state.facade) {
@@ -1220,11 +1222,12 @@ public:
 
         const bool defer_function_materialization =
             !function_generation_allowed || pending_function_count != 0U || context_.source_state.generation_pending ||
+            (context_.source_state.generation_worker_running && !generation_finalizer) ||
             !context_.source_state.generation_errors.empty();
         const auto generation_state =
             !function_generation_allowed ? std::string{"idle"}
-            : context_.source_state.generation_pending
-                ? context_.source_state.generation_worker_running ? std::string{"running"} : std::string{"queued"}
+            : context_.source_state.generation_worker_running ? std::string{"running"}
+            : context_.source_state.generation_pending       ? std::string{"queued"}
             : !context_.source_state.generation_errors.empty()                                        ? std::string{"partial"}
             : generation_revision_matches || manifest_current || pending_function_count == 0U
                 ? std::string{"complete"}
@@ -1359,11 +1362,11 @@ public:
         JsonValue::Array errors;
         for (const auto& error : context_.source_state.generation_errors)
             errors.push_back(object({{"functionId", error.function_id}, {"message", error.message}}));
-        const auto state = context_.source_state.generation_pending
-                               ? context_.source_state.generation_worker_running ? "running" : "queued"
+        const auto state = context_.source_state.generation_worker_running ? "running"
+                           : context_.source_state.generation_pending       ? "queued"
                            : !context_.source_state.generation_errors.empty() ? "partial"
                            : context_.source_state.generation_complete        ? "complete"
-                                                                      : "idle";
+                                                                              : "idle";
         return object({{"state", state},
                        {"completedFunctions", static_cast<std::int64_t>(context_.source_state.generation_completed_functions)},
                        {"totalFunctions", static_cast<std::int64_t>(context_.source_state.generation_total_functions)},
@@ -1442,9 +1445,26 @@ public:
                                                                             ? context_.source_state.generation_total_functions
                                                                             : context_.source_state.generation_completed_functions;
                 context_.source_state.generation_pending = false;
+                context_.source_state.generation_complete = false;
+                context_.source_state.generation_source_version = source_version();
+            }
+            bool finalization_failed{};
+            try {
+                // Keep status as running until the final inventory and manifest are durable. Ordinary concurrent
+                // source/tree requests defer publication while the worker owns this finalization pass.
+                static_cast<void>(source_tree(true, false, false, true));
+            } catch (const std::exception& error) {
+                std::scoped_lock lock{context_.state_mutex};
+                context_.source_state.generation_errors.push_back(
+                    source::SourceTreeGenerationError{"source-tree-finalize", error.what()});
+                finalization_failed = true;
+            }
+            {
+                std::scoped_lock lock{context_.state_mutex};
+                if (context_.source_state.generation_epoch != generation_epoch)
+                    return;
                 context_.source_state.generation_complete = true;
                 context_.source_state.generation_worker_running = false;
-                context_.source_state.generation_source_version = source_version();
                 failures = context_.source_state.generation_errors.size();
             }
             span.attribute("recode.source.generation.function_count", static_cast<std::int64_t>(function_count));
@@ -1452,6 +1472,8 @@ public:
             span.attribute("recode.source.generation.failure_count", static_cast<std::int64_t>(failures));
             const auto outcome = failures == 0U ? "complete" : "partial";
             span.result(outcome);
+            if (finalization_failed)
+                span.fail("Background source-tree finalization failed");
             telemetry::log(failures == 0U ? telemetry::Severity::info : telemetry::Severity::warning, "source",
                            "Background source-tree observer finished",
                            std::array{telemetry::Field{"recode.source.generation.outcome", outcome},
@@ -1459,15 +1481,6 @@ public:
                                                        static_cast<std::int64_t>(function_count)},
                                       telemetry::Field{"recode.source.generation.failure_count",
                                                        static_cast<std::int64_t>(failures)}});
-            try {
-                // Decompilation tasks already publish `.cpp` and `.h`; this final inventory refresh writes no new task.
-                static_cast<void>(source_tree(true));
-            } catch (const std::exception& error) {
-                std::scoped_lock lock{context_.state_mutex};
-                context_.source_state.generation_errors.push_back(
-                    source::SourceTreeGenerationError{"source-tree-finalize", error.what()});
-                span.fail("Background source-tree finalization failed");
-            }
         });
     }
     /// Builds synchronous type lookups for generated-source rendering from one canonical query view.
