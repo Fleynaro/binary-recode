@@ -105,6 +105,25 @@ TEST(RuntimeTaskQueue, GatedTasksCannotRunBeforeTheirMutationBoundary) {
     EXPECT_EQ(claimed->value().status, "running");
 }
 
+/// Verifies an empty queue poll stays read-only and does not wait behind another SQLite writer.
+TEST(RuntimeTaskQueue, EmptyClaimDoesNotAcquireWriterLock) {
+    ScopedTaskQueueDirectory directory{"empty-claim-writer-lock"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto store = task_queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+
+    auto writer = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(writer) << (writer ? "" : writer.error().message);
+    ASSERT_TRUE((*writer)->execute("BEGIN IMMEDIATE;"));
+    const auto empty = (*store)->claim_next("decompilation", "empty-worker", std::chrono::seconds{30});
+    const auto rolled_back = (*writer)->execute("ROLLBACK;");
+
+    ASSERT_TRUE(rolled_back) << rolled_back.error().message;
+    ASSERT_TRUE(empty) << empty.error().message;
+    EXPECT_FALSE(empty->has_value());
+}
+
 /// Verifies one bulk request creates separate durable telemetry roots and pending coalescing preserves each root.
 TEST(RuntimeTaskQueue, BulkEnqueuePersistsIndependentPerTaskTelemetryContexts) {
     telemetry::initialize("runtime-task-queue-context-test");
@@ -516,6 +535,41 @@ TEST(RuntimeTaskQueue, TaskHistoryPagesNewestFirstAndAppliesFilters) {
     ASSERT_EQ(filtered->size(), 2U);
     EXPECT_EQ(filtered->front().function_identity, "function-A2");
     EXPECT_EQ(filtered->back().function_identity, "function-A");
+}
+
+/// Verifies one task-history page uses a single lean SELECT instead of one follow-up row query per task.
+TEST(RuntimeTaskQueue, TaskHistoryPageUsesOneLeanSqlRead) {
+    telemetry::initialize("runtime-task-history-page-test");
+    ScopedTaskQueueDirectory directory{"page-single-read"};
+    auto store = task_queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(store) << (store ? "" : store.error().message);
+    ASSERT_TRUE((*store)->configure_queue("decompilation", 1U));
+    const std::array requests{
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-page-a", "function-page-a", "{}",
+                                "input-page-a", 1U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-page-b", "function-page-b", "{}",
+                                "input-page-b", 1U, 10, std::nullopt},
+        task_queue::TaskRequest{"decompilation", "decompile_function", "function-page-c", "function-page-c", "{}",
+                                "input-page-c", 1U, 10, std::nullopt},
+    };
+    const auto inserted = (*store)->enqueue_page(requests);
+    ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+
+    std::vector<task_queue::TaskPageRecord> page;
+    std::size_t select_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto result = (*store)->list("decompilation", 0, 100U);
+        ASSERT_TRUE(result) << (result ? "" : result.error().message);
+        page = *result;
+        select_count = static_cast<std::size_t>(std::ranges::count(captured_spans.spans(), std::string_view{"SELECT"},
+                                                                    &telemetry::CapturedSpanRecord::name));
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+
+    ASSERT_EQ(page.size(), requests.size());
+    EXPECT_EQ(page.front().function_identity, "function-page-c");
+    EXPECT_EQ(select_count, 1U);
 }
 
 /// Verifies historical substring search stays inside SQLite, reaches rows beyond the newest page, escapes LIKE

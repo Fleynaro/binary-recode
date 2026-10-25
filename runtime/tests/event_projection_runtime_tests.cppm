@@ -1908,6 +1908,68 @@ TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjec
         EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
     }
     EXPECT_EQ(repeated_type_lookup_snapshot_count, 0U);
+    const std::array function_identity_batch{
+        std::string{"indexed-function-overload"}, std::string{"indexed-function"}, std::string{"missing-function"},
+        std::string{"indexed-function"}};
+    std::vector<core::contracts::FunctionIdentityMetadata> function_metadata;
+    std::size_t function_identity_query_count{};
+    std::size_t event_batch_read_count{};
+    std::size_t individual_event_read_count{};
+    std::size_t per_function_projection_snapshot_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto metadata = pinned->function_metadata_by_identity(function_identity_batch);
+        ASSERT_TRUE(metadata) << (metadata ? "" : metadata.error().message);
+        function_metadata = *metadata;
+        function_identity_query_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.functions_by_identity";
+        });
+        event_batch_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_events";
+        });
+        individual_event_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_event";
+        });
+        per_function_projection_snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "projection.query_snapshot";
+        });
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    ASSERT_EQ(function_metadata.size(), 2U);
+    EXPECT_EQ(function_metadata[0].identity, core::EntityId{"indexed-function"});
+    EXPECT_EQ(function_metadata[0].name, function.name);
+    EXPECT_EQ(function_metadata[0].entry, function.key.entry);
+    EXPECT_EQ(function_metadata[1].identity, core::EntityId{"indexed-function-overload"});
+    EXPECT_EQ(function_identity_query_count, 1U);
+    EXPECT_EQ(event_batch_read_count, 1U);
+    EXPECT_EQ(individual_event_read_count, 0U);
+    EXPECT_EQ(per_function_projection_snapshot_count, 0U);
+    const std::array modified_identities{std::string{"indexed-type"}, std::string{"indexed-type-removed"},
+                                         std::string{"missing-type"}, std::string{"indexed-type"}};
+    std::vector<std::uint64_t> modified_timestamps;
+    std::size_t timestamp_batch_span_count{};
+    std::size_t timestamp_snapshot_span_count{};
+    {
+        // A timestamp batch is one indexed SQL statement and preserves input order, including missing and repeated IDs.
+        telemetry::SpanCaptureScope captured_spans;
+        const auto timestamps = pinned->last_modified_at_batch(modified_identities, "type");
+        ASSERT_TRUE(timestamps) << (timestamps ? "" : timestamps.error().message);
+        modified_timestamps = *timestamps;
+        timestamp_batch_span_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.last_modified_at_batch";
+        });
+        timestamp_snapshot_span_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_projection.query_snapshot";
+        });
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    ASSERT_EQ(modified_timestamps.size(), modified_identities.size());
+    EXPECT_EQ(modified_timestamps[0], pinned->last_modified_at(modified_identities[0]).value_or(0U));
+    EXPECT_EQ(modified_timestamps[1], pinned->last_modified_at(modified_identities[1]).value_or(0U));
+    EXPECT_EQ(modified_timestamps[2], 0U);
+    EXPECT_EQ(modified_timestamps[3], modified_timestamps[0]);
+    EXPECT_EQ(timestamp_batch_span_count, 1U);
+    EXPECT_EQ(timestamp_snapshot_span_count, 0U);
     const core::contracts::ProjectModelEnumeration symbol_enumeration{
         core::contracts::ProjectModelEnumerationKind::symbols};
     std::size_t indexed_page_span_count{};

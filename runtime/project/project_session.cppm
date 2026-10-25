@@ -998,7 +998,7 @@ public:
     /// @param function_identity Optional literal function identity prefix.
     /// @param search_text Optional literal substring searched by the durable SQLite task-history index.
     /// @return Task lifecycle rows ordered by durable task ID.
-    [[nodiscard]] core::Result<std::vector<task_queue::TaskRecord>>
+    [[nodiscard]] core::Result<std::vector<task_queue::TaskPageRecord>>
     runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
                       std::optional<std::string_view> status = std::nullopt,
                       std::optional<std::string_view> function_identity = std::nullopt,

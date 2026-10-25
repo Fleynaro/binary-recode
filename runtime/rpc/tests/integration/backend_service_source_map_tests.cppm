@@ -292,6 +292,23 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
                 });
             EXPECT_EQ(exact_file_lookup_count, 1U)
                 << "Type cursor resolution should resolve exactly one header through its indexed SQLite path";
+            const auto projection_snapshot_count = std::ranges::count_if(
+                captured_type_resolution.spans(), [](const auto& span) {
+                    return span.name == "storage.sqlite_projection.query_snapshot";
+                });
+            EXPECT_LE(projection_snapshot_count, 2U)
+                << "Resolving one type cursor must reuse the bounded revision type cache instead of opening one "
+                   "SQLite query snapshot per type and field";
+            const auto complete_type_page_count = std::ranges::count_if(
+                captured_type_resolution.spans(), [](const auto& span) {
+                    return span.name == "storage.sqlite_entity_query.page";
+                });
+            EXPECT_EQ(complete_type_page_count, 0U)
+                << "Resolving one type header must not page through the project's complete type-file catalog";
+            const auto individual_event_read_count = std::ranges::count_if(
+                captured_type_resolution.spans(), [](const auto& span) { return span.name == "event_store.read_event"; });
+            EXPECT_LE(individual_event_read_count, 1U)
+                << "Type cursor resolution must not hydrate each member type from the event store individually";
             break;
         }
     }
@@ -342,9 +359,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     EXPECT_FALSE(workspace.at("image").at("preferredImageBase").string().empty());
     const auto& first_instruction_mapping = function_map.at("instructionMappings").array().front();
     ASSERT_FALSE(first_instruction_mapping.at("addresses").array().empty());
-    const auto resolved_instruction = service().handle(
-        "source/resolveAddress", object({{"address", first_instruction_mapping.at("addresses").array().front()}}));
+    auto resolved_instruction = JsonValue{nullptr};
+    std::size_t containment_query_count{};
+    {
+        telemetry::SpanCaptureScope captured_address_resolution;
+        resolved_instruction = service().handle(
+            "source/resolveAddress", object({{"address", first_instruction_mapping.at("addresses").array().front()}}));
+        containment_query_count = std::ranges::count_if(captured_address_resolution.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.functions_containing";
+        });
+    }
     ASSERT_FALSE(resolved_instruction.is_null());
+    EXPECT_EQ(containment_query_count, 1U)
+        << "Address resolution must use one indexed body-containment lookup rather than enumerate all functions";
     EXPECT_EQ(resolved_instruction.at("documentPath").string(), function_file->at("absolutePath").string());
     EXPECT_EQ(resolved_instruction.at("line").integer(),
               first_instruction_mapping.at("range").at("startLine").integer());

@@ -191,6 +191,44 @@ struct TaskRecord final {
     std::string traceparent;
 };
 
+/// Keeps only bounded fields needed to render one task-history page row.
+struct TaskPageRecord final {
+    /// SQLite-generated stable task identity.
+    std::int64_t task_id{};
+    /// Queue name that applies the concurrency policy.
+    std::string queue_name;
+    /// Handler kind that selects the runtime operation.
+    std::string task_kind;
+    /// Resource identity used to find pending work.
+    std::string deduplication_key;
+    /// Optional function entity identity associated with this task.
+    std::string function_identity;
+    /// Input fingerprint requested for generation-fenced publication.
+    std::string input_fingerprint;
+    /// Project revision whose inputs the handler should observe.
+    std::uint64_t requested_revision{};
+    /// State name stored by the queue state machine.
+    std::string status;
+    /// Number of durable claims made for this task.
+    std::uint32_t attempt_count{};
+    /// Expiry time for the current lease in Unix milliseconds.
+    std::int64_t lease_expires_at_ms{};
+    /// Unix time in milliseconds when this durable task first entered its queue.
+    std::int64_t created_at_ms{};
+    /// Unix time in milliseconds when this task last changed state or requested generation.
+    std::int64_t updated_at_ms{};
+    /// Unix time in milliseconds when a worker first claimed this task; zero means never claimed.
+    std::int64_t started_at_ms{};
+    /// Unix time in milliseconds when this task reached a terminal state; zero means it is nonterminal.
+    std::int64_t completed_at_ms{};
+    /// Compact durable result or terminal disposition, never a source/graph payload.
+    std::string result_key;
+    /// Bounded diagnostic retained for queue inspection.
+    std::string last_error;
+    /// Per-task correlation identity retained so one history row opens only its own telemetry operation.
+    std::string operation_id;
+};
+
 /// Aggregates task counts without returning a project-sized task list.
 struct QueueCounts final {
     /// Monotonic queue-scoped change number advanced by durable task row inserts, updates, and deletes.
@@ -521,6 +559,42 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Queue name, lease owner, and positive lease duration are required"));
         std::scoped_lock lock{mutex_};
+        const std::array<std::string, 2> readiness_values{
+            std::to_string(task_queue_detail::now_milliseconds()), std::string(queue_name)};
+        const auto readiness = connection_->query_text_rows(
+            "SELECT q.enabled, q.concurrency_limit, "
+            "(SELECT count(*) FROM runtime_tasks running WHERE running.queue_name=q.queue_name "
+            "AND running.status='running'), "
+            "EXISTS(SELECT 1 FROM runtime_tasks pending WHERE pending.queue_name=q.queue_name "
+            "AND pending.status='pending' AND (pending.gate_batch_id IS NULL OR EXISTS("
+            "SELECT 1 FROM queue_batches b WHERE b.batch_id=pending.gate_batch_id AND b.state='released'))), "
+            "EXISTS(SELECT 1 FROM runtime_tasks retry WHERE retry.queue_name=q.queue_name "
+            "AND retry.status='retry_wait' AND retry.retry_at_ms<=?) "
+            "FROM runtime_queues q WHERE q.queue_name=?;",
+            readiness_values);
+        if (!readiness)
+            return std::unexpected(readiness.error());
+        if (readiness->empty())
+            return std::optional<TaskRecord>{};
+        if (readiness->front().size() != 5U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Runtime task queue readiness row has an invalid shape"));
+        const auto& ready = readiness->front();
+        if (ready[0] != "1")
+            return std::optional<TaskRecord>{};
+        const auto concurrency = task_queue_detail::parse_u64(ready[1], "queue concurrency");
+        const auto running = task_queue_detail::parse_u64(ready[2], "running task count");
+        if (!running || !concurrency)
+            return std::unexpected(!running ? running.error() : concurrency.error());
+        const bool has_pending = ready[3] == "1";
+        const bool has_due_retry = ready[4] == "1";
+        // Empty and saturated polls stay read-only. A due retry still takes the transaction even at capacity so its
+        // durable pending/superseded transition is recorded with the same timing as before.
+        if (!has_pending && !has_due_retry)
+            return std::optional<TaskRecord>{};
+        if (*running >= *concurrency && !has_due_retry)
+            return std::optional<TaskRecord>{};
+
         auto transaction = task_queue_detail::Transaction::begin(connection_);
         if (!transaction)
             return std::unexpected(transaction.error());
@@ -539,12 +613,14 @@ public:
         const auto promoted = promote_due_retries_locked(queue_name);
         if (!promoted)
             return std::unexpected(promoted.error());
-        const auto running = connection_->scalar_u64(
+        const auto running_after_promotion = connection_->scalar_u64(
             "SELECT count(*) FROM runtime_tasks WHERE queue_name=? AND status='running';", queue_values);
-        const auto concurrency = task_queue_detail::parse_u64(limits->front()[0], "queue concurrency");
-        if (!running || !concurrency)
-            return std::unexpected(!running ? running.error() : concurrency.error());
-        if (*running >= *concurrency) {
+        const auto concurrency_after_promotion =
+            task_queue_detail::parse_u64(limits->front()[0], "queue concurrency");
+        if (!running_after_promotion || !concurrency_after_promotion)
+            return std::unexpected(!running_after_promotion ? running_after_promotion.error()
+                                                            : concurrency_after_promotion.error());
+        if (*running_after_promotion >= *concurrency_after_promotion) {
             if (const auto committed = transaction->commit(); !committed)
                 return std::unexpected(committed.error());
             return std::optional<TaskRecord>{};
@@ -774,13 +850,13 @@ public:
     /// @param function_identity Optional literal function-identity prefix applied before paging.
     /// @param search_text Optional literal metadata substring matched through the durable trigram index.
     /// @return Ordered task page or a validation/storage diagnostic.
-    [[nodiscard]] core::Result<std::vector<TaskRecord>> list(std::string_view queue_name, std::int64_t after_task_id,
-                                                             std::uint32_t limit,
-                                                             std::optional<std::string_view> status = std::nullopt,
-                                                             std::optional<std::string_view> function_identity =
-                                                                 std::nullopt,
-                                                             std::optional<std::string_view> search_text =
-                                                                 std::nullopt) const {
+    [[nodiscard]] core::Result<std::vector<TaskPageRecord>> list(std::string_view queue_name,
+                                                                 std::int64_t after_task_id, std::uint32_t limit,
+                                                                 std::optional<std::string_view> status = std::nullopt,
+                                                                 std::optional<std::string_view> function_identity =
+                                                                     std::nullopt,
+                                                                 std::optional<std::string_view> search_text =
+                                                                     std::nullopt) const {
         if (queue_name.empty() || after_task_id < 0 || limit == 0U || limit > 500U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Task page requires a queue, nonnegative cursor, and limit 1..500"));
@@ -813,7 +889,11 @@ public:
         std::vector<std::string> ordered_parameters{std::string(queue_name), cursor_text,
                                                     std::to_string(after_task_id), status_text, status_text,
                                                     function_text, function_text};
-        std::string sql{"SELECT t.task_id FROM runtime_tasks t"};
+        std::string sql{"SELECT t.task_id,t.queue_name,t.task_kind,t.deduplication_key,t.function_identity,"
+                        "t.input_fingerprint,t.requested_revision,t.status,t.attempt_count,"
+                        "COALESCE(t.lease_expires_at_ms,0),t.created_at_ms,t.updated_at_ms,"
+                        "COALESCE(t.started_at_ms,0),COALESCE(t.completed_at_ms,0),t.result_key,t.last_error,"
+                        "t.operation_id FROM runtime_tasks t"};
         if (search_text && !search_text->empty()) {
             // FTS5 trigram postings narrow long-history searches before SQLite applies filters and keyset paging.
             sql += " JOIN runtime_task_search_fts search ON search.rowid=t.task_id";
@@ -841,19 +921,49 @@ public:
         const auto rows = connection_->query_text_rows(sql, ordered_parameters);
         if (!rows)
             return std::unexpected(rows.error());
-        std::vector<TaskRecord> records;
+        std::vector<TaskPageRecord> records;
         records.reserve(rows->size());
         for (const auto& row : *rows) {
-            if (row.size() != 1U)
+            if (row.size() != 17U)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                          "Runtime task page row has an invalid shape"));
-            const auto task_id = task_queue_detail::parse_i64(row.front(), "task identity");
-            if (!task_id)
-                return std::unexpected(task_id.error());
-            auto record = read_task_locked(*task_id);
-            if (!record)
-                return std::unexpected(record.error());
-            records.push_back(std::move(*record));
+            const auto task_id = task_queue_detail::parse_i64(row[0], "task identity");
+            const auto revision = task_queue_detail::parse_u64(row[6], "requested revision");
+            const auto attempts = task_queue_detail::parse_u64(row[8], "attempt count");
+            const auto lease_expiry = task_queue_detail::parse_i64(row[9], "lease expiry");
+            const auto created_at = task_queue_detail::parse_i64(row[10], "task creation time");
+            const auto updated_at = task_queue_detail::parse_i64(row[11], "task update time");
+            const auto started_at = task_queue_detail::parse_i64(row[12], "task start time");
+            const auto completed_at = task_queue_detail::parse_i64(row[13], "task completion time");
+            if (!task_id || !revision || !attempts || !lease_expiry || !created_at || !updated_at || !started_at ||
+                !completed_at)
+                return std::unexpected(!task_id ? task_id.error() : !revision ? revision.error()
+                                                : !attempts ? attempts.error()
+                                                : !lease_expiry ? lease_expiry.error()
+                                                : !created_at ? created_at.error()
+                                                : !updated_at ? updated_at.error()
+                                                : !started_at ? started_at.error()
+                                                              : completed_at.error());
+            if (*attempts > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Runtime task attempt count exceeds its supported range"));
+            records.push_back(TaskPageRecord{*task_id,
+                                             row[1],
+                                             row[2],
+                                             row[3],
+                                             row[4],
+                                             row[5],
+                                             *revision,
+                                             row[7],
+                                             static_cast<std::uint32_t>(*attempts),
+                                             *lease_expiry,
+                                             *created_at,
+                                             *updated_at,
+                                             *started_at,
+                                             *completed_at,
+                                             row[14],
+                                             row[15],
+                                             row[16]});
         }
         return records;
     }

@@ -19,6 +19,8 @@ namespace core = recode::core;
 struct SourceResolutionContext final {
     /// Read-only project query used to inspect the current model.
     std::shared_ptr<const core::contracts::IProjectQuery> query;
+    /// Lookup into the already-retained type metadata snapshot; null means use the selected query as a fallback.
+    std::function<const core::DataTypeDescriptor*(std::string_view)> find_type;
     /// Projected function records owned or indexed by this value.
     const std::vector<core::FunctionSnapshot>& functions;
     /// Root directory that contains the project files and generated sources.
@@ -31,8 +33,9 @@ struct SourceResolutionContext final {
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
-    /// Callback that renders the selected type descriptors as a generated file.
-    std::function<std::string(const std::vector<core::DataTypeDescriptor>&, std::string_view)> render_type_file;
+    /// Callback that renders one selected type-file binding from its canonical descriptors.
+    std::function<std::string(const std::vector<core::DataTypeDescriptor>&, const core::DataTypeFileBinding&)>
+        render_type_file;
     /// Callback that maps a data-type category to its wire spelling.
     std::function<std::string(core::DataTypeKind)> type_wire_kind;
     /// Callback that resolves the source-language spelling of a data type.
@@ -55,10 +58,7 @@ public:
             throw RpcError{-32001, "Open the matching ReCode project before resolving an instruction to source"};
         const auto address = context_.parse_address(required_string(params, "address"));
         const auto serialized_address = context_.address_string(address);
-        for (const auto& function : context_.functions) {
-            // Function ranges remain in the pinned model after instruction rows move to lazy chunk objects.
-            if (!function.body.contains(address))
-                continue;
+        const auto resolve_function = [&](const core::FunctionSnapshot& function) -> std::optional<JsonValue> {
             const auto artifact = context_.generated_function_artifact(function);
             if (!artifact)
                 throw RpcError{-32001, "Generated function artifact could not be pinned for address resolution"};
@@ -86,7 +86,7 @@ public:
                 }
             }
             if (best_range == nullptr)
-                continue;
+                return std::nullopt;
             const auto path = (std::filesystem::path(context_.project_root) / "recode" /
                                GeneratedSourceRepository::function_source_relative_path(function, ".cpp"))
                                   .lexically_normal()
@@ -97,6 +97,23 @@ public:
                            {"address", serialized_address},
                            {"range", range},
                            {"line", range.at("startLine")}});
+        };
+
+        const auto candidates = context_.query->function_candidates_containing(address);
+        if (candidates) {
+            for (const auto& function : *candidates)
+                if (auto resolved = resolve_function(function))
+                    return std::move(*resolved);
+        } else if (candidates.error().code == core::DiagnosticCode::unsupported) {
+            // Non-SQLite providers retain the compatibility scan until they provide indexed containment lookup.
+            for (const auto& function : context_.functions) {
+                if (!function.body.contains(address))
+                    continue;
+                if (auto resolved = resolve_function(function))
+                    return std::move(*resolved);
+            }
+        } else {
+            throw RpcError{-32001, "Could not identify functions for address resolution: " + candidates.error().message};
         }
         return JsonValue{};
     }
@@ -144,16 +161,15 @@ public:
             if (file_lookup->has_value()) {
                 const auto& file = file_lookup->value();
                 known_document = true;
-                const auto source = context_.render_type_file(
-                    [&] {
-                        std::vector<core::DataTypeDescriptor> bound_types;
-                        for (const auto& type_id : file.type_ids) {
-                            if (const auto type = context_.query->data_type(type_id))
-                                bound_types.push_back(*type);
-                        }
-                        return bound_types;
-                    }(),
-                    file.relative_path);
+                std::vector<core::DataTypeDescriptor> bound_types;
+                bound_types.reserve(file.type_ids.size());
+                for (const auto& type_id : file.type_ids) {
+                    if (const auto* type = context_.find_type(type_id))
+                        bound_types.push_back(*type);
+                    else if (const auto type = context_.query->data_type(type_id))
+                        bound_types.push_back(*type);
+                }
+                const auto source = context_.render_type_file(bound_types, file);
                 std::vector<std::string> lines;
                 std::size_t line_start = 0;
                 while (line_start <= source.size()) {
@@ -164,10 +180,8 @@ public:
                         break;
                     line_start = line_end + 1;
                 }
-                for (const auto& type_id : file.type_ids) {
-                    const auto type = context_.query->data_type(type_id);
-                    if (!type)
-                        continue;
+                for (const auto& type_descriptor : bound_types) {
+                    const auto* type = std::addressof(type_descriptor);
                     const auto marker = "// <recode-type id=\"" + type->id + "\">";
                     const auto marker_iterator = std::ranges::find_if(
                         lines, [&](const auto& candidate) { return candidate.find(marker) != std::string::npos; });
@@ -239,11 +253,9 @@ public:
                                 return result;
                     }
                     for (const auto& field : type->fields) {
+                        const auto field_type_name = context_.source_type_spelling(field.type_id);
                         for (std::int64_t candidate_line = marker_line + 1; candidate_line < section_end;
                              ++candidate_line) {
-                            const auto referenced = context_.query->data_type(field.type_id);
-                            const auto field_type_name =
-                                referenced ? context_.source_type_spelling(field.type_id) : field.type_id;
                             const auto type_position =
                                 TypeRendering::find_identifier(lines[candidate_line], field_type_name);
                             const auto name_position = TypeRendering::find_identifier(

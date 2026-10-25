@@ -120,6 +120,37 @@ public:
         const auto records = facade->runtime_task_page(cursor, limit, state_filter, function_filter, search_filter);
         if (!records)
             throw RpcError{-32000, records.error().message};
+        std::vector<std::string> function_identities;
+        function_identities.reserve(records->size());
+        std::unordered_set<std::string> unique_function_identities;
+        unique_function_identities.reserve(records->size());
+        for (const auto& task : *records)
+            if (!task.function_identity.empty() && unique_function_identities.insert(task.function_identity).second)
+                function_identities.push_back(task.function_identity);
+
+        std::unordered_map<std::string, core::contracts::FunctionIdentityMetadata> functions_by_identity;
+        std::string function_metadata_status{"not_requested"};
+        if (!function_identities.empty()) {
+            function_metadata_status = "unavailable";
+            const auto live_query = facade->query();
+            const auto function_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (function_query) {
+                const auto metadata = function_query->function_metadata_by_identity(function_identities);
+                if (metadata) {
+                    functions_by_identity.reserve(metadata->size());
+                    for (const auto& function : *metadata)
+                        functions_by_identity.emplace(function.identity.value(), function);
+                    function_metadata_status = "loaded";
+                } else {
+                    function_metadata_status = "failed";
+                }
+            }
+        }
+        span.attribute("recode.task_queue.function_identity_count",
+                       static_cast<std::int64_t>(function_identities.size()));
+        span.attribute("recode.task_queue.function_metadata_count",
+                       static_cast<std::int64_t>(functions_by_identity.size()));
+        span.attribute("recode.task_queue.function_metadata_status", function_metadata_status);
         JsonValue::Array tasks;
         tasks.reserve(records->size());
         for (const auto& task : *records) {
@@ -143,14 +174,10 @@ public:
             if (!task.input_fingerprint.empty())
                 row.emplace("inputFingerprint", task.input_fingerprint);
             if (!task.function_identity.empty()) {
-                // Lookup stays bounded by the returned page and uses the project's stable function identity index.
-                const auto query = facade->query();
-                if (query) {
-                    const auto function = query->function_by_identity(task.function_identity);
-                    if (function && function->has_value()) {
-                        row.emplace("functionName", function->value().name);
-                        row.emplace("entryAddress", core::format_address(function->value().key.entry));
-                    }
+                const auto function = functions_by_identity.find(task.function_identity);
+                if (function != functions_by_identity.end()) {
+                    row.emplace("functionName", function->second.name);
+                    row.emplace("entryAddress", core::format_address(function->second.entry));
                 }
             }
             if (!task.last_error.empty())

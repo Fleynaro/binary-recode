@@ -4183,8 +4183,9 @@ private:
                 return source_rpc_.generated_function_artifact(function, nullptr, nullptr, {}, nullptr, false);
             },
             .generated_function_source_map =
-                [this](const core::FunctionSnapshot& function, std::string_view path) {
-                    return source_rpc_.generated_function_source_map(function, path);
+                [this](const core::FunctionSnapshot& function, std::string_view path,
+                       const source::GeneratedArtifactHandle& artifact) {
+                    return source_rpc_.generated_function_source_map(function, path, artifact);
                 },
             .is_generated_global_symbol =
                 [this](std::string_view id) {

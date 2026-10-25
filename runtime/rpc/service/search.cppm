@@ -8,6 +8,7 @@ import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.source.type_rendering;
 import recode.observability.telemetry;
 import std;
 
@@ -21,6 +22,7 @@ using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::source::GeneratedArtifactHandle;
 using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+using recode::runtime::rpc::service::source::TypeRendering;
 
 /// Supplies canonical query values and narrow presentation/debugger callbacks to search endpoints.
 struct SearchRpcContext final {
@@ -52,7 +54,8 @@ struct SearchRpcContext final {
     /// Callback that retrieves an existing generated artifact without queueing missing decompilation work.
     std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that builds a source map for the generated function text.
-    std::function<JsonValue(const core::FunctionSnapshot&, std::string_view)> generated_function_source_map;
+    std::function<JsonValue(const core::FunctionSnapshot&, std::string_view, const GeneratedArtifactHandle&)>
+        generated_function_source_map;
     /// Callback that reports whether an identity names a generated global symbol.
     std::function<bool(std::string_view)> is_generated_global_symbol;
     /// Callback that returns the current live debugger sessions as JSON.
@@ -895,55 +898,112 @@ public:
     /// Returns exact generated source ranges for one stable entity and marks declaration locations.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue symbol_references(const JsonValue& params) const {
+        telemetry::Span span{"rpc.symbol.references", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "search"};
         const auto symbol_id = required_string(params, "symbolId");
-        if (!context_.query)
+        if (!context_.query) {
+            span.result("no_project");
             throw RpcError{-32001, "No project is open"};
-        // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
-        auto known_symbol = std::ranges::any_of(context_.query->symbols(),
-                                                [&](const auto& symbol) { return symbol.id.value() == symbol_id; });
-        const auto data_types = context_.query->data_types();
-        for (const auto& type : data_types) {
-            known_symbol =
-                known_symbol || type.id == symbol_id ||
-                std::ranges::any_of(type.fields, [&](const auto& field) { return field.id == symbol_id; }) ||
-                std::ranges::any_of(type.enum_values, [&](const auto& value) { return value.id == symbol_id; });
-            if (type.function_signature)
-                for (const auto& parameter : type.function_signature->parameters)
-                    known_symbol = known_symbol || parameter.id == symbol_id;
         }
+        // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
+        auto known_symbol = context_.query->symbol_by_identity(symbol_id).has_value();
+        const auto data_types = context_.query->data_types();
+        const auto find_type = [&data_types](std::string_view id) -> const core::DataTypeDescriptor* {
+            const auto found = std::lower_bound(
+                data_types.begin(), data_types.end(), id,
+                [](const core::DataTypeDescriptor& type, std::string_view target) { return type.id < target; });
+            return found != data_types.end() && found->id == id ? &*found : nullptr;
+        };
+        const auto contains_identity = [symbol_id](const core::DataTypeDescriptor& type) {
+            return type.id == symbol_id ||
+                   std::ranges::any_of(type.fields, [&](const auto& field) { return field.id == symbol_id; }) ||
+                   std::ranges::any_of(type.enum_values, [&](const auto& value) { return value.id == symbol_id; }) ||
+                   (type.function_signature && std::ranges::any_of(type.function_signature->parameters,
+                                                                    [&](const auto& parameter) {
+                                                                        return parameter.id == symbol_id;
+                                                                    }));
+        };
+        known_symbol = known_symbol || find_type(symbol_id) != nullptr;
+        if (!known_symbol)
+            known_symbol = std::ranges::any_of(data_types, contains_identity);
         for (const auto& function : context_.functions) {
-            known_symbol = known_symbol || function.key.entity.value() == symbol_id ||
+            if (known_symbol)
+                break;
+            known_symbol = function.key.entity.value() == symbol_id ||
                            std::ranges::any_of(function.variables,
                                                [&](const auto& variable) { return variable.id.value() == symbol_id; });
-            if (function.signature)
+            if (!known_symbol && function.signature)
                 for (std::size_t index = 0; index < function.signature->parameters.size(); ++index)
-                    known_symbol = known_symbol ||
-                                   function.key.entity.value() + ".parameter." + std::to_string(index) == symbol_id;
+                    if (function.key.entity.value() + ".parameter." + std::to_string(index) == symbol_id) {
+                        known_symbol = true;
+                        break;
+                    }
         }
         // Address-derived globals are discovered from decompiler markup, not the canonical symbol index.
         known_symbol = known_symbol || context_.is_generated_global_symbol(symbol_id);
-        if (!known_symbol)
+        if (!known_symbol) {
+            span.result("unknown_symbol");
             throw RpcError{-32602, "Unknown symbol"};
+        }
+        span.attribute("recode.rpc.symbol_references.type_count", static_cast<std::int64_t>(data_types.size()));
 
         const auto root = std::filesystem::path(context_.project_root) / "recode";
-        std::map<std::string, std::set<std::string>> type_declarations;
-        for (const auto& file : context_.query->data_type_files()) {
-            const auto path = (root / file.relative_path).generic_string();
-            auto& declarations = type_declarations[path];
-            for (const auto& type_id : file.type_ids) {
-                declarations.insert(type_id);
-                const auto type = context_.query->data_type(type_id);
-                if (!type)
-                    continue;
-                for (const auto& field : type->fields)
-                    declarations.insert(field.id);
-                for (const auto& value : type->enum_values)
-                    declarations.insert(value.id);
-                if (type->function_signature)
-                    for (const auto& parameter : type->function_signature->parameters)
-                        declarations.insert(parameter.id);
+        const auto type_files = context_.query->data_type_files();
+        span.attribute("recode.rpc.symbol_references.type_file_count", static_cast<std::int64_t>(type_files.size()));
+        span.attribute("recode.rpc.symbol_references.function_count",
+                       static_cast<std::int64_t>(context_.functions.size()));
+        // Type maps contain declarations and incoming type references. Restrict map construction to bindings whose
+        // descriptors can actually mention the requested identity; otherwise one lookup renders every type header.
+        const auto resolves_to_symbol = [&](std::string_view type_id) {
+            auto* referenced_type = find_type(type_id);
+            for (std::size_t depth = 0; referenced_type != nullptr && depth < data_types.size(); ++depth) {
+                if (referenced_type->kind != core::DataTypeKind::pointer &&
+                    referenced_type->kind != core::DataTypeKind::array)
+                    return referenced_type->id == symbol_id;
+                referenced_type = find_type(referenced_type->element_type);
             }
+            return false;
+        };
+        std::set<std::string, std::less<>> candidate_type_ids;
+        std::set<std::string, std::less<>> declaration_type_ids;
+        for (const auto& type : data_types) {
+            if (type.id == symbol_id || contains_identity(type)) {
+                candidate_type_ids.insert(type.id);
+                declaration_type_ids.insert(type.id);
+            }
+            bool references_symbol = false;
+            if (type.kind == core::DataTypeKind::typedef_type)
+                references_symbol = resolves_to_symbol(type.element_type);
+            if (!references_symbol && type.function_signature) {
+                references_symbol = resolves_to_symbol(type.function_signature->return_type) ||
+                                    std::ranges::any_of(type.function_signature->parameters, [&](const auto& parameter) {
+                                        return resolves_to_symbol(parameter.type_id);
+                                    });
+            }
+            if (!references_symbol)
+                references_symbol = std::ranges::any_of(type.fields, [&](const auto& field) {
+                    return resolves_to_symbol(field.type_id);
+                });
+            if (references_symbol)
+                candidate_type_ids.insert(type.id);
         }
+        std::set<std::string, std::less<>> candidate_type_paths;
+        std::set<std::string, std::less<>> type_declaration_paths;
+        for (const auto& file : type_files) {
+            const auto has_candidate = std::ranges::any_of(file.type_ids, [&](const auto& type_id) {
+                return candidate_type_ids.contains(type_id);
+            });
+            if (!has_candidate)
+                continue;
+            const auto path = (root / file.relative_path).generic_string();
+            candidate_type_paths.insert(path);
+            if (std::ranges::any_of(file.type_ids, [&](const auto& type_id) {
+                    return declaration_type_ids.contains(type_id);
+                }))
+                type_declaration_paths.insert(path);
+        }
+        span.attribute("recode.rpc.symbol_references.type_file_candidate_count",
+                       static_cast<std::int64_t>(candidate_type_paths.size()));
         JsonValue::Array references;
         std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
         // Processes one map at a time so references do not duplicate every function's complete source map in memory.
@@ -978,13 +1038,14 @@ public:
                     const auto* mapped_type_id = entry.find("typeId");
                     const auto referenced_type_id =
                         edit_target != nullptr && mapped_type_id != nullptr ? mapped_type_id->string() : entity_id;
-                    auto referenced_type = context_.query->data_type(referenced_type_id);
+                    const auto* referenced_type = find_type(referenced_type_id);
                     std::set<std::string> visited_type_ids;
                     while (referenced_type &&
                            (referenced_type->kind == core::DataTypeKind::pointer ||
                             referenced_type->kind == core::DataTypeKind::array) &&
-                           visited_type_ids.insert(referenced_type->id).second)
-                        referenced_type = context_.query->data_type(referenced_type->element_type);
+                           visited_type_ids.insert(referenced_type->id).second) {
+                        referenced_type = find_type(referenced_type->element_type);
+                    }
                     if (referenced_type && referenced_type->id == symbol_id) {
                         matches_referenced_type = true;
                         reference_entity_type = "type";
@@ -1009,7 +1070,7 @@ public:
                     (kind == "function-header" && entity_type == "parameter") ||
                     (kind == "global-header" && edit_target != nullptr && edit_target->string() == "name") ||
                     (kind == "type-header" && edit_target == nullptr &&
-                     type_declarations[std::string{document_path}].contains(symbol_id)) ||
+                     type_declaration_paths.contains(document_path)) ||
                     ((entity_type == "local" || entity_type == "parameter") && first_variable_declaration &&
                      *first_variable_declaration ==
                          std::tuple{range.at("startLine").integer(), range.at("startCharacter").integer(),
@@ -1031,11 +1092,44 @@ public:
         const auto global_path = (root / "globals" / "default.h").generic_string();
         const auto global_map = context_.source_map(global_path);
         append_document_references(global_path, "global-header", global_map.at("entries").array());
-        for (const auto& file : context_.query->data_type_files()) {
+        for (const auto& file : type_files) {
             const auto path = (root / file.relative_path).generic_string();
+            if (!candidate_type_paths.contains(path))
+                continue;
             const auto map = context_.source_map(path);
             append_document_references(path, "type-header", map.at("entries").array());
         }
+        const auto function_header_may_reference_symbol = [&](const core::FunctionSnapshot& function,
+                                                               const GeneratedArtifactHandle& artifact) {
+            const auto& function_id = function.key.entity.value();
+            if (function_id == symbol_id || symbol_id.starts_with(function_id + ".parameter."))
+                return true;
+            const auto& signature = artifact->signature ? artifact->signature : function.signature;
+            if (!signature) {
+                const auto* target_type = find_type(symbol_id);
+                const auto declaration_end = artifact->source.find('{');
+                if (target_type == nullptr || declaration_end == std::string::npos)
+                    return false;
+                const auto declaration = std::string_view{artifact->source}.substr(0, declaration_end);
+                return TypeRendering::find_identifier(declaration, TypeRendering::source_name(*target_type)).has_value();
+            }
+            if (resolves_to_symbol(signature->return_type.value()))
+                return true;
+            for (std::size_t index{}; index < signature->parameters.size(); ++index) {
+                const auto& parameter = signature->parameters[index];
+                if (symbol_id == function_id + ".parameter." + std::to_string(index) ||
+                    resolves_to_symbol(parameter.type.value()))
+                    return true;
+            }
+            return false;
+        };
+        telemetry::Span function_documents_span{"rpc.symbol.references.function_documents",
+                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                "search"};
+        function_documents_span.attribute("recode.rpc.symbol_references.function_count",
+                                          static_cast<std::int64_t>(context_.functions.size()));
+        std::size_t function_artifact_count{};
+        std::size_t function_header_map_count{};
         for (const auto& function : context_.functions) {
             // Reference browsing must stay observational: opening the reference list cannot enqueue the project's
             // unmaterialized functions for decompilation or wait for their generated source.
@@ -1045,14 +1139,26 @@ public:
                 (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
             const auto header_path =
                 (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
-            // Direct artifact maps avoid rescanning the complete function index for each source document.
             const auto artifact = context_.generated_function_artifact(function);
             if (!artifact)
                 continue;
+            ++function_artifact_count;
+            // Function bodies can reference globals and locals outside the function's own signature.
             append_document_references(source_path, "function-source", artifact->entries);
-            const auto header_map = context_.generated_function_source_map(function, header_path);
-            append_document_references(header_path, "function-header", header_map.at("entries").array());
+            if (function_header_may_reference_symbol(function, artifact)) {
+                // Reuse the pinned artifact: rendering the declaration must not load and deserialize it again.
+                const auto header_map = context_.generated_function_source_map(function, header_path, artifact);
+                ++function_header_map_count;
+                append_document_references(header_path, "function-header", header_map.at("entries").array());
+            }
         }
+        function_documents_span.attribute("recode.rpc.symbol_references.function_artifact_count",
+                                          static_cast<std::int64_t>(function_artifact_count));
+        function_documents_span.attribute("recode.rpc.symbol_references.function_header_map_count",
+                                          static_cast<std::int64_t>(function_header_map_count));
+        function_documents_span.result("completed");
+        span.attribute("recode.rpc.symbol_references.reference_count", static_cast<std::int64_t>(references.size()));
+        span.result("ok");
         return references;
     }
 

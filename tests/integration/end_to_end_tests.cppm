@@ -110,8 +110,14 @@ protected:
     [[nodiscard]] recode::runtime::rpc::JsonValue wait_for_generated_source_tree() {
         auto tree = service().handle(
             "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
-        if (!tree.at("generationPending").boolean())
+        const auto manifest_path = project_root_ / "recode" / ".function-generation.json";
+        if (!tree.at("generationPending").boolean()) {
+            if (tree.at("generation").at("state").string() == "complete" &&
+                !std::filesystem::is_regular_file(manifest_path))
+                throw std::runtime_error("Source generation reported complete before its manifest was published: " +
+                                         manifest_path.string());
             return tree;
+        }
 
         auto status = service().handle("source/tree/status", recode::runtime::rpc::object({}));
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
@@ -122,6 +128,9 @@ protected:
         }
         if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
             throw std::runtime_error("Full native function source generation did not complete: " + status.stringify());
+        if (!std::filesystem::is_regular_file(manifest_path))
+            throw std::runtime_error("Source generation reported complete before its manifest was published: " +
+                                     manifest_path.string());
         return service().handle(
             "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
     }

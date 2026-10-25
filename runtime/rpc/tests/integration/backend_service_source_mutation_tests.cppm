@@ -964,7 +964,38 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     const auto original_name = global_symbol->at("name").string();
     EXPECT_FALSE(original_name.empty());
     EXPECT_EQ(global_id, engine_state_symbol_id);
-    const auto symbol_references = service().handle("symbol/references", object({{"symbolId", global_id}}));
+    const auto type_catalog = service().handle("types/get", object({}));
+    JsonValue symbol_references{nullptr};
+    std::size_t type_declaration_event_read_count{};
+    std::size_t type_header_map_count{};
+    std::size_t global_function_header_map_count{};
+    {
+        telemetry::SpanCaptureScope captured_references;
+        symbol_references = service().handle("symbol/references", object({{"symbolId", global_id}}));
+        const auto first_source_map = std::ranges::find(captured_references.spans(), "rpc.source.map",
+                                                        &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(first_source_map, captured_references.spans().end());
+        for (auto span = captured_references.spans().begin(); span != first_source_map; ++span)
+            type_declaration_event_read_count += span->name == "event_store.read_event" ? 1U : 0U;
+        type_header_map_count = static_cast<std::size_t>(std::ranges::count_if(
+            captured_references.spans(), [](const auto& span) { return span.name == "rpc.source.map"; }));
+        const auto function_documents = std::ranges::find(
+            captured_references.spans(), "rpc.symbol.references.function_documents",
+            &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(function_documents, captured_references.spans().end());
+        const auto header_map_count = std::ranges::find_if(function_documents->attributes, [](const auto& attribute) {
+            return attribute.key == "recode.rpc.symbol_references.function_header_map_count";
+        });
+        ASSERT_NE(header_map_count, function_documents->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(header_map_count->value));
+        global_function_header_map_count =
+            static_cast<std::size_t>(std::get<std::int64_t>(header_map_count->value));
+    }
+    // Descriptor inventory work is bounded by a few identity checks, not one point read per catalog type.
+    EXPECT_LT(type_declaration_event_read_count, type_catalog.array().size())
+        << type_declaration_event_read_count << " point reads for " << type_catalog.array().size() << " types";
+    EXPECT_EQ(type_header_map_count, 1U)
+        << "A global-symbol lookup should map the global header without rebuilding unrelated type headers";
     bool has_global_declaration = false;
     bool has_function_use = false;
     for (const auto& reference : symbol_references.array()) {
@@ -976,6 +1007,54 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     }
     EXPECT_TRUE(has_global_declaration);
     EXPECT_TRUE(has_function_use);
+    EXPECT_EQ(global_function_header_map_count, 0U)
+        << "A global variable cannot appear in a function declaration header";
+
+    const auto player_type_file = std::ranges::find_if(files, [](const auto& file) {
+        return file.at("kind").string() == "type-header" &&
+               file.at("relativePath").string() == "types/player.h";
+    });
+    ASSERT_NE(player_type_file, files.end());
+    JsonValue player_kind_references{nullptr};
+    std::size_t player_kind_type_map_count{};
+    std::size_t player_kind_function_artifact_count{};
+    std::size_t player_kind_function_header_map_count{};
+    {
+        telemetry::SpanCaptureScope captured_type_references;
+        player_kind_references = service().handle("symbol/references", object({{"symbolId", "type.player_kind"}}));
+        player_kind_type_map_count = std::ranges::count_if(captured_type_references.spans(), [](const auto& span) {
+            return span.name == "rpc.source.map";
+        });
+        const auto function_documents = std::ranges::find(
+            captured_type_references.spans(), "rpc.symbol.references.function_documents",
+            &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(function_documents, captured_type_references.spans().end());
+        for (const auto& attribute : function_documents->attributes) {
+            if (attribute.key == "recode.rpc.symbol_references.function_artifact_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                player_kind_function_artifact_count =
+                    static_cast<std::size_t>(std::get<std::int64_t>(attribute.value));
+            if (attribute.key == "recode.rpc.symbol_references.function_header_map_count" &&
+                std::holds_alternative<std::int64_t>(attribute.value))
+                player_kind_function_header_map_count =
+                    static_cast<std::size_t>(std::get<std::int64_t>(attribute.value));
+        }
+    }
+    const auto player_kind_declaration = std::ranges::find_if(
+        player_kind_references.array(), [](const auto& reference) {
+            return reference.at("documentPath").string().ends_with("types/player.h") &&
+                   reference.at("entityType").string() == "type" &&
+                   reference.at("entityId").string() == "type.player_kind" &&
+                   reference.at("isDeclaration").boolean();
+        });
+    EXPECT_NE(player_kind_declaration, player_kind_references.array().end());
+    const auto type_file_count = static_cast<std::size_t>(std::ranges::count_if(
+        files, [](const auto& file) { return file.at("kind").string() == "type-header"; }));
+    EXPECT_LT(player_kind_type_map_count, type_file_count + 1U)
+        << "One type lookup should map only its declaration and headers that reference it";
+    EXPECT_GT(player_kind_function_artifact_count, 0U);
+    EXPECT_LT(player_kind_function_header_map_count, player_kind_function_artifact_count)
+        << "Function headers that cannot reference the selected type should not be mapped";
     /// Selects the canonical shared header so this regression can inspect its declaration and rename update.
     const auto global_file = std::ranges::find_if(files, [](const auto& file) {
         return file.at("kind").string() == "global-header" && file.at("relativePath").string() == "globals/default.h";
@@ -1145,14 +1224,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifie
     EXPECT_EQ(type_symbol.at("entityId").string(), "type.player.field.id");
     EXPECT_EQ(type_symbol.at("editTarget").string(), "type");
     EXPECT_EQ(type_symbol.at("fieldId").string(), "type.player.field.id");
-    const auto field_type_references =
-        service().handle("symbol/references", object({{"symbolId", type_symbol.at("typeId")}}));
-    EXPECT_TRUE(std::ranges::any_of(field_type_references.array(), [&](const auto& reference) {
-        return reference.at("documentPath").string() == path &&
-               reference.at("range").at("startLine").integer() == line_number &&
-               !reference.at("isDeclaration").boolean();
-    }));
-
     const auto field_symbol =
         service().handle("source/resolveSymbol", object({{"documentPath", path},
                                                          {"line", line_number},

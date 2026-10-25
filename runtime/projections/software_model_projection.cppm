@@ -1201,6 +1201,36 @@ public:
         return model_query::SoftwareModelQuery::last_modified_at(query_context(), entity_id);
     }
 
+    /// Resolves latest event timestamps for a bounded identity batch without reopening the pinned SQLite reader.
+    /// @param entity_ids Entity identities in the order expected in the result.
+    /// @param aggregate_kind Stable event kind that leads the target-history index.
+    /// @return One timestamp per input identity, with zero for identities without durable history.
+    [[nodiscard]] core::Result<std::vector<std::uint64_t>>
+    last_modified_at_batch(std::span<const std::string> entity_ids,
+                           std::string_view aggregate_kind) const override {
+        if (entity_ids.size() > core::contracts::maximum_entity_last_modified_batch_size ||
+            aggregate_kind.empty() || aggregate_kind.size() > 64U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Project-model last-modified batch is outside its supported identity or aggregate-kind limits"));
+        if (auto query = entity_query_handle(); query) {
+            auto modified = (*query)->last_modified_at_batch(entity_ids, aggregate_kind);
+            if (modified)
+                return std::move(*modified);
+            log_entity_query_failure("last_modified_at_batch", modified.error());
+            if (pinned_entity_query_)
+                return std::unexpected(modified.error());
+        } else if (pinned_entity_query_) {
+            return std::unexpected(query.error());
+        }
+        std::vector<std::uint64_t> timestamps;
+        timestamps.reserve(entity_ids.size());
+        for (const auto& entity_id : entity_ids)
+            timestamps.push_back(model_query::SoftwareModelQuery::last_modified_at(query_context(), entity_id)
+                                     .value_or(0U));
+        return timestamps;
+    }
+
     /// Returns a copy of one exact instruction.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
@@ -1420,8 +1450,7 @@ public:
                 }
                 return std::optional<core::FunctionSnapshot>{};
             } else {
-                auto decoded = decode_entity_row<core::FunctionSnapshot>(
-                    **event, [](const auto& model) { return model.functions(); });
+                auto decoded = decode_function_entity_row(**event);
                 if (decoded)
                     return std::optional<core::FunctionSnapshot>{std::move(*decoded)};
                 log_entity_query_failure("function_by_identity_decode", decoded.error());
@@ -1430,6 +1459,112 @@ public:
             }
         }
         return model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
+    }
+
+    /// Resolves one bounded set of function navigation metadata from batched current and migration indices.
+    /// @param entity_ids Stable function identities selected by the caller's bounded page.
+    /// @return Existing functions ordered by identity, or a storage/event integrity diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::contracts::FunctionIdentityMetadata>>
+    function_metadata_by_identity(std::span<const std::string> entity_ids) const override {
+        telemetry::Span span{"projection.function_metadata_by_identity", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(entity_ids.size()));
+        if (entity_ids.size() > core::contracts::maximum_function_identity_metadata_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function metadata request exceeds its 500-identity limit");
+            span.fail(error, "validate_identity_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> identities;
+        identities.reserve(entity_ids.size());
+        std::unordered_set<std::string> seen;
+        seen.reserve(entity_ids.size());
+        for (const auto& entity_id : entity_ids) {
+            if (entity_id.empty() || entity_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function identity is outside its supported bounds");
+                span.fail(error, "validate_function_identity");
+                return std::unexpected(error);
+            }
+            if (seen.insert(entity_id).second)
+                identities.push_back(entity_id);
+        }
+        if (identities.empty()) {
+            span.result("empty_batch");
+            return std::vector<core::contracts::FunctionIdentityMetadata>{};
+        }
+
+        std::vector<core::contracts::FunctionIdentityMetadata> result;
+        result.reserve(identities.size());
+        const auto query = entity_query_handle();
+        if (!query) {
+            if (pinned_entity_query_ || reference_store_) {
+                log_entity_query_failure("function_metadata_by_identity", query.error());
+                span.fail(query.error(), "open_entity_reader");
+                return std::unexpected(query.error());
+            }
+            for (const auto& entity_id : identities) {
+                const auto function = model_query::SoftwareModelQuery::function_by_identity(query_context(), entity_id);
+                if (function)
+                    result.push_back({function->key.entity, function->name, function->key.entry});
+            }
+            std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
+            span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
+            span.result(result.empty() ? "empty" : "loaded_in_memory");
+            return result;
+        }
+
+        std::unordered_set<std::string> resolved;
+        resolved.reserve(identities.size());
+        constexpr auto batch_size = core::contracts::function_identity_metadata_read_batch_size;
+        for (std::size_t offset{}; offset < identities.size(); offset += batch_size) {
+            const auto count = std::min(batch_size, identities.size() - offset);
+            const auto batch = std::span<const std::string>{identities}.subspan(offset, count);
+            const auto events = (*query)->functions_by_identity(batch);
+            if (!events) {
+                log_entity_query_failure("function_metadata_by_identity", events.error());
+                span.fail(events.error(), "select_function_batch");
+                return std::unexpected(events.error());
+            }
+            for (const auto& event : *events) {
+                auto function = decode_function_entity_row(event);
+                if (!function) {
+                    log_entity_query_failure("function_metadata_by_identity_decode", function.error());
+                    span.fail(function.error(), "decode_function_batch");
+                    return std::unexpected(function.error());
+                }
+                resolved.insert(event.aggregate_id);
+                result.push_back({function->key.entity, function->name, function->key.entry});
+            }
+
+            std::vector<std::string> missing;
+            missing.reserve(count);
+            for (const auto& entity_id : batch)
+                if (!resolved.contains(entity_id))
+                    missing.push_back(entity_id);
+            if (missing.empty())
+                continue;
+            const auto migration = (*query)->migration_entities_by_source_ids("function", missing);
+            if (!migration) {
+                log_entity_query_failure("function_metadata_migration_fallback", migration.error());
+                span.fail(migration.error(), "select_migration_batch");
+                return std::unexpected(migration.error());
+            }
+            for (const auto& entity : migration->entities) {
+                auto function = decode_migration_function(entity, migration->format_id);
+                if (!function) {
+                    span.fail(function.error(), "decode_migration_function");
+                    return std::unexpected(function.error());
+                }
+                resolved.insert(entity.source_id);
+                result.push_back({function->key.entity, function->name, function->key.entry});
+            }
+        }
+        std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
+        span.attribute("recode.project_query.unique_count", static_cast<std::int64_t>(identities.size()));
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(result.size()));
+        span.result(result.empty() ? "empty" : "loaded_batch");
+        return result;
     }
 
     /// Returns all active function identities at an entry without forcing callers to scan the project collection.
@@ -3650,6 +3785,21 @@ private:
                 core::DiagnosticCode::event_corrupt,
                 "Current-entity event did not decode to exactly one project-model row"));
         return std::move(rows.front());
+    }
+
+    /// Decodes just one current function row without invoking the whole-function enumeration compatibility API.
+    /// @param event Verified function-state event selected by a pinned entity index.
+    /// @return The current function snapshot, or a reducer/event-integrity diagnostic.
+    [[nodiscard]] static core::Result<core::FunctionSnapshot>
+    decode_function_entity_row(const core::events::EventEnvelope& event) {
+        return decode_entity_row<core::FunctionSnapshot>(event, [&event](const auto& model) {
+            std::vector<core::FunctionSnapshot> rows;
+            if (const auto function = model_query::SoftwareModelQuery::function_by_identity(
+                    model.query_context(), event.aggregate_id);
+                function)
+                rows.push_back(*function);
+            return rows;
+        });
     }
 
     /// Copies reducer rows only for a detached query that has no event-backed entity reader.
