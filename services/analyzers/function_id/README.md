@@ -14,4 +14,6 @@ and symbol APIs.
 packed fixture in [`tests/data/`](tests/data/). [`CMakeLists.txt`](CMakeLists.txt) defines the local
 library and test target, and [`GHIDRA_PORT.md`](GHIDRA_PORT.md) records the option/state mapping.
 External and thunk functions are excluded from matching. Imported and user-defined function names
-retain priority over a Function ID analysis match.
+retain priority over a Function ID analysis match. By default, any trusted symbol at the exact entry also suppresses
+new FID aliases and bookmarks, matching Ghidra's `Always Apply FID Labels=false`; the option can explicitly enable
+the Ghidra override behavior.

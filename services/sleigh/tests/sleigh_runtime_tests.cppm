@@ -220,6 +220,23 @@ TEST(SleighRuntime, DecodesDirectJump) {
     expect_varnode(*result->flow.target, "ram", 0x140333284ULL, 8U);
 }
 
+/// Verifies the CBRANCH used internally by x86 CMOV is not exposed as an instruction-level conditional jump.
+TEST(SleighRuntime, DecodesConditionalMoveAsFallThrough) {
+    auto decoder = make_decoder();
+    // 48 0f 4c d8 - CMOVL RBX,RAX; its p-code conditionally skips a register copy within this instruction.
+    const std::array<std::uint8_t, 4> bytes{0x48, 0x0f, 0x4c, 0xd8};
+    const auto result = decoder.decode(0x140000000ULL, bytes, x86_64_context());
+
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    EXPECT_EQ(result->mnemonic, "CMOVL");
+    EXPECT_EQ(result->flow.kind, sleigh_runtime::FlowKind::none);
+    EXPECT_TRUE(result->flow.has_fallthrough);
+    EXPECT_FALSE(result->flow.terminal);
+    EXPECT_TRUE(std::ranges::any_of(result->pcode, [](const sleigh_runtime::PcodeOp& operation) {
+        return operation.opcode == sleigh_runtime::PcodeOpcode::cbranch;
+    })) << "the emitted internal p-code branch must not be mistaken for an external control-flow edge";
+}
+
 /// Verifies a direct relative call, its return-address store, and its resolved target.
 TEST(SleighRuntime, DecodesDirectCall) {
     auto decoder = make_decoder();
@@ -509,7 +526,7 @@ TEST(SleighRuntime, DecodesRdrand) {
     expect_materialized_pcode(*result);
 }
 
-/// Verifies LOCK CMPXCHG combines CALLOTHER, memory access, flags, and conditional flow.
+/// Verifies LOCK CMPXCHG retains its template-classified conditional flow while emitting full memory and flag p-code.
 TEST(SleighRuntime, DecodesLockedCmpxchg) {
     auto decoder = make_decoder();
     // f0 48 0f b1 0b - CMPXCHG.LOCK qword ptr [RBX],RCX

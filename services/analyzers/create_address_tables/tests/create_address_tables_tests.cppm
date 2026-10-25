@@ -882,5 +882,98 @@ TEST(CreateAddressTablesIntegrationTest, SkipsChangedRangeWithoutRelocationCandi
     EXPECT_EQ(context.functions().size(), function_count);
 }
 
+/// Verifies that relocation-shaped fields inside the PE Load Config CodeUnit are not mistaken for an address table.
+TEST(CreateAddressTablesIntegrationTest, DoesNotClaimPeLoadConfigDirectoryAsAddressTable) {
+    // The shared PE fixture carries a real Load Config directory whose fields include relocated pointer values.
+    const auto image_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+    const auto directory = std::ranges::find(context.image().data_directories(), pe::DirectoryIndex::load_config,
+                                             &pe::DataDirectory::index);
+    ASSERT_NE(directory, context.image().data_directories().end());
+    ASSERT_GT(directory->size, 0U);
+    const auto load_config_start = context.image().rva_to_va(directory->rva);
+    ASSERT_TRUE(load_config_start.has_value());
+    ASSERT_TRUE(context.image().load_config().has_value());
+    ASSERT_EQ(context.image().load_config()->available_size, 0x140U);
+    ASSERT_GT(context.image().load_config()->available_size, 0U);
+    ASSERT_TRUE(context.image().find_memory_region(*load_config_start, 0x100U));
+
+    context.options().create_address_tables = true;
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // The oracle's runtime datatype is 0x100 bytes although the PE Size field declares 0x140 bytes.
+    const Address load_config_end = *load_config_start + 0x100U - 1U;
+    EXPECT_FALSE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
+                             [&](const AddressTableRecord& table) {
+                                 return table.address >= *load_config_start && table.address <= load_config_end;
+                             })) << "the Load Config fields are already owned by Ghidra's loader-defined CodeUnit";
+    EXPECT_TRUE(std::any_of(context.address_tables().begin(), context.address_tables().end(),
+                            [&](const AddressTableRecord& table) {
+                                return table.address == *load_config_start + 0x118U;
+                            })) << "the untyped Load Config suffix remains eligible for the adjacent address table";
+}
+
+/// Verifies a relocated pointer CodeUnit can be retained as one cell of a Ghidra-observed address table.
+TEST(CreateAddressTablesIntegrationTest, AcceptsRelocatedPointerDataInTableBody) {
+    // The Ghidra fixture has a four-entry table at 0x14000C1E8; an incoming edge to the prior cell rejects 0xC1E0.
+    const auto image_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 4U;
+    ASSERT_TRUE(context.add_data(DataObject{0x14000C1F0ULL, 8U, "relocated pointer"}));
+    ASSERT_TRUE(context.add_reference(Reference{0x1400138B8ULL, 0x14000C1E8ULL, ReferenceKind::data,
+                                                std::nullopt, std::nullopt, FlowOverride::none, true}));
+
+    CreateAddressTablesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto table = std::ranges::find(context.address_tables(), 0x14000C1E8ULL, &AddressTableRecord::address);
+    ASSERT_NE(table, context.address_tables().end())
+        << "Ghidra permits pointer-compatible data cells while materializing the address table";
+    EXPECT_EQ(table->targets.size(), 4U);
+}
+
+/// Verifies the oracle's 23-cell PE table is not split at a fully relocated pointer whose target is not code.
+TEST(CreateAddressTablesIntegrationTest, KeepsRelocatedUnicodeTargetInAddressTable) {
+    // Ghidra's isolated Create Address Tables run accepts the complete table from 0x14000CC90 through 0x14000CD40.
+    const auto image_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+    context.options().create_address_tables = true;
+    context.options().address_table_minimum_entries = 2U;
+    context.options().address_table_alignment = 4U;
+    context.options().address_table_relocation_guide = true;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
+    ASSERT_TRUE(manager.analyze().completed);
+
+    const auto relocation_exists = std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
+                                               [](const pe::RelocationBlock& block) {
+                                                   return std::any_of(block.entries.begin(), block.entries.end(),
+                                                                      [](const auto& relocation) {
+                                                                          return relocation.target_va ==
+                                                                                 0x14000CCC8ULL;
+                                                                      });
+                                               });
+    ASSERT_TRUE(relocation_exists) << "the boundary cell has the relocation accepted by Ghidra's loader";
+    const auto table = std::ranges::find(context.address_tables(), 0x14000CC90ULL, &AddressTableRecord::address);
+    ASSERT_NE(table, context.address_tables().end());
+    EXPECT_EQ(table->targets.size(), 23U)
+        << "the target at 0x14000CF30 is a valid Unicode-data start, not an invalid table entry";
+    ASSERT_GT(table->targets.size(), 7U);
+    EXPECT_EQ(table->targets[7], 0x14000CF30ULL);
+}
 } // namespace
 } // namespace recode::analyzer::tests

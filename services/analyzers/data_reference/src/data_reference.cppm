@@ -4,6 +4,7 @@
 export module analyzer_data_reference;
 
 import analyzer;
+import analyzer_reference;
 import recode.observability.telemetry;
 import std;
 
@@ -75,6 +76,7 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
     std::size_t relocation_cells_retained{};
     std::size_t relocation_reads{};
     std::size_t relocation_read_failures{};
+    std::size_t unowned_relocation_sources_ignored{};
     std::size_t direct_va_targets{};
     std::size_t translated_rva_targets{};
     std::size_t unmapped_targets{};
@@ -83,6 +85,13 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
     std::size_t undersized_data_objects{};
     std::size_t pointer_cells_scanned{};
     std::size_t explicit_data_read_failures{};
+    std::size_t data_source_references_examined{};
+    std::size_t data_source_string_targets_checked{};
+    std::size_t data_source_ascii_strings_recognized{};
+    std::size_t data_source_unicode_strings_recognized{};
+    std::size_t data_source_strings_added{};
+    std::size_t data_source_code_candidates_accepted{};
+    std::size_t data_source_code_targets_scheduled{};
     std::size_t references_attempted{};
     std::size_t references_added{};
     std::size_t relocated_data_objects_added{};
@@ -172,6 +181,13 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
         }
         if (context.image().is_mapped(target)) {
             ++direct_va_targets;
+            if (const auto relocated_target = relocated_data_cells.find(target);
+                relocated_target != relocated_data_cells.end()) {
+                // An owned pointer data CodeUnit can establish the next relocated pointer target even when the
+                // relocation scan ran before the source data was materialized by Reference.
+                relocated_data_objects_added += context.add_data(
+                    DataObject{target, relocated_target->second, "relocated pointer"}) ? 1U : 0U;
+            }
             ++references_attempted;
             references_added += context.add_reference(
                                     Reference{source, target, ReferenceKind::data, std::nullopt, std::nullopt,
@@ -182,9 +198,59 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
             ++unmapped_targets;
         }
     };
+    // Ghidra's inherited callback follows sources exposed by its Listing reference iterator. Native loader metadata
+    // can contain relocations for undefined bytes, so require a containing data object before treating a cell as a
+    // data-origin pointer. A later data_added callback rechecks relocation cells covered by the newly defined range.
+    const auto relocation_source_is_defined_data = [&context](Address source) {
+        const auto after_source = context.data().upper_bound(source);
+        if (after_source == context.data().begin()) {
+            return false;
+        }
+        const auto candidate = std::prev(after_source);
+        const auto& [data_address, data] = *candidate;
+        if (data.size == 0U || data.type == "undefined" || data.type.starts_with("undefined") ||
+            source < data_address) {
+            return false;
+        }
+        const Address displacement = static_cast<Address>(data.size - 1U);
+        return displacement <= std::numeric_limits<Address>::max() - data_address &&
+               source <= data_address + displacement;
+    };
+    std::vector<std::pair<Address, std::uint32_t>> relocation_sources_to_process;
+    if (!relocation_cells_processed_) {
+        relocation_sources_to_process.assign(relocated_data_cells.begin(), relocated_data_cells.end());
+    } else {
+        // New Listing data can make a previously undefined relocation source eligible after the initial full scan.
+        // Index only relocation cells covered by these new objects so later callbacks remain proportional to changes.
+        for (const auto& event : events) {
+            if (event.kind != EventKind::data_added || event.removed) {
+                continue;
+            }
+            for (const Address data_address : event.addresses) {
+                const auto data = context.data().find(data_address);
+                if (data == context.data().end() || data->second.size == 0U) {
+                    continue;
+                }
+                const Address displacement = static_cast<Address>(data->second.size - 1U);
+                if (displacement > std::numeric_limits<Address>::max() - data_address) {
+                    continue;
+                }
+                const Address data_end = data_address + displacement;
+                for (auto cell = relocated_data_cells.lower_bound(data_address);
+                     cell != relocated_data_cells.end() && cell->first <= data_end; ++cell) {
+                    relocation_sources_to_process.push_back(*cell);
+                }
+            }
+        }
+        std::sort(relocation_sources_to_process.begin(), relocation_sources_to_process.end());
+        relocation_sources_to_process.erase(
+            std::unique(relocation_sources_to_process.begin(), relocation_sources_to_process.end(),
+                        [](const auto& left, const auto& right) { return left.first == right.first; }),
+            relocation_sources_to_process.end());
+    }
     std::size_t relocation_cell_index{};
-    if (!cancelled && !relocation_cells_processed_) {
-        for (const auto& [source, size] : relocated_data_cells) {
+    if (!cancelled && !relocation_sources_to_process.empty()) {
+        for (const auto& [source, size] : relocation_sources_to_process) {
             if (cancellation.is_cancelled()) {
                 cancelled = true;
                 break;
@@ -192,12 +258,17 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
             if ((relocation_cell_index % 4096U) == 0U) {
                 context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                     .analyzer = "Data Reference",
-                    .phase = "reading relocated pointer cells",
+                    .phase = relocation_cells_processed_ ? "reading relocated cells in newly defined data"
+                                                         : "reading relocated pointer cells",
                     .completed = relocation_cell_index,
-                    .total = relocated_data_cells.size(),
+                    .total = relocation_sources_to_process.size(),
                 });
             }
             ++relocation_cell_index;
+            if (!relocation_source_is_defined_data(source)) {
+                ++unowned_relocation_sources_ignored;
+                continue;
+            }
             ++relocation_reads;
             // Relocation processing inspects hundreds of thousands of 4- or 8-byte cells. The PE image owns the
             // backing storage for this span, so borrowing it removes allocator traffic without changing decoding.
@@ -229,7 +300,7 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
                         .analyzer = "Data Reference",
                         .phase = "validating relocated pointer data cells",
                         .completed = relocation_cell_index,
-                        .total = relocated_data_cells.size(),
+                        .total = relocation_sources_to_process.size(),
                     });
                 }
                 relocated_data_objects_added +=
@@ -246,18 +317,19 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
             relocation_cells_processed_ = true;
             context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                 .analyzer = "Data Reference",
-                .phase = "relocated pointer cells scanned",
+                .phase = relocation_cells_reused ? "newly defined relocated cells scanned"
+                                                : "relocated pointer cells scanned",
                 .completed = relocation_cell_index,
-                .total = relocated_data_cells.size(),
+                .total = relocation_sources_to_process.size(),
             });
         }
-    } else if (!cancelled) {
+    } else if (!cancelled && relocation_cells_processed_) {
         // Self-generated data events can revisit this analyzer; the relocation facts and targets were already applied.
         context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
             .analyzer = "Data Reference",
-            .phase = "reusing processed relocated pointer cells",
-            .completed = relocated_data_cells.size(),
-            .total = relocated_data_cells.size(),
+            .phase = "no newly defined relocated sources",
+            .completed = 0U,
+            .total = 0U,
         });
     }
     std::vector<Address> explicit_data_addresses;
@@ -340,6 +412,92 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
             .total = explicit_data_addresses.size(),
         });
     }
+    std::set<Address> data_code_targets;
+    std::set<Address> checked_data_string_targets;
+    std::map<Address, Address> ignored_data_source_ranges;
+    if (!cancelled) {
+        for (const Address source : explicit_data_addresses) {
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            const auto source_data = context.data().find(source);
+            if (source_data == context.data().end() || source_data->second.size == 0U) {
+                continue;
+            }
+            const auto* source_reference_indices = context.reference_indices_from(source);
+            if (source_reference_indices == nullptr) {
+                continue;
+            }
+            // OperandReferenceAnalyzer excludes every destination inside a data CodeUnit already visited in the
+            // callback. Preserve that ownership guard with intervals so large data blocks do not allocate one entry
+            // per byte at GTA-scale image sizes.
+            const Address source_extent = static_cast<Address>(source_data->second.size - 1U);
+            if (source_extent <= std::numeric_limits<Address>::max() - source) {
+                ignored_data_source_ranges.insert_or_assign(source, source + source_extent);
+            }
+            for (const std::size_t reference_index : *source_reference_indices) {
+                if (cancellation.is_cancelled()) {
+                    cancelled = true;
+                    break;
+                }
+                if (reference_index >= context.references().size()) {
+                    continue;
+                }
+                const Reference& reference = context.references()[reference_index];
+                ++data_source_references_examined;
+                if (reference.source != source || reference.kind != ReferenceKind::data ||
+                    !context.image().is_mapped(reference.target)) {
+                    continue;
+                }
+                auto ignored_range = ignored_data_source_ranges.upper_bound(reference.target);
+                if (ignored_range != ignored_data_source_ranges.begin()) {
+                    --ignored_range;
+                    if (reference.target <= ignored_range->second) {
+                        continue;
+                    }
+                }
+                // DataOperandReferenceAnalyzer inherits OperandReferenceAnalyzer's string probes. Keep these rules
+                // shared with Reference so data-origin and instruction-origin edges cannot drift apart.
+                if (checked_data_string_targets.insert(reference.target).second) {
+                    ++data_source_string_targets_checked;
+                    const auto string_result = probe_referenced_string(context, reference.target);
+                    data_source_ascii_strings_recognized +=
+                        string_result.encoding == ReferencedStringEncoding::ascii ? 1U : 0U;
+                    data_source_unicode_strings_recognized +=
+                        string_result.encoding == ReferencedStringEncoding::unicode ? 1U : 0U;
+                    data_source_strings_added += string_result.added ? 1U : 0U;
+                }
+                if (reference.access == ReferenceAccess::read || reference.access == ReferenceAccess::write ||
+                    reference.access == ReferenceAccess::read_write ||
+                    !context.image().is_executable(reference.target) ||
+                    context.instructions().contains(reference.target)) {
+                    continue;
+                }
+                // Ghidra's DataOperandReferenceAnalyzer validates data-origin code references with the same bounded
+                // pseudo-disassembler as Reference, but its createFunctions() override deliberately remains a no-op.
+                if (is_valid_data_reference_code_target(context, reference.target, cancellation)) {
+                    data_source_code_candidates_accepted +=
+                        data_code_targets.insert(reference.target).second ? 1U : 0U;
+                }
+                if (cancellation.is_cancelled()) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            if (cancelled) {
+                break;
+            }
+        }
+    }
+    if (!cancelled && !data_code_targets.empty()) {
+        std::vector<Address> scheduled_targets(data_code_targets.begin(), data_code_targets.end());
+        // The deferred command must replay newly decoded code through the processor constant-reference pass and
+        // ordinary Reference callback; Ghidra restarts those code callbacks after Data Reference's priority-602 work.
+        constexpr std::int32_t code_callback_priority = 596;
+        context.schedule_disassembly(scheduled_targets, code_callback_priority);
+        data_source_code_targets_scheduled = scheduled_targets.size();
+    }
     span.attribute("recode.analyzer.relocation_entries_inspected",
                    static_cast<std::int64_t>(relocation_entries_inspected));
     span.attribute("recode.analyzer.absolute_relocations_ignored",
@@ -352,6 +510,8 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
     span.attribute("recode.analyzer.relocation_cells_retained", static_cast<std::int64_t>(relocation_cells_retained));
     span.attribute("recode.analyzer.relocation_reads", static_cast<std::int64_t>(relocation_reads));
     span.attribute("recode.analyzer.relocation_read_failures", static_cast<std::int64_t>(relocation_read_failures));
+    span.attribute("recode.analyzer.unowned_relocation_sources_ignored",
+                   static_cast<std::int64_t>(unowned_relocation_sources_ignored));
     span.attribute("recode.analyzer.direct_va_targets", static_cast<std::int64_t>(direct_va_targets));
     span.attribute("recode.analyzer.translated_rva_targets", static_cast<std::int64_t>(translated_rva_targets));
     span.attribute("recode.analyzer.unmapped_targets", static_cast<std::int64_t>(unmapped_targets));
@@ -361,6 +521,20 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
     span.attribute("recode.analyzer.undersized_data_objects", static_cast<std::int64_t>(undersized_data_objects));
     span.attribute("recode.analyzer.pointer_cells_scanned", static_cast<std::int64_t>(pointer_cells_scanned));
     span.attribute("recode.analyzer.explicit_data_read_failures", static_cast<std::int64_t>(explicit_data_read_failures));
+    span.attribute("recode.analyzer.data_source_references_examined",
+                   static_cast<std::int64_t>(data_source_references_examined));
+    span.attribute("recode.analyzer.data_source_string_targets_checked",
+                   static_cast<std::int64_t>(data_source_string_targets_checked));
+    span.attribute("recode.analyzer.data_source_ascii_strings_recognized",
+                   static_cast<std::int64_t>(data_source_ascii_strings_recognized));
+    span.attribute("recode.analyzer.data_source_unicode_strings_recognized",
+                   static_cast<std::int64_t>(data_source_unicode_strings_recognized));
+    span.attribute("recode.analyzer.data_source_strings_added",
+                   static_cast<std::int64_t>(data_source_strings_added));
+    span.attribute("recode.analyzer.data_source_code_candidates_accepted",
+                   static_cast<std::int64_t>(data_source_code_candidates_accepted));
+    span.attribute("recode.analyzer.data_source_code_targets_scheduled",
+                   static_cast<std::int64_t>(data_source_code_targets_scheduled));
     span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
     span.attribute("recode.analyzer.references_added", static_cast<std::int64_t>(references_added));
     span.attribute("recode.analyzer.relocated_data_objects_added",
@@ -377,11 +551,13 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
                    static_cast<std::int64_t>(context.instruction_overlap_index_build_microseconds()));
     span.attribute("recode.analyzer.cancelled", cancelled || cancellation.is_cancelled());
     const auto outcome = cancelled || cancellation.is_cancelled() ? "cancelled"
-                         : references_added != 0U || relocated_data_objects_added != 0U ? "evidence_added"
-                                                                                       : "no_reference_evidence";
+                         : references_added != 0U || relocated_data_objects_added != 0U || data_source_strings_added != 0U ||
+                                   data_source_code_targets_scheduled != 0U
+                             ? "evidence_added"
+                             : "no_reference_evidence";
     span.result(outcome);
     telemetry::log(cancelled || cancellation.is_cancelled() ? telemetry::Severity::warning
-                    : references_added != 0U ? telemetry::Severity::info
+                    : references_added != 0U || data_source_strings_added != 0U ? telemetry::Severity::info
                                              : telemetry::Severity::debug,
                    "analyzer", "Data reference analysis completed",
                    std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
@@ -389,6 +565,12 @@ void DataReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const An
                                                static_cast<std::int64_t>(relocation_cells_retained)},
                               telemetry::Field{"recode.analyzer.references_added",
                                                static_cast<std::int64_t>(references_added)},
+                              telemetry::Field{"recode.analyzer.data_source_strings_added",
+                                               static_cast<std::int64_t>(data_source_strings_added)},
+                              telemetry::Field{"recode.analyzer.unowned_relocation_sources_ignored",
+                                               static_cast<std::int64_t>(unowned_relocation_sources_ignored)},
+                              telemetry::Field{"recode.analyzer.data_source_code_targets_scheduled",
+                                               static_cast<std::int64_t>(data_source_code_targets_scheduled)},
                               telemetry::Field{"recode.analyzer.unmapped_targets",
                                                static_cast<std::int64_t>(unmapped_targets)}});
 }

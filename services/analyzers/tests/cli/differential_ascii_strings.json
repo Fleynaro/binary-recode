@@ -22,6 +22,7 @@
     "create_analysis_bookmarks": true,
     "allow_shared_function_body": false,
     "create_only_thunks": false,
+    "create_thunks_early": false,
     "maximum_disassembly_instructions": 1500000000,
     "maximum_events": 1500000000,
     "retain_decoded_pcode": false,

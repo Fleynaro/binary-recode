@@ -12,7 +12,7 @@ The PE contains three exported ASCII strings, one UTF-16 string, and short, unte
 
 `ascii_model_candidates.cpp` is a separate model-focused PE. It contains six GTA5 strings that Ghidra's model accepts and one GTA5 oracle spelling, `33s?33s?33s?33s?`, that standalone Ghidra `ASCII Strings` rejects. `probe_model_candidate.py` runs only that Java analyzer and records the effective options and exact Listing result. Keeping this spelling as a negative control verifies that a row seen after broader GTA5 analysis cannot be attributed to `StringSearcher` without evidence about which earlier analyzer created it.
 
-`probe_gta5_unmatched_candidates.py` is a bounded diagnostic for current native/Ghidra string deltas. It captures import-time and post-`Create Address Tables`/`Reference` Listing states, incoming references to each candidate, source instruction context, and the result of re-running Ghidra's ASCII callback after clearing a previously created string. For code-owned candidates, it also records incoming references across the owning instruction and a bounded chain of up to 24 preceding Listing instructions, along with function ownership. The differential dossier compares these possible code seeds against native Listing coverage, incoming references, and accepted CTA targets. This separates StringSearcher decisions from earlier code/data ownership without mutating the saved oracle.
+`probe_gta5_unmatched_candidates.py` is a bounded diagnostic for current native/Ghidra string deltas. It runs the exact 22-analyzer GTA5 oracle profile (excluding AIF and Decompiler Parameter ID), then captures the final Listing and incoming-reference state for sampled mismatches, including `0x14183B010` (`global`) and `0x14183CB20` (`commoncrc:/data/contentpatch.xml`). Those two strings include alignment zeros in an ASCII-only run but have shorter extents in the matched full-profile oracle. The probe records import-time and full-profile Listing states, bounded source instruction context, and the result of re-running Ghidra's ASCII callback after clearing a previously created string. For code-owned candidates, it also records incoming references across the owning instruction and a bounded chain of up to 24 preceding Listing instructions, along with function ownership. The differential dossier compares these possible code seeds against native Listing coverage, incoming references, and accepted CTA targets. This isolates full-profile Listing ownership without mutating the saved oracle.
 
 Ghidra imports the alignment probe's zero pad as an explicit undefined `Data` unit, then absorbs that unit into the aligned string. The native `ReplacesUndefinedPaddingUnitsWhenAligningString` test models the same Listing state with an `undefined` `DataObject` and asserts the final eight-byte extent.
 
@@ -72,3 +72,13 @@ The n-gram model can change which text scores above threshold between Ghidra ver
 ## Reproduction
 
 Run `build.bat` in this directory. From the repository root, run `TEST\run_ghidra_python.bat \features\\analyzers\ascii_strings\\tests\\data\\\\run_ghidra.py`.
+
+## Transient Listing owner diagnostic
+
+[`probe_transient_alignment_barrier.py`](probe_transient_alignment_barrier.py) uses the small `test_ascii_strings.exe` fixture to model a byte that is defined before Ghidra's ASCII Strings callback and cleared afterwards. It records the string and padding Listing after the first callback, retries the callback with the short string still present, then clears that string and replays ASCII Strings. This demonstrates whether a transient Listing conflict can explain a shorter final extent after the padding byte has become undefined. Run it through the repository wrapper:
+
+```powershell
+scripts\\run_ghidra_python.bat services\\analyzers\\ascii_strings\\tests\\data\\probe_transient_alignment_barrier.py services\\analyzers\\ascii_strings\\tests\\data\\test_ascii_strings.exe build\\ascii_transient_alignment_probe.json
+```
+
+This is a mechanism probe, not evidence that a GTA5 analyzer actually owned either target padding byte during the full pass. The matching native clean-state regression is `AsciiStringsAnalyzerTest.ReplacesUndefinedPaddingUnitsWhenAligningString` in [`../ascii_strings_tests.cppm`](../ascii_strings_tests.cppm).

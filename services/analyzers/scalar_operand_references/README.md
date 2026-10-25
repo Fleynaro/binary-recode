@@ -14,6 +14,8 @@ Ports `ScalarOperandAnalyzer.checkOperands()`, `addReference()`,
 
 Small constants, unmapped values, flow operands, and duplicate operand
 references are rejected. Only mapped non-flow scalar operands are considered.
+The numeric operand is checked in the active program address space directly;
+an unmapped PE RVA is not rebased to the preferred image base.
 Mapped large values are retained with their operand index and never replace an
 existing relation. This preserves the positive/negative-control structure of the
 fixture rather than classifying every immediate as an address.

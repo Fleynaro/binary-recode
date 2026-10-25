@@ -1,5 +1,5 @@
-// Module purpose: Verifies catalogued no-return marking, late symbol renames, bookmark creation, and independence of
-// the Known and Discovered option gates using the Ghidra-generated PE fixture and the shared analysis scheduler.
+// Module purpose: Verifies catalogued no-return marking, Ghidra's external-symbol bookmark rules, the early scan
+// boundary for late symbol renames, and independence of Known and Discovered option gates using PE fixtures.
 
 module;
 
@@ -104,6 +104,9 @@ TEST(AnalyzerPipelineTest, KeepsKnownExternalIatCallFlowCompatibleWithGhidra) {
                                        [](const ExternalSymbol& symbol) { return symbol.name == "ExitProcess"; });
     ASSERT_NE(external, context.external_symbols().end());
     EXPECT_TRUE(external->no_return);
+    EXPECT_FALSE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == external->iat_address && bookmark.category == "Non-Returning Function";
+    }));
 
     const auto exported_caller = std::find_if(
         context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
@@ -122,8 +125,8 @@ TEST(AnalyzerPipelineTest, KeepsKnownExternalIatCallFlowCompatibleWithGhidra) {
     EXPECT_TRUE(caller->body.contains(*call->fallthrough));
 }
 
-/// Verifies a catalogued no-return name learned after the initial memory pass is handled on function changes.
-TEST(AnalyzerPipelineTest, RechecksKnownNoReturnNamesAfterFunctionIdRenames) {
+/// Verifies the early byte analyzer does not rescan a later Function ID name mutation absent in Ghidra's event contract.
+TEST(AnalyzerPipelineTest, DoesNotRecheckKnownNoReturnNamesAfterFunctionIdRenames) {
     auto context = load_fixture("non_returning_functions_known");
     constexpr Address late_named_entry = 0x140001028;
     context.options().known_non_returning_functions = true;
@@ -151,8 +154,8 @@ TEST(AnalyzerPipelineTest, RechecksKnownNoReturnNamesAfterFunctionIdRenames) {
         AnalysisEvent{.kind = EventKind::function_name_changed, .addresses = {late_named_entry}}};
     analyzer.analyze(context, name_event, cancellation);
 
-    EXPECT_TRUE(analyzer.descriptor().triggers.contains(EventKind::function_name_changed));
-    EXPECT_TRUE(context.function_at(late_named_entry)->no_return);
+    EXPECT_FALSE(analyzer.descriptor().triggers.contains(EventKind::function_name_changed));
+    EXPECT_FALSE(context.function_at(late_named_entry)->no_return);
 }
 
 /// Verifies the discovered phase respects the independent known-name option

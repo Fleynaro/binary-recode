@@ -208,10 +208,67 @@ private:
     return operand;
 }
 
-/// Maps p-code operations to the first control-flow effect in emission order.
-[[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations) {
+/// Records whether each template CBRANCH is an external branch or an internal jump to the current instruction's
+/// beginning/end. Ghidra derives instruction flow from these template destination kinds, not from the resolved
+/// p-code target address.
+[[nodiscard]] bool collect_template_conditional_branches(
+    sleigh_runtime::ghidra::ConstructState* state, std::vector<std::uint8_t>& branch_roles, std::size_t depth = 0U) {
+    using namespace sleigh_runtime::ghidra;
+    if (state == nullptr || state->ct == nullptr || depth > 32U) {
+        return false;
+    }
+    ConstructTpl* const construct = state->ct->getTempl();
+    if (construct == nullptr) {
+        return true;
+    }
+    for (OpTpl* const operation : construct->getOpvec()) {
+        if (operation->getOpcode() == BUILD) {
+            if (operation->numInput() == 0) {
+                return false;
+            }
+            const ConstTpl& operand_index = operation->getIn(0)->getOffset();
+            if (operand_index.getType() != ConstTpl::real || operand_index.getReal() >=
+                                                                    static_cast<uintb>(state->ct->getNumOperands())) {
+                return false;
+            }
+            ConstructState* const child = state->resolve[operand_index.getReal()];
+            if (child != nullptr && child->ct != nullptr &&
+                !collect_template_conditional_branches(child, branch_roles, depth + 1U)) {
+                return false;
+            }
+            continue;
+        }
+        if (operation->getOpcode() == CROSSBUILD || operation->getOpcode() == DELAY_SLOT) {
+            // These directives emit control p-code from another parse tree. Leave their flow to the p-code fallback
+            // until that secondary tree can be included in the same template walk.
+            return false;
+        }
+        if (operation->getOpcode() != CPUI_CBRANCH) {
+            continue;
+        }
+        if (operation->numInput() == 0) {
+            return false;
+        }
+        const ConstTpl::const_type destination_type = operation->getIn(0)->getOffset().getType();
+        if (destination_type == ConstTpl::j_next) {
+            branch_roles.push_back(1U); // ConstructorInfo.BRANCH_TO_END: internal condition, not an external flow.
+        } else if (destination_type == ConstTpl::j_start) {
+            branch_roles.push_back(2U); // Internal branch to the start of the current instruction.
+        } else {
+            branch_roles.push_back(0U);
+        }
+    }
+    return true;
+}
+
+/// Maps emitted p-code operations to instruction flow, honoring Ghidra's constructor-template classification for
+/// internal conditional branches such as the skip used to implement x86 CMOV and CMPXCHG semantics.
+[[nodiscard]] FlowInfo find_flow(std::span<const PcodeOp> operations,
+                                 std::span<const std::uint8_t> conditional_branch_roles = {}) {
     std::optional<Varnode> conditional_target;
     bool has_conditional_branch = false;
+    bool has_branch_to_end = false;
+    std::size_t conditional_branch_index = 0U;
     for (std::size_t index = 0; index < operations.size(); ++index) {
         const PcodeOp& operation = operations[index];
         FlowKind kind = FlowKind::none;
@@ -220,6 +277,18 @@ private:
                 kind = has_conditional_branch ? FlowKind::conditional_branch : FlowKind::branch;
                 break;
             case PcodeOpcode::cbranch:
+                if (conditional_branch_index < conditional_branch_roles.size()) {
+                    const std::uint8_t role = conditional_branch_roles[conditional_branch_index++];
+                    if (role == 1U) {
+                        has_branch_to_end = true;
+                        break;
+                    }
+                    if (role == 2U) {
+                        break;
+                    }
+                } else {
+                    ++conditional_branch_index;
+                }
                 has_conditional_branch = true;
                 if (!operation.inputs.empty()) {
                     conditional_target = operation.inputs.front();
@@ -241,11 +310,18 @@ private:
                 break;
         }
         if (kind != FlowKind::none) {
+            if (kind == FlowKind::branch && (has_conditional_branch || has_branch_to_end)) {
+                kind = FlowKind::conditional_branch;
+            }
+            if ((kind == FlowKind::call || kind == FlowKind::indirect_call) &&
+                (has_conditional_branch || has_branch_to_end)) {
+                kind = FlowKind::conditional_call;
+            }
             FlowInfo flow{kind, std::nullopt, true, false};
             if (!operation.inputs.empty()) {
                 flow.target = operation.inputs.front();
             }
-            if (kind == FlowKind::conditional_call && conditional_target) {
+            if ((kind == FlowKind::conditional_call || kind == FlowKind::call) && conditional_target) {
                 // A conditional call's first p-code input is the call
                 // destination; the cbranch condition is not a reference
                 // destination.  This mirrors Sleigh's FlowType mapping rather
@@ -256,8 +332,11 @@ private:
             }
             flow.has_fallthrough = kind == FlowKind::conditional_branch || kind == FlowKind::conditional_call ||
                                    kind == FlowKind::call || kind == FlowKind::indirect_call;
-            flow.terminal =
-                kind == FlowKind::branch || kind == FlowKind::indirect_branch || kind == FlowKind::return_op;
+            flow.terminal = kind == FlowKind::branch || kind == FlowKind::indirect_branch ||
+                            (kind == FlowKind::return_op && !has_branch_to_end);
+            if (kind == FlowKind::return_op && has_branch_to_end) {
+                flow.has_fallthrough = true;
+            }
             if (kind == FlowKind::indirect_call && index + 1U < operations.size() &&
                 operations[index + 1U].opcode == PcodeOpcode::return_op) {
                 // x86 INT3 emits CALLIND followed by RETURN: Ghidra classifies that combination as a computed-call
@@ -267,6 +346,9 @@ private:
             }
             return flow;
         }
+    }
+    if (!conditional_branch_roles.empty() && conditional_branch_index != conditional_branch_roles.size()) {
+        return find_flow(operations);
     }
     if (has_conditional_branch) {
         // A cbranch without a following call or branch is itself the first
@@ -968,7 +1050,15 @@ public:
             auto* parser = translator.getParserContextForInstruction(instruction_address);
             materialize_hash_metadata(translator, parser, result.operands, result.instruction_mask);
             result.pcode = std::move(pcode).take_operations();
-            result.flow = find_flow(result.pcode);
+            std::vector<std::uint8_t> conditional_branch_roles;
+            if (collect_template_conditional_branches(parser->getBaseState(), conditional_branch_roles) &&
+                std::ranges::count_if(result.pcode, [](const PcodeOp& operation) {
+                    return operation.opcode == PcodeOpcode::cbranch;
+                }) == static_cast<std::ptrdiff_t>(conditional_branch_roles.size())) {
+                result.flow = find_flow(result.pcode, conditional_branch_roles);
+            } else {
+                result.flow = find_flow(result.pcode);
+            }
             return result;
         } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
             return std::unexpected(make_decode_error(error));

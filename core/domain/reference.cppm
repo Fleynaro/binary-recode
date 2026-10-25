@@ -23,6 +23,8 @@ enum class ReferenceKind : std::uint8_t {
     scalar,
     stack,
     external,
+    /// Ghidra parameter-storage relation that ties a propagated argument value to a call site.
+    parameter,
 };
 
 /// Records the direction of a memory access when an analyzer can establish it.

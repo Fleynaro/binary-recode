@@ -54,6 +54,7 @@ void configure_complete_pipeline(AnalysisContext& context) {
     options.shared_return_calls = true;
     options.stack = true;
     options.subroutine_references = true;
+    options.create_thunks_early = true;
     options.variadic_function_signature_override = true;
     options.windows_pe_x86_propagate_external_parameters = true;
     options.windows_resource_reference = true;
@@ -119,6 +120,8 @@ void configure_complete_pipeline(AnalysisContext& context) {
             return "stack";
         case ReferenceKind::external:
             return "external";
+        case ReferenceKind::parameter:
+            return "parameter";
     }
     return "unknown";
 }
@@ -324,6 +327,55 @@ struct AnalysisFingerprint {
     return false;
 }
 
+/// Verifies the PE loader creates the imported Guard CF dispatch function before analyzer scheduling starts.
+/// The fixture's CodeView/PDB metadata is not needed for this assertion; the entry is derived from the Guard CF
+/// function-pointer slot, matching Ghidra's `ControlFlowGuard.markupCfgFunction()` loader path.
+TEST(AnalyzerGlobalIntegrationTest, ImportsGuardControlFlowDispatchTargetFromLoadConfig) {
+    auto context = load_report_fixture();
+    const auto& load_config = context.image().load_config();
+    ASSERT_TRUE(load_config.has_value());
+    ASSERT_NE(load_config->guard_cf_dispatch_function_pointer, 0U);
+
+    const std::size_t pointer_width = context.image().optional_header().pe32_plus ? 8U : 4U;
+    const auto pointer_bytes = context.image().read_memory(load_config->guard_cf_dispatch_function_pointer, pointer_width);
+    ASSERT_TRUE(pointer_bytes.has_value()) << pointer_bytes.error().message;
+    std::uint64_t target = 0U;
+    for (std::size_t byte_index = 0; byte_index < pointer_bytes->size(); ++byte_index) {
+        target |= static_cast<std::uint64_t>((*pointer_bytes)[byte_index]) << (byte_index * 8U);
+    }
+
+    constexpr Address expected_target = 0x14000B400U;
+    ASSERT_EQ(target, expected_target);
+    const auto* function = context.function_at(expected_target);
+    ASSERT_NE(function, nullptr)
+        << "Ghidra marks Guard CF dispatch targets as functions during PE import, before analyzers run";
+    EXPECT_EQ(function->name, "_guard_dispatch_icall");
+    EXPECT_EQ(function->name_source, SymbolSource::imported);
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [](const SymbolRecord& symbol) {
+        return symbol.address == expected_target && symbol.demangled_name == "_guard_dispatch_icall" &&
+               symbol.kind == "function" && symbol.primary && symbol.source == SymbolSource::imported;
+    }));
+}
+
+/// Verifies Ghidra resolves a wrapper's indirect jump through an already-marked local pointer CodeUnit.
+/// The integration image's Guard CF dispatch stub jumps through the loader-defined slot, and
+/// `CreateThunkFunctionCmd.getFlowingAddress()` follows its unique DATA reference to the target.
+TEST(AnalyzerGlobalIntegrationTest, ResolvesThunkThroughLoaderMarkedLocalPointer) {
+    auto context = load_report_fixture();
+    constexpr Address wrapper_entry = 0x14000B3E0U;
+    constexpr Address expected_target = 0x14000B400U;
+
+    ASSERT_EQ(context.disassemble_flow(wrapper_entry), 1U);
+    ASSERT_TRUE(context.create_function(wrapper_entry, "guard_dispatch_wrapper"));
+
+    const auto* wrapper = context.function_at(wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, expected_target);
+    ASSERT_TRUE(context.set_function_call_fixup(expected_target, "guard_dispatch_icall", true));
+    EXPECT_EQ(context.effective_call_fixup_name(*wrapper), "guard_dispatch_icall");
+}
+
 /// Loads the aggregate PE, enables the full analyzer profile, and verifies its cross-analyzer artifacts.
 /// Captured stage snapshots must identify real running/completed work, while a throwing observer on re-analysis must
 /// be isolated so the same artifact fingerprint remains stable.
@@ -337,7 +389,7 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
         progress_snapshots.push_back(progress);
     });
 
-    ASSERT_EQ(manager.registry().analyzers().size(), 34U);
+    ASSERT_EQ(manager.registry().analyzers().size(), 35U);
     const auto first = manager.analyze();
     ASSERT_TRUE(first.completed) << std::accumulate(
         first.errors.begin(), first.errors.end(), std::string{},
@@ -419,7 +471,8 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
     EXPECT_FALSE(context.strings().empty());
     EXPECT_FALSE(context.constant_facts().empty());
     EXPECT_TRUE(has_reference_kind(context, ReferenceKind::data));
-    EXPECT_TRUE(has_reference_kind(context, ReferenceKind::scalar));
+    EXPECT_NE(std::ranges::find(first.executed_analyzers, "Scalar Operand References"),
+              first.executed_analyzers.end());
     EXPECT_TRUE(has_reference_kind(context, ReferenceKind::stack));
     EXPECT_TRUE(has_reference_kind(context, ReferenceKind::unconditional_call));
     EXPECT_TRUE(has_reference_kind(context, ReferenceKind::external));

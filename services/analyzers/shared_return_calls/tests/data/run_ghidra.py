@@ -569,6 +569,7 @@ def verify_forward_disjoint_body_overlap(input_path: Path) -> str:
     """
     from ghidra.app.cmd.function import CreateFunctionCmd
     from ghidra.base.project import GhidraProject
+    from ghidra.util.task import TaskMonitor
 
     project_parent = Path(tempfile.mkdtemp(prefix="ghidra_shared_return_forward_body_overlap_"))
     project = None
@@ -605,6 +606,12 @@ def verify_forward_disjoint_body_overlap(input_path: Path) -> str:
                 f"Owner did not acquire the expected disjoint target range: {owner.getBody() if owner else None}"
             )
 
+        # Function creation follows only code already in the Listing, then carves body overlaps. Record this raw walk
+        # separately so an exact Function-symbol boundary at a secondary body range cannot be mistaken for carving.
+        raw_candidate_body = CreateFunctionCmd.getFunctionBody(program, candidate, TaskMonitor.DUMMY)
+        target_symbol = symbols.getPrimarySymbol(target)
+        target_symbol_type = str(target_symbol.getSymbolType()) if target_symbol is not None else "none"
+
         if not CreateFunctionCmd(candidate).applyTo(program):
             raise RuntimeError(f"Ghidra could not create the lower candidate at {candidate}")
         candidate_function = function_manager.getFunctionAt(candidate)
@@ -625,6 +632,7 @@ def verify_forward_disjoint_body_overlap(input_path: Path) -> str:
         candidate_body = str(candidate_function.getBody())
         print(
             f"[forward-body-overlap] candidate={candidate}; owner={owner_entry}; target={target}; "
+            f"target_symbol_type={target_symbol_type}; raw_candidate_body={raw_candidate_body}; "
             f"owner_body={owner_body}; candidate_body={candidate_body}",
             flush=True,
         )
@@ -633,6 +641,9 @@ def verify_forward_disjoint_body_overlap(input_path: Path) -> str:
             f"- Candidate entry: `{candidate}`.\n"
             f"- Existing owner entry: `{owner_entry}`.\n"
             f"- Shared conditional target: `{target}`.\n"
+            f"- Primary symbol type at the owner's secondary range: `{target_symbol_type}`.\n"
+            f"- Candidate body before overlap carving: `{raw_candidate_body}`.\n"
+            f"- Raw flow walk contains the shared target: `{raw_candidate_body.contains(target)}`.\n"
             f"- Owner body after setup: `{owner_body}`.\n"
             f"- Candidate body after creation: `{candidate_body}`.\n"
             "- Ghidra retained the forward disjoint range on the higher owner and excluded it from the lower candidate.\n"
@@ -647,6 +658,7 @@ def verify_thunk_placeholder_body_repair(
     wrapper_symbol_name: str = "shared_return_thunk_placeholder_wrapper",
     report_heading: str = "Thunk Placeholder Body Repair",
     require_backward_target_flow: bool = False,
+    require_interleaved_target_ownership: bool = False,
 ) -> str:
     """Record Ghidra body repair when resolving a placeholder creates its local thunk target during the operation.
 
@@ -654,6 +666,7 @@ def verify_thunk_placeholder_body_repair(
     @param wrapper_symbol_name Exported wrapper label that identifies the placeholder to seed.
     @param report_heading Markdown section title used to distinguish repair topologies in the generated report.
     @param require_backward_target_flow True when a conditional target edge must reach an address below the wrapper.
+    @param require_interleaved_target_ownership True when target-owned code lies between the wrapper and target.
     @return Markdown evidence containing the pre-fixup candidate body and post-repair wrapper/target bodies.
     @raises RuntimeError if the wrapper export, instructions, or one-byte placeholder setup is invalid.
     @sideeffects Creates and removes a temporary project, disassembles the fixture, inserts one placeholder function,
@@ -705,6 +718,40 @@ def verify_thunk_placeholder_body_repair(
         )
         if target is None or listing.getInstructionAt(target) is None:
             raise RuntimeError(f"Wrapper has no decoded unconditional JMP target: {wrapper_entry}")
+        target_instruction = listing.getInstructionAt(target)
+        secondary_target = None
+        if target_instruction is not None:
+            secondary_target = next(
+                (
+                    reference.getToAddress()
+                    for reference in target_instruction.getReferencesFrom()
+                    if reference.getReferenceType().isJump()
+                ),
+                None,
+            )
+        secondary_function_before = (
+            function_manager.getFunctionAt(secondary_target) if secondary_target is not None else None
+        )
+        secondary_symbol_before = (
+            symbols.getPrimarySymbol(secondary_target) if secondary_target is not None else None
+        )
+        target_candidate_body_before = CreateFunctionCmd.getFunctionBody(
+            program, target, False, TaskMonitor.DUMMY
+        )
+        if require_interleaved_target_ownership:
+            if secondary_target is None or not wrapper_entry.compareTo(secondary_target) < 0 or not secondary_target.compareTo(target) < 0:
+                raise RuntimeError(
+                    f"Interleaved body fixture lacks a target branch into the wrapper-to-target interval: "
+                    f"wrapper={wrapper_entry}; target={target}; secondary={secondary_target}"
+                )
+            if function_manager.getFunctionAt(target) is None and not CreateFunctionCmd(target).applyTo(program):
+                raise RuntimeError(f"Could not precreate referenced target function at {target}")
+            target_before = function_manager.getFunctionAt(target)
+            if target_before is None or not target_before.getBody().contains(secondary_target):
+                raise RuntimeError(
+                    f"Precreated target did not own its interleaved instruction: "
+                    f"target={target}; secondary={secondary_target}; body={target_before.getBody() if target_before else None}"
+                )
         pre_fixup_body = CreateFunctionCmd.getFunctionBody(program, wrapper_entry, False, TaskMonitor.DUMMY)
         backward_target = None
         if require_backward_target_flow:
@@ -723,7 +770,8 @@ def verify_thunk_placeholder_body_repair(
                 )
 
         target_symbol = symbols.getPrimarySymbol(target)
-        if function_manager.getFunctionAt(target) is not None:
+        target_before_repair = function_manager.getFunctionAt(target)
+        if not require_interleaved_target_ownership and target_before_repair is not None:
             raise RuntimeError(f"Thunk target was already a function before wrapper repair: {target}")
         if placeholder is None:
             # Fixtures without PE unwind metadata still need an explicit placeholder to exercise the same repair API.
@@ -754,30 +802,187 @@ def verify_thunk_placeholder_body_repair(
 
         wrapper_after = function_manager.getFunctionAt(wrapper_entry)
         target_after = function_manager.getFunctionAt(target)
+        secondary_function_after = (
+            function_manager.getFunctionAt(secondary_target) if secondary_target is not None else None
+        )
+        secondary_symbol_after = (
+            symbols.getPrimarySymbol(secondary_target) if secondary_target is not None else None
+        )
         if wrapper_after is None:
             raise RuntimeError(f"Wrapper disappeared while repairing its placeholder body: {wrapper_entry}")
         wrapper_body = str(wrapper_after.getBody())
         target_body = str(target_after.getBody()) if target_after is not None else "no exact target function"
+        if require_interleaved_target_ownership:
+            if target_after is None or not target_after.getBody().contains(secondary_target):
+                raise RuntimeError(
+                    f"Referenced function did not retain its interleaved body instruction: "
+                    f"wrapper={wrapper_entry}; target={target}; secondary={secondary_target}; "
+                    f"candidate_body={pre_fixup_body}; target_body={target_body}; "
+                    f"target_instruction={target_instruction}; "
+                    f"target_references={[str(reference) for reference in target_instruction.getReferencesFrom()]}"
+                )
+            if wrapper_after.getBody().getNumAddresses() != wrapper_instruction.getLength():
+                raise RuntimeError(
+                    f"Resolved thunk retained target-owned instructions in its body: "
+                    f"wrapper={wrapper_entry}; body={wrapper_body}; target_body={target_body}"
+                )
         symbol_state = (
             f"{target_symbol.getSymbolType()}:{target_symbol.getName()}" if target_symbol is not None else "no symbol"
         )
         print(
             f"[thunk-placeholder-repair] wrapper={wrapper_entry}; target={target}; target_symbol={symbol_state}; "
-            f"candidate_body={pre_fixup_body}; backward_target={backward_target}; repair_result={repaired}; "
-            f"wrapper_thunk={wrapper_after.isThunk()}; wrapper_body={wrapper_body}; target_body={target_body}",
+            f"target_before_repair={'present' if target_before_repair is not None else 'absent'}; "
+            f"candidate_body={pre_fixup_body}; backward_target={backward_target}; secondary_target={secondary_target}; "
+            f"repair_result={repaired}; "
+            f"wrapper_thunk={wrapper_after.isThunk()}; wrapper_body={wrapper_body}; target_body={target_body}; "
+            f"secondary_target={secondary_target}; "
+            f"secondary_function_before={secondary_function_before}; "
+            f"secondary_function_after={secondary_function_after}; "
+            f"secondary_symbol_before={secondary_symbol_before}; secondary_symbol_after={secondary_symbol_after}; "
+            f"target_candidate_body_before={target_candidate_body_before}; "
+            f"secondary_in_target_body={target_after.getBody().contains(secondary_target) if target_after and secondary_target else False}",
             flush=True,
         )
         return (
             f"## {report_heading}\n\n"
             f"- Wrapper entry: `{wrapper_entry}`.\n"
             f"- Placeholder source: `{placeholder_source}`.\n"
-            f"- Target before repair: `{target}`; exact function absent; primary symbol: `{symbol_state}`.\n"
+            f"- Target before repair: `{target}`; function "
+            f"{'already exists' if target_before_repair is not None else 'is absent'}; "
+            f"primary symbol: `{symbol_state}`.\n"
             f"- Ghidra candidate body before `fixupFunctionBody()`: `{pre_fixup_body}`.\n"
             f"- Conditional target below wrapper: `{backward_target}`.\n"
+            f"- Interleaved target-body instruction: `{secondary_target}`.\n"
             f"- Ghidra `fixupFunctionBody()` result: `{repaired}`.\n"
             f"- Wrapper after repair: thunk `{wrapper_after.isThunk()}`; body `{wrapper_body}`.\n"
             f"- Target function body after repair: `{target_body}`.\n"
-            "- The target function, when present, was created as part of repairing the wrapper placeholder.\n"
+            f"- Interleaved branch destination: `{secondary_target}`; function before repair `{secondary_function_before}`; "
+            f"function after repair `{secondary_function_after}`; target body contains it "
+            f"`{target_after.getBody().contains(secondary_target) if target_after and secondary_target else False}`; "
+            f"primary symbol before/after `{secondary_symbol_before}` / `{secondary_symbol_after}`.\n"
+            f"- Target flow-body candidate before repair: `{target_candidate_body_before}`; it contains the "
+            f"interleaved branch destination `{target_candidate_body_before.contains(secondary_target) if secondary_target else False}`.\n"
+            f"- The target function was {'precreated for the ordering probe' if require_interleaved_target_ownership else 'created during wrapper repair' if target_before_repair is None else 'present before wrapper repair'}.\n"
+        )
+    finally:
+        if project is not None:
+            project.close()
+        shutil.rmtree(project_parent, ignore_errors=True)
+
+def verify_interleaved_thunk_analysis_profile(input_path: Path, enable_aif: bool) -> str:
+    """Run a small matched Ghidra analyzer profile to identify when interleaved thunks become function entries.
+
+    @param input_path PE fixture whose target has a conditional edge to a second jump entry.
+    @param enable_aif Whether Aggressive Instruction Finder should be included in the selected profile.
+    @return Markdown evidence with the final wrapper, target, and secondary-entry bodies.
+    @raises RuntimeError if the required analysis options or fixture symbols are unavailable.
+    @sideeffects Creates and removes a temporary Ghidra project and runs auto-analysis on the small fixture.
+    """
+    from ghidra.base.project import GhidraProject
+    from ghidra.framework.options import OptionType
+
+    project_parent = Path(tempfile.mkdtemp(prefix="ghidra_shared_return_interleaved_profile_"))
+    project = None
+    try:
+        project = GhidraProject.createProject(str(project_parent), "interleaved_profile", False)
+        program = import_and_reopen(project, input_path)
+        options = project.getAnalysisOptions(program)
+        required = {
+            "Disassemble Entry Points",
+            "Function Start Search",
+            "Shared Return Calls",
+            "Subroutine References",
+        }
+        optional = {
+            "Function Start Search In Functions",
+            "Function Start Search After Code",
+            "Function Start Search After Data",
+        }
+        if enable_aif:
+            optional.add("Aggressive Instruction Finder")
+        available = set()
+        for name in options.getOptionNames():
+            if "." not in str(name) and options.getType(name) == OptionType.BOOLEAN_TYPE:
+                available.add(str(name))
+        missing = sorted(required - available)
+        if missing:
+            raise RuntimeError(f"Ghidra did not expose requested analyzer switches: {missing}")
+        selected = required | (optional & available)
+        for name in available:
+            options.setBoolean(name, name in selected)
+        options.getOptions("Subroutine References").setBoolean("Create Thunks Early", True)
+        options.getOptions("Shared Return Calls").setBoolean("Assume Contiguous Functions Only", True)
+        enabled = sorted(name for name in selected if options.getBoolean(name, False))
+        print(f"[interleaved-profile] selected={enabled}", flush=True)
+
+        project.analyze(program)
+        symbols = program.getSymbolTable()
+        wrapper_symbols = symbols.getSymbols("shared_return_thunk_interleaved_wrapper")
+        if not wrapper_symbols.hasNext():
+            raise RuntimeError("Interleaved-thunk wrapper export is missing after auto-analysis")
+        wrapper_entry = wrapper_symbols.next().getAddress()
+        listing = program.getListing()
+        wrapper_instruction = listing.getInstructionAt(wrapper_entry)
+        if wrapper_instruction is None:
+            raise RuntimeError(f"Interleaved-thunk wrapper was not disassembled: {wrapper_entry}")
+        target = next(
+            (
+                reference.getToAddress()
+                for reference in wrapper_instruction.getReferencesFrom()
+                if reference.getReferenceType().isUnConditional() and reference.getReferenceType().isJump()
+            ),
+            None,
+        )
+        if target is None:
+            raise RuntimeError(f"Interleaved-thunk wrapper has no unconditional jump: {wrapper_entry}")
+        secondary = wrapper_entry.add(wrapper_instruction.getLength())
+        function_manager = program.getFunctionManager()
+        wrapper = function_manager.getFunctionAt(wrapper_entry)
+        target_function = function_manager.getFunctionAt(target)
+        secondary_function = function_manager.getFunctionAt(secondary)
+        secondary_owner = function_manager.getFunctionContaining(secondary)
+        caller_symbols = symbols.getSymbols("shared_return_thunk_interleaved_caller")
+        if not caller_symbols.hasNext():
+            raise RuntimeError("Interleaved-thunk caller export is missing after auto-analysis")
+        caller_entry = caller_symbols.next().getAddress()
+        caller_jump = caller_entry.add(1)
+        caller_instruction = listing.getInstructionAt(caller_jump)
+        caller_reference = next(
+            (
+                reference
+                for reference in caller_instruction.getReferencesFrom()
+                if reference.getToAddress() == secondary
+            ),
+            None,
+        ) if caller_instruction is not None else None
+        if secondary_function is None:
+            raise RuntimeError(
+                f"Shared Return Calls did not create the interleaved entry from the successor callback: {secondary}"
+            )
+        if caller_reference is None or not caller_reference.getReferenceType().isCall():
+            raise RuntimeError(
+                f"Shared Return Calls did not convert the caller jump after creating the target: "
+                f"source={caller_jump}; reference={caller_reference}"
+            )
+        state = (
+            f"AIF={'on' if enable_aif else 'off'}; wrapper={wrapper_entry} body={wrapper.getBody() if wrapper else None}; "
+            f"target={target} body={target_function.getBody() if target_function else None}; "
+            f"secondary={secondary} function={secondary_function is not None}; "
+            f"secondary_owner={secondary_owner.getEntryPoint() if secondary_owner else None}; "
+            f"caller={caller_entry}; caller_flow={caller_instruction.getFlowType() if caller_instruction else None}; "
+            f"caller_reference={caller_reference.getReferenceType() if caller_reference else None}"
+        )
+        print(f"[interleaved-profile] {state}", flush=True)
+        return (
+            f"## Auto-analysis profile with Aggressive Instruction Finder {'enabled' if enable_aif else 'disabled'}\n\n"
+            f"- Enabled analyzers: `{', '.join(enabled)}`.\n"
+            f"- Wrapper: `{wrapper_entry}`; thunk `{wrapper.isThunk() if wrapper else False}`; "
+            f"body `{wrapper.getBody() if wrapper else None}`.\n"
+            f"- Direct target: `{target}`; function body `{target_function.getBody() if target_function else 'absent'}`.\n"
+            f"- Interleaved entry: `{secondary}`; function present `{secondary_function is not None}`; "
+            f"body owner `{secondary_owner.getEntryPoint() if secondary_owner else 'none'}`.\n"
+            f"- Later caller: `{caller_entry}`; tail-jump flow `{caller_instruction.getFlowType() if caller_instruction else 'missing'}`; "
+            f"reference type `{caller_reference.getReferenceType() if caller_reference else 'missing'}`.\n"
         )
     finally:
         if project is not None:
@@ -1888,6 +2093,28 @@ def main() -> int:
             report_heading="Backward Target Flow During Thunk Placeholder Repair",
             require_backward_target_flow=True,
         )
+        interleaved_thunk_placeholder_fixture = fixture_dir / "test_shared_return_thunk_interleaved_body.exe"
+        if not interleaved_thunk_placeholder_fixture.is_file():
+            raise RuntimeError(
+                f"Interleaved-thunk-placeholder fixture executable is missing: {interleaved_thunk_placeholder_fixture}"
+            )
+        interleaved_thunk_placeholder_report = verify_thunk_placeholder_body_repair(
+            interleaved_thunk_placeholder_fixture,
+            wrapper_symbol_name="shared_return_thunk_interleaved_wrapper",
+            report_heading="Interleaved Target Body During Thunk Placeholder Repair",
+            require_interleaved_target_ownership=True,
+        )
+        interleaved_target_discovered_report = verify_thunk_placeholder_body_repair(
+            interleaved_thunk_placeholder_fixture,
+            wrapper_symbol_name="shared_return_thunk_interleaved_wrapper",
+            report_heading="Interleaved Target Created During Placeholder Repair",
+        )
+        interleaved_default_profile_report = verify_interleaved_thunk_analysis_profile(
+            interleaved_thunk_placeholder_fixture, enable_aif=False
+        )
+        interleaved_aif_profile_report = verify_interleaved_thunk_analysis_profile(
+            interleaved_thunk_placeholder_fixture, enable_aif=True
+        )
         late_reference_callback_report = verify_late_incoming_reference_callback_visibility(input_path)
         stale_callback_reference_report = verify_late_reference_does_not_select_old_code_callback(input_path)
         project = GhidraProject.createProject(str(project_parent), "shared_return_calls", False)
@@ -2139,6 +2366,10 @@ def main() -> int:
         report_text += "\n" + forward_body_overlap_report
         report_text += "\n" + thunk_placeholder_report
         report_text += "\n" + backward_thunk_placeholder_report
+        report_text += "\n" + interleaved_thunk_placeholder_report
+        report_text += "\n" + interleaved_target_discovered_report
+        report_text += "\n" + interleaved_default_profile_report
+        report_text += "\n" + interleaved_aif_profile_report
         report_text += "\n" + late_reference_callback_report
         report_text += "\n" + stale_callback_reference_report
         output_path.write_text(

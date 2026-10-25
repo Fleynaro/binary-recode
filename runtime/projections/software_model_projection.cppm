@@ -897,6 +897,8 @@ private:
                 return "stack";
             case core::ReferenceKind::external:
                 return "external";
+            case core::ReferenceKind::parameter:
+                return "parameter";
         }
         return "unknown";
     }

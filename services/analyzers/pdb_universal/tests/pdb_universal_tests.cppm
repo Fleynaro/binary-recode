@@ -590,7 +590,7 @@ TEST(PdbUniversal, PreservesProviderSeededPlaceholdersWithoutDisassembling) {
     EXPECT_TRUE(function->provider_end.has_value());
     EXPECT_EQ(function->body_ranges,
               (std::vector<recode::analyzer::AddressRange>{{*seeded_entry, *seeded_entry}}));
-    EXPECT_TRUE(function->instruction_starts.contains(*seeded_entry));
+    EXPECT_FALSE(function->instruction_starts.contains(*seeded_entry));
     EXPECT_FALSE(context.instructions().contains(*seeded_entry));
 }
 

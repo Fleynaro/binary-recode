@@ -943,6 +943,15 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
         if (properties.valid_code.existing_function) {
             context.report_function_candidate_decision(address, "Function Start Search", "accepted",
                                                        "pattern_action_targets_existing_function");
+            if (properties.label) {
+                // Ghidra's FunctionStartAction promotes named pattern matches to primary labels even when a function
+                // already owns the entry. Keep the function name and symbol table synchronized so name-triggered
+                // analyzers such as Call-Fixup Installer observe the same newly identified function.
+                static_cast<void>(context.add_symbol(SymbolRecord{address, *properties.label, *properties.label, {},
+                                                                  "function", false, true,
+                                                                  SymbolSource::analysis}));
+                static_cast<void>(context.set_function_name(address, *properties.label, SymbolSource::analysis));
+            }
             if (properties.no_return && context.set_function_no_return(address, true)) {
                 static_cast<void>(
                     context.add_bookmark(Bookmark{address, "Function Start Search", "Existing function action"}));

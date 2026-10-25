@@ -17,6 +17,8 @@ Encoded anonymous namespaces use Ghidra's default canonical `_anon_XXXXXXXX` for
 on template/function argument types, and allow trailing text after supported function encodings;
 trailing-text rejection is the default. The analyzer also preserves Ghidra's default-source filter and
 imported/user signature priority through the shared symbol model.
+Demangled aliases from secondary symbols preserve the function's primary name, matching Ghidra's `isPrimary` handling
+and preventing same-address Function ID labels from causing repeated name-change callbacks.
 Vftable parsing accepts the Java-tested simple suffix and the anonymous-namespace owner-backreference suffix, and
 rejects missing or unrelated suffix text; the full vftable qualifier grammar is still pending.
 Non-static member parsing consumes this-pointer qualifiers before

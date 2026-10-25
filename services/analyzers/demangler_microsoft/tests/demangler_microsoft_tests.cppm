@@ -426,6 +426,41 @@ TEST(MicrosoftDemanglerAnalyzerTest, DemanglesKnownLocalDataSymbols) {
     EXPECT_EQ(data->second.size, 4U);
 }
 
+/// Verifies a secondary FID-style symbol can gain a demangled alias without replacing the function's primary name.
+/// The fixture models Ghidra's `DemangledFunction.applyTo()` path, which preserves `isPrimary` when applying a label;
+/// the function name must remain stable so name-only events cannot make Function ID and Demangler reschedule forever.
+TEST(MicrosoftDemanglerAnalyzerTest, PreservesFunctionNameWhenDemanglingSecondarySymbol) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    constexpr Address entry = 0x140001000ULL;
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && exported.address_va == entry) {
+            ASSERT_TRUE(context.disassemble_flow(entry));
+            ASSERT_TRUE(context.create_function(entry));
+            break;
+        }
+    }
+    ASSERT_NE(context.function_at(entry), nullptr);
+    ASSERT_TRUE(context.set_function_name(entry, "__chkstk", SymbolSource::analysis));
+    ASSERT_TRUE(context.add_symbol(SymbolRecord{entry, "__chkstk", "__chkstk", {}, "function_id", false, false,
+                                                SymbolSource::analysis}));
+
+    CancellationToken cancellation;
+    DemanglerMicrosoftAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "__chkstk");
+    const auto demangled_label = std::find_if(
+        context.symbols().begin(), context.symbols().end(), [&](const SymbolRecord& symbol) {
+            return symbol.address == entry && symbol.mangled_name == "__chkstk" &&
+                   symbol.demangled_name == "_chkstk" && symbol.kind == "demangler_microsoft";
+        });
+    ASSERT_NE(demangled_label, context.symbols().end());
+    EXPECT_FALSE(demangled_label->primary);
+}
+
 /// Verifies Ghidra's default-source filter and imported-signature guard protect trusted function state.
 TEST(MicrosoftDemanglerAnalyzerTest, PreservesDefaultAndImportedSymbols) {
     auto context = load_fixture("demangler_microsoft");

@@ -37,6 +37,39 @@ private:
     /// Marks whether the initial reference-producing instruction inventory is complete.
     bool candidate_index_initialized_{};
 };
+
+/// Identifies which inherited Ghidra operand-reference string check accepted a memory destination.
+enum class ReferencedStringEncoding : std::uint8_t {
+    /// No enabled ASCII or UTF-16 probe accepted the destination.
+    none,
+    /// Ghidra's ASCII check accepted the destination before the Unicode check ran.
+    ascii,
+    /// Ghidra's UTF-16 check accepted the destination after the ASCII check failed.
+    unicode,
+};
+
+/// Reports the recognition and Listing mutation outcome of one shared operand-reference string probe.
+struct ReferencedStringResult final {
+    /// Accepted encoding, even when existing Listing ownership prevents a new record from being added.
+    ReferencedStringEncoding encoding{ReferencedStringEncoding::none};
+    /// True when AnalysisContext accepted the StringRecord and matching DataObject.
+    bool added{};
+};
+
+/// Applies Ghidra's inherited ASCII-then-Unicode string rules to a reference destination.
+/// @param context Analysis listing, mapped image bytes, references, and nested Reference options.
+/// @param target Mapped address reached by an operand or data-origin memory reference.
+/// @return Which encoding was recognized and whether AnalysisContext accepted the resulting string record.
+[[nodiscard]] ReferencedStringResult probe_referenced_string(AnalysisContext& context, Address target);
+
+/// Applies Reference's bounded Ghidra-style pseudo-disassembly proof to one code address reached from a data unit.
+/// @param context Listing, ownership, incoming-reference, memory, and Sleigh state used by the proof.
+/// @param target Executable destination of a data-origin DATA reference.
+/// @param cancellation Cooperative stop signal polled by the bounded instruction walk.
+/// @return True only when the target is unowned (except a supported one-byte provider stub) and proves to be code.
+/// @sideeffects None; the function decodes instructions only into temporary proof state.
+[[nodiscard]] bool is_valid_data_reference_code_target(const AnalysisContext& context, Address target,
+                                                       CancellationToken& cancellation);
 } // namespace recode::analyzer
 
 namespace recode::analyzer {
@@ -45,24 +78,6 @@ namespace {
 
 /// Maps path-stable facts by their owning function and p-code storage, retaining original append positions.
 using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size_t>;
-
-/// Identifies which OperandReferenceAnalyzer string probe accepted a reference destination.
-enum class ReferencedStringEncoding {
-    /// No supported NUL-terminated ASCII or UTF-16 string matched this destination.
-    none,
-    /// Ghidra's ASCII reference check recognized the bytes and stopped alternate probes.
-    ascii,
-    /// Ghidra's Unicode reference check recognized the bytes and stopped pointer probing.
-    unicode,
-};
-
-/// Carries the Listing effect of one reference-string probe without conflating recognition and successful creation.
-struct ReferencedStringResult final {
-    /// Probe whose recognition rules accepted the destination, even if Listing conflicts blocked creation.
-    ReferencedStringEncoding encoding{ReferencedStringEncoding::none};
-    /// Whether AnalysisContext accepted the string and corresponding DataObject.
-    bool added{};
-};
 
 /// Recognizes the printable ASCII subset accepted by OperandReferenceAnalyzer, including its three control exceptions.
 /// @param value Candidate byte before the string terminator.
@@ -288,7 +303,7 @@ struct ReferencedStringResult final {
 /// @param context Listing, memory mappings, references, and nested OperandReferenceAnalyzer options.
 /// @param target Mapped destination of an instruction memory reference.
 /// @return Recognized encoding and whether a new defined string was accepted into the Listing.
-[[nodiscard]] ReferencedStringResult probe_referenced_string(AnalysisContext& context, Address target) {
+[[nodiscard]] ReferencedStringResult probe_reference_string_target(AnalysisContext& context, Address target) {
     if (context.options().reference_ascii_strings) {
         auto candidate = reference_ascii_candidate(context, target);
         if (candidate) {
@@ -347,45 +362,18 @@ struct ReferencedStringResult final {
     return text.find('[') != std::string::npos || text.find(" ptr") != std::string::npos;
 }
 
-/// Recognizes either printed operand of an x86 LEA that computes an address without creating a Listing reference.
-/// @param instruction Decoded instruction whose address-generation semantics determine Listing reference presence.
-/// @param operand Operand candidate whose value might otherwise be promoted to a data reference.
-/// @return True for LEA's destination or effective-address operand; Ghidra's Reference analyzer has no reference row.
-[[nodiscard]] bool is_reference_free_lea_operand(const sleigh_runtime::Instruction& instruction,
-                                                 const sleigh_runtime::Operand& operand) {
-    return instruction.mnemonic == "LEA" &&
-           (operand.kind == sleigh_runtime::OperandKind::address || is_memory_operand(operand));
-}
-
-/// Reports whether an instruction can produce a reference handled by this analyzer.
-/// @param record Decoded instruction whose operands and compact p-code eligibility flag determine reference eligibility.
-/// @return True when an explicit memory operand or p-code LOAD/STORE can create a reference.
-[[nodiscard]] bool has_reference_candidate(const InstructionRecord& record) {
-    if (std::any_of(record.instruction.operands.begin(), record.instruction.operands.end(),
-                    [&record](const auto& operand) {
-                        return !is_reference_free_lea_operand(record.instruction, operand) &&
-                               (is_memory_operand(operand) || operand.kind == sleigh_runtime::OperandKind::address);
-                    })) {
-        return true;
-    }
-    return record.has_load_store_pcode;
-}
-
-/// Resolves a p-code address operand into a mapped preferred virtual address.
+/// Resolves a p-code address operand only when its value is a mapped address in the program space.
 /// @param context Analysis listing, PE mapping, owning-function membership, and retained fact vector.
 /// @param source Instruction address used to bound path-stable facts to preceding observations.
-/// @param value P-code storage value that may directly encode or receive an address.
+/// @param value P-code storage value that directly encodes an address or names a register with an address fact.
 /// @param constant_fact_index Hash buckets containing only path-stable facts, grouped by function and varnode.
-/// @return A mapped VA when direct decoding or the newest usable preceding fact resolves the operand.
+/// @return A directly mapped VA when the operand or newest usable preceding fact resolves; raw values are never
+///         reinterpreted as PE RVAs because Ghidra's address spaces do not apply that image-base translation.
 [[nodiscard]] std::optional<Address> resolve_memory_value(const AnalysisContext& context, Address source,
                                                           const sleigh_runtime::Varnode& value,
                                                           const ConstantFactLocationIndex& constant_fact_index) {
-    if (value.space == "const") {
-        const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(value.offset));
-        if (translated && context.image().find_memory_region(*translated)) {
-            return *translated;
-        }
-    }
+    // Varnode offsets are coordinates in the language address space. PE loader sections are already mapped at their
+    // preferred VAs, so adding the image base to an arbitrary scalar invents references Ghidra does not create.
     if (context.image().find_memory_region(value.offset)) {
         return value.offset;
     }
@@ -407,13 +395,14 @@ struct ReferencedStringResult final {
             fact.location != value) {
             continue;
         }
-        std::optional<Address> resolved_fact_target;
-        if (context.image().find_memory_region(fact.value)) {
-            resolved_fact_target = fact.value;
-        } else if (const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(fact.value));
-                   translated && context.image().find_memory_region(*translated)) {
-            resolved_fact_target = *translated;
+        // Sleigh's unique space is scratch storage scoped to one decoded instruction. Reusing a unique offset from a
+        // prior instruction would let an unrelated temporary masquerade as this operand's effective address.
+        if (fact.location.space == "unique" && fact.instruction != source) {
+            continue;
         }
+        const std::optional<Address> resolved_fact_target = context.image().find_memory_region(fact.value)
+                                                                ? std::optional<Address>{fact.value}
+                                                                : std::nullopt;
         if (resolved_fact_target) {
             // Reverse insertion order was observable before indexing; selecting the greatest retained position keeps
             // the same newest-usable-fact rule even though unordered hash buckets have no iteration order contract.
@@ -442,16 +431,12 @@ struct ReferencedStringResult final {
     return resolve_memory_value(context, source, operation.inputs[index], constant_fact_index);
 }
 
-/// Resolves an explicit instruction operand address as VA or image-relative RVA.
+/// Resolves an explicit instruction operand as an address already mapped in the program space.
+/// @param context PE-backed Listing used to validate direct program addresses.
+/// @param value Numeric address value supplied by the decoded operand.
+/// @return The same address when it is mapped, or no value; scalar operands are never converted from RVA to VA.
 [[nodiscard]] std::optional<Address> operand_address(const AnalysisContext& context, std::uint64_t value) {
-    if (context.image().find_memory_region(value)) {
-        return value;
-    }
-    const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(value));
-    if (translated && context.image().find_memory_region(*translated)) {
-        return *translated;
-    }
-    return std::nullopt;
+    return context.image().find_memory_region(value) ? std::optional<Address>{value} : std::nullopt;
 }
 
 /// Resolves a concrete hexadecimal address embedded in a printed memory operand.
@@ -490,6 +475,37 @@ struct ReferencedStringResult final {
     if (parsed.ec != std::errc{})
         return std::nullopt;
     return operand_address(context, value);
+}
+
+/// Excludes LEA address calculations because they do not read memory and Ghidra does not attach Listing references.
+/// @param instruction Decoded instruction whose opcode determines whether an operand is only an effective address.
+/// @param operand Operand candidate whose kind distinguishes an address-bearing LEA from other LEA operands.
+/// @return True when this operand computes an address without representing a Ghidra DATA relation.
+[[nodiscard]] bool is_reference_free_lea_operand(const sleigh_runtime::Instruction& instruction,
+                                                 const sleigh_runtime::Operand& operand) {
+    if (instruction.mnemonic != "LEA" ||
+        (operand.kind != sleigh_runtime::OperandKind::address && !is_memory_operand(operand))) {
+        return false;
+    }
+
+    // OperandReferenceAnalyzer consumes references already attached to Listing CodeUnits. A mapped LEA destination is
+    // still only an address calculation; synthesizing a DATA edge here prematurely claims strings that Ghidra leaves
+    // undefined for the later ASCII Strings scan to create with its configured end alignment.
+    return true;
+}
+
+/// Reports whether an instruction can produce a reference handled by this analyzer.
+/// @param record Decoded instruction whose operands and compact p-code eligibility flag determine reference eligibility.
+/// @return True when an explicit memory operand or p-code LOAD/STORE can create a reference.
+[[nodiscard]] bool has_reference_candidate(const InstructionRecord& record) {
+    if (std::any_of(record.instruction.operands.begin(), record.instruction.operands.end(),
+                    [&record](const auto& operand) {
+                        return !is_reference_free_lea_operand(record.instruction, operand) &&
+                               (is_memory_operand(operand) || operand.kind == sleigh_runtime::OperandKind::address);
+                    })) {
+        return true;
+    }
+    return record.has_load_store_pcode;
 }
 
 /// Classifies p-code varnodes that carry a concrete target in program memory.
@@ -554,6 +570,8 @@ struct ReferenceCodeProof final {
     bool valid{true};
     /// Whether cooperative cancellation stopped validation before a verdict was available.
     bool cancelled{};
+    /// Stable reason explaining the first gate that rejected the pseudo-subroutine proof.
+    std::string_view rejection_reason{"accepted"};
     /// Whether control flow reached a function that was already known to the listing.
     bool reached_existing_function{};
     /// Number of unique pseudo-decoded instruction starts retained in this proof.
@@ -695,6 +713,7 @@ struct ReferenceCodeProof final {
     if (!first_word || first_word->size() != 8U ||
         std::all_of(first_word->begin(), first_word->end(), [](const auto byte) { return byte == 0U; })) {
         proof.valid = false;
+        proof.rejection_reason = "unreadable_or_zero_entry";
         return proof;
     }
 
@@ -705,6 +724,7 @@ struct ReferenceCodeProof final {
         if (cancellation.is_cancelled()) {
             proof.valid = false;
             proof.cancelled = true;
+            proof.rejection_reason = "cancelled";
             return proof;
         }
         const Address address = pending.front();
@@ -714,12 +734,14 @@ struct ReferenceCodeProof final {
         }
         if (!reference_target_is_disassemblable(context, address)) {
             proof.valid = false;
+            proof.rejection_reason = "flow_target_not_disassemblable";
             return proof;
         }
         const auto decoded = context.decode(address);
         if (!decoded || decoded->length == 0U ||
             decoded->length - 1U > std::numeric_limits<Address>::max() - address) {
             proof.valid = false;
+            proof.rejection_reason = "decode_failed_or_invalid_length";
             return proof;
         }
         const Address end = address + static_cast<Address>(decoded->length - 1U);
@@ -727,6 +749,7 @@ struct ReferenceCodeProof final {
         if ((next_extent != extents.end() && end >= next_extent->first) ||
             (next_extent != extents.begin() && std::prev(next_extent)->second >= address)) {
             proof.valid = false;
+            proof.rejection_reason = "pseudo_instructions_overlap";
             return proof;
         }
         const auto listed_at_or_after = context.instructions().lower_bound(address);
@@ -742,6 +765,7 @@ struct ReferenceCodeProof final {
         if (overlaps_existing_instruction) {
             // Ghidra passes allowExistingInstructions=false for references originating from instructions.
             proof.valid = false;
+            proof.rejection_reason = "overlaps_existing_listing_instruction";
             return proof;
         }
         extents.emplace(address, end);
@@ -767,6 +791,7 @@ struct ReferenceCodeProof final {
                     const auto next = reference_fallthrough(address, decoded->length);
                     if (!next) {
                         proof.valid = false;
+                        proof.rejection_reason = "call_fallthrough_overflow";
                         return proof;
                     }
                     pending.push_back(*next);
@@ -781,6 +806,7 @@ struct ReferenceCodeProof final {
                 if (decoded->flow.has_fallthrough && next && *target == *next) {
                     // x86 has no delay-slot exception for a jump that targets its own fall-through.
                     proof.valid = false;
+                    proof.rejection_reason = "jump_targets_own_fallthrough";
                     return proof;
                 }
                 proof.branch_targets.push_back(*target);
@@ -791,12 +817,14 @@ struct ReferenceCodeProof final {
                 }
             } else if (decoded->flow.target && kind != sleigh_runtime::FlowKind::indirect_branch) {
                 proof.valid = false;
+                proof.rejection_reason = "unmapped_direct_branch_target";
                 return proof;
             }
             if (kind == sleigh_runtime::FlowKind::conditional_branch || decoded->flow.has_fallthrough) {
                 const auto next = reference_fallthrough(address, decoded->length);
                 if (!next) {
                     proof.valid = false;
+                    proof.rejection_reason = "branch_fallthrough_overflow";
                     return proof;
                 }
                 pending.push_back(*next);
@@ -811,6 +839,7 @@ struct ReferenceCodeProof final {
             const auto next = reference_fallthrough(address, decoded->length);
             if (!next) {
                 proof.valid = false;
+                proof.rejection_reason = "fallthrough_overflow";
                 return proof;
             }
             pending.push_back(*next);
@@ -826,6 +855,7 @@ struct ReferenceCodeProof final {
         const auto instruction = std::prev(containing);
         if (branch_target <= instruction->second && !proof.instruction_starts.contains(branch_target)) {
             proof.valid = false;
+            proof.rejection_reason = "branch_targets_instruction_interior";
             return proof;
         }
     }
@@ -833,6 +863,7 @@ struct ReferenceCodeProof final {
     // When no already-known function provides corroboration, Ghidra rejects a one-instruction code pointer.
     if (proof.instruction_count == 1U && !proof.reached_existing_function) {
         proof.valid = false;
+        proof.rejection_reason = "single_instruction_without_known_function";
         return proof;
     }
 
@@ -844,11 +875,13 @@ struct ReferenceCodeProof final {
             if (data->second.size == 0U ||
                 data->second.size - 1U > std::numeric_limits<Address>::max() - data->first) {
                 proof.valid = false;
+                proof.rejection_reason = "invalid_defined_data_extent";
                 return proof;
             }
             const Address data_end = data->first + static_cast<Address>(data->second.size - 1U);
             if (data_end >= start) {
                 proof.valid = false;
+                proof.rejection_reason = "overlaps_defined_data";
                 return proof;
             }
         }
@@ -856,6 +889,7 @@ struct ReferenceCodeProof final {
             const auto* incoming = context.reference_indices_to(start);
             if (incoming != nullptr && !incoming->empty()) {
                 proof.valid = false;
+                proof.rejection_reason = "incoming_reference_to_body_instruction";
                 return proof;
             }
         }
@@ -864,6 +898,7 @@ struct ReferenceCodeProof final {
             const auto* incoming = context.reference_indices_to(interior);
             if (incoming != nullptr && !incoming->empty()) {
                 proof.valid = false;
+                proof.rejection_reason = "incoming_reference_to_instruction_interior";
                 return proof;
             }
         }
@@ -873,12 +908,38 @@ struct ReferenceCodeProof final {
 
 } // namespace
 
+/// Applies the shared Ghidra-compatible string probe to references owned by code or data CodeUnits.
+/// @param context Analysis listing, mapped image bytes, references, and nested Reference options.
+/// @param target Mapped address reached by an operand or data-origin memory reference.
+/// @return Which encoding was recognized and whether a new string record was accepted.
+ReferencedStringResult probe_referenced_string(AnalysisContext& context, Address target) {
+    return probe_reference_string_target(context, target);
+}
+
+/// Applies Ghidra's `PseudoDisassembler.isValidSubroutine(target, true)` gates to data-origin code references.
+/// @param context Listing, ownership, incoming-reference, memory, and Sleigh state used by the proof.
+/// @param target Executable destination of a data-origin DATA reference.
+/// @param cancellation Cooperative stop signal polled by the bounded instruction walk.
+/// @return True only when the target is an eligible unowned code start with a complete bounded flow proof.
+/// @sideeffects None; instruction bytes are decoded into temporary proof state without changing the Listing.
+[[nodiscard]] bool is_valid_data_reference_code_target(const AnalysisContext& context, Address target,
+                                                       CancellationToken& cancellation) {
+    const auto* owner = context.function_containing(target);
+    const bool provider_stub = owner != nullptr && owner->entry == target &&
+                               is_unexpanded_runtime_function_stub(context, target);
+    if ((owner != nullptr && !provider_stub) || context.instructions().contains(target) ||
+        !reference_target_is_disassemblable(context, target) || has_data_access_reference(context, target)) {
+        return false;
+    }
+    return prove_reference_subroutine(context, target, cancellation).valid;
+}
+
 /// Returns the Reference analyzer priority and the source events that mirror Ghidra's callback scheduling.
 AnalyzerDescriptor ReferenceAnalyzer::descriptor() const {
     return {"Reference",
             600,
             {EventKind::code_added, EventKind::address_table_added, EventKind::constant_added,
-             EventKind::external_added},
+             EventKind::external_added, EventKind::reference_added},
             {"Constant Propagation"}};
 }
 
@@ -912,6 +973,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t external_call_references{};
     std::size_t references_attempted{};
     std::size_t references_added{};
+    std::size_t existing_data_reference_targets_replayed{};
+    std::size_t existing_data_references_after_callback_skipped{};
+    std::size_t reference_added_sources_replayed{};
+    std::size_t reference_added_sources_skipped_preexisting_code{};
     std::size_t cta_pointer_sources_examined{};
     std::size_t cta_pointer_strings_added{};
     std::size_t cta_pointer_code_candidates{};
@@ -1026,6 +1091,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         });
     }
     std::set<Address> new_candidate_set;
+    std::set<Address> reference_event_candidate_set;
     broad_rescan = events.empty();
     for (const auto& event : events) {
         if (!event.removed && event.kind == EventKind::address_table_added) {
@@ -1035,12 +1101,54 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             // These dependencies can alter resolved targets or reference kinds beyond the incoming source address.
             broad_rescan = true;
         }
+        if (event.kind == EventKind::reference_added) {
+            const auto& references = context.references();
+            for (const Address address : event.addresses) {
+                const auto* outgoing = context.reference_indices_from(address);
+                const auto instruction = context.instructions().find(address);
+                if (outgoing == nullptr || instruction == context.instructions().end()) {
+                    continue;
+                }
+                const bool x86_reference_in_current_run =
+                    (instruction->second.reference_code_callback_generation == 0U ||
+                     instruction->second.reference_code_callback_generation == context.analysis_run_generation()) &&
+                    std::any_of(outgoing->begin(), outgoing->end(), [&](std::size_t reference_index) {
+                        return reference_index < references.size() &&
+                               references[reference_index].kind == ReferenceKind::data &&
+                               references[reference_index].x86_constant_reference_source &&
+                               context.image().find_memory_region(references[reference_index].target);
+                    });
+                const bool still_unowned_reference_discovery = instruction->second.code_added_by_reference &&
+                                                               context.function_containing(address) == nullptr;
+                const bool has_mapped_data_reference = std::any_of(
+                    outgoing->begin(), outgoing->end(), [&](std::size_t reference_index) {
+                        return reference_index < references.size() &&
+                               references[reference_index].kind == ReferenceKind::data &&
+                               context.image().find_memory_region(references[reference_index].target);
+                    });
+                if (has_mapped_data_reference &&
+                    (x86_reference_in_current_run || still_unowned_reference_discovery)) {
+                    // Ghidra replays a source when its x86 edge arrives during the same manager run, even if an earlier
+                    // callback already consumed that source. A later manual analysis run is a separate phase and must
+                    // not reopen it; Reference-discovered unowned code retains its deferred-source exception.
+                    new_candidate_set.insert(address);
+                    reference_event_candidate_set.insert(address);
+                    ++reference_added_sources_replayed;
+                } else {
+                    // Constant-propagated stores from already-consumed code must not be mistaken for a fresh
+                    // instruction-source callback merely because the native queue coalesced their event later.
+                    ++reference_added_sources_skipped_preexisting_code;
+                }
+            }
+            continue;
+        }
         if (event.kind != EventKind::code_added) {
             continue;
         }
         for (const Address address : event.addresses) {
             const auto instruction = context.instructions().find(address);
-            if (instruction == context.instructions().end() || !has_reference_candidate(instruction->second)) {
+            if (instruction == context.instructions().end() ||
+                !has_reference_candidate(instruction->second)) {
                 continue;
             }
             new_candidate_set.insert(address);
@@ -1058,6 +1166,33 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     }
     // Ghidra collects disassembly targets before running its final ASCII/Unicode/pointer probes for a callback.
     std::set<Address> subroutine_targets;
+    // Ghidra can discover code through a source instruction's pre-existing x86 LEA relation; keep that provenance so
+    // only instruction-originated code targets receive OperandReferenceAnalyzer's `Found Code` bookmark.
+    std::set<Address> instruction_derived_subroutine_targets;
+    // Keep source provenance only for addresses explicitly selected by the CLI diagnostic filter.
+    std::unordered_map<Address, Address> diagnostic_candidate_sources;
+    diagnostic_candidate_sources.reserve(context.diagnostic_trace_addresses().size());
+    const auto remember_diagnostic_candidate_source = [&](Address target, Address source) {
+        if (context.is_diagnostic_trace_address(target)) {
+            diagnostic_candidate_sources.try_emplace(target, source);
+        }
+    };
+    const auto trace_reference_candidate = [&](Address target, std::optional<Address> source,
+                                               std::string_view decision, std::string_view reason,
+                                               std::size_t proof_instruction_count = 0U) {
+        if (!context.is_diagnostic_trace_address(target)) {
+            return;
+        }
+        const std::string source_text = source ? std::format("0x{:X}", *source) : "unknown";
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "Reference",
+            .phase = std::format("TRACE reference-candidate target=0x{:X} source={} decision={} reason={} proof_instructions={}",
+                                 target, source_text, decision, reason, proof_instruction_count),
+            .instructions_examined = proof_instruction_count,
+            .references_examined = references_attempted,
+            .functions_examined = context.functions().size(),
+        });
+    };
     std::unordered_set<Address> checked_string_targets;
     std::size_t string_reference_targets_checked{};
     std::size_t ascii_string_candidates{};
@@ -1153,7 +1288,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     }
     // A source callback sees all instruction references from its own address set before its string candidates run;
     // separate code-added runs stay separate so a later CTA code table cannot rewrite an earlier callback's state.
-    const auto process_instruction_sources = [&](std::span<const Address> callback_addresses) {
+    const auto process_instruction_sources = [&](std::span<const Address> callback_addresses,
+                                                  std::uint64_t reference_sequence_cutoff) {
         checked_string_targets.clear();
         std::vector<Address> pending_instruction_string_targets;
         for (const Address address : callback_addresses) {
@@ -1187,8 +1323,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         for (std::size_t operand_index = 0; operand_index < record.instruction.operands.size(); ++operand_index) {
             const auto& operand = record.instruction.operands[operand_index];
             if (is_reference_free_lea_operand(record.instruction, operand)) {
-                // Ghidra's x86 Listing leaves LEA address expressions without a ReferenceManager row; synthesizing one
-                // here incorrectly turns an address calculation into a pointer-to-code discovery chain.
+                // Ghidra's matched Listing probes leave both code and string LEAs without outgoing relations, so only
+                // actual memory reads or previously attached relations may trigger Reference's string/pointer probes.
                 ++reference_free_lea_operands_skipped;
                 continue;
             }
@@ -1236,13 +1372,27 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                         pending_instruction_string_targets.push_back(*target);
                     }
 
-                    if (!call_flow && !jump_flow && access == ReferenceAccess::unspecified &&
-                        reference_target_is_disassemblable(context, *target) &&
-                        !is_used_for_calculation(*reference_instruction, *target)) {
+                    const bool unspecified_non_flow = !call_flow && !jump_flow &&
+                                                      access == ReferenceAccess::unspecified;
+                    const bool disassemblable_candidate =
+                        unspecified_non_flow && reference_target_is_disassemblable(context, *target);
+                    const bool calculation_candidate =
+                        unspecified_non_flow && is_used_for_calculation(*reference_instruction, *target);
+                    if (disassemblable_candidate && !calculation_candidate) {
                         subroutine_targets.insert(*target);
-                    } else if (!call_flow && !jump_flow && access == ReferenceAccess::unspecified &&
-                               is_used_for_calculation(*reference_instruction, *target)) {
+                        instruction_derived_subroutine_targets.insert(*target);
+                        remember_diagnostic_candidate_source(*target, address);
+                    } else if (calculation_candidate) {
                         ++subroutine_calculation_rejections;
+                    }
+                    if (context.is_diagnostic_trace_address(*target) &&
+                        !(disassemblable_candidate && !calculation_candidate)) {
+                        const std::string_view reason =
+                            (call_flow || jump_flow) ? "source_is_flow_instruction"
+                            : access != ReferenceAccess::unspecified ? "reference_access_is_read_or_write"
+                            : calculation_candidate ? "value_used_for_calculation"
+                                                    : "target_not_disassemblable";
+                        trace_reference_candidate(*target, address, "rejected", reason);
                     }
                 } else {
                     ++operand_resolution_failures;
@@ -1287,6 +1437,56 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 pending_instruction_string_targets.push_back(*target);
             }
         }
+
+        // OperandReferenceAnalyzer revisits every existing memory reference from the changed CodeUnit. This includes
+        // value-derived DATA edges emitted earlier by Constant Propagation, whose target is not an explicit operand.
+        if (const auto* outgoing_indices = context.reference_indices_from(address)) {
+            const auto& existing_references = context.references();
+            for (const std::size_t reference_index : *outgoing_indices) {
+                if (reference_index >= existing_references.size()) {
+                    continue;
+                }
+                const auto& reference = existing_references[reference_index];
+                if (reference.reference_added_sequence > reference_sequence_cutoff) {
+                    // Coalesced callbacks are replayed against the final context, so exclude relations that did not
+                    // exist when this source callback ran; otherwise a stale CODE_ADDED batch can claim later strings.
+                    ++existing_data_references_after_callback_skipped;
+                    continue;
+                }
+                if (reference.kind != ReferenceKind::data || !context.image().find_memory_region(reference.target)) {
+                    continue;
+                }
+                pending_instruction_string_targets.push_back(reference.target);
+                ++existing_data_reference_targets_replayed;
+                const auto source_flow = record.instruction.flow.kind;
+                const bool source_is_call = source_flow == sleigh_runtime::FlowKind::conditional_call ||
+                                            source_flow == sleigh_runtime::FlowKind::call ||
+                                            source_flow == sleigh_runtime::FlowKind::indirect_call;
+                const bool source_is_jump = source_flow == sleigh_runtime::FlowKind::branch ||
+                                            source_flow == sleigh_runtime::FlowKind::conditional_branch ||
+                                            source_flow == sleigh_runtime::FlowKind::indirect_branch;
+                // x86 Constant Reference can attach a DATA relation to a LEA after code listing. Ghidra's Reference
+                // callback evaluates that existing relation as an operand reference even though LEA reads no memory.
+                const bool unspecified_non_flow = reference.access == ReferenceAccess::unspecified &&
+                                                  !source_is_call && !source_is_jump;
+                const bool disassemblable_candidate =
+                    unspecified_non_flow && reference_target_is_disassemblable(context, reference.target);
+                const bool calculation_candidate = unspecified_non_flow &&
+                                                   is_used_for_calculation(*reference_instruction, reference.target);
+                if (disassemblable_candidate && !calculation_candidate) {
+                    subroutine_targets.insert(reference.target);
+                    instruction_derived_subroutine_targets.insert(reference.target);
+                    remember_diagnostic_candidate_source(reference.target, address);
+                } else if (context.is_diagnostic_trace_address(reference.target)) {
+                    const std::string_view reason =
+                        (source_is_call || source_is_jump) ? "source_is_flow_instruction"
+                        : reference.access != ReferenceAccess::unspecified ? "reference_access_is_read_or_write"
+                        : calculation_candidate ? "value_used_for_calculation"
+                                                : "target_not_disassemblable";
+                    trace_reference_candidate(reference.target, address, "rejected", reason);
+                }
+            }
+        }
         }
 
         // Every source edge from this callback is committed before the interior-reference probe runs, matching
@@ -1298,10 +1498,17 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             }
             static_cast<void>(probe_string_target(target));
         }
+        // Commit callback consumption only after its references and string candidates are complete, so a cancelled
+        // callback remains eligible for resumption when a later mapped edge arrives.
+        for (const Address address : callback_addresses) {
+            static_cast<void>(context.mark_reference_code_callback_processed(address,
+                                                                              context.analysis_run_generation()));
+        }
     };
 
     std::size_t subroutine_targets_examined{};
     std::size_t subroutine_instructions_disassembled{};
+    std::size_t subroutine_found_code_bookmarks{};
     std::set<Address> completed_subroutine_targets;
     std::set<Address> targets_reaching_existing_function;
     const auto validate_and_disassemble_targets = [&](const std::set<Address>& targets,
@@ -1330,18 +1537,25 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 });
             }
             const auto* owner = context.function_containing(target);
+            const auto source_iterator = diagnostic_candidate_sources.find(target);
+            const std::optional<Address> diagnostic_source = source_iterator == diagnostic_candidate_sources.end()
+                                                                 ? std::nullopt
+                                                                 : std::optional<Address>{source_iterator->second};
             if (owner != nullptr &&
                 !(owner->entry == target && is_unexpanded_runtime_function_stub(context, target))) {
                 ++subroutine_existing_code_rejections;
+                trace_reference_candidate(target, diagnostic_source, "rejected", "owned_by_existing_function");
                 continue;
             }
             if (context.instructions().contains(target)) {
                 // Ghidra routes an already listed target through its existing-code check; it does not schedule decoding.
                 ++subroutine_existing_code_rejections;
+                trace_reference_candidate(target, diagnostic_source, "rejected", "already_listed_instruction");
                 continue;
             }
             if (has_data_access_reference(context, target)) {
                 ++subroutine_data_access_rejections;
+                trace_reference_candidate(target, diagnostic_source, "rejected", "incoming_read_or_write_reference");
                 continue;
             }
             const auto proof = prove_reference_subroutine(context, target, cancellation);
@@ -1353,11 +1567,20 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             ++subroutine_proofs_attempted;
             if (proof.valid) {
                 validated_targets.insert(target);
+                trace_reference_candidate(target, diagnostic_source, "accepted", "pseudo_subroutine_valid",
+                                          proof.instruction_count);
+                if (context.options().create_analysis_bookmarks &&
+                    instruction_derived_subroutine_targets.contains(target) &&
+                    context.add_bookmark(Bookmark{target, "Found Code", "Found code from operand reference"})) {
+                    ++subroutine_found_code_bookmarks;
+                }
                 if (proof.reached_existing_function) {
                     targets_reaching_existing_function.insert(target);
                 }
             } else {
                 ++subroutine_proofs_rejected;
+                trace_reference_candidate(target, diagnostic_source, "rejected", proof.rejection_reason,
+                                          proof.instruction_count);
             }
         }
 
@@ -1365,7 +1588,10 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         // REFERENCE_ANALYSIS.after().after(). CTA callback order still requires each table's decoded Listing to be
         // visible before Reference probes the next table, so table callbacks decode synchronously and defer only
         // their analyzer notifications to that command priority.
-        constexpr std::int32_t delayed_disassembly_priority = 602;
+        // x86 Constant Reference Analysis and Constant Propagation share Ghidra's priority 596. They must consume
+        // unowned code decoded from a pointer target; the floor still keeps earlier function-discovery and shared-
+        // return phases closed, matching the Java analyzer's late Listing callback behavior.
+        constexpr std::int32_t delayed_disassembly_priority = 596;
         if (!cancelled && !validated_targets.empty()) {
             std::vector<Address> scheduled_targets(validated_targets.begin(), validated_targets.end());
             if (preserve_table_callback_order) {
@@ -1432,6 +1658,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         enum class Kind : std::uint8_t {
             /// An instruction-source callback from one synchronous code-added run.
             code,
+            /// A source-scoped revisit after an analyzer adds a mapped memory DATA reference.
+            reference,
             /// One CTA table's `codeDefined(tableRange)` callback.
             table,
             /// A dependency mutation that requires the existing whole-listing refresh behavior.
@@ -1449,6 +1677,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         std::size_t address_count{};
         /// CTA table start for a table callback; zero for other callback kinds.
         Address table_start{};
+        /// Last mutation sequence visible to this callback, used to replay only relations that already existed.
+        std::uint64_t last_sequence{};
     };
     std::vector<ReferenceCallbackStep> callback_steps;
     AnalysisEvent legacy_code_callback{EventKind::code_added, {}, 0U, false};
@@ -1465,6 +1695,9 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                     if (!has_legacy_code_callback || event.sequence < legacy_code_callback.sequence) {
                         legacy_code_callback.sequence = event.sequence;
                     }
+                    legacy_code_callback.last_sequence = std::max(
+                        legacy_code_callback.last_sequence,
+                        event.last_sequence == 0U ? event.sequence : event.last_sequence);
                     legacy_code_callback.addresses.insert(legacy_code_callback.addresses.end(), event.addresses.begin(),
                                                           event.addresses.end());
                     has_legacy_code_callback = true;
@@ -1475,15 +1708,22 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                         callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::code,
                                                                        batch.first_sequence, &event,
                                                                        batch.first_address_index, batch.address_count,
-                                                                       0U});
+                                                                       0U, batch.last_sequence});
                     }
                 }
+            }
+        } else if (event.kind == EventKind::reference_added) {
+            if (!event.addresses.empty()) {
+                callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::reference,
+                                                               event.sequence, &event, 0U,
+                                                               event.addresses.size(), 0U, event.last_sequence});
             }
         } else if (event.kind == EventKind::address_table_added) {
             if (event.address_batches.empty()) {
                 for (std::size_t index = 0U; index < event.addresses.size(); ++index) {
                     callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::table, event.sequence,
-                                                                   &event, index, 1U, event.addresses[index]});
+                                                                   &event, index, 1U, event.addresses[index],
+                                                                   event.last_sequence});
                 }
             } else {
                 for (const auto& batch : event.address_batches) {
@@ -1492,7 +1732,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                     for (std::size_t index = batch.first_address_index; index < batch_end; ++index) {
                         callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::table,
                                                                        batch.first_sequence, &event, index, 1U,
-                                                                       event.addresses[index]});
+                                                                       event.addresses[index], batch.last_sequence});
                     }
                 }
             }
@@ -1501,7 +1741,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     if (has_legacy_code_callback) {
         callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::code,
                                                        legacy_code_callback.sequence, &legacy_code_callback, 0U,
-                                                       legacy_code_callback.addresses.size(), 0U});
+                                                       legacy_code_callback.addresses.size(), 0U,
+                                                       legacy_code_callback.last_sequence});
     }
     if (events.empty()) {
         // Direct analyzer tests and explicit full scans have no scheduler callback history to replay.
@@ -1513,7 +1754,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         });
         if (dependency_event != events.end()) {
             callback_steps.push_back(ReferenceCallbackStep{ReferenceCallbackStep::Kind::full_rescan,
-                                                           dependency_event->sequence, nullptr, 0U, 0U, 0U});
+                                                           dependency_event->sequence, nullptr, 0U, 0U, 0U,
+                                                           dependency_event->sequence});
         }
     }
     std::ranges::stable_sort(callback_steps, {}, &ReferenceCallbackStep::sequence);
@@ -1530,10 +1772,18 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         const auto& step = callback_steps[step_index];
         if (step.kind == ReferenceCallbackStep::Kind::code) {
             std::vector<Address> callback_addresses;
+            std::uint64_t reference_sequence_cutoff{};
             std::size_t next_step_index = step_index;
             while (next_step_index < callback_steps.size() &&
                    callback_steps[next_step_index].kind == ReferenceCallbackStep::Kind::code) {
                 const auto& code_step = callback_steps[next_step_index];
+                const std::uint64_t code_step_cutoff =
+                    code_step.last_sequence != 0U
+                        ? code_step.last_sequence
+                        : code_step.event != nullptr && code_step.event->last_sequence != 0U
+                              ? code_step.event->last_sequence
+                              : code_step.sequence;
+                reference_sequence_cutoff = std::max(reference_sequence_cutoff, code_step_cutoff);
                 if (code_step.event != nullptr) {
                     const std::size_t end = std::min(code_step.event->addresses.size(),
                                                      code_step.first_address_index + code_step.address_count);
@@ -1551,15 +1801,44 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             std::ranges::sort(callback_addresses);
             callback_addresses.erase(std::unique(callback_addresses.begin(), callback_addresses.end()),
                                      callback_addresses.end());
-            process_instruction_sources(callback_addresses);
+            process_instruction_sources(callback_addresses,
+                                        reference_sequence_cutoff == 0U
+                                            ? std::numeric_limits<std::uint64_t>::max()
+                                            : reference_sequence_cutoff);
             if (cancelled) {
                 break;
             }
             step_index = next_step_index;
             continue;
         }
+        if (step.kind == ReferenceCallbackStep::Kind::reference) {
+            std::vector<Address> callback_addresses;
+            const std::size_t end = std::min(step.event->addresses.size(),
+                                             step.first_address_index + step.address_count);
+            callback_addresses.reserve(step.address_count);
+            for (std::size_t index = step.first_address_index; index < end; ++index) {
+                const Address address = step.event->addresses[index];
+                if (reference_event_candidate_set.contains(address)) {
+                    callback_addresses.push_back(address);
+                }
+            }
+            const std::uint64_t reference_sequence_cutoff =
+                step.last_sequence != 0U ? step.last_sequence
+                                         : step.sequence == 0U ? std::numeric_limits<std::uint64_t>::max()
+                                                               : step.sequence;
+            process_instruction_sources(callback_addresses, reference_sequence_cutoff);
+            if (cancelled) {
+                break;
+            }
+            ++step_index;
+            continue;
+        }
         if (step.kind == ReferenceCallbackStep::Kind::full_rescan) {
-            process_instruction_sources(reference_candidate_addresses_);
+            const std::uint64_t reference_sequence_cutoff =
+                step.last_sequence != 0U ? step.last_sequence
+                                         : step.sequence == 0U ? std::numeric_limits<std::uint64_t>::max()
+                                                               : step.sequence;
+            process_instruction_sources(reference_candidate_addresses_, reference_sequence_cutoff);
             if (cancelled) {
                 break;
             }
@@ -1620,6 +1899,19 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     if (!cancelled) {
         validate_and_disassemble_targets(subroutine_targets, false);
     }
+    if (!cancelled) {
+        // Track even sources that Reference's candidate index omits, such as a bare LEA. A later x86 edge during this
+        // same manager run may trigger a legitimate replay; the next manager run must recognize it as a late phase.
+        for (const auto& event : events) {
+            if (event.removed || event.kind != EventKind::code_added) {
+                continue;
+            }
+            for (const Address address : event.addresses) {
+                static_cast<void>(context.mark_reference_code_callback_processed(
+                    address, context.analysis_run_generation()));
+            }
+        }
+    }
     instructions_skipped_by_scope = context.instructions().size() - scoped_instructions;
     span.attribute("recode.analyzer.broad_rescan", broad_rescan);
     span.attribute("recode.analyzer.scoped_instructions", static_cast<std::int64_t>(scoped_instructions));
@@ -1639,6 +1931,14 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     span.attribute("recode.analyzer.external_call_references", static_cast<std::int64_t>(external_call_references));
     span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
     span.attribute("recode.analyzer.references_added", static_cast<std::int64_t>(references_added));
+    span.attribute("recode.analyzer.existing_data_reference_targets_replayed",
+                   static_cast<std::int64_t>(existing_data_reference_targets_replayed));
+    span.attribute("recode.analyzer.existing_data_references_after_callback_skipped",
+                   static_cast<std::int64_t>(existing_data_references_after_callback_skipped));
+    span.attribute("recode.analyzer.reference_added_sources_replayed",
+                   static_cast<std::int64_t>(reference_added_sources_replayed));
+    span.attribute("recode.analyzer.reference_added_sources_skipped_preexisting_code",
+                   static_cast<std::int64_t>(reference_added_sources_skipped_preexisting_code));
     span.attribute("recode.analyzer.address_tables_changed", address_tables_changed);
     span.attribute("recode.analyzer.cta_pointer_sources_examined",
                    static_cast<std::int64_t>(cta_pointer_sources_examined));
@@ -1688,6 +1988,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                    static_cast<std::int64_t>(subroutine_existing_code_rejections));
     span.attribute("recode.analyzer.subroutine_instructions_proven",
                    static_cast<std::int64_t>(subroutine_instructions_proven));
+    span.attribute("recode.analyzer.found_code_bookmarks_added",
+                   static_cast<std::int64_t>(subroutine_found_code_bookmarks));
     span.attribute("recode.analyzer.cancelled", cancelled);
     const char* outcome = "no_reference_changes";
     if (cancelled) {
@@ -1708,6 +2010,8 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                static_cast<std::int64_t>(references_attempted)},
                               telemetry::Field{"recode.analyzer.references_added",
                                                static_cast<std::int64_t>(references_added)},
+                              telemetry::Field{"recode.analyzer.existing_data_reference_targets_replayed",
+                                               static_cast<std::int64_t>(existing_data_reference_targets_replayed)},
                               telemetry::Field{"recode.analyzer.cta_pointer_sources_examined",
                                                static_cast<std::int64_t>(cta_pointer_sources_examined)},
                               telemetry::Field{"recode.analyzer.cta_pointer_strings_added",
@@ -1742,10 +2046,22 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                static_cast<std::int64_t>(subroutine_candidates)},
                               telemetry::Field{"recode.analyzer.subroutine_proofs_attempted",
                                                static_cast<std::int64_t>(subroutine_proofs_attempted)},
+                              telemetry::Field{"recode.analyzer.subroutine_proofs_rejected",
+                                               static_cast<std::int64_t>(subroutine_proofs_rejected)},
+                              telemetry::Field{"recode.analyzer.subroutine_data_access_rejections",
+                                               static_cast<std::int64_t>(subroutine_data_access_rejections)},
+                              telemetry::Field{"recode.analyzer.subroutine_calculation_rejections",
+                                               static_cast<std::int64_t>(subroutine_calculation_rejections)},
+                              telemetry::Field{"recode.analyzer.subroutine_existing_code_rejections",
+                                               static_cast<std::int64_t>(subroutine_existing_code_rejections)},
+                              telemetry::Field{"recode.analyzer.subroutine_instructions_proven",
+                                               static_cast<std::int64_t>(subroutine_instructions_proven)},
                               telemetry::Field{"recode.analyzer.subroutine_targets_scheduled",
                                                static_cast<std::int64_t>(subroutine_targets_scheduled)},
                               telemetry::Field{"recode.analyzer.subroutine_instructions_disassembled",
                                                static_cast<std::int64_t>(subroutine_instructions_disassembled)},
+                              telemetry::Field{"recode.analyzer.found_code_bookmarks_added",
+                                               static_cast<std::int64_t>(subroutine_found_code_bookmarks)},
                               telemetry::Field{"recode.analyzer.pcode_resolution_failures",
                                                static_cast<std::int64_t>(pcode_resolution_failures)}});
 }

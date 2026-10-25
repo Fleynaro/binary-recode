@@ -19,8 +19,15 @@ other metadata. Relocation-guided pointer creation checks for an existing source
 context's incoming-reference index, so a pointer callback does not rescan the full reference vector per cell.
 
 LOAD/STORE memory operations and RAM COPY input/output varnodes are resolved only when their p-code values are
-concrete and mapped. Address-valued operands also retain a data reference when they are not control-flow operands,
-except for LEA effective-address operands that Ghidra does not represent as Listing references. References retain
+concrete and mapped. Address-valued operands are checked in the active program address space; an unmapped numeric PE
+RVA is not rebased to the preferred image base. Address-valued operands retain a data reference when the operand
+corresponds to a Ghidra Listing relation; LEA effective-address operands do not synthesize references. When another
+enabled analyzer has already attached an unspecified-access DATA relation to a LEA target, Reference evaluates that
+existing relation as a code candidate, matching Ghidra's `OperandReferenceAnalyzer` callback. A validated
+instruction-derived target receives the `Found Code` bookmark when analysis bookmarks are enabled. The
+[`reference_found_code_bookmark` fixture](tests/data/reference_found_code_bookmark.asm) also includes a direct jump to
+`CMOVL`; Ghidra classifies its internal p-code branch as fall-through, and native Reference must accept the containing
+subroutine. References retain
 their read/write direction, operand index, and existing stronger provenance. Unspecified-access references to
 executable bytes pass a bounded Ghidra-style pseudo-subroutine check and may trigger flow disassembly; the Reference
 analyzer deliberately leaves function creation to later code-added consumers.
@@ -35,12 +42,16 @@ unspecified-access references; pointer evidence still does not create a function
 
 Pointer cells created by `Create Address Tables` keep their per-table callback order and pass through Reference's
 ASCII/Unicode probes and bounded code-target validation only when the matching `address_table_added` event supplies
-the table range, matching Ghidra's `codeDefined()` callback. Reference is an instruction-phase analyzer and does not
-subscribe to `data_added` or `reference_added`; it does not scan arbitrary data units as new pointer sources. A
-relocation-backed pointer discovered directly from an instruction reference is handled inside that same callback,
-including its synthesized second-hop DATA relation, rather than by enabling the separate `Data Reference` analyzer.
-CTA source processing remains part of `OperandReferenceAnalyzer`, not the separate data analyzer, and its telemetry is
-reported under `cta_pointer_*`.
+the table range, matching Ghidra's `codeDefined()` callback. Reference does not subscribe to `data_added` and does not
+scan arbitrary data units as new pointer sources. It also listens to `reference_added` so a mapped DATA relation added
+by Constant Propagation or an architecture analyzer during the current manager run can replay its already-listed
+instruction source. The source must still be an instruction and the event must expose an outgoing mapped DATA relation;
+a standalone pointer data unit does not qualify. A compact per-instruction run tag distinguishes such callbacks from
+a later manually started analysis phase, where Ghidra leaves the already-consumed source alone. Reference-discovered
+unowned code keeps its separate deferred-source callback behavior. A relocation-backed pointer discovered directly from an instruction reference is handled inside
+that same callback, including its synthesized second-hop DATA relation, rather than by enabling the separate
+`Data Reference` analyzer. CTA source processing remains part of `OperandReferenceAnalyzer`, not the separate data
+analyzer, and its telemetry is reported under `cta_pointer_*`.
 When the target is exactly an unexpanded PE unwind-backed function stub, Reference may validate and decode its Listing
 instructions while preserving the stub's one-byte function body, matching Ghidra's `OperandReferenceAnalyzer`. This
 exception requires provider-end metadata, an exact entry match, a one-byte body, and no existing instruction; ordinary
@@ -48,8 +59,22 @@ function bodies and interior addresses remain ineligible.
 By default, Reference independently probes eligible instruction and CTA-table destinations for NUL-terminated ASCII
 and UTF-16 strings before the standalone ASCII Strings analyzer runs. ASCII uses the configurable five-character
 default and has no end padding; Unicode follows Ghidra's fixed four-visible-unit threshold. String creation replaces
-only overlapping undefined code units and preserves exact same-start extents against later candidates. Constant and
-external changes currently refresh instruction references broadly.
+only overlapping undefined code units and preserves exact same-start extents against later candidates. When a prior
+analyzer has attached a mapped DATA relation to an instruction, Reference checks that target during the instruction
+callback or a current-run `reference_added` replay; this carries Constant Propagation's stored-pointer results and
+x86 LEA results into the same string and pointer probes Ghidra performs over existing CodeUnit references, without
+retroactively reopening a source from an earlier manual analysis phase.
+Constant and external changes currently refresh instruction references broadly.
+
+## Address-filtered diagnostics
+
+The analyzer CLI accepts `trace_addresses` in its profile. When a selected address reaches Reference's pointer-to-code
+path, the progress JSON records the source address and whether Reference rejected it as an existing function/instruction,
+a read/write reference, a non-disassemblable target, a calculation operand, or a failed pseudo-subroutine proof. Proof
+failures include the first concrete gate (for example, an instruction overlap, an offcut branch, or an incoming
+reference inside the proposed body). This trace is diagnostic-only: it is address-filtered, keeps source mappings only
+for selected targets, and does not affect analyzer decisions. Aggregate rejection counters are also included in the
+structured completion log so Loki summaries expose the same gates as the analyzer span.
 
 ## Distinguishing the analyzer from reference relations
 
@@ -66,7 +91,9 @@ are not transferred. Address-table pointer data itself remains owned by the sepa
 
 The focused tests cover exact operand references, strings and code targets sourced by CTA and non-CTA DATA references,
 event scope, validated address-target disassembly without premature function creation, execute-flag filtering,
-reference-free LEA handling, read-access rejection, ASCII and UTF-16 string materialization, undefined-unit
+reference-free LEA handling, x86-derived LEA code discovery and its `Found Code` bookmark (including CMOV's internal
+p-code branch), a jump-to-next target whose
+final Listing state differs from the state at which Ghidra accepted it, read-access rejection, ASCII and UTF-16 string materialization, undefined-unit
 replacement, same-start extent stability across the Reference then ASCII Strings sequence, callback-grouping
 sensitivity for base/interior reads and separately discovered tables, provider-stub code discovery, and repeat-analysis idempotence. The mixed-table fixture also includes a NUL plus
 three zero padding bytes to pin that contract against Ghidra's default Reference string alignment. The dedicated
@@ -83,10 +110,29 @@ unwind row, and recognizable prologue; both engines leave the decoded jump uncha
 function. Together, the fixtures show that Reference's inline native decode and Ghidra's deferred command can still
 produce equal final SRA results in both seeded and unseeded cases.
 
+The [`reference_shared_return_boundary.cpp`](tests/data/reference_shared_return_boundary.cpp) fixture adds a backward
+JMP whose unseeded target is earlier than a known previous function, while the unowned source lies in the gap before a
+known next function. The ordinary six-analyzer and 23-analyzer Ghidra runs leave this target unpromoted; explicitly
+replaying `SharedReturnAnalyzer.added()` for the next boundary creates it. The matching native regression then supplies
+the equivalent `function_added` callback and verifies both target creation and the `CALL_RETURN` edge. This isolates
+the callback timing needed for the GTA5 candidate without claiming that the fixture identifies the later GTA5 trigger.
+
 The relocation-backed [`reference_pointer_cell.cpp`](tests/data/reference_pointer_cell.cpp) fixture compares native and
 Ghidra pointer CodeUnit creation from one prelisted instruction. It checks the pointer's exact eight-byte extent,
 automatic DATA relation, bounded destination disassembly without function creation, and preservation of undefined bytes
 after the cell. Its probe is [`run_ghidra_pointer_cell.py`](tests/data/run_ghidra_pointer_cell.py).
+
+The [`reference_ascii_alignment.cpp`](tests/data/reference_ascii_alignment.cpp) fixture isolates the Reference then
+ASCII Strings phases for a literal addressed by an LEA whose Listing has no outgoing reference, followed by three zero
+padding bytes. Ghidra leaves the literal unclaimed during Reference, then creates its 48-byte aligned string during
+ASCII Strings; the focused native regression ensures the same final extent is retained.
+
+The [`reference_unowned_return_pointer.cpp`](tests/data/reference_unowned_return_pointer.cpp) fixture covers the
+opposite ownership path: a mixed relocated pointer table makes `Create Address Tables` decode an unowned `LEA; RET`
+source, then x86 Constant Reference Analysis attaches a DATA edge to its returned string. Ghidra's Reference analyzer
+defines the exact 9-byte NUL-inclusive string before ASCII Strings can include the three padding bytes. The matching
+native manager regression verifies that a late `reference_added` callback replays this instruction and preserves the
+same 9-byte extent. The Ghidra probe is [`run_ghidra_unowned_return_pointer.py`](tests/data/run_ghidra_unowned_return_pointer.py).
 
 ## Module navigation
 
@@ -102,6 +148,10 @@ after the cell. Its probe is [`run_ghidra_pointer_cell.py`](tests/data/run_ghidr
 - [`tests/data/reference_shared_return_gap.cpp`](tests/data/reference_shared_return_gap.cpp) and its MASM companion
   exercise an unknown target without export or unwind metadata; [`KeepsReferenceOnlyUnknownJumpTargetUnpromoted`](tests/reference_tests.cppm)
   checks that the manager leaves the jump and target function state aligned with Ghidra.
+- [`tests/data/reference_shared_return_boundary.cpp`](tests/data/reference_shared_return_boundary.cpp), its MASM
+  companion, and builder model an unknown backward target across known function boundaries. The Ghidra runner records
+  ordinary-profile and explicit callback states; [`DiscoversBackwardUnknownTargetAfterLateSharedReturnFunctionCallback`](tests/reference_tests.cppm)
+  checks native parity for the later function callback.
 - [`tests/data/run_ghidra_incremental_reference_callbacks.py`](tests/data/run_ghidra_incremental_reference_callbacks.py)
   contrasts the exact Java `Reference` result when the fixture's base and interior reads arrive incrementally or batched.
 - [`tests/data/reference_pdata_code_target.cpp`](tests/data/reference_pdata_code_target.cpp), its builder, and
@@ -112,6 +162,9 @@ after the cell. Its probe is [`run_ghidra_pointer_cell.py`](tests/data/run_ghidr
   [`tests/data/run_ghidra_callback_order.py`](tests/data/run_ghidra_callback_order.py) cover two CTA tables where the
   first table discovers a code reader and the later table points to its string. Reference replays the intervening
   code-added sources before probing the later table, matching the separate Java `codeDefined(tableRange)` callbacks.
+- [`tests/data/reference_unowned_return_pointer.cpp`](tests/data/reference_unowned_return_pointer.cpp), its builder,
+  and [`tests/data/run_ghidra_unowned_return_pointer.py`](tests/data/run_ghidra_unowned_return_pointer.py) verify that
+  Reference consumes the late x86 Constant Reference DATA edge from an unowned LEA before ASCII Strings scans padding.
 - [`CMakeLists.txt`](CMakeLists.txt) declares the native module and focused test dependencies, including ASCII Strings
   for listing transitions and Shared Return Calls for the paired tail-jump scheduling tests.
 - [`../shared/`](../shared/README.md) supplies analyzer contracts, PE-backed state, and listing mutations; the parent

@@ -97,25 +97,8 @@ void mark_known_functions(AnalysisContext& context, std::span<const AnalysisEven
                 continue;
             }
             if (context.set_external_no_return(symbol.iat_address, true)) {
-                if (context.options().create_analysis_bookmarks) {
-                    static_cast<void>(context.add_bookmark(
-                        Bookmark{symbol.iat_address, "Non-Returning Function", "Known external no-return function"}));
-                }
+                // Ghidra returns from its external-function branch before reaching the local bookmark creation path.
                 repair_target_callers(symbol.iat_address);
-            }
-        }
-    }
-
-    // Function ID can assign a catalogued name after the initial memory event. Recheck only changed/new entries;
-    // scanning all 100K+ functions on each naming batch would turn this compatibility path into a quadratic pass.
-    for (const auto& event : events) {
-        if (event.kind != EventKind::function_name_changed) {
-            continue;
-        }
-        for (const Address address : event.addresses) {
-            const Function* const function = context.function_at(address);
-            if (function != nullptr) {
-                mark_function(function->entry, function->name, false);
             }
         }
     }
@@ -126,7 +109,7 @@ void mark_known_functions(AnalysisContext& context, std::span<const AnalysisEven
 /// Returns the early known no-return analyzer contract.
 AnalyzerDescriptor KnownNoReturnFunctionsAnalyzer::descriptor() const {
     return {"Non-Returning Functions - Known", 97,
-            {EventKind::memory_added, EventKind::external_added, EventKind::function_name_changed},
+            {EventKind::memory_added, EventKind::external_added},
             {}};
 }
 

@@ -124,6 +124,19 @@ private:
     return function.body.contains(address);
 }
 
+/// Rejects a recovered dispatch whose executable destinations escape the owning function's body envelope.
+/// @param context Analysis state that maps executable ranges and current function bodies.
+/// @param function Candidate owner whose switch case blocks may extend only inside its existing body envelope.
+/// @param table Native recovered targets for one indirect branch.
+/// @return True if at least one executable destination would otherwise be silently discarded as foreign code.
+[[nodiscard]] bool has_executable_switch_target_outside_body(
+    const AnalysisContext& context, const Function& function,
+    const recode::decompiler::RecoveredJumpTableDescription& table) {
+    return std::ranges::any_of(table.target_addresses, [&](Address target) {
+        return context.image().is_executable(target) && !lies_in_body_envelope(function, target);
+    });
+}
+
 /// Checks exact byte membership for one instruction under compact or expanded function-body storage.
 /// @param function Function whose normalized ranges or legacy byte set define exact membership.
 /// @param address Instruction address checked before switch analysis consumes it as part of the body.
@@ -196,23 +209,21 @@ void append_indirect_branches_in_body(const Function& function, std::span<const 
     result.erase(std::unique(result.begin(), result.end()), result.end());
 }
 
-/// Runs native flow and switch recovery up to the interval containing one indirect branch.
+/// Runs native flow and switch recovery up to an exclusive function boundary.
 /// @param context Accumulated instruction and memory providers.
 /// @param function Function identity and analyzed body intervals.
-/// @param branch Address of the indirect branch whose table destinations are requested.
+/// @param end Exclusive maximum address supplied to the decompiler frontend.
 /// @return Native flow artifacts, or no value when the selected branch interval cannot be bounded.
-[[nodiscard]] std::optional<recode::decompiler::DecompilationResult> decompile(const AnalysisContext& context,
-                                                                               const Function& function,
-                                                                               Address branch) {
-    const auto end = end_of_branch_interval(function, branch);
-    if (!end || *end <= function.entry)
+[[nodiscard]] std::optional<recode::decompiler::DecompilationResult>
+decompile_until(const AnalysisContext& context, const Function& function, std::uint64_t end) {
+    if (end <= function.entry)
         return std::nullopt;
     recode::decompiler::Decompiler frontend(architecture(), std::make_shared<Pcode>(context),
                                             std::make_shared<Memory>(context));
     recode::decompiler::FunctionDescription description;
     description.name = function.name;
     description.entry = function.entry;
-    description.end = *end;
+    description.end = end;
     return frontend.decompile(description);
 }
 
@@ -316,6 +327,9 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t decompile_attempts{};
     std::size_t decompile_unavailable{};
     std::size_t no_switch_results{};
+    std::size_t full_function_bound_retry_count{};
+    std::size_t full_function_bound_retry_success_count{};
+    std::size_t switch_tables_rejected_for_out_of_body_targets{};
     std::size_t indirect_branches{};
     std::size_t resolved_switch_targets{};
     std::size_t switch_instructions_decoded{};
@@ -423,8 +437,31 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
             processed_branches.insert(branch);
             ++indirect_branches;
             try {
-                ++decompile_attempts;
-                const auto result = decompile(context, *function, branch);
+                const auto dispatch_end = end_of_branch_interval(*function, branch);
+                const auto function_end = end_of(*function);
+                std::optional<recode::decompiler::DecompilationResult> result;
+                if (dispatch_end) {
+                    ++decompile_attempts;
+                    result = decompile_until(context, *function, *dispatch_end);
+                }
+                const auto has_matching_table = [branch](const auto& candidate) {
+                    return candidate && std::ranges::any_of(candidate->recovered_jump_tables,
+                                                            [branch](const auto& table) {
+                                                                return table.branch_address == branch;
+                                                            });
+                };
+                // Ghidra decompiles the entire function before it processes JumpTables. A complex switch case may
+                // need control flow beyond the current disjoint body fragment before the native decompiler can
+                // recognize its table. Preserve the cheap per-fragment attempt first, then retry that candidate
+                // once with the known full-function bound when the fragment result contains no matching table.
+                if (!has_matching_table(result) && dispatch_end && function_end && *function_end > *dispatch_end &&
+                    function->body_ranges.size() > 1U) {
+                    ++full_function_bound_retry_count;
+                    ++decompile_attempts;
+                    result = decompile_until(context, *function, *function_end);
+                    if (has_matching_table(result))
+                        ++full_function_bound_retry_success_count;
+                }
                 if (!result) {
                     ++decompile_unavailable;
                     continue;
@@ -436,6 +473,13 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                     [branch](const auto& table) { return table.branch_address == branch; });
                 if (recovered_table == result->recovered_jump_tables.end()) {
                     ++no_switch_results;
+                    continue;
+                }
+                // Java skips the entire switch command when decompilation is incomplete. A native table can still
+                // contain plausible local cases after its speculative selector walk escapes into unrelated executable
+                // bytes; reject that mixed table instead of repairing the body from only the surviving local targets.
+                if (has_executable_switch_target_outside_body(context, *function, *recovered_table)) {
+                    ++switch_tables_rejected_for_out_of_body_targets;
                     continue;
                 }
                 const auto targets = switch_targets(context, *function, *result, branch, 0U);
@@ -498,9 +542,15 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     decompile_span.attribute("recode.analyzer.branch_index_rebuild_count",
                              static_cast<std::int64_t>(branch_index_rebuild_count));
     decompile_span.attribute("recode.analyzer.decompile_attempt_count", static_cast<std::int64_t>(decompile_attempts));
+    decompile_span.attribute("recode.analyzer.full_function_bound_retry_count",
+                             static_cast<std::int64_t>(full_function_bound_retry_count));
+    decompile_span.attribute("recode.analyzer.full_function_bound_retry_success_count",
+                             static_cast<std::int64_t>(full_function_bound_retry_success_count));
     decompile_span.attribute("recode.analyzer.decompile_unavailable_count",
                              static_cast<std::int64_t>(decompile_unavailable));
     decompile_span.attribute("recode.analyzer.no_switch_count", static_cast<std::int64_t>(no_switch_results));
+    decompile_span.attribute("recode.analyzer.switch_tables_rejected_for_out_of_body_targets",
+                             static_cast<std::int64_t>(switch_tables_rejected_for_out_of_body_targets));
     decompile_span.attribute("recode.analyzer.no_indirect_branch_evidence_exclusions",
                              static_cast<std::int64_t>(no_indirect_branch_evidence_exclusions));
     decompile_span.attribute("recode.analyzer.indirect_branch_count", static_cast<std::int64_t>(indirect_branches));
@@ -537,6 +587,11 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                               telemetry::Field{"recode.analyzer.switch_target_count",
                                                    static_cast<std::int64_t>(resolved_switch_targets)}});
     }
+    if (switch_tables_rejected_for_out_of_body_targets != 0U)
+        telemetry::log(telemetry::Severity::warning, "analyzer",
+                       "Rejected switch tables with executable targets outside the owner body",
+                       std::array{telemetry::Field{"recode.analyzer.switch_tables_rejected_for_out_of_body_targets",
+                                                   static_cast<std::int64_t>(switch_tables_rejected_for_out_of_body_targets)}});
 }
 
 } // namespace recode::analyzer

@@ -321,6 +321,7 @@ using Json = nlohmann::json;
         case ReferenceKind::scalar: return "scalar";
         case ReferenceKind::stack: return "stack";
         case ReferenceKind::external: return "external";
+        case ReferenceKind::parameter: return "parameter";
     }
     return "unknown";
 }
@@ -472,8 +473,9 @@ void write_function_report(const std::filesystem::path& path, Address entry, con
                << "`\n";
         output << "- Function body-builder instruction starts: `" << actual->instruction_starts.size() << "`\n";
         output << "- No return: `" << (actual->no_return ? "true" : "false") << "`\n";
-        output << "- Call fixup: `" << (actual->call_fixup_name ? markdown_cell(*actual->call_fixup_name) : "none")
-               << "`\n";
+        const auto effective_call_fixup = context.effective_call_fixup_name(*actual);
+        output << "- Call fixup: `"
+               << (effective_call_fixup ? markdown_cell(*effective_call_fixup) : "none") << "`\n";
         output << "- Thunk: `" << (actual->thunk ? "true" : "false") << "`\n";
         output << "- Thunk target: `" << (actual->thunk_target ? address_text(*actual->thunk_target) : "none") << "`\n";
         output << "- Provider function seed end: `" << (actual->provider_end ? address_text(*actual->provider_end) : "none")
@@ -546,7 +548,8 @@ void write_function_report(const std::filesystem::path& path, Address entry, con
                 case ReferenceKind::computed_jump: ++jump_count; ++incoming_kinds[1]; break;
                 case ReferenceKind::data:
                 case ReferenceKind::scalar:
-                case ReferenceKind::stack: ++incoming_kinds[2]; break;
+                case ReferenceKind::stack:
+                case ReferenceKind::parameter: ++incoming_kinds[2]; break;
                 case ReferenceKind::external: ++incoming_kinds[3]; break;
                 case ReferenceKind::fallthrough: break;
             }
@@ -1715,7 +1718,7 @@ export [[nodiscard]] std::size_t write_differential_report(
         if (metadata.contains("call_fixup")) {
             const std::string expected_call_fixup =
                 metadata["call_fixup"].is_string() ? metadata["call_fixup"].get<std::string>() : std::string{};
-            if (actual->call_fixup_name.value_or(std::string{}) != expected_call_fixup) {
+            if (context.effective_call_fixup_name(*actual).value_or(std::string{}) != expected_call_fixup) {
                 discrepancies[entry].push_back("call_fixup_differs");
             }
         }
@@ -1754,6 +1757,7 @@ export [[nodiscard]] std::size_t write_differential_report(
     index << "| `create_analysis_bookmarks` | `" << (options.create_analysis_bookmarks ? "true" : "false") << "` |\n";
     index << "| `allow_shared_function_body` | `" << (options.allow_shared_function_body ? "true" : "false") << "` |\n";
     index << "| `create_only_thunks` | `" << (options.create_only_thunks ? "true" : "false") << "` |\n";
+    index << "| `create_thunks_early` | `" << (options.create_thunks_early ? "true" : "false") << "` |\n";
     index << "| `function_start_after_code` | `" << (options.function_start_after_code ? "true" : "false") << "` |\n";
     index << "| `function_start_after_data` | `" << (options.function_start_after_data ? "true" : "false") << "` |\n";
     index << "| `maximum_disassembly_instructions` | `" << options.maximum_disassembly_instructions << "` |\n";

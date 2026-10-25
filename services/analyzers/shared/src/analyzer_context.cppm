@@ -5,6 +5,7 @@ export module analyzer_context;
 
 import analyzer_types;
 import analyzer_cancellation_token;
+import recode.observability.telemetry;
 import std;
 
 // MSVC does not emit inline definitions from independently compiled named
@@ -304,7 +305,9 @@ private:
     /// Pointer-bearing indexes and observers are excluded because restore rebuilds or preserves them from live context.
     struct CacheSnapshot final {
         /// Schema marker that rejects snapshots from incompatible state layouts.
-        std::uint32_t schema_version{3U};
+        std::uint32_t schema_version{7U};
+        /// Current manager-run tag used to distinguish callbacks within one analysis from later manual phases.
+        std::uint8_t analysis_run_generation{};
         /// Flow traversal generation used to keep visit stamps unique across resumed work.
         std::uint64_t flow_visit_generation{};
         /// Function-body traversal generation used to keep body-walk stamps unique across resumed work.
@@ -1998,11 +2001,12 @@ private:
 
     /// Recognizes bounded thunk flows using CreateThunkFunctionCmd.getThunkedAddr() semantics.
     /// @param entry Function entry whose current decoded flow is checked for a terminal thunk transfer.
-    /// @return A local branch destination or known imported IAT slot when the wrapper is a thunk; otherwise no value.
+    /// @return A local branch destination, known imported IAT slot, or a uniquely modeled local pointer target when
+    /// the wrapper is a thunk; otherwise no value.
     /// @remarks Tracks p-code register definitions and uses across fall-through instructions, follows Ghidra's
     /// eight-byte local-branch rule only after the initial instruction shortcut, accepts a resolved direct jump only
-    /// when no wide register side effect remains, and maps an indirect jump through a known PE IAT slot to its
-    /// external import. Other indirect RAM operands remain pointer storage and are not concrete targets.
+    /// when no wide register side effect remains, and maps indirect jumps through known PE pointer CodeUnits to their
+    /// target. Unmodeled indirect RAM operands remain unresolved rather than being guessed from raw bytes.
     [[nodiscard]] std::optional<Address> simple_thunk_target(Address entry) const {
         Address cursor = entry;
         std::set<Address> visited;
@@ -2030,15 +2034,28 @@ private:
             }
             const auto& flow = instruction->second.instruction.flow;
             if (flow.kind == sleigh_runtime::FlowKind::indirect_branch && flow.target &&
-                flow.target->space == "ram" && is_external_iat_address(flow.target->offset)) {
-                // PE import metadata resolves this exact pointer slot to an external function; arbitrary RAM slots
-                // remain unresolved so a data pointer cannot accidentally become a local thunk target. Preserve
-                // Ghidra's final register-side-effect gate too: a preceding unused wide output makes this an ordinary
-                // function even when the indirect destination names a valid import.
-                if (has_unconsumed_thunk_register_writes(register_state)) {
-                    return std::nullopt;
+                flow.target->space == "ram") {
+                std::optional<Address> indirect_target;
+                if (is_external_iat_address(flow.target->offset)) {
+                    // PE import metadata resolves this exact pointer slot to an external function. The IAT path stays
+                    // distinct because its destination is an external symbol rather than a local Listing function.
+                    indirect_target = concrete_target(*this, flow.target);
+                } else if (const auto pointer = data_.find(flow.target->offset);
+                           pointer != data_.end() && pointer->second.type == "pointer" &&
+                           pointer->second.referenced_address) {
+                    // Ghidra's CreateThunkFunctionCmd follows an indirect flow reference to its pointer CodeUnit, then
+                    // follows that CodeUnit's unique DATA reference. Reuse only a pointer already established in the
+                    // Listing model; decoding arbitrary RAM bytes here would invent references Ghidra did not create.
+                    indirect_target = pointer->second.referenced_address;
                 }
-                return concrete_target(*this, flow.target);
+                if (indirect_target) {
+                    // Ghidra's register-side-effect gate also rejects a wrapper with a prior unused wide output,
+                    // even when its terminal indirect destination is a valid import or modeled pointer.
+                    if (has_unconsumed_thunk_register_writes(register_state)) {
+                        return std::nullopt;
+                    }
+                    return indirect_target;
+                }
             }
             const bool has_direct_terminal_flow =
                 flow.kind == sleigh_runtime::FlowKind::branch ||
@@ -2290,6 +2307,9 @@ private:
     DisassemblyProgressHandler disassembly_progress_handler_;
     /// Optional bounded callback used by benchmark adapters to expose long analyzer-internal loops.
     AnalyzerWorkProgressHandler analyzer_work_progress_handler_;
+    /// Address filter supplied by diagnostic CLI runs; storage is replaced for each context and follows the bounded
+    /// trace-address list rather than retaining analysis entities or growing with the binary.
+    std::unordered_set<Address> diagnostic_trace_addresses_;
     /// Monotonic context-local epoch used to mark instructions visited by the current flow traversal.
     std::uint64_t flow_visit_generation_{};
     /// Monotonic epoch used by sequential function-body walks to reuse instruction records as allocation-free visit marks.
@@ -2374,6 +2394,8 @@ private:
     std::map<std::string, std::unordered_set<Address>, std::less<>> transient_candidate_entries_by_producer_;
     /// Analyzer currently mutating this context; used only to attribute candidate discovery evidence.
     std::string active_analyzer_name_;
+    /// Nonzero generation identifying the current AutoAnalysisManager run for source-callback provenance.
+    std::uint8_t analysis_run_generation_{};
     std::vector<AnalysisEvent> pending_events_;
     /// Commands deferred by analyzers until the manager reaches their requested analysis priority.
     std::vector<AnalysisDeferredDisassembly> pending_disassembly_commands_;
@@ -2385,6 +2407,70 @@ private:
     std::int32_t pending_event_priority_floor_{};
     std::uint64_t next_event_sequence_{1};
     std::size_t total_disassembled_{0};
+
+    /// Imports Guard CF/RF pointer cells, target labels, and function placeholders produced during Ghidra PE loading.
+    /// @remarks Ghidra's `ControlFlowGuard.markup()` runs before byte analyzers, so these imported names must exist
+    /// before call-fixup and thunk discovery callbacks inspect the program state.
+    void import_control_flow_guard_listing() {
+        using namespace recode::observability;
+        telemetry::Span span{"pe_loader.control_flow_guard_markup", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "pe_loader"};
+        const auto& load_config = image_.load_config();
+        if (!load_config) {
+            span.result("no_load_config");
+            return;
+        }
+
+        const std::uint32_t pointer_width = image_.optional_header().pe32_plus ? 8U : 4U;
+        std::size_t pointer_slot_count{};
+        std::size_t resolved_pointer_count{};
+        std::size_t created_function_count{};
+        std::size_t unreadable_pointer_count{};
+        const auto import_function_pointer = [&](Address pointer_slot, std::string_view label) {
+            if (pointer_slot == 0U) {
+                return;
+            }
+            ++pointer_slot_count;
+
+            // Ghidra first defines a pointer CodeUnit even when the pointer value later proves unreadable.
+            static_cast<void>(add_data(DataObject{pointer_slot, pointer_width, "pointer"}));
+            const auto pointer_bytes = image_.read_memory(pointer_slot, pointer_width);
+            if (!pointer_bytes) {
+                ++unreadable_pointer_count;
+                return;
+            }
+            Address target{};
+            for (std::size_t byte_index = 0; byte_index < pointer_bytes->size(); ++byte_index) {
+                target |= static_cast<Address>((*pointer_bytes)[byte_index]) << (byte_index * 8U);
+            }
+            static_cast<void>(add_pointer_data(pointer_slot, pointer_width, target));
+
+            const std::string name{label};
+            static_cast<void>(add_symbol(SymbolRecord{target, name, name, {}, "function", false, true,
+                                                      SymbolSource::imported}));
+            if (!functions_.contains(target) && create_function_placeholder(target)) {
+                ++created_function_count;
+            }
+            static_cast<void>(set_function_name(target, name, SymbolSource::imported));
+            ++resolved_pointer_count;
+        };
+
+        // ControlFlowGuard.java dereferences each nonzero Load Config slot, labels its target, and asks the PE loader
+        // to create a function there; the RF fields use the same pointer-cell markup path in Ghidra.
+        import_function_pointer(load_config->guard_cf_check_function_pointer, "_guard_check_icall");
+        import_function_pointer(load_config->guard_cf_dispatch_function_pointer, "_guard_dispatch_icall");
+        import_function_pointer(load_config->guard_rf_failure_routine, "_guard_ss_verify_failure");
+        import_function_pointer(load_config->guard_rf_failure_routine_function_pointer,
+                                "_guard_ss_verify_failure_default");
+        import_function_pointer(load_config->guard_rf_verify_stack_pointer_function_pointer,
+                                "_guard_ss_verify_sp_default");
+
+        span.attribute("recode.pe.cfg.pointer_slot_count", static_cast<std::int64_t>(pointer_slot_count));
+        span.attribute("recode.pe.cfg.resolved_pointer_count", static_cast<std::int64_t>(resolved_pointer_count));
+        span.attribute("recode.pe.cfg.created_function_count", static_cast<std::int64_t>(created_function_count));
+        span.attribute("recode.pe.cfg.unreadable_pointer_count", static_cast<std::int64_t>(unreadable_pointer_count));
+        span.result(unreadable_pointer_count == 0U ? "completed" : "partial");
+    }
 
     /// Imports Ghidra's AMD64 exception-directory Listing rows and their default image-base-relative references.
     /// @remarks `ImageRuntimeFunctionEntries_X86.markup()` creates one 12-byte data row per runtime function; its
@@ -2447,6 +2533,7 @@ private:
     /// @remarks The cache writer restores this bundle before control returns to ordinary analyzer work.
     [[nodiscard]] CacheSnapshot take_cache_snapshot() {
         CacheSnapshot snapshot;
+        snapshot.analysis_run_generation = analysis_run_generation_;
         snapshot.flow_visit_generation = std::exchange(flow_visit_generation_, 0U);
         snapshot.function_body_visit_generation = std::exchange(function_body_visit_generation_, 0U);
         snapshot.rebuilt_body_overlap_owner_edit_count =
@@ -2513,6 +2600,7 @@ private:
     /// @sideeffects Replaces mutable analysis records, clears process-local iterators, and rebuilds function-entry and
     /// body-owner indexes while preserving the existing PE image, decoder, options, and observers.
     void restore_cache_snapshot(CacheSnapshot snapshot, bool rebuild_relation_indexes = true) {
+        analysis_run_generation_ = snapshot.analysis_run_generation;
         flow_visit_generation_ = snapshot.flow_visit_generation;
         function_body_visit_generation_ = snapshot.function_body_visit_generation;
         rebuilt_body_overlap_owner_edit_count_ = snapshot.rebuilt_body_overlap_owner_edit_count;
@@ -2760,6 +2848,7 @@ public:
             external_entries_.insert(symbol.address_va);
         }
         import_amd64_runtime_function_listing();
+        import_control_flow_guard_listing();
     }
 
     /// Prevents copying the owning provider-backed analysis state.
@@ -2798,6 +2887,13 @@ public:
     /// only; throwing aborts the current analyzer invocation and is reported by AutoAnalysisManager.
     void set_event_observer(AnalysisMutationObserver observer) {
         event_observer_ = std::move(observer);
+    }
+
+    /// Returns the analyzer whose callback currently owns synchronous context mutations.
+    /// @return Stable analyzer display name during a manager callback, or an empty view outside analyzer execution.
+    /// @sideeffects None; the returned view remains valid until the manager changes or clears the active analyzer.
+    [[nodiscard]] std::string_view active_analyzer_name() const noexcept {
+        return active_analyzer_name_;
     }
 
     /// Writes canonical analysis state as a compact BEVE checkpoint without copying the live artifact collections.
@@ -2862,6 +2958,28 @@ public:
     /// @param handler Callback receiving phase and bounded work counts; an empty callback disables reporting.
     void set_analyzer_work_progress_handler(AnalyzerWorkProgressHandler handler) {
         analyzer_work_progress_handler_ = std::move(handler);
+    }
+
+    /// Replaces the optional address filter used by analyzers to publish targeted decision diagnostics.
+    /// @param addresses CLI-selected code or function addresses; an empty span disables address-level diagnostics.
+    /// @sideeffects Retains only the supplied addresses until replaced or this analysis context is destroyed.
+    void set_diagnostic_trace_addresses(std::span<const Address> addresses) {
+        diagnostic_trace_addresses_.clear();
+        diagnostic_trace_addresses_.reserve(addresses.size());
+        diagnostic_trace_addresses_.insert(addresses.begin(), addresses.end());
+    }
+
+    /// Tests whether one address was selected for analyzer-level diagnostic checkpoints.
+    /// @param address Code or function address being inspected by an analyzer.
+    /// @return True only when the current diagnostic CLI run selected this address.
+    [[nodiscard]] bool is_diagnostic_trace_address(Address address) const noexcept {
+        return diagnostic_trace_addresses_.contains(address);
+    }
+
+    /// Returns the addresses selected for analyzer-level diagnostic checkpoints.
+    /// @return A read-only set bounded by the CLI's configured trace-address list.
+    [[nodiscard]] const std::unordered_set<Address>& diagnostic_trace_addresses() const noexcept {
+        return diagnostic_trace_addresses_;
     }
 
     /// Publishes an analyzer-internal work checkpoint without allowing reporting failures to change analysis output.
@@ -3335,6 +3453,9 @@ public:
         // Shared Return callbacks can be queued behind a later synchronous Reference decode. Retaining the code
         // mutation sequence lets event-scoped scans reconstruct the Listing that existed when their callback fired.
         inserted_instruction->second.code_added_sequence = next_event_sequence_;
+        // Reference can discover an unowned code target and defer its disassembly; retain that provenance so a later
+        // analyzer DATA edge can receive its source follow-up without replaying old code from other producers.
+        inserted_instruction->second.code_added_by_reference = active_analyzer_name_ == "Reference";
         // Instructions are never erased from the listing, so this counter remains exact without rescanning the map.
         instruction_byte_count_ += inserted_instruction->second.instruction.bytes.size();
         if (const auto pending = pending_reference_indices_by_source_.find(address);
@@ -4371,6 +4492,8 @@ public:
     /// relation vector for every decoded instruction.
     [[nodiscard]] bool add_reference(Reference reference) {
         MutationScope mutation{*this, "reference"};
+        reference.x86_constant_reference_source =
+            reference.x86_constant_reference_source || active_analyzer_name_ == "x86 Constant Reference Analyzer";
         const ReferenceIdentity identity{reference.source, reference.target, reference.kind, reference.operand_index,
                                          reference.stack_offset};
         const ReferenceSourceKey source_key{reference.source, reference.target, reference.operand_index};
@@ -4383,8 +4506,12 @@ public:
                 // Keep the stronger disassembler/user relation, but retain access-direction evidence that its producer
                 // did not expose.
                 const auto merged_access = merge_reference_access(existing.access, reference.access);
-                if (merged_access != existing.access) {
+                const bool x86_provenance_added = reference.x86_constant_reference_source &&
+                                                   !existing.x86_constant_reference_source;
+                if (merged_access != existing.access || x86_provenance_added) {
                     existing.access = merged_access;
+                    existing.x86_constant_reference_source =
+                        existing.x86_constant_reference_source || reference.x86_constant_reference_source;
                     emit(EventKind::reference_added, existing.source);
                     mutation.finish("merged");
                     return true;
@@ -4397,9 +4524,13 @@ public:
             duplicate != reference_identity_index_.end()) {
             auto& existing = references_[duplicate->second];
             const auto merged_access = merge_reference_access(existing.access, reference.access);
-            if (merged_access != existing.access) {
+            const bool x86_provenance_added = reference.x86_constant_reference_source &&
+                                               !existing.x86_constant_reference_source;
+            if (merged_access != existing.access || x86_provenance_added) {
                 // A repeated p-code pass can refine the direction of an operand-only reference without duplicating it.
                 existing.access = merged_access;
+                existing.x86_constant_reference_source =
+                    existing.x86_constant_reference_source || reference.x86_constant_reference_source;
                 emit(EventKind::reference_added, existing.source);
                 mutation.finish("merged");
                 return true;
@@ -4872,7 +5003,8 @@ public:
             const auto conflicts_with_defined_data = [&](Address data_address, const DataObject& data) {
                 const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
                 return data_end && !(*cell_end < data_address || *cell > *data_end) &&
-                       !(data_address == *cell && data.size == table.entry_size && data.type == "pointer") &&
+                       !(data_address == *cell && data.size == table.entry_size &&
+                         (data.type == "pointer" || data.type == "relocated pointer")) &&
                        !is_undefined_data_type(data.type);
             };
             // The shared range query uses ordered neighbors for normal listings and its exact page index when
@@ -4964,7 +5096,7 @@ public:
             }
             const Address target = table.targets[index];
             if (auto existing = data_.find(*cell); existing != data_.end()) {
-                // AddressTable.makeTable accepts an already-defined pointer unit, but still binds its resolved value.
+                // AddressTable.makeTable accepts existing pointers, including relocation-backed pointer data, and still binds its resolved value.
                 existing->second.referenced_address = target;
             } else {
                 DataObject pointer{*cell, table.entry_size, "pointer"};
@@ -5604,6 +5736,44 @@ public:
         return instructions_;
     }
 
+    /// Marks one decoded source after Reference has consumed its ordered code callback.
+    /// @param address Exact instruction start whose first Reference code-source callback is complete.
+    /// @return True when the instruction exists and its callback state was recorded; false for an absent address.
+    /// @sideeffects Updates only callback provenance persisted with the instruction; it emits no Listing event.
+    [[nodiscard]] bool mark_reference_code_callback_processed(Address address, std::uint8_t generation) noexcept {
+        const auto instruction = instructions_.find(address);
+        if (instruction == instructions_.end()) {
+            return false;
+        }
+        instruction->second.reference_code_callback_generation = generation;
+        return true;
+    }
+
+    /// Advances the context tag used to distinguish one manager analysis run from a later phase.
+    /// @return The new nonzero generation shared by callbacks scheduled by the next manager invocation.
+    /// @sideeffects Increments a compact epoch; on byte wrap, clears per-instruction epochs before reusing generation 1.
+    std::uint8_t begin_analysis_run() noexcept {
+        if (analysis_run_generation_ == std::numeric_limits<std::uint8_t>::max()) {
+            for (auto& [address, record] : instructions_) {
+                static_cast<void>(address);
+                record.reference_code_callback_generation = 0U;
+            }
+            analysis_run_generation_ = 1U;
+        } else {
+            ++analysis_run_generation_;
+            if (analysis_run_generation_ == 0U) {
+                analysis_run_generation_ = 1U;
+            }
+        }
+        return analysis_run_generation_;
+    }
+
+    /// Returns the tag currently assigned to callbacks in the active manager run.
+    /// @return Zero before the first manager run, otherwise a nonzero compact epoch.
+    [[nodiscard]] std::uint8_t analysis_run_generation() const noexcept {
+        return analysis_run_generation_;
+    }
+
     /// Returns the retained byte count for decoded instructions without traversing the ordered listing.
     /// @return Exact sum of the byte payloads for all instruction records accepted by this context.
     [[nodiscard]] std::size_t instruction_byte_count() const noexcept {
@@ -5622,6 +5792,20 @@ public:
         ensure_reference_target_index();
         const auto found = reference_target_indices_.find(target);
         return found == reference_target_indices_.end() ? nullptr : &found->second;
+    }
+
+    /// Returns outgoing reference indices attached to one instruction or unowned data CodeUnit source.
+    /// @param source Exact source address whose relations are queried; data pointer references normally start at the
+    ///               first address of their pointer CodeUnit.
+    /// @return A stable index vector, or null when no references have been committed from this source.
+    /// @remarks References emitted before their source instruction is decoded remain available through the pending
+    ///          source index, which lets Data Reference inspect pointer CodeUnits without scanning the full edge set.
+    [[nodiscard]] const std::vector<std::size_t>* reference_indices_from(Address source) const {
+        if (const auto instruction = instructions_.find(source); instruction != instructions_.end()) {
+            return &instruction->second.reference_indices;
+        }
+        const auto pending = pending_reference_indices_by_source_.find(source);
+        return pending == pending_reference_indices_by_source_.end() ? nullptr : &pending->second;
     }
 
     /// Returns data objects in deterministic address order.
@@ -5790,6 +5974,23 @@ public:
         // second logarithmic lookup. Removal erases this pointer before callers can observe a stale entry.
         const auto function = function_entry_index_.find(address);
         return function == function_entry_index_.end() ? nullptr : function->second;
+    }
+
+    /// Returns the effective call-fixup name visible through a function's thunk chain.
+    /// @param function Function whose own fixup or thunk target chain is queried.
+    /// @return The nearest call-fixup name on the function or its resolved thunk targets; no value when none exists.
+    /// @remarks Ghidra's `FunctionDB.getCallFixup()` delegates through thunked functions. A visited-entry set keeps
+    /// malformed cyclic thunk metadata from looping while preserving the nearest target's authoritative fixup.
+    [[nodiscard]] std::optional<std::string> effective_call_fixup_name(const Function& function) const {
+        const Function* current = std::addressof(function);
+        std::set<Address> visited;
+        while (current != nullptr && visited.insert(current->entry).second) {
+            if (current->call_fixup_name) {
+                return current->call_fixup_name;
+            }
+            current = current->thunk_target ? function_at(*current->thunk_target) : nullptr;
+        }
+        return std::nullopt;
     }
 
     /// Returns a mapped executable region containing an address.

@@ -30,6 +30,12 @@ also truncates the table at that entry, following `AddressTableAnalyzer.checkTab
 the listing snapshot answers this through the same sorted range index used for
 other overlap checks. Dynamically created pointer cells retain their individual
 unit starts so later tables distinguish a pointer-cell start from its interior.
+The PE Load Config directory is also treated as a defined Listing range during
+candidate validation. The context imports selected CFG pointer fields but does
+not model Ghidra's parent `IMAGE_LOAD_CONFIG_DIRECTORY64` CodeUnit, so CTA adds
+the Ghidra 12.1.3 datatype span to its private collision index to prevent its
+relocation-backed fields from becoming a false table. Bytes beyond that datatype
+remain available for other analysis even when the PE directory declares them.
 Incoming reference destinations are indexed in sorted order and extended after
 each newly materialized table and any table-driven disassembly. This makes data
 references created by an earlier table visible to later candidates in the same

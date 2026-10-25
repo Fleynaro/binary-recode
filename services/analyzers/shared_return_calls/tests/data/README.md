@@ -200,6 +200,12 @@ pair at `0x140A60584` / `0x14141976C`; it does not yet reproduce the full analyz
 - [`run_ghidra.py`](run_ghidra.py) applies Ghidra `CreateFunctionCmd` in owner-then-candidate order.
 - [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) checks native ownership after the same ordered creation.
 
+The generated comparison records the primary symbol type at the owner's secondary range and the raw result of
+`CreateFunctionCmd.getFunctionBody()` before overlap carving. In the ordinary-function fixture the secondary target
+is a `Label`, so Ghidra follows it in the raw flow walk and removes it only when subtracting the existing owner's
+body. This evidence prevents treating every secondary body range as a flow boundary; the final body ownership check
+remains the regression contract.
+
 ## Backward target body during thunk placeholder repair
 
 [`shared_return_thunk_backward_body_repair.asm`](shared_return_thunk_backward_body_repair.asm)
@@ -226,8 +232,86 @@ body mismatch; the larger entry-point event history is still needed.
 - [`run_ghidra.py`](run_ghidra.py) captures Ghidra's candidate body before repair and the final thunk/target bodies.
 - [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) compares the native ranges with that Java outcome.
 
+## Interleaved target body during thunk repair
+
+[`shared_return_thunk_interleaved_body.asm`](shared_return_thunk_interleaved_body.asm) puts an unowned jump entry between
+an exported provider placeholder and its direct-jump target. The target's conditional branch reaches that interleaved
+entry, so its body overlaps the wrapper's pre-fixup flow candidate. A later exported function tail-jumps backward
+to the interleaved entry, and a further successor supplies the boundary callback whose `checkAboveFunction()` scan
+includes that caller body. The Ghidra runner checks both scheduling states:
+when the target function already exists, `FollowFlow` stops at that function entry and the wrapper contains only its
+own jump; when the target is absent, Ghidra's initial flow walk includes the interleaved entry and its subsequent body
+repair can leave it on the wrapper. The native regression seeds the target before wrapper repair, matching the first
+state seen in the GTA5 oracle. The caller/successor case checks that the successor event discovers the backward target
+and that Shared Return changes the caller jump to call-return flow.
+
+- [`build.bat`](build.bat) builds `test_shared_return_thunk_interleaved_body.exe`.
+- [`run_ghidra.py`](run_ghidra.py) records Ghidra's result with the target present and absent before wrapper repair,
+  then runs profiles with and without Aggressive Instruction Finder and reports the interleaved function plus caller
+  jump's final flow type.
+- [`../shared_return_calls_tests.cppm`](../shared_return_calls_tests.cppm) checks native ownership when the target entry
+  is already present before wrapper repair, then emits the successor callback and verifies creation of the backward
+  target and call-return conversion.
+
+## Backward jump to an owned thunk entry
+
+[`test_shared_return_backward_owned_thunk.exe`](test_shared_return_backward_owned_thunk.exe) combines three
+conditions from the GTA5 discrepancy at `0x140CD3CB5`: an existing function owns the candidate address in a disjoint
+body range, a later unconditional jump points backward to that address, and the candidate instruction itself jumps
+to an existing function so the new function should be classified as a thunk. The callback is selected through the
+owner's successor function, exercising Ghidra's `checkAboveFunction()` scan of the preceding owner body.
+
+The native regression `CreatesBackwardOwnedThunkFromPeFixture` checks that Shared Return creates the exact thunk entry,
+carves it from the owner's body, and converts the incoming jump to `CALL_RETURN` in the later function-added callback.
+The Ghidra comparison ran exactly `Create Address Tables`, `Disassemble Entry Points`, `Function Start Search`,
+`Reference`, `Subroutine References`, and `Shared Return Calls`. It produced four functions total and added
+`0x140001000` as a thunk with body `[0x140001000-0x140001004]`; the thunk destination is `0x140002000`, the owner is
+`0x140003000`, and the selected successor is `0x140003012`.
+
+The native CLI ran the same six-analyzer profile from `services/analyzers/tests/cli/shared_return_calls.json` against
+that Ghidra `functions.json`: both sides produced four functions and the differential report contained zero function
+discrepancies. The native candidate trace attributes creation of `0x140001000` to Shared Return Calls, records it as a
+thunk to `0x140002000`, and shows the owner losing the overlapping body range.
+
+Rebuild the PE from this directory with `build.bat`, run the focused native regression with
+`build.bat analyzer --test --gtest_filter=SharedReturnCallsIntegrationTest.CreatesBackwardOwnedThunkFromPeFixture`,
+and generate the Ghidra oracle from the repository root with:
+
+```bat
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --input services\analyzers\shared_return_calls\tests\data\test_shared_return_backward_owned_thunk.exe --analyzers "Create Address Tables,Disassemble Entry Points,Function Start Search,Reference,Subroutine References,Shared Return Calls" --output-dir build\shared_return_backward_owned_thunk_ghidra --max-functions 0 --functions-json --skip-function-reports
+build\analyzer_cli.exe --exe services\analyzers\shared_return_calls\tests\data\test_shared_return_backward_owned_thunk.exe --config services\analyzers\tests\cli\shared_return_calls.json --oracle build\shared_return_backward_owned_thunk_ghidra\functions.json --differential-report build\shared_return_backward_owned_thunk_native\differential --summary-json build\shared_return_backward_owned_thunk_native\summary.json --progress-json build\shared_return_backward_owned_thunk_native\progress.json --no-dashboard --no-telemetry
+```
+
+This fixture confirms the isolated body-overlap/thunk pattern works in both implementations. It does not reproduce the
+GTA5 event backlog, so the remaining investigation is the callback history that selected this code in Ghidra but did
+not produce a native candidate decision.
+
 ## Reproduction
 
-From the repository root, run `services\\analyzers\\shared_return_calls\\tests\\data\\build.bat`,
-then invoke `scripts\\run_ghidra_python.bat services\\analyzers\\shared_return_calls\\tests\\data\\run_ghidra.py`
-with optional executable and report paths. The script defaults to the fixture files in this directory.
+From the repository root, enter the fixture directory before running its build script, then return to the root before
+invoking the Ghidra wrapper:
+
+```bat
+pushd services\analyzers\shared_return_calls\tests\data
+build.bat
+popd
+scripts\run_ghidra_python.bat services\analyzers\shared_return_calls\tests\data\run_ghidra.py
+```
+
+The Ghidra script accepts optional executable and report paths and defaults to the fixture files in this directory.
+
+## Orphan JMP between selected function entries
+
+`shared_return_orphan_gap.asm` builds a standalone PE with four ordered code symbols: an earlier return function, an unowned JMP, a selected boundary function, and an unseeded target. `build_orphan_gap.bat` emits `test_shared_return_orphan_gap.exe`. The matched oracle script disables unrelated analyzers, seeds only the previous and boundary functions, invokes Ghidra's `SharedReturnAnalysisCmd` for the boundary, and drains queued work. It asserts the target is created, the source remains outside any function, and Ghidra converts the JMP to a `CALL_RETURN` flow. The native companion is `SharedReturnCallsIntegrationTest.CreatesTargetFromOrphanJumpInGapBeforeSelectedFunction`; it models the initial boundary callback and the target's follow-up function-added callback separately.
+
+Run from the repository root:
+
+```bat
+pushd services\analyzers\shared_return_calls\tests\data
+build_orphan_gap.bat
+popd
+scripts\run_ghidra_python.bat services\analyzers\shared_return_calls\tests\data\run_ghidra_orphan_gap.py services\analyzers\shared_return_calls\tests\data\test_shared_return_orphan_gap.exe
+services\analyzers\shared_return_calls\build.bat --test --gtest_filter=SharedReturnCallsIntegrationTest.CreatesTargetFromOrphanJumpInGapBeforeSelectedFunction
+```
+
+This fixture verifies the two-callback Java/native contract for a jump source that has no function owner. It does not by itself prove that GTA5 supplied the same callback scope for `0x14135F6E7`.

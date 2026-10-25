@@ -52,6 +52,35 @@ namespace {
     return parsed.ec == std::errc{} ? std::optional{value} : std::nullopt;
 }
 
+/// Recognizes an LEA operand whose printed effective address is an absolute literal, not a register-relative offset.
+/// @param text Decoder-rendered memory operand associated with an LEA instruction.
+/// @return True only when the whole bracketed operand is one hexadecimal address literal.
+[[nodiscard]] bool is_absolute_lea_operand(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1U);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1U);
+    }
+    if (text.size() < 4U || text.front() != '[' || text.back() != ']') {
+        return false;
+    }
+    text.remove_prefix(1U);
+    text.remove_suffix(1U);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1U);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1U);
+    }
+    if (!text.starts_with("0x") && !text.starts_with("0X")) {
+        return false;
+    }
+    std::uint64_t ignored{};
+    const auto parsed = std::from_chars(text.data() + 2U, text.data() + text.size(), ignored, 16);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+}
+
 /// Orders storage locations by their full space, offset, and width identity.
 struct StorageLocationOrder {
     /// Compares storage identity without allocating formatted keys in the lookup path.
@@ -189,6 +218,7 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
     std::size_t lea_instructions{};
     std::size_t concrete_operands{};
     std::size_t printed_operand_fallbacks{};
+    std::size_t absolute_lea_operands{};
     std::size_t propagated_register_facts{};
     std::size_t values_at_or_below_minimum{};
     std::size_t direct_va_targets{};
@@ -279,14 +309,20 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
             continue;
         }
         ++lea_instructions;
-        std::optional<std::uint64_t> value = record.instruction.operands[1].value;
+        const auto& target_operand = record.instruction.operands[1];
+        std::optional<std::uint64_t> value = target_operand.value;
+        const bool absolute_operand_target = target_operand.kind == sleigh_runtime::OperandKind::address ||
+                                             is_absolute_lea_operand(target_operand.text);
+        absolute_lea_operands += absolute_operand_target ? 1U : 0U;
         concrete_operands += value.has_value() ? 1U : 0U;
         if (!value) {
-            value = printed_address(record.instruction.operands[1].text);
+            value = printed_address(target_operand.text);
             printed_operand_fallbacks += value.has_value() ? 1U : 0U;
         }
         for (const auto& operation : record.instruction.pcode) {
-            if (operation.output && operation.output->space == "register") {
+            // A literal LEA destination is independent of older register facts. Reusing a stable fact from a
+            // different incoming branch can redirect this reference even though the instruction encodes its target.
+            if (!absolute_operand_target && operation.output && operation.output->space == "register") {
                 if (const auto propagated = fact_cache_->index.find(address, *operation.output)) {
                     value = propagated;
                     ++propagated_register_facts;
@@ -328,6 +364,7 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
     span.attribute("recode.analyzer.lea_instructions", static_cast<std::int64_t>(lea_instructions));
     span.attribute("recode.analyzer.concrete_operands", static_cast<std::int64_t>(concrete_operands));
     span.attribute("recode.analyzer.printed_operand_fallbacks", static_cast<std::int64_t>(printed_operand_fallbacks));
+    span.attribute("recode.analyzer.absolute_lea_operands", static_cast<std::int64_t>(absolute_lea_operands));
     span.attribute("recode.analyzer.propagated_register_facts", static_cast<std::int64_t>(propagated_register_facts));
     span.attribute("recode.analyzer.values_at_or_below_minimum",
                    static_cast<std::int64_t>(values_at_or_below_minimum));

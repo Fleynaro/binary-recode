@@ -59,6 +59,43 @@ TEST(AnalyzerPipelineTest, ScalarReferencesOnlyUseMappedLargeValues) {
     }));
 }
 
+/// Verifies a small scalar that only becomes mapped after PE RVA rebasing is not treated as a Ghidra address.
+TEST(ScalarOperandReferencesIntegrationTest, DoesNotRebaseUnrelocatedScalarAsPeRva) {
+    // The shared PE maps RVA 0xCCCC at image-base + 0xCCCC, but Ghidra's scalar analyzer tries scalar 0xCCCC as an
+    // address in each program address space and does not invent an image-relative relocation.
+    const auto image_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                            "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(image_path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    auto context = AnalysisContext(std::move(*image), "x86-64.sla");
+    context.options() = {};
+    context.options().scalar_operand_references = true;
+    constexpr std::uint64_t scalar = 0xCCCCU;
+    const auto rebased_target = context.image().rva_to_va(static_cast<pe::Rva>(scalar));
+    ASSERT_TRUE(rebased_target.has_value());
+    ASSERT_TRUE(context.image().find_memory_region(*rebased_target));
+    EXPECT_FALSE(context.image().find_memory_region(scalar));
+
+    const auto executable = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                         [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    sleigh_runtime::Instruction instruction;
+    instruction.address = executable->start + 0x300U;
+    instruction.length = 1U;
+    instruction.operands.push_back(
+        sleigh_runtime::Operand{"0xcccc", sleigh_runtime::OperandKind::immediate, scalar});
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+
+    ScalarOperandReferencesAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::none_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == executable->start + 0x300U && reference.target == *rebased_target &&
+               reference.kind == ReferenceKind::scalar;
+    })) << "a raw scalar is only an address if its value maps directly in an address space";
+}
+
 /// Verifies an existing stronger operand reference prevents a speculative
 /// scalar reference from being added for the same instruction operand.
 TEST(AnalyzerPipelineTest, PreservesExistingOperandReference) {

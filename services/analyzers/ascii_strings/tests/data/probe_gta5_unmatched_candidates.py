@@ -12,7 +12,39 @@ import time
 from pathlib import Path
 
 
+GTA5_DEFAULT_ANALYZERS = (
+    "ASCII Strings",
+    "Call-Fixup Installer",
+    "Condense Filler Bytes",
+    "Create Address Tables",
+    "Data Reference",
+    "Decompiler Switch Analysis",
+    "Demangler Microsoft",
+    "Disassemble Entry Points",
+    "Embedded Media",
+    "External Entry References",
+    "Function ID",
+    "Function Start Search",
+    "Non-Returning Functions - Discovered",
+    "Non-Returning Functions - Known",
+    "Reference",
+    "Scalar Operand References",
+    "Shared Return Calls",
+    "Stack",
+    "Subroutine References",
+    "WindowsPE x86 Propagate External Parameters",
+    "WindowsResourceReference",
+    "x86 Constant Reference Analyzer",
+)
+
 TARGETS = (
+    # These same-start extents are shorter in the full Ghidra inventory than in native, although a standalone
+    # ASCII-only pass pads them. Capture their Listing state after code-entry, table, and operand-reference phases.
+    ("extent", "0x14183B010", "global", 8),
+    ("extent", "0x14183CB20", "commoncrc:/data/contentpatch.xml", 36),
+    # This Reference-attributed target has a 17-byte preview plus a terminator natively, while the matched Ghidra
+    # inventory retains two additional zero bytes in the final string extent.
+    ("extent", "0x14183C9F8", "SG_FAILED_ON_QUIT", 20),
     ("native_only", "0x14129C2C3", "Unknown", 8),
     ("native_only", "0x14129C44D", "Unknown", 8),
     ("native_only", "0x1414EC3BC", "balance", 8),
@@ -487,7 +519,7 @@ def target_fact(
     expected_length: int,
     listing_after_import: dict[str, object],
     references_after_import: list[dict[str, str]],
-    prerequisite_analyzers: list[str],
+    enabled_analyzers: list[str],
 ) -> dict[str, object]:
     """Inspect bytes, references, and a targeted ASCII callback in a disposable Ghidra project.
 
@@ -499,7 +531,7 @@ def target_fact(
         expected_length: Candidate byte count used to bound Listing and incoming-reference probes.
         listing_after_import: Listing owner captured before any selected analyzer was run.
         references_after_import: Incoming references captured before any selected analyzer was run.
-        prerequisite_analyzers: Exact analyzer switches enabled before the targeted ASCII callback.
+        enabled_analyzers: Exact full-profile analyzer switches enabled for the Ghidra run.
 
     Returns:
         Pre-callback Listing facts and the result of Ghidra's own targeted ASCII Strings callback. The caller deletes
@@ -599,7 +631,7 @@ def target_fact(
         "bytes": [f"0x{byte:02X}" for byte in byte_values],
         "listing_after_import_before_analysis": listing_after_import,
         "references_after_import_before_analysis": references_after_import,
-        "prerequisite_analyzers": prerequisite_analyzers,
+        "enabled_analyzers": enabled_analyzers,
         "listing_before_ascii_callback": before_ascii,
         "listing_unit_context_before_ascii_callback": listing_owner_before_ascii,
         "data_before_ascii_callback": before_ascii_data,
@@ -613,7 +645,7 @@ def target_fact(
 
 
 def main() -> int:
-    """Run the two prerequisite analyzers and write bounded facts for the known GTA5 string deltas.
+    """Run the matched GTA5 analyzer profile and inspect Listing ownership for known string deltas.
 
     Returns:
         Zero after the diagnostic file has been written.
@@ -653,11 +685,13 @@ def main() -> int:
             target[1]: incoming_reference_facts(program, target[1], target[3]) for target in TARGETS
         }
         enabled, _, parameters, _, _ = helpers.configure_analysis(
-            project, program, "Create Address Tables,Reference", [], None
+            project, program, ",".join(GTA5_DEFAULT_ANALYZERS), [], None
         )
+        if set(enabled) != set(GTA5_DEFAULT_ANALYZERS):
+            raise RuntimeError(f"Ghidra enabled a different profile: {enabled}")
         phase_started = time.perf_counter()
         project.analyze(program)
-        phase_seconds = time.perf_counter() - phase_started
+        analysis_seconds = time.perf_counter() - phase_started
         ascii_options = project.getAnalysisOptions(program).getOptions("ASCII Strings")
         ascii_parameters = [
             (
@@ -681,10 +715,10 @@ def main() -> int:
         table_seed_context = address_table_seed_facts(program)
         result = {
             "input": str(executable),
-            "analyzers_before_targeted_ascii_probes": enabled,
-            "analyzer_parameters_before_targeted_ascii_probes": parameters,
+            "enabled_analyzers": enabled,
+            "analyzer_parameters": parameters,
             "ascii_strings_parameters_for_targeted_callback": ascii_parameters,
-            "create_address_tables_reference_seconds": round(phase_seconds, 3),
+            "analysis_seconds": round(analysis_seconds, 3),
             "total_seconds": round(time.perf_counter() - total_started, 3),
             "target_count": len(candidates),
             "targets": candidates,

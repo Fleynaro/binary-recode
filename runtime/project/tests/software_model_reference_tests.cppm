@@ -240,6 +240,9 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     const auto initial_scalar = make_analyzer_reference("resource-a", producer, source,
                                                         core::Address{ram, 0x20U}, core::ReferenceKind::scalar,
                                                         core::ReferenceAccess::unspecified, 1U);
+    const auto initial_parameter = make_analyzer_reference(
+        "resource-a", producer, source, core::Address{ram, 0x4200U}, core::ReferenceKind::parameter,
+        core::ReferenceAccess::unspecified, 0U);
     const auto independent_resource = make_analyzer_reference(
         "resource-b", producer, source, core::Address{ram, 0x5000U}, core::ReferenceKind::data,
         core::ReferenceAccess::write, 2U);
@@ -252,7 +255,7 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
             project, make_listing(source, core::FlowKind::branch, core::Address{ram, 0x2000U}, false, 5U),
             core::CorrelationId{"reference-set-listing"}),
         1U));
-    const std::vector<core::Reference> first_set{initial_data, initial_scalar};
+    const std::vector<core::Reference> first_set{initial_data, initial_scalar, initial_parameter};
     const auto first_draft = core::events::analyzer_reference_set_state_changed(
         project, "resource-a", std::string{producer}, "legacy-reference-profile.v1:test-a", "readset-a", first_set,
         core::CorrelationId{"reference-set-first"});
@@ -273,12 +276,28 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     const auto initial_fingerprint = projection.project_model_partition_fingerprint(source_partition);
     ASSERT_TRUE(initial_fingerprint);
     const auto original_rows = projection.references_from(source);
-    ASSERT_EQ(original_rows.size(), 4U);
+    ASSERT_EQ(original_rows.size(), 5U);
     EXPECT_EQ(original_rows[0].kind, core::ReferenceKind::unconditional_jump);
-    EXPECT_EQ(original_rows[1].kind, core::ReferenceKind::data);
-    EXPECT_EQ(original_rows[1].access, core::ReferenceAccess::read);
-    EXPECT_EQ(original_rows[2].kind, core::ReferenceKind::scalar);
-    EXPECT_EQ(original_rows[3].provenance, independent_resource.provenance);
+    EXPECT_TRUE(std::ranges::any_of(original_rows, [&](const auto& reference) {
+        return reference.id == initial_data.id && reference.kind == core::ReferenceKind::data &&
+               reference.access == core::ReferenceAccess::read;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(original_rows, [&](const auto& reference) {
+        return reference.id == initial_scalar.id && reference.kind == core::ReferenceKind::scalar;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(original_rows, [&](const auto& reference) {
+        return reference.id == initial_parameter.id && reference.kind == core::ReferenceKind::parameter &&
+               reference.target == initial_parameter.target && reference.operand_index == 0U;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(original_rows, [&](const auto& reference) {
+        return reference.id == independent_resource.id && reference.provenance == independent_resource.provenance;
+    }));
+    ASSERT_TRUE(projection.rebuild(history));
+    const auto replayed_initial_rows = projection.references_from(source);
+    EXPECT_TRUE(std::ranges::any_of(replayed_initial_rows, [&](const auto& reference) {
+        return reference.id == initial_parameter.id && reference.kind == core::ReferenceKind::parameter &&
+               reference.target == initial_parameter.target;
+    }));
 
     const std::vector<core::Reference> replacement_set{replacement_data};
     const auto replacement_draft = core::events::analyzer_reference_set_state_changed(

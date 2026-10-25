@@ -35,10 +35,10 @@ a higher-priority user-defined name.
 
 ## Public API Boundaries
 
-`AnalysisOptions` does not currently expose the Java analyzer's `Always Apply FID Labels`,
-`Ignore Database Filters`, score-threshold, or multiple-name-threshold option fields. The port uses
-the existing database defaults and applies names through the public `set_function_name` method.
-Shared `SymbolSource` priority protects imported and user-defined function names and primary symbols;
-the native regression test checks both survive a real database match. `AnalysisContext` has no plate-comment or source-type mutation,
-so the Java comment/source bookkeeping is represented only by `SymbolRecord` and the existing
-bookmark state. No alternate parser, hasher, or FID database is introduced.
+`AnalysisOptions.function_id_always_apply_labels` maps Ghidra's `Always Apply FID Labels` option and defaults to
+false. With the default, any imported or user-defined symbol at the exact function entry suppresses all FID labels
+and bookmarks, as `ApplyFidEntriesCommand.hasUserOrImportedSymbols()` does; the override test covers the opt-in path.
+`Ignore Database Filters`, score-threshold, and multiple-name-threshold settings remain pending and the adapter still
+uses the current database defaults. `AnalysisContext` has no plate-comment or source-type mutation, so Java's detailed
+function comments are not represented. The function name, aliases, and bookmark remain the native markup forms. No
+alternate parser, hasher, or FID database is introduced.

@@ -85,6 +85,35 @@ namespace {
     return 4;
 }
 
+/// Returns the byte width used when a push or pop adjusts the machine stack.
+/// @param operand_text Decoded operand spelling, which may name a register or qualify a memory operand.
+/// @param machine PE processor family used for the instruction's default operand width.
+/// @return The stack slot width in bytes, including explicit x86 operand-size overrides.
+[[nodiscard]] std::uint32_t stack_transfer_size(std::string operand_text, pe::Machine machine) {
+    std::transform(operand_text.begin(), operand_text.end(), operand_text.begin(),
+                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    if (operand_text.find("qword ptr") != std::string::npos || operand_text == "rax" || operand_text == "rbx" ||
+        operand_text == "rcx" || operand_text == "rdx" || operand_text == "rsi" || operand_text == "rdi" ||
+        operand_text == "rbp" || operand_text == "rsp")
+        return 8;
+    if (operand_text.find("dword ptr") != std::string::npos || operand_text == "eax" || operand_text == "ebx" ||
+        operand_text == "ecx" || operand_text == "edx" || operand_text == "esi" || operand_text == "edi" ||
+        operand_text == "ebp" || operand_text == "esp")
+        return 4;
+    if (operand_text.find("word ptr") != std::string::npos || operand_text == "ax" || operand_text == "bx" ||
+        operand_text == "cx" || operand_text == "dx" || operand_text == "si" || operand_text == "di" ||
+        operand_text == "bp" || operand_text == "sp")
+        return 2;
+    for (unsigned int register_index = 8; register_index <= 15; ++register_index) {
+        const auto register_prefix = "r" + std::to_string(register_index);
+        if (operand_text == register_prefix || operand_text == register_prefix + "d")
+            return operand_text == register_prefix ? 8U : 4U;
+        if (operand_text == register_prefix + "w")
+            return 2;
+    }
+    return machine == pe::Machine::amd64 ? 8U : 4U;
+}
+
 /// Parses an immediate after a stack-pointer allocation instruction.
 [[nodiscard]] std::optional<std::uint32_t> frame_immediate(std::string text) {
     const auto comma = text.find(',');
@@ -188,12 +217,18 @@ void StackAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEv
                     ++stack_deallocations;
                 }
             }
-            if (assembly.find("push rbp") != std::string::npos) {
-                stack_pointer_delta -= 8;
+            auto mnemonic = instruction->second.instruction.mnemonic;
+            std::transform(mnemonic.begin(), mnemonic.end(), mnemonic.begin(),
+                           [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+            const auto& operands = instruction->second.instruction.operands;
+            const auto stack_transfer_width = stack_transfer_size(
+                operands.empty() ? std::string{} : operands.front().text, context.image().coff_header().machine);
+            if (mnemonic == "push" || mnemonic == "pushf" || mnemonic == "pushfd" || mnemonic == "pushfq") {
+                stack_pointer_delta -= stack_transfer_width;
                 ++stack_allocations;
             }
-            if (assembly.find("pop rbp") != std::string::npos) {
-                stack_pointer_delta += 8;
+            if (mnemonic == "pop" || mnemonic == "popf" || mnemonic == "popfd" || mnemonic == "popfq") {
+                stack_pointer_delta += stack_transfer_width;
                 ++stack_deallocations;
             }
             if (assembly.find("mov rbp, rsp") != std::string::npos) {

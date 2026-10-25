@@ -41,6 +41,12 @@ extern "C" __declspec(dllexport) __declspec(allocate(".text$funcstart_fixture"))
 const unsigned char function_start_positive_pattern_two[] = {0xCC, 0xCC, 0xCC, 0x48, 0x83, 0xEC,
                                                              0x20, 0x48, 0x83, 0xC4, 0x20, 0xC3};
 
+// This GTA5-derived leaf has valid instructions but no x64 Function Start pattern or incoming reference. It is a
+// negative control for the hypothesis that pattern search alone should discover every disassemblable code region.
+extern "C" __declspec(dllexport) __declspec(allocate(".text$funcstart_fixture"))
+const unsigned char function_start_unreferenced_leaf[] = {0x38, 0x91, 0x0E, 0x3B, 0x00, 0x00, 0x74, 0x06,
+                                                          0x88, 0x91, 0x0E, 0x3B, 0x00, 0x00, 0xC3};
+
 // Stack locals make the compiler emit the x86-64 Windows stack-allocation pattern.
 extern "C" __declspec(dllexport) __declspec(noinline) unsigned int function_start_candidate_a() {
     volatile unsigned int locals[8] = {1, 2, 3, 4, 5, 6, 7, 8};

@@ -30,10 +30,13 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
   until the current instruction block has been committed.
 - **Complete for the PE export path, partial for general symbol sources:** `define_instruction` publishes decoded
   instructions and references; after flow disassembly, decoded PE export entries become functions when no current body
-  owns the exact entry address. The native function gets the non-forwarded export name as imported-symbol metadata;
-  an already-existing exact provider function receives that name too. This preserves the name-based compiler-spec
-  target matching that Ghidra gets from its SymbolTable. Other function discovery and body construction remain with
-  downstream analyzers.
+  owns the exact entry address. Candidate ownership is snapshotted before any candidate function is created, matching
+  `EntryPointAnalyzer`'s build-then-apply sequence with one `CreateFunctionCmd(AddressSet)`. Later entries in that batch
+  are still created if an earlier candidate temporarily claims their bytes, allowing the shared context to apply
+  `CreateFunctionCmd.subtractBodyFromExisting()` and carve the later entry back out. The native function gets the
+  non-forwarded export name as imported-symbol metadata; an already-existing exact provider function receives that
+  name too. This preserves the name-based compiler-spec target matching that Ghidra gets from its SymbolTable. Other
+  function discovery and body construction remain with downstream analyzers.
 - **Partial for the exercised Ghidra dummy-function lifecycle:** full image analysis carries block ranges, so functions
   without a decoded entry instruction enter the decode worklist. As in `EntryPointAnalyzer.findDummyFunctions()` and
   `fixDummyFunctionBodies()`, only one-byte bodies are boundary-repaired after their flow completes. Non-chained PE
@@ -84,7 +87,7 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 | `EntryPointAnalyzer.doDisassembly()` builds an address set and asks the disassembler to follow flow | `std::set<Address>` preserves deterministic ordering; [`AnalysisContext::disassemble_flow`](../shared/src/analyzer_context.cppm) follows decoded flow and records artifacts |
 | `findDummyFunctions()` marks one-byte bodies; `fixDummyFunctionBodies()` builds `redoFunctionSet` and reference-selected `recreateFunctionSet`, then re-creates their bodies | Native repair mirrors incoming-reference/caller selection and the current Java `HashSet` bucket order for PE `ram` addresses; [`AnalysisContext::rebuild_function_body`](../shared/src/analyzer_context.cppm) follows exact entry barriers and directionally carves overlapping bodies |
 | `Disassembler.processInstructionFlows()` queues calls after committing the current instruction block | Native instruction insertion commits references/events, defers direct call targets in a sorted seed set, then visits them only after non-call work drains |
-| `EntryPointAnalyzer.doDisassembly()` creates functions for decoded external entry points with no containing function | Native PE exports are promoted after their entry flows are decoded; non-PE symbol-source filtering remains unsupported |
+| `EntryPointAnalyzer.doDisassembly()` snapshots all decoded external entries with no owner, then applies one `CreateFunctionCmd(AddressSet)` | Native PE exports are selected in one pass and created in a second pass; later batch members may carve bytes from an earlier member's body; non-PE symbol-source filtering remains unsupported |
 | Ghidra's PE export label is the local Function's primary symbol name | The entry analyzer applies a named PE export to a promoted or exact pre-existing function with `SymbolSource::imported`, enabling name-based compiler-spec matching |
 | `CreateFunctionCmd` excludes call destinations from the caller's body | [`follow_function_body`](../shared/src/analyzer_context.cppm) applies function-body boundaries separately; entry-point disassembly may still decode the callee |
 | `TaskMonitor` cancellation and status | [`CancellationToken`](../shared/src/analyzer_cancellation_token.cppm) plus bounded [`DisassemblyFlowProgress`](../shared/src/analyzer_types.cppm) checkpoints |
@@ -120,7 +123,8 @@ does not emit new instructions or references.
   [`../shared/src/analyzer_context.cppm`](../shared/src/analyzer_context.cppm).
 - Native flow/progress values: [`../shared/src/analyzer_types.cppm`](../shared/src/analyzer_types.cppm) and
   [`../shared/src/analyzer_cancellation_token.cppm`](../shared/src/analyzer_cancellation_token.cppm).
-- Focused tests: [`tests/disassemble_entry_points_tests.cppm`](tests/disassemble_entry_points_tests.cppm), registered
+- Focused tests: [`tests/disassemble_entry_points_tests.cppm`](tests/disassemble_entry_points_tests.cppm), including
+  `CreatesAdjacentExternalEntriesFromOneCandidateSnapshot` for the two-phase candidate/body-carve behavior, registered
   through [`tests/CMakeLists.txt`](tests/CMakeLists.txt), with fixtures under [`tests/data/`](tests/data/).
 - Repair-order regression: [`MatchesGhidraRepairSetOrderForSharedBackwardBody`](tests/disassemble_entry_points_tests.cppm)
   uses [`test_body_repair_order.asm`](../shared/tests/data/test_body_repair_order.asm), built by

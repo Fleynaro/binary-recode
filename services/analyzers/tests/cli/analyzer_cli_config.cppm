@@ -7,6 +7,10 @@ module;
 
 export module analyzer_cli_config;
 
+// Explicitly import the model providers used by exported option fields so MSVC's Ninja module scan orders their IFCs
+// before this profile module is compiled; the target also links ReCode::Core for these public value types.
+import recode.core;
+import recode.core.struct_field;
 import analyzer_types;
 import std;
 
@@ -87,6 +91,8 @@ struct CliConfiguration final {
     std::optional<std::filesystem::path> progress_override;
     /// Explicit command-line summary file overrides the JSON profile.
     std::optional<std::filesystem::path> summary_override;
+    /// Optional standalone native bookmark inventory used for exact entity comparison with Ghidra.
+    std::optional<std::filesystem::path> native_bookmarks_override;
     /// Explicit command-line differential report directory.
     std::optional<std::filesystem::path> differential_report_override;
     /// Explicit command-line string differential report directory.
@@ -443,6 +449,7 @@ void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& tar
     X(seed_provider_functions) \
     X(allow_shared_function_body) \
     X(create_only_thunks) \
+    X(create_thunks_early) \
     X(create_stack_parameters) \
     X(aggressive_instruction_finder) \
     X(apply_data_archives) \
@@ -457,6 +464,7 @@ void assign_call_fixup_rules(const Json& object, std::vector<CallFixupRule>& tar
     X(embedded_media) \
     X(external_entry_references) \
     X(function_id) \
+    X(function_id_always_apply_labels) \
     X(pdb_msdia) \
     X(pdb_universal) \
     X(shared_return_calls) \
@@ -551,14 +559,15 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         "scalar_operand_references", "stack", "constant_propagation", "non_returning_functions",
         "known_non_returning_functions", "discovered_non_returning_functions", "non_returning_repair_flow_damage",
         "create_analysis_bookmarks",
-        "seed_provider_functions", "allow_shared_function_body", "create_only_thunks", "create_stack_parameters",
+        "seed_provider_functions", "allow_shared_function_body", "create_only_thunks", "create_thunks_early",
+        "create_stack_parameters",
         "non_return_threshold", "non_returning_evidence_workers", "maximum_disassembly_instructions",
         "retain_decoded_pcode",
         "maximum_events", "pattern_root",
         "no_return_names_file", "aggressive_instruction_finder", "apply_data_archives", "ascii_strings",
         "call_convention_id", "call_fixup_installer", "call_fixup_rules", "condense_filler_bytes", "create_address_tables",
         "decompiler_parameter_id", "decompiler_switch_analysis", "demangler_microsoft", "embedded_media",
-        "external_entry_references", "function_id", "pdb_msdia", "pdb_universal", "shared_return_calls",
+        "external_entry_references", "function_id", "function_id_always_apply_labels", "pdb_msdia", "pdb_universal", "shared_return_calls",
         "shared_return_assume_contiguous_functions_only", "shared_return_allow_conditional_jumps",
         "variadic_function_signature_override", "windows_pe_x86_propagate_external_parameters",
         "windows_resource_reference", "x86_constant_reference", "aggressive_minimum_functions",
@@ -870,6 +879,11 @@ void assign_profile_bool(const Json& object, std::string_view name, bool& target
                 std::filesystem::path{required_value(argc, argv, index, argument)};
             continue;
         }
+        if (argument == "--native-bookmarks-json") {
+            configuration.native_bookmarks_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
         if (argument == "--differential-report") {
             configuration.differential_report_override =
                 std::filesystem::path{required_value(argc, argv, index, argument)};
@@ -1067,6 +1081,10 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
     if (configuration.summary_override) {
         configuration.summary_json_path = *configuration.summary_override;
     }
+    if (configuration.native_bookmarks_override && configuration.native_bookmarks_override->is_relative()) {
+        configuration.native_bookmarks_override = std::filesystem::absolute(
+            std::filesystem::current_path() / *configuration.native_bookmarks_override);
+    }
     if (configuration.differential_report_override) {
         configuration.differential_report_directory = *configuration.differential_report_override;
     }
@@ -1151,6 +1169,7 @@ Options:
       --allowed-errors <count>  Oracle mismatches tolerated per pass; default: 0.
       --progress-json <path>    Detailed live progress file; default: analyzer_progress.json.
       --summary-json <path>     Final per-run and averaged report; default: summary.json.
+      --native-bookmarks-json <path> Export final native bookmark rows for address/category comparison.
       --differential-report <dir> Write function and, with --strings-oracle, string differential dossiers.
       --strings-differential-report <dir> Write string mismatch dossiers without requiring a function oracle.
       --ghidra-trace <path>     Correlate Java-side differential events from the paired Ghidra run.

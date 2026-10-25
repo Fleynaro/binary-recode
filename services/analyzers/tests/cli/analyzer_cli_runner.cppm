@@ -66,6 +66,60 @@ public:
     }
 
 private:
+    /// Writes the final native bookmark set in the same address/category shape as the Ghidra exporter.
+    /// @param context Completed or partially completed analysis context whose retained bookmarks are exported.
+    /// @param output_path Destination JSON file replaced after the inventory is fully assembled.
+    /// @param executable_path Input binary named in the inventory metadata.
+    /// @param enabled_analyzers Analyzer names that ran in the current pass.
+    /// @throws std::runtime_error If the output directory or file cannot be written.
+    static void write_native_bookmark_inventory(const AnalysisContext& context,
+                                                const std::filesystem::path& output_path,
+                                                const std::filesystem::path& executable_path,
+                                                const std::vector<std::string>& enabled_analyzers) {
+        std::vector<nlohmann::json> bookmarks;
+        for (const auto& bookmark : context.bookmarks()) {
+            std::ostringstream address;
+            address << "0x" << std::uppercase << std::hex << bookmark.address;
+            bookmarks.push_back({{"address", address.str()}, {"category", bookmark.category},
+                                 {"comment", bookmark.comment}});
+        }
+        // Fixed-width PE virtual addresses keep lexical order stable and make this inventory reproducible.
+        std::ranges::sort(bookmarks, [](const nlohmann::json& left, const nlohmann::json& right) {
+            return std::tuple{left.at("address").get<std::string>(),
+                              left.at("category").get<std::string>(),
+                              left.at("comment").get<std::string>()} <
+                   std::tuple{right.at("address").get<std::string>(),
+                              right.at("category").get<std::string>(),
+                              right.at("comment").get<std::string>()};
+        });
+        nlohmann::json counts_by_category = nlohmann::json::object();
+        for (const auto& bookmark : bookmarks) {
+            const std::string category = bookmark.at("category").get<std::string>();
+            counts_by_category[category] = counts_by_category.value(category, 0U) + 1U;
+        }
+        const nlohmann::json inventory{
+            {"schema_version", 1},
+            {"input_executable", executable_path.filename().string()},
+            {"enabled_analyzers", enabled_analyzers},
+            {"definition", "All native bookmarks retained in AnalysisContext after the pass"},
+            {"count", bookmarks.size()},
+            {"counts_by_category", std::move(counts_by_category)},
+            {"bookmarks", std::move(bookmarks)},
+        };
+        const auto parent = output_path.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("Could not write native bookmark inventory to '" + output_path.string() + "'.");
+        }
+        output << inventory.dump(2) << '\n';
+        if (!output) {
+            throw std::runtime_error("Native bookmark inventory write failed for '" + output_path.string() + "'.");
+        }
+    }
+
     /// Loads the executable, executes one isolated analysis pass, and returns only aggregate measurements.
     /// @param run_index One-based pass number used by the progress and summary reports.
     /// @return Compact run record with timings, entity counts, oracle status, and diagnostics.
@@ -106,6 +160,7 @@ private:
             }
             context = std::make_unique<AnalysisContext>(std::move(*image), "x86-64.sla");
             context->options() = configuration_.analysis_options;
+            context->set_diagnostic_trace_addresses(configuration_.trace_addresses);
             context->set_analyzer_cache_configuration_identity(
                 configuration_.analyzer_cache_configuration_identity);
             // Oracle validation uses exact normalized ranges and this CLI discards the context after summarizing, so
@@ -259,8 +314,29 @@ private:
                                               event.removed ? "removed" : "committed", mutation_reason,
                                               std::move(fields));
                 }
-                const bool trace_event = std::ranges::find(configuration_.trace_addresses, event.address) !=
-                                         configuration_.trace_addresses.end();
+                std::optional<Address> matched_reference_target;
+                if (event.kind == EventKind::reference_added) {
+                    // Reference mutations carry their source address, so a target-only diagnostic selection must be
+                    // resolved through the committed source index before deciding whether this event is interesting.
+                    if (const auto* reference_indices = observed_context.reference_indices_from(event.address);
+                        reference_indices != nullptr) {
+                        for (const std::size_t reference_index : *reference_indices) {
+                            if (reference_index >= observed_context.references().size()) {
+                                continue;
+                            }
+                            const Address target = observed_context.references()[reference_index].target;
+                            if (std::ranges::find(configuration_.trace_addresses, target) !=
+                                configuration_.trace_addresses.end()) {
+                                matched_reference_target = target;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const bool trace_event =
+                    std::ranges::find(configuration_.trace_addresses, event.address) !=
+                        configuration_.trace_addresses.end() ||
+                    matched_reference_target.has_value();
                 const bool oracle_function_event =
                     oracle != nullptr &&
                     (event.kind == EventKind::function_added || event.kind == EventKind::function_changed);
@@ -269,7 +345,8 @@ private:
                         latest_progress && latest_progress->active_analyzer_id
                             ? std::string_view{*latest_progress->active_analyzer_id}
                             : std::string_view{"analysis_setup"};
-                    progress_monitor_->on_trace_event(observed_context, event, trace_analyzer);
+                    progress_monitor_->on_trace_event(observed_context, event, trace_analyzer,
+                                                      matched_reference_target);
                 }
                 const bool string_data_event = strings_oracle != nullptr && event.kind == EventKind::data_added;
                 if (!oracle_function_event && !string_data_event) {
@@ -490,6 +567,16 @@ private:
                 }
             }
         }
+        if (configuration_.native_bookmarks_override && context != nullptr) {
+            try {
+                write_native_bookmark_inventory(*context, *configuration_.native_bookmarks_override,
+                                                configuration_.executable_path, analyzer_names);
+            } catch (const std::exception& error) {
+                failure_message = std::string{"Native bookmark inventory export failed: "} + error.what();
+                pass_status = "failed";
+                progress_monitor_->record_error("native_bookmark_export", failure_message);
+            }
+        }
         if (differential_trace != nullptr && differential_pass_directory && context != nullptr && oracle != nullptr) {
             try {
                 if (traced_active_analyzer) {
@@ -633,22 +720,105 @@ private:
         totals[*progress->active_analyzer_id] += static_cast<std::uint64_t>(std::max<std::int64_t>(elapsed.count(), 0));
     }
 
+    /// Maps native reference kinds to stable Ghidra ReferenceType-style names for aggregate inventory comparisons.
+    /// @param kind Canonical native relation kind retained by the analysis context.
+    /// @return Stable uppercase reference category; `FALL_THROUGH` identifies native-only sequential-flow rows.
+    [[nodiscard]] static std::string_view reference_kind_name(ReferenceKind kind) noexcept {
+        switch (kind) {
+            case ReferenceKind::fallthrough: return "FALL_THROUGH";
+            case ReferenceKind::conditional_jump: return "CONDITIONAL_JUMP";
+            case ReferenceKind::unconditional_jump: return "UNCONDITIONAL_JUMP";
+            case ReferenceKind::conditional_call: return "CONDITIONAL_CALL";
+            case ReferenceKind::unconditional_call: return "UNCONDITIONAL_CALL";
+            case ReferenceKind::computed_jump: return "COMPUTED_JUMP";
+            case ReferenceKind::computed_call: return "COMPUTED_CALL";
+            case ReferenceKind::data: return "DATA";
+            case ReferenceKind::scalar: return "SCALAR";
+            case ReferenceKind::stack: return "STACK";
+            case ReferenceKind::external: return "EXTERNAL";
+            case ReferenceKind::parameter: return "PARAM";
+        }
+        return "UNKNOWN";
+    }
+
+    /// Maps symbol provenance to stable source labels used by the Ghidra symbol inventory.
+    /// @param source Native source-priority category recorded with one symbol.
+    /// @return Ghidra-style source bucket for summary comparisons.
+    [[nodiscard]] static std::string_view symbol_source_name(SymbolSource source) noexcept {
+        switch (source) {
+            case SymbolSource::default_source: return "DEFAULT";
+            case SymbolSource::analysis: return "ANALYSIS";
+            case SymbolSource::ai: return "AI";
+            case SymbolSource::imported: return "IMPORTED";
+            case SymbolSource::user_defined: return "USER_DEFINED";
+        }
+        return "UNKNOWN";
+    }
+
     /// Converts an analysis context into collection counts without retaining result payloads.
     /// @param context Completed or partially completed context for one pass.
-    /// @return Named artifact cardinalities included in summary JSON.
+    /// @return Named artifact cardinalities and bounded category breakdowns included in summary JSON.
     [[nodiscard]] static nlohmann::json artifact_counts(const AnalysisContext& context) {
         const auto& statistics = context.artifact_statistics();
+        std::map<std::string, std::size_t, std::less<>> references_by_kind;
+        std::map<std::string, std::size_t, std::less<>> references_by_source;
+        for (const auto& reference : context.references()) {
+            // Kind and provenance counts reveal category-level drift without retaining million-row exports.
+            ++references_by_kind[std::string{reference_kind_name(reference.kind)}];
+            ++references_by_source[reference.analysis_source ? "ANALYSIS" : "DEFAULT"];
+        }
+        std::map<std::string, std::size_t, std::less<>> data_by_type;
+        for (const auto& [address, data] : context.data()) {
+            static_cast<void>(address);
+            ++data_by_type[data.type];
+        }
+        std::map<std::string, std::size_t, std::less<>> symbols_by_kind;
+        std::map<std::string, std::size_t, std::less<>> symbols_by_source;
+        for (const auto& symbol : context.symbols()) {
+            ++symbols_by_kind[symbol.kind];
+            ++symbols_by_source[std::string{symbol_source_name(symbol.source)}];
+        }
+        std::size_t stack_parameters{};
+        for (const auto& [entry, function] : context.functions()) {
+            static_cast<void>(entry);
+            stack_parameters += static_cast<std::size_t>(std::count_if(
+                function.stack_variables.begin(), function.stack_variables.end(),
+                [](const StackVariable& variable) { return variable.parameter; }));
+        }
+        nlohmann::json address_table_records = nlohmann::json::array();
+        for (const auto& table : context.address_tables()) {
+            // Table targets explain false-positive and missed address-table bookmarks that a count cannot distinguish.
+            address_table_records.push_back({
+                {"address", table.address},
+                {"entry_size", table.entry_size},
+                {"targets", table.targets},
+                {"relative", table.relative},
+                {"relocation_backed", table.relocation_backed},
+                {"split", table.split},
+                {"secondary_index_address", table.secondary_index_address
+                                                 ? nlohmann::json{*table.secondary_index_address}
+                                                 : nlohmann::json{}},
+                {"secondary_index_values", table.secondary_index_values},
+            });
+        }
         return {
             {"instructions", context.instructions().size()},
             {"functions", context.functions().size()},
             {"references", context.references().size()},
+            {"references_by_kind", references_by_kind},
+            {"references_by_source", references_by_source},
             {"data_items", context.data().size()},
+            {"data_items_by_type", data_by_type},
             {"strings", context.strings().size()},
             {"symbols", context.symbols().size()},
+            {"symbols_by_kind", symbols_by_kind},
+            {"symbols_by_source", symbols_by_source},
             {"stack_variables", statistics.stack_variables},
+            {"stack_parameters", stack_parameters},
             {"constants", context.constant_facts().size()},
             {"bookmarks", context.bookmarks().size()},
             {"address_tables", context.address_tables().size()},
+            {"address_table_records", std::move(address_table_records)},
             {"embedded_media", context.embedded_media().size()},
             {"pdb_symbols", context.pdb_symbols().size()},
             {"pdb_types", context.pdb_types().size()},
@@ -843,6 +1013,7 @@ private:
                 {"instructions_examined", work.instructions_examined},
                 {"references_examined", work.references_examined},
                 {"functions_examined", work.functions_examined},
+                {"is_final", work.is_final},
             };
         }
         return {
@@ -889,7 +1060,7 @@ private:
                                                std::string_view started_at_utc, std::string_view finished_at_utc,
                                                std::chrono::steady_clock::duration elapsed) const {
         std::map<std::string, std::vector<std::uint64_t>, std::less<>> analyzer_times;
-        std::map<std::string, std::uint64_t, std::less<>> artifact_totals;
+        nlohmann::json artifact_totals = nlohmann::json::object();
         std::size_t artifact_measurements{};
         for (const auto& run : runs) {
             if (run.contains("analyzers") && run["analyzers"].is_array()) {
@@ -900,7 +1071,23 @@ private:
             }
             if (run.contains("artifacts") && run["artifacts"].is_object()) {
                 for (const auto& [name, count] : run["artifacts"].items()) {
-                    artifact_totals[name] += count.get<std::uint64_t>();
+                    if (count.is_number()) {
+                        artifact_totals[name] = artifact_totals.value(name, std::uint64_t{}) +
+                                                count.get<std::uint64_t>();
+                        continue;
+                    }
+                    if (!count.is_object()) {
+                        continue;
+                    }
+                    // Category maps average each stable kind independently while preserving scalar totals above.
+                    if (!artifact_totals.contains(name) || !artifact_totals[name].is_object()) {
+                        artifact_totals[name] = nlohmann::json::object();
+                    }
+                    for (const auto& [category, category_count] : count.items()) {
+                        artifact_totals[name][category] =
+                            artifact_totals[name].value(category, std::uint64_t{}) +
+                            category_count.get<std::uint64_t>();
+                    }
                 }
                 ++artifact_measurements;
             }
@@ -928,9 +1115,20 @@ private:
             });
         }
         nlohmann::json average_artifacts = nlohmann::json::object();
-        for (const auto& [name, total] : artifact_totals) {
-            average_artifacts[name] =
-                artifact_measurements == 0U ? 0.0 : static_cast<double>(total) / artifact_measurements;
+        for (const auto& [name, total] : artifact_totals.items()) {
+            if (total.is_object()) {
+                average_artifacts[name] = nlohmann::json::object();
+                for (const auto& [category, category_total] : total.items()) {
+                    average_artifacts[name][category] =
+                        artifact_measurements == 0U
+                            ? 0.0
+                            : static_cast<double>(category_total.get<std::uint64_t>()) / artifact_measurements;
+                }
+                continue;
+            }
+            average_artifacts[name] = artifact_measurements == 0U
+                                          ? 0.0
+                                          : static_cast<double>(total.get<std::uint64_t>()) / artifact_measurements;
         }
         nlohmann::json strings_oracle_runs = nlohmann::json::array();
         std::size_t strings_oracle_measurements{};
@@ -1105,6 +1303,16 @@ private:
         std::cout << "├─ ENTITY AVERAGES ────────────────────────────────────────────────────────────┤\n";
         if (summary.contains("average_artifact_counts") && summary["average_artifact_counts"].is_object()) {
             for (const auto& [name, count] : summary["average_artifact_counts"].items()) {
+                if (count.is_object()) {
+                    // Print bounded category maps inline so their Ghidra comparison remains visible in the CLI summary.
+                    std::cout << "  " << std::left << std::setw(34) << name << " categories:";
+                    for (const auto& [category, average] : count.items()) {
+                        std::cout << ' ' << category << '=' << std::fixed << std::setprecision(2)
+                                  << average.get<double>();
+                    }
+                    std::cout << '\n';
+                    continue;
+                }
                 std::cout << "│ " << std::left << std::setw(34) << name << std::right << std::fixed
                           << std::setprecision(2) << count.get<double>() << '\n';
             }

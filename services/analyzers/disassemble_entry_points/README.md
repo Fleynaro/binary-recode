@@ -22,8 +22,9 @@ Flow following includes concrete call destinations as Ghidra's
 `Disassembler.disassemble(..., true)` does; branch and fall-through work is exhausted before sorted direct call targets
 are visited, following Ghidra's deferred ordered-seed phase, and the call instruction still emits a call reference.
 After the seed batch,
-the analyzer promotes exported external entries into functions when an instruction exists at the exact address and no
-existing function body owns it, matching `EntryPointAnalyzer.doDisassembly()`. Promoted functions receive the exact
+the analyzer first snapshots all exported external entries that have exact instructions and no current function owner,
+then creates those candidates in address order, matching Ghidra's one `CreateFunctionCmd(AddressSet)` call. This lets a
+later selected entry carve its bytes back out of an earlier candidate's temporary body. Promoted functions receive the exact
 non-forwarded PE export name at their address with imported-symbol priority; if provider metadata already created that
 exact function, the analyzer applies the export name to the existing record. It repairs existing one-byte
 PE-provider and PDB-created function bodies whose entry flow completed. The repair phase mirrors Ghidra's

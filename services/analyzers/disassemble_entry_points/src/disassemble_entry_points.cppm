@@ -345,6 +345,8 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             return exported_name != exported_names.end() &&
                    context.set_function_name(entry, std::string{exported_name->second}, SymbolSource::imported);
         };
+        std::vector<Address> entries_to_create;
+        entries_to_create.reserve(external_entry_candidates.size());
         for (const Address entry : external_entry_candidates) {
             // Ghidra promotes only an exact decoded external entry that no current function body owns.
             if (!context.instructions().contains(entry)) {
@@ -360,10 +362,17 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                     continue;
                 }
                 context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
-                                                           "external_entry_is_owned_by_another_function_body",
+                                                           "external_entry_is_owned_before_candidate_batch",
                                                            owner->entry);
                 continue;
             }
+            // EntryPointAnalyzer first collects all decoded external entries with no current owner, then gives that
+            // complete set to one CreateFunctionCmd. Snapshot eligibility before creating any function: an earlier
+            // candidate can temporarily claim a later entry's bytes, but the later command must still run so
+            // CreateFunctionCmd.subtractBodyFromExisting() can carve its entry back out of that body.
+            entries_to_create.push_back(entry);
+        }
+        for (const Address entry : entries_to_create) {
             // EntryPointAnalyzer creates a function only after disassembly produced an instruction at the export.
             if (context.create_function(entry)) {
                 external_entry_function_names_applied += apply_exported_name(entry) ? 1U : 0U;

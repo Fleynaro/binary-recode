@@ -54,12 +54,15 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
   conditional jump or conditional call reaching a destination suppresses every
   candidate to that address, including an unconditional contiguous jump, when
   that conditional flow is visible in the current command's ReferenceManager.
-  The native pass mirrors this target-level guard with an invocation-local
-  cache and excludes conditional edges added after the queued callback's event
-  sequence. The edge timestamp is separate from the source instruction's code
-  timestamp because Reference can add a new relation from an already-decoded
-  instruction. This prevents later synchronous Reference work from changing
-  the earlier command's historical ReferenceManager view.
+  A queued function callback queries the live ReferenceManager when its task
+  executes; Ghidra does not preserve a reference snapshot from when
+  `functionDefined()` queued the function entry. The native function scope
+  therefore keeps the selected function entries but does not filter current
+  references by the event's earlier mutation sequence. Instruction callback
+  scopes remain tied to their code-added address sets and the event boundary
+  represented by the native manager. The edge timestamp remains separate from
+  the source instruction's code timestamp because Reference can add a new
+  relation from an already-decoded instruction.
   Java also rejects an undecoded target, a Ghidra `RefType.TERMINATOR` target (for example,
   a return), or a target whose predecessor falls through to it, matching
   `checkIfCouldHaveFallThruTo()`. The Sleigh `FlowInfo::terminal` bit also marks
@@ -114,18 +117,28 @@ Shared dependencies are documented in [`../shared/README.md`](../shared/README.m
   regression
   [`ProcessesFunctionBodyChangedCallbackForContiguousTargetDiscovery`](tests/shared_return_calls_tests.cppm)
   protects the body-change callback contract.
+- [`QueuedSharedReturnFunctionCallbackSeesLaterJumpReference`](../reference/tests/reference_tests.cppm)
+  and the Ghidra fixture [`run_ghidra_shared_return.py`](../reference/tests/data/run_ghidra_shared_return.py)
+  verify the queued-task timing directly: after `functionDefined()` queues a function callback, the fixture republishes
+  an incoming jump reference before draining Ghidra's task queue. The callback creates the jump target and applies
+  `CALL_RETURN`, so native function-scope callbacks must query the current reference set rather than filter it by the
+  older scheduling-event sequence. This behavior is fixture-verified; the latest full GTA5 run retained the same
+  function differential address set, so this is not yet a demonstrated GTA5 mismatch fix.
 - Each native instruction retains the mutation sequence of its `code_added`
   event, and each reference retains the sequence when the edge entered the
-  context. The contiguous scan uses the latest sequence in its input callback
-  so code synchronously decoded by a later Reference table callback cannot
+  context. Function callbacks run their command against current context state,
+  matching Ghidra's queued `functionDefined()` behavior. Instruction callback
+  selection retains the code-event sequence so code synchronously decoded by a later Reference table callback cannot
   leak into an earlier Shared Return invocation, even though both table
   callbacks finish inside one native Reference analyzer call. Conditional
-  incoming-flow checks also compare the edge sequence, because Reference can
-  add a new edge from an instruction that was decoded before the earlier
-  callback. The instruction callback applies that same visibility test before
-  selecting a known function from an outgoing jump edge; otherwise a late
-  computed reference can retroactively widen the old callback's contiguous
-  scan interval and create an unrelated neighboring function. An empty
+  incoming-flow checks for instruction callbacks also compare the edge
+  sequence, because Reference can add a new edge from an instruction that was
+  decoded before the earlier callback. The instruction callback applies that
+  visibility test before selecting a known function from an outgoing jump
+  edge; otherwise a late computed reference can retroactively widen the old
+  callback's contiguous scan interval and create an unrelated neighboring
+  function. A function callback instead sees references already present when
+  its queued task runs. An empty
   direct-call event list explicitly requests a full-context scan. The regression
   [`PreservesSeparateReferenceTableCallbackScopes`](tests/shared_return_calls_tests.cppm)
   verifies the temporal Listing boundary, and
@@ -292,3 +305,7 @@ The repeated-candidate lookup-cache case also checks the exact normalized body
 and verifies the live progress cache-hit count. Tests never read Markdown at
 runtime and use the real PE fixture for provider memory validation. PyGhidra scripts must use
 [`scripts/run_ghidra_python.bat`](../../../scripts/run_ghidra_python.bat).
+
+### Orphan source in a function-boundary gap
+
+The small PE in [`tests/data/shared_return_orphan_gap.asm`](tests/data/shared_return_orphan_gap.asm) verifies that the contiguous scan can discover a target from a JMP source that is decoded but not owned by a function. Ghidra's direct command queues the target creation; the follow-up function-added callback then assigns `CALL_RETURN` to the orphan source. The matched script is [`tests/data/run_ghidra_orphan_gap.py`](tests/data/run_ghidra_orphan_gap.py), and the native two-callback case is [`tests/shared_return_calls_tests.cppm`](tests/shared_return_calls_tests.cppm). Both pass. This isolates the Java contract but does not establish the callback scope that caused the GTA5 mismatch.

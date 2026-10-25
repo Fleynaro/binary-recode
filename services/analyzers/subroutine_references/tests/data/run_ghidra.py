@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 ANALYZER_NAME = "Subroutine References"
+CREATE_THUNKS_EARLY_OPTION = "Create Thunks Early"
 
 
 def address_text(address) -> str:
@@ -83,6 +84,18 @@ def direct_calls(program) -> list[tuple[int, int, str, str, bool]]:
     return sorted(rows)
 
 
+def thunk_rows(program) -> list[tuple[int, str]]:
+    """Return each local thunk entry and its direct Ghidra thunk destination."""
+    rows = []
+    for function in sorted_functions(program):
+        if not function.isThunk():
+            continue
+        destination = function.getThunkedFunction(False)
+        target = address_text(destination.getEntryPoint()) if destination is not None else "unresolved"
+        rows.append((int(function.getEntryPoint().getOffset()), target))
+    return rows
+
+
 def address_set_for_executable(program):
     """Return all executable memory ranges used as explicit disassembly seeds."""
     from ghidra.program.model.address import AddressSet
@@ -116,13 +129,16 @@ def prepare_disassembly(program) -> None:
 
 
 def configure_analysis(project, program) -> list[str]:
-    """Disable every boolean analysis option and enable only the target analyzer."""
+    """Enable only Subroutine References and its default-on early-thunk option."""
     from ghidra.framework.options import OptionType
 
     options = project.getAnalysisOptions(program)
+    analyzer_options = options.getOptions(ANALYZER_NAME)
     for option_name in options.getOptionNames():
         if options.getType(option_name) == OptionType.BOOLEAN_TYPE:
             options.setBoolean(option_name, option_name == ANALYZER_NAME)
+    # Ghidra stores this setting beneath the analyzer's option group, separately from root analyzer toggles.
+    analyzer_options.setBoolean(CREATE_THUNKS_EARLY_OPTION, True)
 
     enabled = []
     for option_name in options.getOptionNames():
@@ -170,8 +186,17 @@ def delta_section(before, after) -> list[str]:
     return lines
 
 
-def markdown(program, input_path: Path, enabled: list[str], before: set[int], before_rows, after_rows, calls) -> str:
-    """Render only call references and function state relevant to the analyzer."""
+def markdown(
+    program,
+    input_path: Path,
+    enabled: list[str],
+    before: set[int],
+    before_rows,
+    after_rows,
+    calls,
+    thunk_entries: list[tuple[int, str]],
+) -> str:
+    """Render call references, function state, and thunk classifications for the analyzer."""
     after_functions = sorted_functions(program)
     after = {entry for entry, _ in after_rows}
     created = sorted(after - before)
@@ -180,7 +205,7 @@ def markdown(program, input_path: Path, enabled: list[str], before: set[int], be
         "# Subroutine References Behavioral Fixture",
         "",
         "> Generated automatically from the MSVC x64 fixture using PyGhidra.",
-        "> All analysis options were disabled except `Subroutine References`.",
+        "> Only `Subroutine References` is enabled; its Ghidra-default `Create Thunks Early` option remains enabled.",
         "",
         "## Input",
         "",
@@ -265,6 +290,23 @@ def markdown(program, input_path: Path, enabled: list[str], before: set[int], be
     lines.extend(
         [
             "",
+            "## Thunk Functions After Analysis",
+            "",
+            "| Entry address | Thunked entry |",
+            "| --- | --- |",
+        ]
+    )
+    if thunk_entries:
+        lines.extend(
+            f"| `{address_text(program.getAddressFactory().getDefaultAddressSpace().getAddress(entry))}` | `{target}` |"
+            for entry, target in thunk_entries
+        )
+    else:
+        lines.append("| None | — |")
+
+    lines.extend(
+        [
+            "",
             "## Fixture Assertions",
             "",
             f"- **Initial non-external functions:** `{len(before)}`; **created entries:** `{len(created)}`.",
@@ -306,8 +348,15 @@ def main() -> int:
         prepare_disassembly(program)
         before = function_entries(program)
         enabled = configure_analysis(project, program)
-        if enabled != [ANALYZER_NAME]:
+        expected_enabled = sorted(
+            [ANALYZER_NAME, f"{ANALYZER_NAME}.{CREATE_THUNKS_EARLY_OPTION}"]
+        )
+        if enabled != expected_enabled:
             raise RuntimeError(f"Unexpected enabled analysis options: {enabled}")
+        if not project.getAnalysisOptions(program).getOptions(ANALYZER_NAME).getBoolean(
+            CREATE_THUNKS_EARLY_OPTION, False
+        ):
+            raise RuntimeError("Subroutine References.Create Thunks Early is not enabled")
         calls_before_analysis = direct_calls(program)
         print(f"[+] Imported {input_path}")
         print(f"[+] Enabled analysis: {', '.join(enabled)}")
@@ -316,7 +365,17 @@ def main() -> int:
         before_rows = function_rows(program)
         project.analyze(program)
         after_rows = function_rows(program)
-        report = markdown(program, input_path, enabled, before, before_rows, after_rows, calls_before_analysis)
+        thunk_entries = thunk_rows(program)
+        report = markdown(
+            program,
+            input_path,
+            enabled,
+            before,
+            before_rows,
+            after_rows,
+            calls_before_analysis,
+            thunk_entries,
+        )
         project.save(program)
         output_path.write_text(report, encoding="utf-8", newline="\n")
         print(f"[+] Wrote {output_path}")

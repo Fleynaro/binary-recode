@@ -39,6 +39,17 @@ candidate can still advance the cache even though no function is created.
 For accepted targets, CLI progress also records the cached previous/next
 entries and the jump source that last refreshed each cache, so a live oracle
 mismatch exposes the boundary decision that produced it.
+When the CLI's `trace_addresses` option selects an address, Shared Return also
+emits callback-state, scan-scope, candidate-filter, and deferred-creation
+checkpoints for it. These identify scan-set membership, decoded flow visibility,
+exact function/body ownership, the candidate decision, and the final materialize
+result. Replayed callback states are deduplicated; candidate decisions are
+persisted immediately, while scope and callback snapshots use the regular
+bounded progress-write interval. Candidate membership is looked up in the
+address-sorted candidate list so tracing a selected address does not rescan all
+jump candidates. Matching structured debug records are sent to
+OpenTelemetry only when callback state changes. The checkpoints are
+diagnostic-only and do not change candidate acceptance.
 The native scan intervals are built after known-target jumps have been repaired,
 matching `SharedReturnAnalysisCmd`'s operation order because those repairs can
 change the current function bodies.
@@ -79,6 +90,10 @@ references. The Ghidra fixture separately calls
 function. The Java command then discovers another unseeded jump in that
 function's adjacent range. The native counterpart is
 [`ScansContiguousRangesForNewJumpDestinations`](tests/shared_return_calls_tests.cppm).
+Function-added and function-body-changed callbacks also inspect the live
+listing when they execute; their scan is not capped at the event's original
+mutation sequence. [`FunctionBoundaryCallbackSeesCurrentListingState`](tests/shared_return_calls_tests.cppm)
+locks this down by adding the jump after recording the selected boundary event.
 The staged late-reference fixture verifies that a computed edge published
 after the callback remains unmodified; its native counterpart is
 [`IgnoresIncomingReferenceAddedAfterSelectedTargetCallback`](tests/shared_return_calls_tests.cppm).
@@ -103,3 +118,5 @@ Focused tests: [`tests/shared_return_calls_tests.cppm`](tests/shared_return_call
 Fixture evidence: [`tests/data/`](tests/data/)
 Shared parent APIs: [`../shared/`](../shared/)
 Port evidence: [`GHIDRA_PORT.md`](GHIDRA_PORT.md)
+
+The orphan-gap fixture in [`tests/data/shared_return_orphan_gap.asm`](tests/data/shared_return_orphan_gap.asm) and [`tests/data/run_ghidra_orphan_gap.py`](tests/data/run_ghidra_orphan_gap.py) covers a decoded JMP whose source is not inside a function. It seeds only the adjacent function boundary, observes the target creation in the first Shared Return pass, then verifies `CALL_RETURN` after the target's function-added callback. The native case is [`CreatesTargetFromOrphanJumpInGapBeforeSelectedFunction`](tests/shared_return_calls_tests.cppm). This reproduces the Java callback contract, but does not establish that the GTA5 mismatch had the same selected-address event.

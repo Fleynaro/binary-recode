@@ -291,11 +291,13 @@ TEST(WindowsResourceReferenceAnalyzerTest, FollowsLeaResourceIdsWithoutTruncatin
 /// Verifies the one-time analyzer remains disabled when its option is false.
 TEST(WindowsResourceReferenceAnalyzerTest, HonorsDisableOption) {
     auto context = load_fixture("windows_resource_reference");
+    // PE import setup can seed references before this one-time analyzer runs, so the disabled contract is no mutation.
+    const auto initial_reference_count = context.references().size();
     context.options().windows_resource_reference = false;
     CancellationToken cancellation;
     WindowsResourceReferenceAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
-    EXPECT_TRUE(context.references().empty());
+    EXPECT_EQ(context.references().size(), initial_reference_count);
 }
 
 } // namespace

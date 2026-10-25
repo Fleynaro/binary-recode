@@ -55,6 +55,7 @@ Positional invocation is also supported:
 | --allowed-errors count | Number of confirmed oracle mismatches tolerated per pass. Unexpected entries can exceed the limit immediately; body-range candidates are confirmed after the analyzer queue drains. |
 | --progress-json path | Detailed live progress report. Defaults to analyzer_progress.json in the current directory. |
 | --summary-json path | Final per-pass and averaged report. Defaults to summary.json in the current directory. |
+| --native-bookmarks-json path | Export final native bookmark addresses, categories, and comments for row-level comparison with Ghidra's `--bookmarks-json` output. |
 | --differential-report dir | Write function and string indexes with one detailed Markdown dossier per sampled mismatch, plus native-trace.jsonl. Requires the function oracle. |
 | --strings-differential-report dir | Write per-string mismatch Markdown reports without requiring a function oracle; requires --strings-oracle. |
 | --ghidra-trace path | Optional Ghidra JSONL trace to merge into the per-function dossiers. |
@@ -136,6 +137,10 @@ The final summary JSON records `functions`, `instructions`, `references`, `data_
 for each pass, plus the cache key, restored/stored state, invocation count, and serialization time. Compare those totals
 across the uncached, cold, and warm summaries. The phase cache accelerates repeated development runs; keep the selected
 analyzer list and profile identical when measuring one phase.
+
+Native summaries also break references down by kind and source, defined data by native type name, symbols by kind and
+source priority, and stack variables into parameter/local totals. These bounded category counts help locate drift
+against Ghidra's `--entity-counts-json` output without retaining large per-row payloads.
 
 During entry-point disassembly, the dashboard and progress JSON show completed and cached seeds, seeds that decoded new
 instructions, flow addresses examined, the current seed address, pending worklist addresses, and the number of decoded
@@ -315,9 +320,10 @@ After the fixture reaches zero function differences, repeat the same matched sel
 directory and a freshly generated Ghidra oracle. The Ghidra run intentionally keeps the analyzer's nested defaults;
 the differential is not a claim that the partial native port already reproduces every string or pointer reference.
 
-The `--no-create-thunks-early` override is part of the matched comparison contract: the native Subroutine References
-pass has no separate early-thunk companion pass, so leaving Ghidra's default `Create Thunks Early=true` enabled would
-compare different analyzer schedules.
+These staged baseline profiles explicitly set `options.create_thunks_early=false` and pass
+`--no-create-thunks-early` to Ghidra, preserving their earlier narrow analyzer selection. The full default profiles set
+`create_thunks_early=true`; the native manager runs the matching priority-202 callback before Shared Return Calls and
+ordinary Subroutine References.
 
 ### Stage 4: ASCII Strings
 
@@ -515,6 +521,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 |---|---|
 | all | Enables every registered analyzer and analyzer phase, including decompiler, PDB, and data-archive analyzers. Optional analyzers that need files remain inactive until their paths are configured. |
 | default | Uses the Ghidra comparison set, including Create Address Tables, Aggressive Instruction Finder, and Decompiler Switch Analysis. Decompiler Parameter ID and the optional after-code/after-data function searches remain disabled. |
+| [gta5_default_without_aif](gta5_default_without_aif.json) | GTA5 correctness profile based on `default`, with Aggressive Instruction Finder excluded; Decompiler Parameter ID and every analyzer disabled by `default` remain disabled. Instruction/event and oracle-error budgets are unbounded for a complete comparison. |
 | minimal | Enables entry-point disassembly, function-start search, reference, and subroutine_references, while disabling deep enrichment and optional analyzers. Provider function seeds remain available. |
 | [shared_return_calls](shared_return_calls.json) | Enables Create Address Tables, Disassemble Entry Points, Function Start Search, Reference, Subroutine References, and Shared Return Calls with explicit default-compatible parameters. |
 | differential_minimal | Separate full-pass baseline profile enabling only Disassemble Entry Points, Subroutine References, and Function Start Search; uses a fresh matching oracle and allows all function differences to be reported. |
@@ -601,15 +608,30 @@ editor completion and inline type/range hints.
 }
 ~~~
 
-For a focused diagnosis, add `trace_addresses` with function entries and instruction boundaries of interest. The live
-progress file records only matching `code_added`, `flow_changed`, `function_added`, and `function_changed` events in
-`trace_events`, including instruction length/fallthrough and the function's body ranges when available. A traced
+For a focused diagnosis, add `trace_addresses` with function entries, instruction boundaries, or reference destinations
+of interest. The live progress file records matching `code_added`, `flow_changed`, `function_added`, and
+`function_changed` events in `trace_events`, including instruction length/fallthrough and the function's body ranges
+when available. `reference_added` events are selected when either their source event address or a committed destination
+matches the configured list; selected reference events include bounded incoming and outgoing edge samples with source,
+destination, kind, operand, analyzer provenance, and flow metadata. Selected data mutations include their owning data
+CodeUnit metadata. Address-table additions include up to 16 pointer targets and the next cell's current data type when
+available, which helps explain where a scanned table run stopped. A traced
 `flow_changed` event also records a bounded sample of outgoing reference targets, kinds, current/original overrides,
 fallthroughs, and any target function's no-return flag. This can show which analyzer changed a call into `CALL_RETURN`
 and which target classification was visible at the time. Function snapshots also include `function_is_thunk` and,
 when classified as a thunk, `thunk_target`, while code snapshots include compact p-code opcodes and output spaces.
 Together these fields distinguish a one-instruction thunk body from an ordinary function whose flow walk stopped early
 and show which side effects the decoder exposed to thunk classification.
+
+For addresses visited by Shared Return Calls, the same progress history also includes `TRACE callback`, `TRACE scope`,
+and `TRACE candidate` checkpoints. They record whether the callback selected the address, whether it entered the
+jump-scan set, the decoded flow and target visibility, exact function/body ownership, scan ranges, candidate filter
+decision, and deferred function-creation outcome. Identical callback snapshots are deduplicated by observable state,
+ignoring scheduler sequence numbers that change during a replay. Candidate decisions are flushed immediately; scope and
+callback-state snapshots follow the normal bounded progress-write interval to avoid rewriting the full progress
+document for every selected address on large binaries. Corresponding structured debug
+logs are emitted only when the callback state changes and telemetry is enabled. This makes a missing Shared Return
+function diagnosable at the callback and candidate-filter stages without retaining full analyzer output.
 
 ~~~json
 {
@@ -646,7 +668,7 @@ profiles that set a complete option snapshot. When the same boolean appears in b
 takes precedence.
 
 The checked-in [analyzer_config.schema.json](analyzer_config.schema.json) documents the supported top-level properties,
-all analyzer selection names, all 84 AnalysisOptions fields, JSON value types, defaults, and numeric limits. Analyzer
+all analyzer selection names, all 86 AnalysisOptions fields, JSON value types, defaults, and numeric limits. Analyzer
 selection belongs under `analyzers`; analyzer parameters and non-selection behavior settings belong under `options` in
 the shipped profiles. Custom configs may use any AnalysisOptions field in `options`.
 
@@ -654,10 +676,10 @@ Useful analyzer-specific option groups include:
 
 | Analyzer family | Option fields |
 |---|---|
-| Function discovery | disassemble_entry_points, function_start_search, function_start_after_code, function_start_after_data, seed_provider_functions, allow_shared_function_body, create_only_thunks, create_stack_parameters |
+| Function discovery | disassemble_entry_points, function_start_search, function_start_after_code, function_start_after_data, seed_provider_functions, allow_shared_function_body, create_only_thunks, create_thunks_early, create_stack_parameters |
 | ASCII strings | ascii_minimum_length, ascii_alignment, ascii_end_alignment, ascii_require_null_termination, ascii_allow_middle_references, ascii_allow_existing_substrings, ascii_search_accessible_memory, ascii_model_file, ascii_force_model_reload, ascii_create_one_time |
 | Address tables | address_table_minimum_entries, address_table_alignment, address_table_pointer_alignment, address_table_pointer_shift, address_table_minimum_pointer_address, address_table_maximum_distance, address_table_index_workers, address_table_create_bookmarks, address_table_auto_label, address_table_relocation_guide, address_table_allow_offcuts |
-| Function ID | function_id_minimum_instructions, function_id_maximum_matches, fid_database_paths |
+| Function ID | function_id_minimum_instructions, function_id_maximum_matches, function_id_always_apply_labels, fid_database_paths |
 | PDB providers | pdb_path, pdb_function_rvas, pdb_msdia, pdb_universal |
 | Data archives | data_archive_paths, apply_source_language_archives, source_language |
 | Decompiler analyzers | decompiler_timeout_ms, decompiler_parameter_id, decompiler_switch_analysis |

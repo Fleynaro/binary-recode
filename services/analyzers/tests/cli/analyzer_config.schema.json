@@ -66,7 +66,7 @@
                                                                "type":  "string",
                                                                "pattern":  "^(0[xX])?[0-9a-fA-F]{1,16}$"
                                                            },
-                                                 "description":  "Optional hexadecimal addresses whose code/function mutations are recorded in the progress JSON trace_events array."
+                                                 "description":  "Optional hexadecimal addresses whose code/function mutations are recorded in trace_events; reference_added events are also selected when one of their destination addresses matches this list. Selected reference events include bounded incoming and outgoing reference samples."
                                              },
                        "analyzers":  {
                                          "oneOf":  [
@@ -412,6 +412,12 @@
                                                                                      "type":  "boolean",
                                                                                      "description":  "Boolean AnalysisOptions setting for Create Only Thunks. true enables this setting; false disables it."
                                                                                  },
+                                                          "create_thunks_early":  {
+                                                                                      "title":  "Create Thunks Early",
+                                                                                      "default":  true,
+                                                                                      "type":  "boolean",
+                                                                                      "description":  "Runs Ghidra's priority-202 thunk-only pass before ordinary Subroutine References."
+                                                                                  },
                                                           "create_stack_parameters":  {
                                                                                           "title":  "Create Stack Parameters",
                                                                                           "default":  false,
@@ -819,6 +825,12 @@
                                                                                               "maximum":  4294967295,
                                                                                               "description":  "Non-negative integer value for Function Id Maximum Matches, limited by the corresponding AnalysisOptions storage type."
                                                                                           },
+                                                          "function_id_always_apply_labels":  {
+                                                                                                  "title":  "Function Id Always Apply Labels",
+                                                                                                  "default":  false,
+                                                                                                  "type":  "boolean",
+                                                                                                  "description":  "Ghidra Function ID option. When true, apply FID symbols and bookmarks even when imported or user-defined symbols exist at the function entry."
+                                                                                              },
                                                           "decompiler_timeout_ms":  {
                                                                                         "title":  "Decompiler Timeout Ms",
                                                                                         "default":  30000,

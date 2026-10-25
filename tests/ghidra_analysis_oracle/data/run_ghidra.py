@@ -74,6 +74,7 @@ GENERATED_NAME = re.compile(r"^FUN_[0-9A-F]+\.md$")
 FUNCTIONS_JSON_NAME = "functions.json"
 STRING_INVENTORY_SCHEMA_VERSION = 1
 BOOKMARK_INVENTORY_SCHEMA_VERSION = 1
+ENTITY_COUNTS_SCHEMA_VERSION = 1
 
 
 def address_value(address: object) -> int:
@@ -100,7 +101,8 @@ def inspect_function(program: object, value: str) -> dict[str, object]:
 
     @param program Analyzed Ghidra program whose function database is queried.
     @param value Address string accepted by Python's base-aware integer parser; an optional `0x` prefix is allowed.
-    @return A compact JSON-ready record that explicitly states whether an exact function entry exists.
+    @return A compact JSON-ready record that explicitly states whether an exact function entry exists and which
+        program symbols Ghidra had attached to the address before or after analysis.
     @raises ValueError when the address is malformed or falls outside Ghidra's default address space.
     """
     from ghidra.app.cmd.function import CreateThunkFunctionCmd
@@ -125,6 +127,17 @@ def inspect_function(program: object, value: str) -> dict[str, object]:
         thunk_candidate is not None and program.getListing().getInstructionAt(thunk_candidate) is not None
     )
     is_program_entry_point = bool(program.getSymbolTable().isExternalEntryPoint(address))
+    # Names may arrive from PE/PDB import metadata before any selected analyzer runs, so retain symbol provenance
+    # beside the function state instead of attributing every observed name to the configured analyzer list.
+    symbols_at_address = [
+        {
+            "name": str(symbol.getName()),
+            "source": str(symbol.getSource()),
+            "type": str(symbol.getSymbolType()),
+            "primary": bool(symbol.isPrimary()),
+        }
+        for symbol in program.getSymbolTable().getSymbols(address)
+    ]
     function = program.getFunctionManager().getFunctionAt(address)
     if function is None:
         containing_function = program.getFunctionManager().getFunctionContaining(address)
@@ -132,6 +145,7 @@ def inspect_function(program: object, value: str) -> dict[str, object]:
         return {
             "entry_address": f"0x{offset:X}",
             "present": False,
+            "symbols_at_address": symbols_at_address,
             "program_entry_point": is_program_entry_point,
             "containing_function_entry": address_text(containing_function.getEntryPoint())
             if containing_function is not None
@@ -156,6 +170,9 @@ def inspect_function(program: object, value: str) -> dict[str, object]:
     return {
         "entry_address": address_text(function.getEntryPoint()),
         "present": True,
+        # The import-only probe uses this field to separate loader/PDB naming from names assigned by analyzers.
+        "name": str(function.getName()),
+        "symbols_at_address": symbols_at_address,
         "program_entry_point": is_program_entry_point,
         "containing_function_entry": address_text(function.getEntryPoint()),
         "is_thunk": bool(function.isThunk()),
@@ -208,7 +225,8 @@ def inspect_listing_address(program: object, value: str) -> dict[str, object]:
     @param program Ghidra program after the selected analyzers have finished.
     @param value Normalized hexadecimal address produced by `listing_probe_addresses`.
     @return JSON-ready evidence distinguishing exact instructions from interior addresses and reproducing Java's
-        `checkIfCouldHaveFallThruTo` inputs, together with references, memory, and function ownership.
+        `checkIfCouldHaveFallThruTo` inputs, together with the containing Listing CodeUnit, references, memory,
+        and function ownership.
     @raises ValueError when the address cannot be represented in the program address space.
     """
     offset = int(value, 16)
@@ -219,6 +237,40 @@ def inspect_listing_address(program: object, value: str) -> dict[str, object]:
         raise ValueError(f"Listing probe address is outside the default address space: {value}") from error
 
     listing = program.getListing()
+    code_unit = listing.getCodeUnitContaining(address)
+    code_unit_details = None
+    if code_unit is not None:
+        code_unit_details = {
+            "class": str(code_unit.getClass().getSimpleName()),
+            "start": address_text(code_unit.getMinAddress()),
+            "end": address_text(code_unit.getMaxAddress()),
+        }
+        # Data units expose datatype and definition state; instruction units have neither and stay compact.
+        if hasattr(code_unit, "getDataType"):
+            code_unit_details["data_type"] = str(code_unit.getDataType().getName())
+            code_unit_details["data_type_length"] = int(code_unit.getDataType().getLength())
+            code_unit_details["defined"] = bool(code_unit.isDefined())
+            if hasattr(code_unit, "getNumComponents"):
+                # Bounded top-level fields explain loader-owned structures without dumping unbounded nested values.
+                fields = []
+                for component_index in range(min(int(code_unit.getNumComponents()), 16)):
+                    component = code_unit.getComponent(component_index)
+                    component_value = None
+                    try:
+                        raw_value = component.getValue()
+                        component_value = str(raw_value) if raw_value is not None else None
+                    except Exception:
+                        # Composite fields can lack a scalar value; preserve their name and type for context.
+                        pass
+                    fields.append(
+                        {
+                            "name": str(component.getFieldName()),
+                            "data_type": str(component.getDataType().getName()),
+                            "length": int(component.getLength()),
+                            "value": component_value,
+                        }
+                    )
+                code_unit_details["top_level_fields"] = fields
     instruction_at = listing.getInstructionAt(address)
     instruction_containing = listing.getInstructionContaining(address)
     # An address can be a branch into the middle of an instruction; preserve the actual containing instruction and
@@ -226,6 +278,7 @@ def inspect_listing_address(program: object, value: str) -> dict[str, object]:
     selected_instruction = instruction_at if instruction_at is not None else instruction_containing
     reference_source = selected_instruction.getAddress() if selected_instruction is not None else address
     reference_manager = program.getReferenceManager()
+    relocation_table = program.getRelocationTable()
     function_manager = program.getFunctionManager()
     exact_function = function_manager.getFunctionAt(address)
     containing_function = function_manager.getFunctionContaining(address)
@@ -295,6 +348,7 @@ def inspect_listing_address(program: object, value: str) -> dict[str, object]:
 
     return {
         "address": address_text(address),
+        "code_unit": code_unit_details,
         "instruction_at_address": instruction_at is not None,
         "instruction_containing_address": instruction_containing is not None,
         "instruction": instruction,
@@ -307,6 +361,11 @@ def inspect_listing_address(program: object, value: str) -> dict[str, object]:
         if containing_function is not None
         else None,
         "external_entry_point": bool(program.getSymbolTable().isExternalEntryPoint(address)),
+        "relocation": {
+            "table_is_relocatable": bool(relocation_table.isRelocatable()),
+            "table_size": int(relocation_table.getSize()),
+            "has_relocation_at_address": bool(relocation_table.hasRelocation(address)),
+        },
         "memory_block": {
             "name": str(memory_block.getName()),
             "start": address_text(memory_block.getStart()),
@@ -395,6 +454,197 @@ def string_inventory_rows(program: object) -> list[dict[str, object]]:
     return rows
 
 
+def collect_entity_counts(program: object) -> dict[str, object]:
+    """Count final Listing and analysis entities without copying their full payloads.
+
+    @param program Ghidra program before or after the requested analyzers run.
+    @return Stable family totals and low-cardinality breakdowns for references, data, symbols, variables, and
+        bookmarks. The snapshot separates import-time state from analyzer-produced net changes.
+    @remarks These counts expose artifact families that functions.json cannot describe. Native-only transient
+        proposals and constant facts have no one-to-one persisted Ghidra table; their observable references and
+        defined-data effects are covered by the corresponding Listing families.
+    """
+    listing = program.getListing()
+    local_functions = function_rows(program)
+    function_manager = program.getFunctionManager()
+    external_function_count = 0
+    all_functions = function_manager.getFunctions(True)
+    while all_functions.hasNext():
+        if all_functions.next().isExternal():
+            external_function_count += 1
+
+    data_types: dict[str, int] = {}
+    data_iterator = listing.getDefinedData(True)
+    while data_iterator.hasNext():
+        data = data_iterator.next()
+        data_type = str(data.getDataType().getName())
+        data_types[data_type] = data_types.get(data_type, 0) + 1
+
+    reference_types: dict[str, int] = {}
+    reference_sources: dict[str, int] = {}
+    reference_iterator = program.getReferenceManager().getReferenceIterator(program.getMinAddress())
+    while reference_iterator.hasNext():
+        reference = reference_iterator.next()
+        reference_type = str(reference.getReferenceType())
+        reference_source = str(reference.getSource())
+        reference_types[reference_type] = reference_types.get(reference_type, 0) + 1
+        reference_sources[reference_source] = reference_sources.get(reference_source, 0) + 1
+
+    symbol_types: dict[str, int] = {}
+    symbol_sources: dict[str, int] = {}
+    symbol_iterator = program.getSymbolTable().getAllSymbols(True)
+    symbol_count = 0
+    while symbol_iterator.hasNext():
+        symbol = symbol_iterator.next()
+        symbol_count += 1
+        symbol_type = str(symbol.getSymbolType())
+        symbol_source = str(symbol.getSource())
+        symbol_types[symbol_type] = symbol_types.get(symbol_type, 0) + 1
+        symbol_sources[symbol_source] = symbol_sources.get(symbol_source, 0) + 1
+
+    stack_variables = 0
+    functions_with_stack_variables = 0
+    for function in local_functions:
+        function_stack_variables = 0
+        for variable in function.getAllVariables():
+            if variable.isStackVariable():
+                stack_variables += 1
+                function_stack_variables += 1
+        if function_stack_variables != 0:
+            functions_with_stack_variables += 1
+
+    bookmark_categories: dict[str, int] = {}
+    bookmark_iterator = program.getBookmarkManager().getBookmarksIterator()
+    bookmark_count = 0
+    while bookmark_iterator.hasNext():
+        bookmark = bookmark_iterator.next()
+        category = str(bookmark.getCategory())
+        bookmark_count += 1
+        bookmark_categories[category] = bookmark_categories.get(category, 0) + 1
+
+    external_entry_points = 0
+    entry_point_iterator = program.getSymbolTable().getExternalEntryPointIterator()
+    while entry_point_iterator.hasNext():
+        entry_point_iterator.next()
+        external_entry_points += 1
+
+    from ghidra.program.util import DefinedStringIterator
+
+    string_iterator = DefinedStringIterator.forProgram(program)
+    string_count = 0
+    while string_iterator.hasNext():
+        string_iterator.next()
+        string_count += 1
+
+    return {
+        # Function ID filters libraries against the program's compiler and source-language identity.
+        "program_id": {
+            "language_id": str(program.getLanguageID()),
+            "compiler_spec": str(program.getCompilerSpec().getCompilerSpecID()),
+            # ProgramDB persists source-language identities as a program option; reading the
+            # option also works on PyGhidra runtimes that do not expose interface default methods.
+            "source_language_ids": sorted(
+                source.strip()
+                for source in str(
+                    program.getOptions("Program Information").getString("Source Languages", "")
+                ).split(",")
+                if source.strip()
+            ),
+        },
+        "instructions": int(listing.getNumInstructions()),
+        "local_functions": len(local_functions),
+        "external_functions": external_function_count,
+        "references": {
+            "total": sum(reference_types.values()),
+            "by_type": dict(sorted(reference_types.items())),
+            "by_source": dict(sorted(reference_sources.items())),
+        },
+        "defined_data": {
+            "total": int(listing.getNumDefinedData()),
+            "by_data_type": dict(sorted(data_types.items())),
+        },
+        "strings": string_count,
+        "symbols": {
+            "total": symbol_count,
+            "by_type": dict(sorted(symbol_types.items())),
+            "by_source": dict(sorted(symbol_sources.items())),
+        },
+        "stack_variables": stack_variables,
+        "functions_with_stack_variables": functions_with_stack_variables,
+        "bookmarks": {"total": bookmark_count, "by_category": dict(sorted(bookmark_categories.items()))},
+        "external_entry_points": external_entry_points,
+    }
+
+
+def render_entity_counts_json(
+    input_path: Path,
+    enabled_analyzers: list[str],
+    before: dict[str, object],
+    after: dict[str, object],
+) -> str:
+    """Serialize before/after counts for entity families that lack detailed native row-level oracles.
+
+    @param input_path Executable analyzed by the current Ghidra project.
+    @param enabled_analyzers Exact analyzer names enabled in that project.
+    @param before Import-time family counts captured immediately before analysis.
+    @param after Final family counts captured after all selected analyzers complete.
+    @return Stable JSON with final counts, import baseline counts, and signed net deltas.
+    """
+    deltas: dict[str, object] = {}
+    for key, after_value in after.items():
+        # Program identity is static analysis input metadata, not a count to delta.
+        if key == "program_id":
+            continue
+        before_value = before.get(key)
+        if isinstance(after_value, int) and isinstance(before_value, int):
+            deltas[key] = after_value - before_value
+        elif isinstance(after_value, dict) and isinstance(before_value, dict):
+            after_mapping = after_value
+            before_mapping = before_value
+            if "total" in after_mapping:
+                deltas[key] = {"total": int(after_mapping["total"]) - int(before_mapping.get("total", 0))}
+                breakdown_key = next(
+                    (name for name in after_mapping if name.startswith("by_")), None
+                )
+                if breakdown_key is not None:
+                    after_breakdown = after_mapping[breakdown_key]
+                    before_breakdown = before_mapping.get(breakdown_key, {})
+                    deltas[key][breakdown_key] = {
+                        item: int(after_breakdown.get(item, 0)) - int(before_breakdown.get(item, 0))
+                        for item in sorted(set(after_breakdown) | set(before_breakdown))
+                    }
+            else:
+                deltas[key] = {
+                    item: int(after_value.get(item, 0)) - int(before_value.get(item, 0))
+                    for item in sorted(set(after_value) | set(before_value))
+                }
+    return json.dumps(
+        {
+            "schema_version": ENTITY_COUNTS_SCHEMA_VERSION,
+            "input_executable": input_path.name,
+            "enabled_analyzers": enabled_analyzers,
+            "definitions": {
+                "references": "All ReferenceManager rows, with totals split by reference kind and Ghidra source",
+                "defined_data": "All Listing CodeUnit data objects with total count split by datatype name",
+                "symbols": "All SymbolTable rows including dynamic symbols, split by symbol kind and source",
+                "stack_variables": "Stack variables returned by getAllVariables for each non-external function",
+                "external_entry_points": "Addresses returned by SymbolTable.getExternalEntryPointIterator",
+                "program_id": "Compiler and source-language identity used by Function ID library filters",
+                "native_only": [
+                    "address-table candidates are observable through references and defined data but are transient in Ghidra",
+                    "constant-propagation facts and function-candidate proposals are transient analyzer state",
+                    "embedded-media classifications have no one-to-one persisted Listing category",
+                ],
+            },
+            "before_analysis": before,
+            "after_analysis": after,
+            "net_count_changes": deltas,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+
+
 def render_string_inventory_json(
     input_path: Path,
     enabled_analyzers: list[str],
@@ -467,9 +717,17 @@ def render_bookmark_inventory_json(input_path: Path, enabled_analyzers: list[str
             {
                 "address": address_text(bookmark.getAddress()),
                 "category": str(bookmark.getCategory()),
+                "comment": str(bookmark.getComment() or ""),
+                "type": str(bookmark.getTypeString()),
             }
         )
-    bookmarks.sort(key=lambda row: (int(str(row["address"]), 16), str(row["category"])))
+    bookmarks.sort(
+        key=lambda row: (
+            int(str(row["address"]), 16),
+            str(row["category"]),
+            str(row["comment"]),
+        )
+    )
     counts_by_category = {}
     for bookmark in bookmarks:
         category = str(bookmark["category"])
@@ -656,8 +914,8 @@ def configure_analysis(
     if create_thunks_early is not None:
         if "Subroutine References" not in requested or "Subroutine References" not in available:
             raise RuntimeError("--create-thunks-early requires Subroutine References to be selected and available")
-        # This nested option controls Ghidra's separate early thunk analyzer, while the root toggle keeps normal
-        # Subroutine References enabled. The native comparison profile has no early-only companion pass.
+        # This nested option controls Ghidra's priority-202 thunk pass independently of the priority-399 normal
+        # Subroutine References callback, matching the native manager's separate early-thunk descriptor.
         options.getOptions("Subroutine References").setBoolean("Create Thunks Early", create_thunks_early)
     for name in available:
         # Set only analyzer switches; leave each selected analyzer's own
@@ -1380,6 +1638,11 @@ def parse_arguments() -> argparse.Namespace:
         help="Export all post-analysis bookmark categories and addresses to this JSON file.",
     )
     parser.add_argument(
+        "--entity-counts-json",
+        type=Path,
+        help="Export before/after counts and breakdowns for references, defined data, symbols, stack variables, and other Listing entities.",
+    )
+    parser.add_argument(
         "--analysis-only",
         action="store_true",
         help="Import and analyze the executable, then exit without creating reports or JSON.",
@@ -1432,6 +1695,8 @@ def parse_arguments() -> argparse.Namespace:
     arguments = parser.parse_args()
     if arguments.listing_probes_json is not None and arguments.listing_probe_addresses is None:
         parser.error("--listing-probes-json requires --listing-probe-addresses")
+    if arguments.analysis_only and arguments.entity_counts_json is not None:
+        parser.error("--entity-counts-json cannot be used with --analysis-only")
     return arguments
 
 
@@ -1588,12 +1853,32 @@ def main() -> int:
         strings_before = (
             string_inventory_rows(program) if arguments.strings_json is not None else []
         )
+        entity_counts_before = (
+            collect_entity_counts(program) if arguments.entity_counts_json is not None else None
+        )
 
         # Keep the exact Ghidra auto-analysis call separate from import and
         # export work so the resulting value is comparable with ReCode analysis.
         analysis_started = time.perf_counter()
         project.analyze(program)
         auto_analysis_seconds = time.perf_counter() - analysis_started
+
+        if arguments.entity_counts_json is not None:
+            # Before/after counts separate PE import state from analyzer output without storing redundant entity rows.
+            entity_counts_after = collect_entity_counts(program)
+            entity_counts_path = arguments.entity_counts_json.resolve()
+            entity_counts_path.parent.mkdir(parents=True, exist_ok=True)
+            entity_counts_path.write_text(
+                render_entity_counts_json(
+                    input_path,
+                    enabled,
+                    entity_counts_before,
+                    entity_counts_after,
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            print(f"[+] Wrote entity counts {entity_counts_path}")
 
         if arguments.bookmarks_json is not None:
             # Bookmark addresses expose analyzer products that the function inventory cannot account for.

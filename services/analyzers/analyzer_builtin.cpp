@@ -27,6 +27,7 @@ import analyzer_scalar_operand_references;
 import analyzer_shared_return_calls;
 import analyzer_stack;
 import analyzer_subroutine_references;
+import analyzer_create_thunks_early;
 import analyzer_variadic_function_signature_override;
 import analyzer_windows_pe_x86_propagate_external_parameters;
 import analyzer_windows_resource_reference;
@@ -45,9 +46,10 @@ namespace recode::analyzer {
 void register_builtin_analyzers_impl(AutoAnalysisManager& manager) {
     recode::observability::telemetry::Span span{"analysis.legacy_registry", recode::observability::telemetry::current_operation_id(),
                                           recode::observability::telemetry::SpanKind::internal, "analyzer"};
-    constexpr std::int64_t expected_builtin_count = 34;
+    constexpr std::int64_t expected_builtin_count = 35;
     const std::size_t count_before = manager.registry().analyzers().size();
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<CreateThunksEarlyAnalyzer>());
     manager.register_analyzer(std::make_unique<EmbeddedMediaAnalyzer>());
     manager.register_analyzer(std::make_unique<ApplyDataArchivesAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());

@@ -146,10 +146,25 @@ void collect_database_paths(const AnalysisContext& context, std::vector<std::fil
     return context.image().coff_header().machine == pe::Machine::amd64 ? "x86:LE:64:default" : "x86:LE:32:default";
 }
 
-/// Applies one best match using the native context's existing symbol and bookmark mutations.
-void apply_match(AnalysisContext& context, const Function& function, const fid::IdentificationResult& result) {
+/// Applies one best match unless Ghidra's trusted-symbol rule suppresses all FID markup.
+/// @param context Analysis state that owns symbols, source priorities, and bookmarks.
+/// @param function Function whose exact entry is being considered for FID markup.
+/// @param result Database matches and their score details for the function's current body hash.
+/// @return True when a trusted existing symbol suppressed the candidate's entire FID markup operation.
+/// @remarks With the default option, imported or user-defined symbols at the entry suppress FID labels and bookmarks;
+/// enabling `function_id_always_apply_labels` opts into Ghidra's override behavior.
+[[nodiscard]] bool apply_match(AnalysisContext& context, const Function& function,
+                               const fid::IdentificationResult& result) {
     if (result.names.empty()) {
-        return;
+        return false;
+    }
+    if (!context.options().function_id_always_apply_labels &&
+        std::ranges::any_of(context.symbols(), [&](const SymbolRecord& symbol) {
+            return symbol.address == function.entry &&
+                   symbol_source_priority(symbol.source) >= symbol_source_priority(SymbolSource::imported);
+        })) {
+        // Ghidra ApplyFidEntriesCommand exits before adding either labels or a bookmark for trusted entry symbols.
+        return true;
     }
     const auto limit = std::min<std::size_t>(context.options().function_id_maximum_matches, result.names.size());
     const auto multiple = result.names.size() > 1U;
@@ -165,6 +180,7 @@ void apply_match(AnalysisContext& context, const Function& function, const fid::
         static_cast<void>(context.add_bookmark(
             Bookmark{function.entry, "Function ID Analyzer", std::string(prefix) + result.names.front()}));
     }
+    return false;
 }
 
 } // namespace
@@ -190,6 +206,7 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
                    static_cast<std::int64_t>(context.options().function_id_minimum_instructions));
     span.attribute("recode.analyzer.maximum_names_per_match",
                    static_cast<std::int64_t>(context.options().function_id_maximum_matches));
+    span.attribute("recode.analyzer.always_apply_fid_labels", context.options().function_id_always_apply_labels);
     span.attribute("recode.analyzer.configured_database_path_count",
                    static_cast<std::int64_t>(context.options().fid_database_paths.size()));
     std::size_t eligible_functions{};
@@ -204,6 +221,7 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
     std::size_t cached_match_reuses{};
     std::size_t no_match_functions{};
     std::size_t matched_functions{};
+    std::size_t trusted_symbol_exclusions{};
     double best_score_sum{};
     float best_score_max{};
     bool cancelled = false;
@@ -362,7 +380,8 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
                 const auto best_score = cached->second.result->matches.front().overall_score();
                 best_score_sum += best_score;
                 best_score_max = std::max(best_score_max, best_score);
-                apply_match(context, *function, *cached->second.result);
+                trusted_symbol_exclusions +=
+                    apply_match(context, *function, *cached->second.result) ? 1U : 0U;
             } else {
                 ++no_match_functions;
             }
@@ -430,7 +449,7 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
                                                                   function->instruction_starts.end()),
                        .result = std::move(best),
                    }).first;
-        apply_match(context, *function, *cached_result->second.result);
+        trusted_symbol_exclusions += apply_match(context, *function, *cached_result->second.result) ? 1U : 0U;
     }
     context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
         .analyzer = "Function ID",
@@ -456,6 +475,8 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
     span.attribute("recode.analyzer.cached_match_reuses", static_cast<std::int64_t>(cached_match_reuses));
     span.attribute("recode.analyzer.no_match_functions", static_cast<std::int64_t>(no_match_functions));
     span.attribute("recode.analyzer.matched_functions", static_cast<std::int64_t>(matched_functions));
+    span.attribute("recode.analyzer.trusted_symbol_exclusions",
+                   static_cast<std::int64_t>(trusted_symbol_exclusions));
     span.attribute("recode.analyzer.best_score_max", best_score_max);
     span.attribute("recode.analyzer.best_score_average",
                    matched_functions == 0U ? 0.0 : best_score_sum / static_cast<double>(matched_functions));
@@ -476,6 +497,8 @@ void FunctionIdAnalyzer::analyze(AnalysisContext& context, std::span<const Analy
                                                static_cast<std::int64_t>(databases_.size())},
                               telemetry::Field{"recode.analyzer.matched_functions",
                                                static_cast<std::int64_t>(matched_functions)},
+                              telemetry::Field{"recode.analyzer.trusted_symbol_exclusions",
+                                               static_cast<std::int64_t>(trusted_symbol_exclusions)},
                               telemetry::Field{"recode.analyzer.no_match_functions",
                                                static_cast<std::int64_t>(no_match_functions)}});
 }

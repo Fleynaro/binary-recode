@@ -1188,6 +1188,7 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
     std::size_t function_disassemblies{};
     std::size_t functions_created{};
     std::size_t names_applied{};
+    std::size_t secondary_function_name_updates_skipped{};
     std::size_t signatures_applied{};
     std::size_t sample_suppressed{};
     bool cancelled = false;
@@ -1291,7 +1292,13 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
         if (!context.function_at(*address)) {
             return;
         }
-        names_applied += context.set_function_name(*address, parsed.short_name, SymbolSource::analysis) ? 1U : 0U;
+        if (primary) {
+            names_applied += context.set_function_name(*address, parsed.short_name, SymbolSource::analysis) ? 1U : 0U;
+        } else {
+            // Ghidra passes secondary demangled objects through with `isPrimary=false`; they add aliases but must not
+            // replace the function's primary symbol, since that would create name-change feedback with Function ID.
+            ++secondary_function_name_updates_skipped;
+        }
         if (!context.options().demangler_apply_function_signatures || !parsed.function) {
             return;
         }
@@ -1359,6 +1366,8 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
     span.attribute("recode.analyzer.function_disassemblies", static_cast<std::int64_t>(function_disassemblies));
     span.attribute("recode.analyzer.functions_created", static_cast<std::int64_t>(functions_created));
     span.attribute("recode.analyzer.names_applied", static_cast<std::int64_t>(names_applied));
+    span.attribute("recode.analyzer.secondary_function_name_updates_skipped",
+                   static_cast<std::int64_t>(secondary_function_name_updates_skipped));
     span.attribute("recode.analyzer.signatures_applied", static_cast<std::int64_t>(signatures_applied));
     span.attribute("recode.analyzer.cancelled", cancelled);
     const auto outcome = cancelled ? "cancelled"
@@ -1378,6 +1387,8 @@ void DemanglerMicrosoftAnalyzer::analyze(AnalysisContext& context, std::span<con
                                                static_cast<std::int64_t>(invalid_encodings)},
                               telemetry::Field{"recode.analyzer.symbols_added",
                                                static_cast<std::int64_t>(symbols_added)},
+                              telemetry::Field{"recode.analyzer.secondary_function_name_updates_skipped",
+                                               static_cast<std::int64_t>(secondary_function_name_updates_skipped)},
                               telemetry::Field{"recode.analyzer.signatures_applied",
                                                static_cast<std::int64_t>(signatures_applied)}});
     if (!samples.empty() && telemetry::enabled(telemetry::Severity::trace, "analyzer")) {

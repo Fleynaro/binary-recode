@@ -58,7 +58,6 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     std::size_t relocation_checks{};
     std::size_t relocation_matches{};
     std::size_t direct_va_targets{};
-    std::size_t translated_rva_targets{};
     std::size_t unmapped_targets{};
     std::size_t instruction_offcuts{};
     std::size_t function_offcuts{};
@@ -244,10 +243,6 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
             if (context.image().find_memory_region(*operand.value)) {
                 target = *operand.value;
                 ++direct_va_targets;
-            } else if (const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(*operand.value));
-                       translated) {
-                target = *translated;
-                ++translated_rva_targets;
             }
             if (!target || !context.image().find_memory_region(*target)) {
                 ++unmapped_targets;
@@ -300,7 +295,6 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     span.attribute("recode.analyzer.relocation_checks", static_cast<std::int64_t>(relocation_checks));
     span.attribute("recode.analyzer.relocation_matches", static_cast<std::int64_t>(relocation_matches));
     span.attribute("recode.analyzer.direct_va_targets", static_cast<std::int64_t>(direct_va_targets));
-    span.attribute("recode.analyzer.translated_rva_targets", static_cast<std::int64_t>(translated_rva_targets));
     span.attribute("recode.analyzer.unmapped_targets", static_cast<std::int64_t>(unmapped_targets));
     span.attribute("recode.analyzer.instruction_offcuts", static_cast<std::int64_t>(instruction_offcuts));
     span.attribute("recode.analyzer.function_offcuts", static_cast<std::int64_t>(function_offcuts));

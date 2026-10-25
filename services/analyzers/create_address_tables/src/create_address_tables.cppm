@@ -129,6 +129,13 @@ struct SecondaryIndex {
     return data.type == "undefined" || data.type.starts_with("undefined");
 }
 
+/// Reports whether an existing native data type has Ghidra's pointer-sharing behavior.
+/// @param data Existing code-unit model at the address being tested.
+/// @return True for explicit pointer CodeUnits and relocation-backed pointers created by Data Reference.
+[[nodiscard]] bool is_pointer_data(const DataObject& data) noexcept {
+    return data.type == "pointer" || data.type == "relocated pointer";
+}
+
 /// Describes one inclusive listing range while retaining the data categories needed by table validation.
 struct ListingRange {
     /// First address owned by the instruction or data unit.
@@ -287,7 +294,7 @@ struct ListingConflictIndex {
     /// @param context Current analysis state whose data map supplies the indexed ranges.
     void rebuild_data(const AnalysisContext& context) {
         data.ranges.clear();
-        data.ranges.reserve(context.data().size());
+        data.ranges.reserve(context.data().size() + 1U);
         for (const auto& [start, object] : context.data()) {
             const auto length = static_cast<Address>(object.size);
             // AnalysisContext normally validates data bounds; retain an overflow guard for imported snapshots.
@@ -295,8 +302,29 @@ struct ListingConflictIndex {
                 continue;
             }
             data.ranges.push_back(
-                ListingRange{start, start + length - 1U, is_undefined_data(object), object.type == "pointer"});
+                ListingRange{start, start + length - 1U, is_undefined_data(object), is_pointer_data(object)});
         }
+        const auto load_config = std::ranges::find(context.image().data_directories(), pe::DirectoryIndex::load_config,
+                                                   &pe::DataDirectory::index);
+        const auto& parsed_load_config = context.image().load_config();
+        if (load_config != context.image().data_directories().end() && parsed_load_config &&
+            parsed_load_config->available_size != 0U) {
+            const auto start = context.image().rva_to_va(load_config->rva);
+            // Ghidra 12.1.3's LoadConfigDirectory.toDataType() ends after Reserved3: 0x100 bytes for PE32+ and
+            // 0xA0 bytes for PE32. The PE declaration can be larger, but those trailing bytes are not part of its
+            // loader-created CodeUnit and remain eligible for other analysis, as in the GTA5 integration fixture.
+            const std::uint32_t ghidra_data_type_size =
+                context.image().optional_header().pe32_plus ? 0x100U : 0xA0U;
+            const auto length = static_cast<Address>(std::min(parsed_load_config->available_size,
+                                                               ghidra_data_type_size));
+            if (start && length != 0U && context.image().find_memory_region(*start, length) &&
+                length - 1U <= std::numeric_limits<Address>::max() - *start) {
+                // Native analysis only imports selected CFG pointer fields, so represent the parent CodeUnit here.
+                data.ranges.push_back(ListingRange{*start, *start + length - 1U, false, false});
+            }
+        }
+        std::sort(data.ranges.begin(), data.ranges.end(),
+                  [](const ListingRange& left, const ListingRange& right) { return left.start < right.start; });
         data.finalize();
     }
 
@@ -1298,6 +1326,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                                                        table_counters.reference_boundary_queries)}});
     };
     for (const auto& region : context.image().memory_regions()) {
+
         if (cancellation.is_cancelled()) {
             break;
         }
@@ -1362,6 +1391,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                 if (const auto table_bytes = context.image().read_memory(start, available_size)) {
                     const auto unicode_entry = first_possible_unicode_string_entry(
                         *table_bytes, static_cast<std::size_t>(candidate_size), targets.size(), pointer_size);
+
                     if (unicode_entry) {
                         targets.resize(*unicode_entry);
                         secondary_index = {};
@@ -1375,9 +1405,11 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                 table.secondary_index_address = secondary_index.address;
                 table.secondary_index_values = std::move(secondary_index.values);
                 if (!context.add_address_table(std::move(table))) {
+
                     ++duplicate_tables;
                     continue;
                 }
+
                 ++accepted_tables;
                 // AddressTable materialization changes only data bytes. The added primary range is pointer data,
                 // which preserves the pointer-tolerant conflict result while making new data coverage visible to

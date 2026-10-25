@@ -1817,6 +1817,8 @@ public:
                 return core::ReferenceKind::stack;
             case legacy::ReferenceKind::external:
                 return core::ReferenceKind::external;
+            case legacy::ReferenceKind::parameter:
+                return core::ReferenceKind::parameter;
         }
         return core::ReferenceKind::data;
     }

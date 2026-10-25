@@ -144,6 +144,39 @@ TEST(AnalyzerPipelineTest, CreatesFunctionsOnlyForExternalEntries) {
     }));
 }
 
+/// Verifies all unowned decoded external entries are selected before the first function body is materialized.
+TEST(AnalyzerPipelineTest, CreatesAdjacentExternalEntriesFromOneCandidateSnapshot) {
+    auto context = load_fixture("disassemble_entry_points", "test_external_entry_boundary.exe");
+    context.options().seed_provider_functions = false;
+    const auto find_export = [&context](std::string_view name) {
+        const auto symbol = std::find_if(context.image().exported_symbols().begin(),
+                                         context.image().exported_symbols().end(),
+                                         [name](const pe::ExportedSymbol& candidate) {
+                                             return candidate.name && *candidate.name == name;
+                                         });
+        EXPECT_NE(symbol, context.image().exported_symbols().end()) << name;
+        return symbol == context.image().exported_symbols().end() ? Address{} : symbol->address_va;
+    };
+    const Address preceding_entry = find_export("preceding_entry");
+    const Address later_entry = find_export("later_entry");
+    ASSERT_NE(preceding_entry, 0U);
+    ASSERT_NE(later_entry, 0U);
+    ASSERT_LT(preceding_entry, later_entry);
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    const Function* preceding = context.function_at(preceding_entry);
+    ASSERT_NE(preceding, nullptr);
+    const Function* later = context.function_at(later_entry);
+    ASSERT_NE(later, nullptr)
+        << "the later export was eligible before the earlier function claimed its fall-through body";
+    EXPECT_FALSE(std::ranges::any_of(preceding->body_ranges,
+                                     [later_entry](const AddressRange& range) { return range.contains(later_entry); }));
+}
+
 /// Verifies entry-point analysis leaves an unseeded executable NOP prefix undecoded before a later shared-return callback.
 TEST(AnalyzerPipelineTest, DoesNotDecodeUnseededSharedReturnTargetPrefix) {
     auto context = load_fixture("shared_return_calls");

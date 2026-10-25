@@ -26,6 +26,9 @@ UI state.
 - [`decompilation.cppm`](decompilation.cppm) stores native C, High P-Code, instruction provenance, prototype queries,
   and native High control-flow blocks and edges. These are task results, not persisted graph hypotheses.
 - [`abi_register_evidence.cppm`](abi_register_evidence.cppm) retains storage-level entry and call-boundary evidence.
+- [`reference.cppm`](reference.cppm) defines persisted flow, data, scalar, stack, external, and Ghidra-compatible
+  parameter reference kinds. Parameter references preserve the propagated argument-to-target relation emitted by
+  constant propagation; event encoding uses stable text names instead of enum ordinals.
 - [`pcode_opcode.cppm`](pcode_opcode.cppm) defines the portable P-Code operation vocabulary and conservative effect
   classifications.
 - [`test_snapshot_schema.cppm`](test_snapshot_schema.cppm) defines caller-prepared object paths, ABI bindings, arrays,

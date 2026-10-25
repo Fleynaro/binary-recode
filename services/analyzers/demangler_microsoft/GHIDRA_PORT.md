@@ -3,6 +3,8 @@
 Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
 
 - Analyzer base: `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AbstractDemanglerAnalyzer.java`.
+- Function symbol application: `Ghidra/Features/Base/src/main/java/ghidra/app/util/demangler/DemangledFunction.java#applyTo()`.
+- Function ID label application: `Ghidra/Features/FunctionID/src/main/java/ghidra/feature/fid/cmd/ApplyFidEntriesCommand.java#addFunctionLabel()`.
 - Microsoft output defaults: `Ghidra/Features/MicrosoftDemangler/src/main/java/ghidra/app/util/demangler/microsoft/MicrosoftDemanglerOptions.java`.
 - Microsoft parser package: `Ghidra/Features/MicrosoftDemangler/src/main/java/ghidra/app/util/demangler/microsoft/`.
 - Anonymous namespace canonicalization: `Ghidra/Features/MicrosoftDmang/src/main/java/mdemangler/MDMangUtils.java#createStandardAnonymousNamespaceNode()`.
@@ -83,7 +85,11 @@ The native context has no namespace tree, so the parser retains the qualified na
 function name remains the leaf. The shared model now retains Ghidra-compatible default/analysis/AI/imported/
 user-defined source ranks for symbols and signatures. The Microsoft analyzer skips default-source and
 non-global local symbols, requires an external library name, and preserves imported/user signatures on
-non-thunk functions. Name and primary-symbol setters reject lower-priority replacements. Full symbol-table
+non-thunk functions. Secondary function symbols now create demangled aliases without changing the function's primary
+name, matching `AbstractDemanglerAnalyzer.demangleNonPrimarySymbols()` and `DemangledFunction.applyTo()`; this also
+prevents a same-address Function ID label and demangled alias from repeatedly triggering conflicting function-name
+updates. The regression is covered by [`PreservesFunctionNameWhenDemanglingSecondarySymbol`](tests/demangler_microsoft_tests.cppm).
+Name and primary-symbol setters reject lower-priority replacements. Full symbol-table
 iteration ranges and alternate-symbol relationships remain outside the current model. Recoverable local
 function signatures use the current fixed-width register-storage adapter, which is not equivalent to
 Ghidra's architecture-specific parameter storage. Parsed

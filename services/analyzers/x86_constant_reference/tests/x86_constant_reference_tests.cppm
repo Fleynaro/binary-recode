@@ -75,7 +75,7 @@ TEST(X86ConstantReferenceAnalyzerTest, SelectsLatestEligibleStableRegisterFactBy
     instruction.length = 7U;
     instruction.mnemonic = "lea";
     instruction.operands = {{"rax", sleigh_runtime::OperandKind::register_value, std::nullopt},
-                            {"[0x3000]", sleigh_runtime::OperandKind::address, 0x3000U}};
+                            {"[rax + 0x3000]", sleigh_runtime::OperandKind::memory, 0x3000U}};
     instruction.pcode.push_back(
         sleigh_runtime::PcodeOp{sleigh_runtime::PcodeOpcode::copy, output_register, {}});
     ASSERT_TRUE(context.define_instruction(std::move(instruction)));
@@ -121,7 +121,7 @@ TEST(X86ConstantReferenceAnalyzerTest, IncrementallyRefreshesLeaAfterNewStableFa
     instruction.length = 7U;
     instruction.mnemonic = "lea";
     instruction.operands = {{"rax", sleigh_runtime::OperandKind::register_value, std::nullopt},
-                           {"[0x3000]", sleigh_runtime::OperandKind::address, 0x3000U}};
+                           {"[rax + 0x3000]", sleigh_runtime::OperandKind::memory, 0x3000U}};
     instruction.pcode.push_back(
         sleigh_runtime::PcodeOp{sleigh_runtime::PcodeOpcode::copy, output_register, {}});
     ASSERT_TRUE(context.define_instruction(std::move(instruction)));
@@ -162,7 +162,7 @@ TEST(X86ConstantReferenceAnalyzerTest, RefreshesLeaAfterAppendingStableFact)
     instruction.length = 7U;
     instruction.mnemonic = "lea";
     instruction.operands = {{"rax", sleigh_runtime::OperandKind::register_value, std::nullopt},
-                           {"[0x3000]", sleigh_runtime::OperandKind::address, 0x3000U}};
+                           {"[rax + 0x3000]", sleigh_runtime::OperandKind::memory, 0x3000U}};
     instruction.pcode.push_back(
         sleigh_runtime::PcodeOp{sleigh_runtime::PcodeOpcode::copy, output_register, {}});
     ASSERT_TRUE(context.define_instruction(std::move(instruction)));

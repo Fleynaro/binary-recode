@@ -189,6 +189,8 @@ enum class ReferenceKind : std::uint8_t {
     scalar,
     stack,
     external,
+    /// Ghidra parameter-storage reference proving a propagated value reaches a call argument.
+    parameter,
 };
 
 /// Distinguishes the memory access modes exposed by Ghidra's ReferenceType predicates.
@@ -257,6 +259,8 @@ struct Reference {
     ReferenceAccess access{ReferenceAccess::unspecified};
     /// Event sequence at which this edge entered the ReferenceManager model, independent of source-code age.
     std::uint64_t reference_added_sequence{};
+    /// Identifies an x86 flow-evaluator edge when comparing event chronology and reference provenance with Ghidra.
+    bool x86_constant_reference_source{};
 };
 
 /// Owns one decoded instruction and the references originating from it.
@@ -280,6 +284,11 @@ struct InstructionRecord {
     /// Records positive membership in AnalysisContext's append-only Shared Return instruction-iterator cache.
     /// This avoids repeating a hash-table insertion attempt for the same instruction in overlapping candidate walks.
     bool shared_return_instruction_iterator_cached{};
+    /// Identifies instructions introduced by Reference's deferred code discovery so later data edges can receive
+    /// the source-scoped callback Ghidra performs after that newly discovered code is analyzed.
+    bool code_added_by_reference{};
+    /// Analysis-run tag of the latest completed Reference source callback; zero means no callback has completed.
+    std::uint8_t reference_code_callback_generation{};
 };
 
 /// Represents one non-overlapping CFG block view of a function body.
@@ -639,6 +648,8 @@ struct AnalysisOptions {
     // FunctionAnalyzer's createOnlyThunks mode filters missing call targets
     // through CreateThunkFunctionCmd before scheduling function creation.
     bool create_only_thunks{};
+    /// Enables Ghidra's default-on priority-202 thunk-only callback before normal Subroutine References.
+    bool create_thunks_early{true};
     bool create_stack_parameters{};
     std::uint32_t non_return_threshold{3};
     /// Worker count for the immutable discovered no-return evidence scan; one preserves the serial reference path.
@@ -706,6 +717,8 @@ struct AnalysisOptions {
     bool address_table_auto_label{};
     bool address_table_relocation_guide{true};
     bool address_table_allow_offcuts{};
+    /// Allows Function ID to apply labels and bookmarks despite imported or user-defined entry symbols.
+    bool function_id_always_apply_labels{};
     std::uint32_t function_id_minimum_instructions{10};
     std::uint32_t function_id_maximum_matches{3};
     std::chrono::milliseconds decompiler_timeout{std::chrono::seconds(30)};
@@ -878,6 +891,8 @@ struct AnalyzerWorkProgressSnapshot {
     std::uint64_t references_examined{};
     /// Number of function records inspected by this invocation so far.
     std::uint64_t functions_examined{};
+    /// True when this snapshot closes the analyzer callback and must bypass progress throttling.
+    bool is_final{};
 };
 
 /// Receives best-effort, bounded analyzer-internal work checkpoints on the analysis thread.

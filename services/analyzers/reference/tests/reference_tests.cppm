@@ -8,10 +8,12 @@ import analyzer_ascii_strings;
 import analyzer_constant_propagation;
 import analyzer_create_address_tables;
 import analyzer_disassemble_entry_points;
+import analyzer_function_start_search;
 import analyzer_reference;
 import analyzer_shared_return_calls;
 import analyzer_subroutine_references;
 import analyzer_test_support;
+import analyzer_x86_constant_reference;
 import std;
 
 namespace recode::analyzer::tests {
@@ -64,6 +66,19 @@ namespace {
 [[nodiscard]] AnalysisContext load_reference_pointer_cell_fixture() {
     const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "reference" / "tests" / "data" /
                       "test_reference_pointer_cell.exe";
+    auto image = pe::PeLoader::load_file(path);
+    if (!image) {
+        throw std::runtime_error(image.error().message);
+    }
+    return AnalysisContext(std::move(*image), "x86-64.sla");
+}
+
+/// Loads the mixed pointer-table fixture whose code target returns an aligned string from unowned LEA/RET code.
+/// @return PE-backed context with relocation metadata for both pointer cells and exported probe data.
+/// @throws std::runtime_error when the fixture is missing or rejected by the production PE loader.
+[[nodiscard]] AnalysisContext load_reference_unowned_return_pointer_fixture() {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "reference" / "tests" / "data" /
+                      "test_reference_unowned_return_pointer.exe";
     auto image = pe::PeLoader::load_file(path);
     if (!image) {
         throw std::runtime_error(image.error().message);
@@ -253,6 +268,420 @@ TEST(ReferenceAnalyzerTest, HonorsDisabledReferencedPointerOption) {
     EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
         return reference.source == cell_symbol->address_va && reference.kind == ReferenceKind::data;
     })) << "Disabling pointer references must suppress the pointer CodeUnit and its automatic DATA relation";
+}
+
+/// Verifies address-producing LEAs do not create Reference relations or claim strings ahead of the ASCII scan.
+/// The original Ghidra Listing probe leaves both RIP-relative LEA operands without outgoing references; its separate
+/// ASCII Strings analyzer later discovers the locale name and applies the configured four-byte end alignment.
+TEST(ReferenceAnalyzerTest, LeavesLeaStringTargetsForAsciiStringsAnalyzer) {
+    auto context = load_reference_import_fixture();
+    const auto target = find_reference_fixture_literal(context, "LocaleNameToLCID");
+    ASSERT_TRUE(target.has_value()) << "The PE fixture must contain the locale API import name";
+    ASSERT_FALSE(context.image().is_executable(*target))
+        << "The Ghidra Listing oracle only observed the LEA references for this mapped data target";
+
+    // Keep the analyzer callback limited to two proven LEA sources so later ASCII discovery cannot hide this miss.
+    context.options() = {};
+    auto& options = context.options();
+    options.disassemble_entry_points = false;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.reference = true;
+    options.reference_ascii_strings = true;
+    options.reference_unicode_strings = false;
+    options.ascii_strings = true;
+    options.create_address_tables = false;
+    options.data_reference = false;
+    options.scalar_operand_references = false;
+    options.stack = false;
+    options.constant_propagation = false;
+    options.non_returning_functions = false;
+
+    // Ghidra's matched three-analyzer Listing probe finds these instructions but gives neither an outgoing reference.
+    constexpr Address first_lea_source = 0x140003DC5ULL;
+    constexpr Address second_lea_source = 0x140003DD3ULL;
+    ASSERT_TRUE(context.disassemble(first_lea_source));
+    ASSERT_TRUE(context.disassemble(second_lea_source));
+    ASSERT_EQ(context.instructions().at(first_lea_source).instruction.mnemonic, "LEA");
+    ASSERT_EQ(context.instructions().at(second_lea_source).instruction.mnemonic, "LEA");
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return (reference.source == first_lea_source || reference.source == second_lea_source) &&
+               reference.target == *target;
+    })) << "LEA address calculations must not be promoted into Listing DATA references";
+
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+        return string.address == *target;
+    });
+    ASSERT_NE(found, context.strings().end())
+        << "The independent ASCII Strings pass must discover the unclaimed mapped literal";
+    EXPECT_EQ(found->value, "LocaleNameToLCID");
+    EXPECT_EQ(found->size, 20U) << "ASCII Strings includes the terminator and three zero alignment bytes";
+}
+
+/// Verifies the integration `Entity` literal is discovered by the ASCII scan without inventing a Listing reference.
+/// The matched Ghidra three-analyzer probe leaves 0x140002090 undefined and reports no incoming edge at the final
+/// string address, so explicitly disassembling that byte range would manufacture evidence absent from the oracle.
+TEST(ReferenceAnalyzerTest, DiscoversIntegrationEntityAsAnUnreferencedAsciiString) {
+    auto context = load_reference_import_fixture();
+    const auto target = find_reference_fixture_literal(context, "Entity");
+    ASSERT_TRUE(target.has_value());
+    ASSERT_FALSE(context.image().is_executable(*target));
+
+    context.options() = {};
+    context.options().disassemble_entry_points = true;
+    context.options().function_start_search = false;
+    context.options().subroutine_references = false;
+    context.options().reference = true;
+    context.options().reference_ascii_strings = true;
+    context.options().ascii_strings = true;
+    context.options().create_address_tables = false;
+    context.options().data_reference = false;
+    context.options().scalar_operand_references = false;
+    context.options().stack = false;
+    context.options().constant_propagation = false;
+    context.options().non_returning_functions = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.target == *target && reference.source == 0x140002090ULL;
+    })) << "The undefined source bytes must not be decoded into a reference absent from Ghidra's Listing";
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+        return string.address == *target;
+    });
+    ASSERT_NE(found, context.strings().end());
+    EXPECT_EQ(found->value, "Entity");
+    EXPECT_EQ(found->size, 8U);
+}
+
+/// Verifies the later ASCII scan can expand an unclaimed same-start string to Ghidra's aligned final extent.
+/// The fixture's exported literal is four-byte aligned and its terminator is followed by three zero bytes; Ghidra's
+/// Reference phase leaves the bytes undefined, allowing StringsAnalyzer to create one 48-byte Listing string.
+TEST(ReferenceAnalyzerTest, CreatesAlignedAsciiExtentAfterReferenceLeavesStringUnclaimed) {
+    auto context = load_fixture("reference", "test_reference_ascii_alignment.exe");
+    const auto target_symbol = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name && *symbol.name == "reference_ascii_alignment_text";
+    });
+    ASSERT_NE(target_symbol, context.image().exported_symbols().end())
+        << "The fixture must expose its padded string address to the test";
+
+    context.options() = {};
+    auto& options = context.options();
+    options.disassemble_entry_points = true;
+    options.reference = true;
+    options.ascii_strings = true;
+    options.reference_ascii_strings = true;
+    options.reference_unicode_strings = true;
+    options.reference_minimum_string_length = 5U;
+    options.ascii_minimum_length = 5U;
+    options.ascii_alignment = 1U;
+    options.ascii_end_alignment = 4U;
+    options.ascii_require_null_termination = true;
+    options.ascii_allow_middle_references = true;
+    options.ascii_allow_existing_substrings = true;
+    options.ascii_search_accessible_memory = true;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.create_address_tables = false;
+    options.data_reference = false;
+    options.scalar_operand_references = false;
+    options.stack = false;
+    options.constant_propagation = false;
+    options.non_returning_functions = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+        return string.address == target_symbol->address_va;
+    });
+    ASSERT_NE(found, context.strings().end()) << "The ASCII scan must retain the exported fixture literal";
+    EXPECT_EQ(found->value, "The quick brown fox jumps over the lazy dog.");
+    EXPECT_EQ(found->size, 48U)
+        << "Ghidra's final StringData extent includes the terminator and three zero alignment bytes";
+}
+
+/// Verifies an x86 LEA reference lets Reference claim its raw string extent before ASCII alignment runs.
+/// @remarks The paired Ghidra phase probe records a 45-byte Reference string that remains 45 bytes after ASCII
+///          Strings; this guards against comparing that schedule with the no-x86 48-byte fixture above.
+TEST(ReferenceAnalyzerTest, X86ReferenceClaimsRawExtentBeforeAsciiAlignment) {
+    auto context = load_fixture("reference", "test_reference_ascii_alignment.exe");
+    const auto target_symbol = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name && *symbol.name == "reference_ascii_alignment_text";
+    });
+    ASSERT_NE(target_symbol, context.image().exported_symbols().end());
+
+    context.options() = {};
+    context.options().disassemble_entry_points = true;
+    context.options().constant_propagation = true;
+    context.options().reference = true;
+    context.options().x86_constant_reference = true;
+    context.options().ascii_strings = true;
+    context.options().ascii_end_alignment = 4U;
+
+    std::string first_writer;
+    context.set_event_observer([&](const AnalysisContext& observed, const AnalysisMutation& mutation) {
+        if (first_writer.empty() && mutation.kind == EventKind::data_added &&
+            mutation.address == target_symbol->address_va && !mutation.removed) {
+            first_writer = std::string(observed.active_analyzer_name());
+        }
+    });
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<X86ConstantReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+        return string.address == target_symbol->address_va;
+    });
+    ASSERT_NE(found, context.strings().end());
+    EXPECT_EQ(first_writer, "Reference")
+        << "the x86-derived relation is visible to Reference before the ASCII Strings pass";
+    EXPECT_EQ(found->size, 45U)
+        << "the existing Reference string prevents ASCII Strings from claiming its three trailing zero bytes";
+}
+
+/// Verifies a late x86 DATA edge on already-processed function code does not rerun Reference's string probe.
+/// @remarks The paired Ghidra late-x86 phase leaves this target undefined after Reference, adds the LEA relation in a
+///          later x86 pass, then lets ASCII Strings create the aligned 48-byte extent.
+TEST(ReferenceAnalyzerTest, DefersLateX86ReferenceToAlignedAsciiPass) {
+    auto context = load_fixture("reference", "test_reference_ascii_alignment.exe");
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto source = find_export("reference_ascii_alignment_entry");
+    const auto target = find_export("reference_ascii_alignment_text");
+    ASSERT_NE(source, context.image().exported_symbols().end());
+    ASSERT_NE(target, context.image().exported_symbols().end());
+
+    context.options() = {};
+    context.options().disassemble_entry_points = true;
+    context.options().constant_propagation = true;
+    context.options().reference = true;
+    context.options().x86_constant_reference = false;
+    context.options().ascii_strings = false;
+    {
+        AutoAnalysisManager initial_manager(context);
+        initial_manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+        initial_manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+        initial_manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+        const auto result = initial_manager.analyze();
+        ASSERT_TRUE(result.completed)
+            << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    }
+    ASSERT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& string) {
+        return string.address == target->address_va;
+    })) << "the first Reference callback sees the LEA before x86 adds its DATA relation";
+
+    // A separate manager invocation models the late manual x86 phase, unlike callbacks queued within one profile run.
+    static_cast<void>(context.begin_analysis_run());
+    Reference late_x86_reference{};
+    late_x86_reference.source = source->address_va;
+    late_x86_reference.target = target->address_va;
+    late_x86_reference.kind = ReferenceKind::data;
+    late_x86_reference.x86_constant_reference_source = true;
+    ASSERT_TRUE(context.add_reference(std::move(late_x86_reference)));
+
+    AnalysisEvent late_reference_event{};
+    late_reference_event.kind = EventKind::reference_added;
+    late_reference_event.addresses.push_back(source->address_va);
+    late_reference_event.sequence = context.latest_mutation_sequence();
+    late_reference_event.last_sequence = late_reference_event.sequence;
+    CancellationToken reference_cancellation;
+    ReferenceAnalyzer late_reference_analyzer;
+    late_reference_analyzer.analyze(context, std::span<const AnalysisEvent>(&late_reference_event, 1U),
+                                    reference_cancellation);
+    EXPECT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& string) {
+        return string.address == target->address_va;
+    })) << "late reference metadata alone does not make an old instruction a fresh Reference callback";
+
+    context.options().ascii_strings = true;
+    context.options().ascii_end_alignment = 4U;
+    CancellationToken ascii_cancellation;
+    AsciiStringsAnalyzer ascii_analyzer;
+    ascii_analyzer.analyze(context, {}, ascii_cancellation);
+
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& string) {
+        return string.address == target->address_va;
+    });
+    ASSERT_NE(found, context.strings().end());
+    EXPECT_EQ(found->size, 48U)
+        << "the later ASCII pass owns the terminator plus three zero bytes after the late x86 reference";
+}
+
+/// Verifies x86 constant references, Reference, and ASCII Strings agree on interior PARAM handling, Reference-owned
+/// short strings, and direct LEA targets after a register's earlier constant has been overwritten.
+TEST(ReferenceAnalyzerTest, ParameterInteriorReferenceProducesAlignedString) {
+    auto context = load_fixture("constant_propagation", "test_parameter_pointer_reference.exe");
+    /// Finds a named fixture export without relying on the export table's linker order.
+    /// @param name Exact export spelling emitted by the MASM fixture.
+    /// @return Matching export record, or the end iterator when the fixture is malformed.
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto entry = find_export("fixture_entry");
+    const auto text = find_export("parameter_reference_text");
+    const auto partial_text = find_export("parameter_reference_partial_text");
+    const auto partial_write = find_export("parameter_reference_partial_write");
+    const auto aligned_reference_text = find_export("parameter_reference_aligned_reference_text");
+    const auto aligned_reference_lea = find_export("parameter_reference_aligned_reference_lea");
+    const auto branch_lea = find_export("parameter_reference_branch_lea");
+    const auto lea_overwrite_text = find_export("parameter_reference_lea_overwrite_text");
+    const auto lea_overwrite_decoy = find_export("parameter_reference_lea_overwrite_decoy");
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+    ASSERT_NE(text, context.image().exported_symbols().end());
+    ASSERT_NE(partial_text, context.image().exported_symbols().end());
+    ASSERT_NE(partial_write, context.image().exported_symbols().end());
+    ASSERT_NE(aligned_reference_text, context.image().exported_symbols().end());
+    ASSERT_NE(aligned_reference_lea, context.image().exported_symbols().end());
+    ASSERT_NE(branch_lea, context.image().exported_symbols().end());
+    ASSERT_NE(lea_overwrite_text, context.image().exported_symbols().end());
+    ASSERT_NE(lea_overwrite_decoy, context.image().exported_symbols().end());
+
+    context.options() = {};
+    auto& options = context.options();
+    options.disassemble_entry_points = true;
+    options.subroutine_references = true;
+    options.constant_propagation = true;
+    options.x86_constant_reference = true;
+    options.reference = true;
+    options.ascii_strings = true;
+    options.reference_minimum_string_length = 5U;
+    options.ascii_minimum_length = 5U;
+    options.ascii_alignment = 1U;
+    options.ascii_end_alignment = 4U;
+    options.ascii_require_null_termination = true;
+    options.ascii_allow_middle_references = true;
+    options.ascii_allow_existing_substrings = true;
+    options.ascii_search_accessible_memory = true;
+    options.function_start_search = false;
+    options.data_reference = false;
+    options.scalar_operand_references = false;
+    options.stack = false;
+    options.non_returning_functions = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<X86ConstantReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    const auto pointer_adjustment_instruction = std::ranges::find_if(context.instructions(), [](const auto& item) {
+        const auto& instruction = item.second.instruction;
+        return instruction.mnemonic == "ADD" && instruction.operands.size() >= 2U &&
+               instruction.operands[0].text == "RCX" && instruction.operands[1].value == std::uint64_t{1U};
+    });
+    ASSERT_NE(pointer_adjustment_instruction, context.instructions().end())
+        << "The fixture must retain the explicit RCX pointer adjustment before the parameter call";
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == pointer_adjustment_instruction->first && reference.target == text->address_va + 1U &&
+               reference.kind == ReferenceKind::parameter && reference.operand_index == 0U &&
+               reference.analysis_source;
+    })) << "The CALL must retain the argument pointer established by ADD RCX,1";
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == partial_write->address_va && reference.target == partial_text->address_va + 1U &&
+               reference.kind == ReferenceKind::parameter && reference.operand_index == 1U &&
+               reference.analysis_source;
+    })) << "The second CALL must use RDX after MOV DL,1 and retain Ghidra's second-argument operand index";
+
+    const auto string = std::ranges::find_if(context.strings(), [&](const StringRecord& candidate) {
+        return candidate.address == text->address_va;
+    });
+    ASSERT_NE(string, context.strings().end()) << "The final Listing string must begin at the exported literal";
+    EXPECT_EQ(string->value, "The quick brown fox jumps over the lazy dog.");
+    EXPECT_EQ(string->size, 48U)
+        << "The final Listing extent includes the terminator and three zero alignment bytes";
+
+    const auto partial_string = std::ranges::find_if(context.strings(), [&](const StringRecord& candidate) {
+        return candidate.address == partial_text->address_va;
+    });
+    ASSERT_NE(partial_string, context.strings().end())
+        << "The partial-register PARAM must keep Reference from claiming a shorter same-start string";
+    EXPECT_EQ(partial_string->value, "The quick brown fox jumps over the lazy dog.");
+    EXPECT_EQ(partial_string->size, 48U)
+        << "The later ASCII scan must retain the Ghidra-aligned extent after the interior PARAM reference";
+
+    const auto reference_owned_string = std::ranges::find_if(context.strings(), [&](const StringRecord& candidate) {
+        return candidate.address == aligned_reference_text->address_va;
+    });
+    ASSERT_NE(reference_owned_string, context.strings().end())
+        << "The x86 LEA DATA reference must let Reference claim its same-start string";
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == aligned_reference_lea->address_va &&
+               reference.target == aligned_reference_text->address_va && reference.kind == ReferenceKind::data &&
+               reference.analysis_source;
+    })) << "The absolute R8 LEA after a branch must retain its own x86 DATA target";
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == aligned_reference_lea->address_va &&
+               reference.target == lea_overwrite_text->address_va && reference.kind == ReferenceKind::data &&
+               reference.analysis_source;
+    })) << "The branch's older R8 constant must not redirect the later absolute LEA";
+    EXPECT_EQ(reference_owned_string->value, "PAUSE_MENU_SHARED_COMPONENTS_MP_01");
+    EXPECT_EQ(reference_owned_string->size, 35U)
+        << "Ghidra Reference creates through the terminator, and its defined Listing extent prevents ASCII Strings "
+           "from adding the fourth-byte end padding";
+
+    const auto direct_lea_reference = std::ranges::find_if(context.references(), [&](const Reference& reference) {
+        const auto source = context.instructions().find(reference.source);
+        return reference.target == lea_overwrite_text->address_va && reference.kind == ReferenceKind::data &&
+               reference.analysis_source && source != context.instructions().end() &&
+               source->second.instruction.mnemonic == "LEA" &&
+               source->second.instruction.operands[0].text == "RDX";
+    });
+    ASSERT_NE(direct_lea_reference, context.references().end())
+        << "The x86 analyzer must use the LEA's direct target after RDX held a different stable constant";
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        const auto source = context.instructions().find(reference.source);
+        return reference.target == lea_overwrite_decoy->address_va && reference.kind == ReferenceKind::data &&
+               reference.analysis_source && source != context.instructions().end() &&
+               source->second.instruction.mnemonic == "LEA";
+    })) << "The prior RDX constant must not override the later LEA's explicit target";
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == branch_lea->address_va && reference.target == lea_overwrite_text->address_va &&
+               reference.kind == ReferenceKind::data && reference.analysis_source;
+    })) << "The branch's absolute R8 LEA must keep its own DATA target";
+    const auto lea_overwrite_string = std::ranges::find_if(context.strings(), [&](const StringRecord& candidate) {
+        return candidate.address == lea_overwrite_text->address_va;
+    });
+    ASSERT_NE(lea_overwrite_string, context.strings().end());
+    EXPECT_EQ(lea_overwrite_string->value, "LEA_TARGET_SHORT");
+    EXPECT_EQ(lea_overwrite_string->size, 17U)
+        << "Reference's LEA-created string must retain its unpadded terminator range through the ASCII scan";
 }
 
 /// Verifies Reference's independent ASCII-reference option creates the same unaligned Listing range as Ghidra and
@@ -568,6 +997,117 @@ TEST(ReferenceAnalyzerTest, DiscoversCodeFromCreateAddressTablePointerCell) {
         << "Reference's default end-alignment option is false, so its extent ends at the terminator";
 }
 
+/// Verifies Constant Reference Analysis follows a return pointer from code discovered by Reference but not owned by a
+/// Function. Ghidra's unowned-code address-set pass records the LEA-to-string edge before Reference creates its exact
+/// string extent; this guards the native event path that previously skipped code-added addresses without an owner.
+TEST(ReferenceAnalyzerTest, PropagatesReturnedStringPointerFromReferenceDiscoveredUnownedCode) {
+    auto context = load_reference_unowned_return_pointer_fixture();
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto table_symbol = find_export("reference_unowned_return_table");
+    const auto text_symbol = find_export("reference_unowned_return_text");
+    const auto seed_symbol = find_export("reference_unowned_return_table_text");
+    ASSERT_NE(table_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(text_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(seed_symbol, context.image().exported_symbols().end());
+
+    const Address table = table_symbol->address_va;
+    const auto pointer_bytes = context.image().read_memory_window(table, sizeof(Address));
+    ASSERT_TRUE(pointer_bytes);
+    ASSERT_EQ(pointer_bytes->size(), sizeof(Address));
+    Address source{};
+    for (std::size_t index = 0U; index < pointer_bytes->size(); ++index) {
+        source |= static_cast<Address>((*pointer_bytes)[index]) << (index * 8U);
+    }
+    EXPECT_TRUE(std::ranges::any_of(context.image().relocations(), [table](const auto& block) {
+        return std::ranges::any_of(block.entries, [table](const auto& relocation) {
+            return relocation.type != 0U && relocation.target_va == table;
+        });
+    })) << "The mixed table must be visible through the PE relocation guide";
+    EXPECT_FALSE(context.instructions().contains(source));
+    EXPECT_EQ(context.function_at(source), nullptr);
+
+    auto& options = context.options();
+    options.disassemble_entry_points = false;
+    options.function_start_search = false;
+    options.subroutine_references = false;
+    options.create_address_tables = true;
+    options.address_table_minimum_entries = 2U;
+    options.address_table_alignment = 4U;
+    options.address_table_pointer_alignment = 1U;
+    options.address_table_relocation_guide = true;
+    options.reference = true;
+    options.reference_align_strings = false;
+    options.ascii_strings = true;
+    options.ascii_end_alignment = 4U;
+    options.data_reference = false;
+    options.constant_propagation = true;
+    options.x86_constant_reference = true;
+
+    std::vector<std::string> source_mutation_trace;
+    context.set_event_observer([&](const AnalysisContext& observed, const AnalysisMutation& mutation) {
+        if (mutation.address != source && mutation.address != text_symbol->address_va) {
+            return;
+        }
+        source_mutation_trace.push_back("seq=" + std::to_string(mutation.sequence) +
+                                       " analyzer=" + std::string(observed.active_analyzer_name()) +
+                                       " kind=" + std::to_string(static_cast<unsigned>(mutation.kind)) +
+                                       (mutation.removed ? " removed" : " added"));
+    });
+
+    std::string constant_propagation_progress = "not invoked";
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Constant Propagation" && progress.is_final) {
+            constant_propagation_progress = progress.phase;
+        }
+    });
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<X86ConstantReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    const auto table_record = std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                                           [table](const AddressTableRecord& candidate) {
+                                               return candidate.address == table;
+                                           });
+    ASSERT_NE(table_record, context.address_tables().end());
+    ASSERT_EQ(table_record->targets.size(), 2U);
+    EXPECT_EQ(table_record->targets[0], source);
+    EXPECT_EQ(table_record->targets[1], seed_symbol->address_va);
+    ASSERT_TRUE(context.instructions().contains(source))
+        << "Reference must decode a valid executable table target without requiring a Function";
+    EXPECT_EQ(context.function_at(source), nullptr)
+        << "A pointer-table target alone must not create a Function";
+    EXPECT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == text_symbol->address_va &&
+               reference.kind == ReferenceKind::data;
+    })) << "Constant Reference Analysis must attach the returned pointer to its LEA instruction; CP progress: "
+        << constant_propagation_progress;
+
+    const auto string = std::ranges::find_if(context.strings(), [&](const StringRecord& candidate) {
+        return candidate.address == text_symbol->address_va;
+    });
+    ASSERT_NE(string, context.strings().end())
+        << "Reference must consume the constant-propagation DATA edge before the global ASCII scan";
+    EXPECT_EQ(string->value, "iostream");
+    EXPECT_EQ(string->size, 9U)
+        << "Reference's default end-alignment option is false; trailing zero padding is not part of this string. "
+        << (source_mutation_trace.empty() ? "No target mutations were observed."
+                                          : "Target mutation timeline: " +
+                                                std::accumulate(source_mutation_trace.begin(), source_mutation_trace.end(),
+                                                                std::string{}, [](std::string joined,
+                                                                                  const std::string& item) {
+                                                                    return joined.empty() ? item : joined + " | " + item;
+                                                                }));
+}
+
 /// Verifies a Reference-discovered tail jump receives the same CALL_RETURN override as Ghidra's six-analyzer run.
 /// The source has no function metadata and is reachable only through a mixed pointer table, so this checks the
 /// cross-analyzer event path that a direct Shared Return Calls unit test cannot exercise.
@@ -680,6 +1220,93 @@ TEST(ReferenceAnalyzerTest, KeepsReferenceOnlyUnknownJumpTargetUnpromoted) {
     EXPECT_EQ(jump->flow_override, FlowOverride::none);
     EXPECT_EQ(context.function_at(jump->target), nullptr)
         << "Ghidra leaves this no-metadata destination as Listing code without promoting it to a function";
+}
+
+/// Verifies a queued Shared Return function callback uses the current reference state when it finally runs.
+/// Ghidra queues function-defined work and executes its analyzer against the current Program; it does not preserve a
+/// historical ReferenceManager snapshot from when the callback was first scheduled.
+TEST(ReferenceAnalyzerTest, QueuedSharedReturnFunctionCallbackSeesLaterJumpReference) {
+    auto context = load_fixture("reference", "test_reference_shared_return_boundary.exe");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto table_symbol = find_export("reference_shared_return_mixed_table");
+    const auto previous_symbol = find_export("reference_shared_return_boundary_previous");
+    const auto next_symbol = find_export("reference_shared_return_boundary_next");
+    ASSERT_NE(table_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(previous_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(next_symbol, context.image().exported_symbols().end());
+    const auto pointer_bytes = context.image().read_memory_window(table_symbol->address_va, sizeof(Address));
+    ASSERT_TRUE(pointer_bytes);
+    Address source{};
+    for (std::size_t index = 0U; index < pointer_bytes->size(); ++index) {
+        source |= static_cast<Address>((*pointer_bytes)[index]) << (index * 8U);
+    }
+    ASSERT_FALSE(context.instructions().contains(source));
+
+    auto& options = context.options();
+    options.create_address_tables = true;
+    options.disassemble_entry_points = true;
+    options.function_start_search = true;
+    options.reference = true;
+    options.subroutine_references = true;
+    options.shared_return_calls = true;
+    options.data_reference = false;
+    options.constant_propagation = false;
+    options.address_table_minimum_entries = 2U;
+    options.address_table_alignment = 4U;
+    options.address_table_pointer_alignment = 1U;
+    options.address_table_relocation_guide = true;
+    options.shared_return_assume_contiguous_functions_only = true;
+    options.shared_return_allow_conditional_jumps = false;
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<CreateAddressTablesAnalyzer>());
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    manager.register_analyzer(std::make_unique<SharedReturnCallsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    const auto jump = std::find_if(context.references().begin(), context.references().end(),
+                                   [source](const Reference& reference) { return reference.source == source; });
+    ASSERT_NE(jump, context.references().end());
+    const Address target = jump->target;
+    ASSERT_NE(context.function_at(previous_symbol->address_va), nullptr);
+    ASSERT_NE(context.function_at(next_symbol->address_va), nullptr);
+    EXPECT_LT(previous_symbol->address_va, source);
+    EXPECT_LT(source, next_symbol->address_va);
+    EXPECT_LT(target, previous_symbol->address_va);
+    ASSERT_NE(context.instructions().find(target), context.instructions().end());
+    EXPECT_EQ(jump->kind, ReferenceKind::unconditional_jump);
+    EXPECT_EQ(jump->flow_override, FlowOverride::none)
+        << "The matched ordinary Ghidra profile also leaves the target unpromoted before a later function callback";
+    EXPECT_EQ(context.function_at(target), nullptr);
+
+    SharedReturnCallsAnalyzer shared_return;
+    CancellationToken cancellation;
+    AnalysisEvent queued_boundary_event{EventKind::function_body_changed, {next_symbol->address_va}, 1U, false};
+    queued_boundary_event.last_sequence = 1U;
+    shared_return.analyze(context, std::span<const AnalysisEvent>{&queued_boundary_event, 1U}, cancellation);
+    ASSERT_NE(context.function_at(target), nullptr)
+        << "The Ghidra function callback scans the gap and accepts this backward target";
+
+    const std::array target_added_event{AnalysisEvent{EventKind::function_added, {target},
+                                                      context.latest_mutation_sequence(), false}};
+    shared_return.analyze(context, target_added_event, cancellation);
+    const auto updated_jump = std::find_if(context.references().begin(), context.references().end(),
+                                           [source](const Reference& reference) {
+                                               return reference.source == source;
+                                           });
+    ASSERT_NE(updated_jump, context.references().end());
+    EXPECT_EQ(updated_jump->kind, ReferenceKind::unconditional_call);
+    EXPECT_EQ(updated_jump->flow_override, FlowOverride::call_return);
 }
 
 /// Verifies Reference honors Ghidra's per-table callback boundary before probing a later table's string target.
@@ -1132,7 +1759,7 @@ TEST(ReferenceAnalyzerTest, CreatesStringsFromWritableAddressTableDataReferences
     }
 }
 
-/// Verifies Reference ignores data-phase mutations because Ghidra registers it only in the instruction phase.
+/// Verifies Reference replays late instruction references but never interprets a data-only pointer source as code.
 TEST(ReferenceAnalyzerTest, IgnoresDataPhasePointerReferences) {
     auto context = load_fixture("reference");
     context.options() = {};
@@ -1166,7 +1793,8 @@ TEST(ReferenceAnalyzerTest, IgnoresDataPhasePointerReferences) {
         return string.address == *target;
     })) << "An empty Reference callback has no source range and must not scan arbitrary data pointers";
 
-    // The same relation is ignored when only the independent data and reference event kinds are reported.
+    // A reference-added event may replay an existing relation from a code unit after Constant Propagation or an
+    // architecture analyzer adds it. A standalone pointer data unit still cannot be a Reference code callback.
     const std::array<AnalysisEvent, 2> data_phase_events{
         AnalysisEvent{EventKind::data_added, {source}, 1U, false},
         AnalysisEvent{EventKind::reference_added, {source}, 2U, false},
@@ -1175,10 +1803,10 @@ TEST(ReferenceAnalyzerTest, IgnoresDataPhasePointerReferences) {
     const auto descriptor = analyzer.descriptor();
     EXPECT_TRUE(descriptor.triggers.contains(EventKind::code_added));
     EXPECT_FALSE(descriptor.triggers.contains(EventKind::data_added));
-    EXPECT_FALSE(descriptor.triggers.contains(EventKind::reference_added));
+    EXPECT_TRUE(descriptor.triggers.contains(EventKind::reference_added));
     EXPECT_FALSE(std::ranges::any_of(context.strings(), [&](const StringRecord& string) {
         return string.address == *target;
-    })) << "The separate data phase must not schedule OperandReferenceAnalyzer";
+    })) << "A data-only pointer source is not a code unit for OperandReferenceAnalyzer replay";
 }
 
 /// Verifies string creation clears only overlapped undefined Listing units and preserves both unaffected edges.
@@ -1337,6 +1965,43 @@ TEST(ReferenceAnalyzerTest, ResolvesOnlyIndexedPrecedingPathStableFacts) {
         return reference.source == source && reference.target == expected_target &&
                reference.kind == ReferenceKind::data && reference.access == ReferenceAccess::read;
     }));
+}
+
+/// Verifies a path-stable scalar is not rebased as a PE RVA when resolving a P-code memory address.
+TEST(ReferenceAnalyzerTest, DoesNotRebaseUnrelocatedPcodeFactAsPeRva) {
+    auto context = load_reference_import_fixture();
+    context.options() = {};
+    context.options().reference = true;
+    constexpr std::uint64_t scalar = 0xCCCCU;
+    const auto rebased_target = context.image().rva_to_va(static_cast<pe::Rva>(scalar));
+    ASSERT_TRUE(rebased_target.has_value());
+    ASSERT_TRUE(context.image().find_memory_region(*rebased_target));
+    EXPECT_FALSE(context.image().find_memory_region(scalar));
+
+    const auto executable = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                         [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address source = executable->start + 0x300U;
+    const sleigh_runtime::Varnode address_location{"register", 0x28U, 8U};
+    sleigh_runtime::Instruction instruction;
+    instruction.address = source;
+    instruction.length = 1U;
+    instruction.pcode.push_back(sleigh_runtime::PcodeOp{
+        sleigh_runtime::PcodeOpcode::store, std::nullopt,
+        {sleigh_runtime::Varnode{"const", 0U, 8U}, address_location, sleigh_runtime::Varnode{"const", scalar, 4U}},
+        std::nullopt, 0U, 0U});
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.create_function(source));
+    ASSERT_TRUE(context.add_constant_fact(ConstantFact{source, address_location, scalar, true, source}));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::none_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == *rebased_target &&
+               reference.kind == ReferenceKind::data;
+    })) << "Ghidra resolves p-code constants in their address space and does not reinterpret them as PE RVAs";
 }
 
 /// Verifies an unrelated code event leaves a changed instruction untouched and its exact event creates the reference.
@@ -1619,6 +2284,173 @@ TEST(ReferenceAnalyzerTest, RespectsExecuteFlagForPointerToCodeCandidates) {
     }));
 }
 
+/// Verifies Reference accepts a subroutine path containing CMOV's internal p-code CBRANCH and attaches Ghidra's
+/// `Found Code` bookmark to the instruction-derived, otherwise unowned target. The x86-derived source relation is
+/// supplied before the callback; no function-start analyzer is enabled to mask Reference's pseudo-flow decision.
+TEST(ReferenceAnalyzerTest, CreatesFoundCodeBookmarkForInstructionDerivedSubroutine) {
+    auto context = load_fixture("reference", "test_reference_found_code_bookmark.exe");
+    const auto entry = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name && *symbol.name == "reference_found_code_entry";
+    });
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+
+    context.options() = {};
+    context.options().create_analysis_bookmarks = true;
+    context.options().disassemble_entry_points = false;
+    context.options().constant_propagation = false;
+    context.options().reference = true;
+    context.options().seed_provider_functions = false;
+
+    const auto source_instruction = context.decode(entry->address_va);
+    ASSERT_TRUE(source_instruction);
+    ASSERT_EQ(source_instruction->mnemonic, "LEA");
+    ASSERT_TRUE(context.define_instruction(std::move(*source_instruction)));
+    // The deterministic MASM fixture emits seven-byte LEA, one-byte RET, then the two-instruction target.
+    const Address target = entry->address_va + 8U;
+    ASSERT_TRUE(context.image().find_memory_region(target));
+    const std::array diagnostic_addresses{target};
+    context.set_diagnostic_trace_addresses(diagnostic_addresses);
+    std::vector<std::string> trace_phases;
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Reference" && progress.phase.starts_with("TRACE reference-candidate ")) {
+            trace_phases.push_back(progress.phase);
+        }
+    });
+    Reference x86_derived_reference{entry->address_va, target, ReferenceKind::data, 1U};
+    x86_derived_reference.x86_constant_reference_source = true;
+    ASSERT_TRUE(context.add_reference(std::move(x86_derived_reference)));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    ASSERT_TRUE(context.instructions().contains(target))
+        << "Reference must validate and disassemble the target before adding its discovery bookmark";
+    const auto cmov = context.instructions().find(target + 3U);
+    ASSERT_NE(cmov, context.instructions().end()) << "the target's JMP path must reach the CMOV regression instruction";
+    EXPECT_EQ(cmov->second.instruction.mnemonic, "CMOVL");
+    EXPECT_EQ(cmov->second.instruction.flow.kind, sleigh_runtime::FlowKind::none)
+        << "CMOV's p-code CBRANCH skips an internal register write and must not reject the containing subroutine";
+    EXPECT_EQ(context.function_at(target), nullptr)
+        << "Ghidra records the Found Code bookmark without promoting this Reference target into a function";
+    EXPECT_TRUE(std::ranges::any_of(context.bookmarks(), [&](const Bookmark& bookmark) {
+        return bookmark.address == target && bookmark.category == "Found Code" &&
+               bookmark.comment == "Found code from operand reference";
+    })) << "Ghidra's OperandReferenceAnalyzer marks valid code targets reached from instructions";
+    EXPECT_TRUE(std::ranges::any_of(trace_phases, [&](const std::string& phase) {
+        return phase.find(std::format("target=0x{:X}", target)) != std::string::npos &&
+               phase.find("decision=accepted reason=pseudo_subroutine_valid") != std::string::npos;
+    })) << "address-filtered Reference diagnostics should record a validated code target";
+}
+
+/// Verifies the analyzer's accepted code bookmark survives after its target becomes a Listing instruction.
+/// The fixture's short unconditional jump reaches the next instruction. Ghidra validates the unlisted target, then
+/// disassembles it; a later pseudo-validation sees the final Listing and rejects overlap.
+TEST(ReferenceAnalyzerTest, RetainsFoundCodeBookmarkAfterAcceptedJumpTargetBecomesListed) {
+    auto context = load_fixture("reference", "test_reference_jump_to_next.exe");
+    const auto entry = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name && *symbol.name == "reference_jump_to_next_entry";
+    });
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+
+    context.options() = {};
+    context.options().create_analysis_bookmarks = true;
+    context.options().disassemble_entry_points = false;
+    context.options().constant_propagation = false;
+    context.options().reference = true;
+    context.options().seed_provider_functions = false;
+
+    const auto source_instruction = context.decode(entry->address_va);
+    ASSERT_TRUE(source_instruction);
+    ASSERT_EQ(source_instruction->mnemonic, "LEA");
+    ASSERT_TRUE(context.define_instruction(std::move(*source_instruction)));
+    const Address target = entry->address_va + 8U;
+    ASSERT_TRUE(context.image().find_memory_region(target));
+    const std::array diagnostic_addresses{target};
+    context.set_diagnostic_trace_addresses(diagnostic_addresses);
+    std::vector<std::string> trace_phases;
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Reference" && progress.phase.starts_with("TRACE reference-candidate ")) {
+            trace_phases.push_back(progress.phase);
+        }
+    });
+    Reference x86_derived_reference{entry->address_va, target, ReferenceKind::data, 1U};
+    x86_derived_reference.x86_constant_reference_source = true;
+    ASSERT_TRUE(context.add_reference(std::move(x86_derived_reference)));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    ASSERT_TRUE(context.instructions().contains(target))
+        << "Reference should disassemble the target after validating its initially unowned body";
+    EXPECT_TRUE(std::ranges::any_of(context.bookmarks(), [&](const Bookmark& bookmark) {
+        return bookmark.address == target && bookmark.category == "Found Code" &&
+               bookmark.comment == "Found code from operand reference";
+    })) << "the discovery bookmark persists after the target instruction is added to the Listing";
+    EXPECT_TRUE(std::ranges::any_of(trace_phases, [&](const std::string& phase) {
+        return phase.find(std::format("target=0x{:X}", target)) != std::string::npos &&
+               phase.find("decision=accepted reason=pseudo_subroutine_valid") != std::string::npos;
+    })) << "the first Reference validation should accept the previously unowned target";
+}
+
+/// Verifies the exact pseudo-flow gate where a conditional jump targets its own fall-through.
+TEST(ReferenceAnalyzerTest, RejectsConditionalJumpTargetEqualToFallthrough) {
+    auto context = load_fixture("reference", "test_reference_conditional_jump_to_next.exe");
+    const auto entry = std::ranges::find_if(context.image().exported_symbols(), [](const auto& symbol) {
+        return symbol.name && *symbol.name == "reference_conditional_jump_to_next_entry";
+    });
+    ASSERT_NE(entry, context.image().exported_symbols().end());
+
+    context.options() = {};
+    context.options().create_analysis_bookmarks = true;
+    context.options().disassemble_entry_points = false;
+    context.options().constant_propagation = false;
+    context.options().reference = true;
+    context.options().seed_provider_functions = false;
+
+    const auto source_instruction = context.decode(entry->address_va);
+    ASSERT_TRUE(source_instruction);
+    ASSERT_EQ(source_instruction->mnemonic, "LEA");
+    ASSERT_TRUE(context.define_instruction(std::move(*source_instruction)));
+    const Address target = entry->address_va + 8U;
+    ASSERT_TRUE(context.image().find_memory_region(target));
+    const std::array diagnostic_addresses{target};
+    context.set_diagnostic_trace_addresses(diagnostic_addresses);
+    std::vector<std::string> trace_phases;
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Reference" && progress.phase.starts_with("TRACE reference-candidate ")) {
+            trace_phases.push_back(progress.phase);
+        }
+    });
+    Reference x86_derived_reference{entry->address_va, target, ReferenceKind::data, 1U};
+    x86_derived_reference.x86_constant_reference_source = true;
+    ASSERT_TRUE(context.add_reference(std::move(x86_derived_reference)));
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<ReferenceAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    EXPECT_FALSE(context.instructions().contains(target))
+        << "Reference must not disassemble a candidate rejected by the conditional self-fall-through gate";
+    EXPECT_FALSE(std::ranges::any_of(context.bookmarks(), [&](const Bookmark& bookmark) {
+        return bookmark.address == target && bookmark.category == "Found Code";
+    })) << "rejected conditional-branch targets must not receive a Found Code bookmark";
+    EXPECT_TRUE(std::ranges::any_of(trace_phases, [&](const std::string& phase) {
+        return phase.find(std::format("target=0x{:X}", target)) != std::string::npos &&
+               phase.find("decision=rejected reason=jump_targets_own_fallthrough") != std::string::npos;
+    })) << "address diagnostics should identify the exact Ghidra pseudo-flow gate";
+}
+
 /// Verifies an address-only LEA with no Ghidra Listing reference cannot trigger Reference disassembly or invent a call target.
 TEST(ReferenceAnalyzerTest, IgnoresReferenceFreeLeaAsSubroutineTarget) {
     auto context = load_reference_discovered_calls_fixture();
@@ -1667,6 +2499,14 @@ TEST(ReferenceAnalyzerTest, DoesNotDisassembleReadAccessTargetsAsCode) {
     const Address target = executable->start;
     const Address source = data_region->start;
     ASSERT_TRUE(context.decode(target));
+    const std::array diagnostic_addresses{target};
+    context.set_diagnostic_trace_addresses(diagnostic_addresses);
+    std::vector<std::string> trace_phases;
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Reference" && progress.phase.starts_with("TRACE reference-candidate ")) {
+            trace_phases.push_back(progress.phase);
+        }
+    });
 
     // LOAD p-code ties the operand to a read so the Ghidra read/write exclusion is exercised directly.
     sleigh_runtime::Instruction source_instruction;
@@ -1688,6 +2528,10 @@ TEST(ReferenceAnalyzerTest, DoesNotDisassembleReadAccessTargetsAsCode) {
     EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
         return reference.source == source && reference.target == target && reference.access == ReferenceAccess::read;
     }));
+    EXPECT_TRUE(std::ranges::any_of(trace_phases, [&](const std::string& phase) {
+        return phase.find(std::format("target=0x{:X}", target)) != std::string::npos &&
+               phase.find("decision=rejected reason=reference_access_is_read_or_write") != std::string::npos;
+    })) << "address-filtered Reference diagnostics should identify the read-access candidate gate";
 }
 /// Verifies unrestricted repeat analysis requeues existing listing state and
 /// remains idempotent instead of reseeding only the PE entry point.
@@ -1742,6 +2586,257 @@ TEST(AnalyzerPipelineTest, IgnoresRegisterRelativeHexDisplacements) {
     EXPECT_TRUE(std::none_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
         return reference.source == executable->start + 0x300U;
     }));
+}
+
+/// Verifies constant propagation cannot turn an unknown register-relative write into a reference to PE header text.
+/// Ghidra's Listing probe for `resource_lookup` records these stores at negative register-space offsets (`0x-58` and
+/// neighbors), so the DOS-mode sentence at image address `0x140000065` is not a valid target string.
+TEST(ReferenceAnalyzerTest, DoesNotReferenceDosHeaderTextFromUnresolvedRegisterRelativeStores) {
+    auto context = load_reference_import_fixture();
+    context.options() = {};
+    context.options().constant_propagation = true;
+    context.options().reference = true;
+    context.options().reference_ascii_strings = true;
+    constexpr Address function_entry = 0x1400013F0U;
+    constexpr Address dos_stub_text = 0x140000065U;
+    ASSERT_TRUE(context.create_function(function_entry, "resource_lookup"));
+
+    ConstantPropagationAnalyzer propagation;
+    CancellationToken cancellation;
+    propagation.analyze(context, {}, cancellation);
+    ASSERT_FALSE(cancellation.is_cancelled());
+
+    ReferenceAnalyzer reference;
+    reference.analyze(context, {}, cancellation);
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [dos_stub_text](const Reference& item) {
+        return item.target == dos_stub_text && item.access == ReferenceAccess::write;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(context.strings(), [dos_stub_text](const StringRecord& item) {
+        return item.address == dos_stub_text;
+    }));
+}
+
+/// Verifies Reference consumes a Constant Propagation DATA edge to create Ghidra's short UTF-16 string.
+/// The integration fixture stores a relocated pointer through an unknown argument, so this checks the analyzer handoff
+/// from SymbolicPropogator's stored-value hook into OperandReferenceAnalyzer's string probe.
+TEST(ReferenceAnalyzerTest, CreatesUnicodeStringFromPropagatedStoredPointerReference) {
+    auto context = load_fixture("constant_propagation", "test_stored_pointer_reference.exe");
+    /// Finds an exported fixture symbol so the regression is independent of linker section placement.
+    /// @param name Exact C symbol spelling emitted by the deterministic fixture linker.
+    /// @return Exported symbol record, or the end iterator when the fixture is malformed.
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto store_entry = find_export("store_unicode_pointer_through_argument");
+    const auto target = find_export("stored_unicode_reference_text");
+    ASSERT_NE(store_entry, context.image().exported_symbols().end());
+    ASSERT_NE(target, context.image().exported_symbols().end());
+
+    context.options() = {};
+    context.options().constant_propagation = true;
+    context.options().reference = true;
+    context.options().ascii_strings = false;
+    context.options().seed_provider_functions = false;
+    ASSERT_GT(context.disassemble_flow(store_entry->address_va), 0U)
+        << "The fixture must decode a pointer load followed by a store through the caller-provided destination";
+    ASSERT_TRUE(context.create_function(store_entry->address_va));
+
+    ConstantPropagationAnalyzer propagation;
+    CancellationToken cancellation;
+    propagation.analyze(context, std::span<const AnalysisEvent>{}, cancellation);
+    ASSERT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.analysis_source && reference.target == target->address_va &&
+               reference.kind == ReferenceKind::data && context.function_containing(reference.source) != nullptr &&
+               context.function_containing(reference.source)->entry == store_entry->address_va;
+    })) << "Constant Propagation must expose the known stored pointer as a source reference";
+
+    ReferenceAnalyzer analyzer;
+    analyzer.analyze(context, std::span<const AnalysisEvent>{}, cancellation);
+
+    const auto found = std::find_if(context.strings().begin(), context.strings().end(), [&](const StringRecord& item) {
+        return item.address == target->address_va;
+    });
+    ASSERT_NE(found, context.strings().end())
+        << "Reference must inspect existing code references before deciding whether the target is a string";
+    EXPECT_EQ(found->value, "ja-JP");
+    EXPECT_EQ(found->character_width, 2U);
+    EXPECT_EQ(found->size, 12U);
+}
+
+/// Verifies the full Reference-to-ASCII sequence preserves Ghidra's later aligned string when Reference leaves it undefined.
+/// The fixture's constant-propagated stack store reaches ASCII text, while Ghidra's Reference stage leaves that target
+/// undefined and lets the whole-memory ASCII scan create a 24-byte extent including its accepted zero padding.
+TEST(ReferenceAnalyzerTest, AlignsAsciiStringAfterStoredPointerReference) {
+    auto context = load_fixture("constant_propagation", "test_stored_pointer_reference.exe");
+    /// Finds an exported fixture symbol so the regression is independent of linker section placement.
+    /// @param name Exact C symbol spelling emitted by the deterministic fixture linker.
+    /// @return Exported symbol record, or the end iterator when the fixture is malformed.
+    const auto find_export = [&](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [&](const auto& symbol) { return symbol.name && *symbol.name == name; });
+    };
+    const auto store_entry = find_export("store_pointer_through_argument");
+    const auto target = find_export("stored_reference_text");
+    ASSERT_NE(store_entry, context.image().exported_symbols().end());
+    ASSERT_NE(target, context.image().exported_symbols().end());
+
+    auto& options = context.options();
+    options = {};
+    options.constant_propagation = true;
+    options.reference = true;
+    options.ascii_strings = true;
+    options.seed_provider_functions = false;
+    ASSERT_TRUE(context.instructions().empty())
+        << "The native and Ghidra managers must begin from the same import-time Listing state";
+
+    options.disassemble_entry_points = true;
+    options.function_start_search = true;
+    options.subroutine_references = true;
+
+    struct TargetDataMutation {
+        std::string analyzer;
+        std::uint64_t sequence{};
+        std::uint32_t size{};
+        std::string type;
+    };
+    /// Delegates Reference unchanged while retaining its scheduler inputs for this regression's causal trace.
+    class TracedReferenceAnalyzer final : public Analyzer {
+    public:
+        /// Returns the wrapped analyzer's descriptor so dependency and priority scheduling remain unchanged.
+        /// @return The production Reference analyzer descriptor.
+        [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+            return implementation_.descriptor();
+        }
+
+        /// Records one callback's event kinds, then delegates the original analysis without changing its inputs.
+        /// @param analysis_context Listing and PE state supplied by the manager.
+        /// @param events Exact coalesced scheduler events received by Reference.
+        /// @param cancellation Cooperative cancellation token forwarded to Reference.
+        void analyze(AnalysisContext& analysis_context, std::span<const AnalysisEvent> events,
+                     CancellationToken& cancellation) override {
+            std::vector<std::string> input;
+            input.reserve(events.size());
+            for (const auto& event : events) {
+                input.push_back(std::string(event_name(event.kind)) + "@" + std::to_string(event.sequence) +
+                                ".." + std::to_string(event.last_sequence) + " addresses=" +
+                                std::to_string(event.addresses.size()) + " batches=" +
+                                std::to_string(event.address_batches.size()));
+            }
+            invocations.push_back(std::move(input));
+            implementation_.analyze(analysis_context, events, cancellation);
+        }
+
+        /// Preserves the production analyzer's removal behavior if the fixture ever schedules a deletion.
+        /// @param analysis_context Listing and PE state supplied by the manager.
+        /// @param events Removed scheduler events received by Reference.
+        /// @param cancellation Cooperative cancellation token forwarded to Reference.
+        void removed(AnalysisContext& analysis_context, std::span<const AnalysisEvent> events,
+                     CancellationToken& cancellation) override {
+            implementation_.removed(analysis_context, events, cancellation);
+        }
+
+        /// Names scheduler events relevant to determining why Reference revisited the stored-pointer source.
+        /// @param kind Event category emitted by the analysis context.
+        /// @return Stable diagnostic label for the event category.
+        [[nodiscard]] static std::string_view event_name(EventKind kind) noexcept {
+            switch (kind) {
+            case EventKind::code_added:
+                return "code_added";
+            case EventKind::address_table_added:
+                return "address_table_added";
+            case EventKind::constant_added:
+                return "constant_added";
+            case EventKind::external_added:
+                return "external_added";
+            case EventKind::reference_added:
+                return "reference_added";
+            default:
+                return "other";
+            }
+        }
+
+        /// Per-callback event trace retained for the final assertion diagnostic.
+        std::vector<std::vector<std::string>> invocations;
+
+    private:
+        /// Stateful production implementation whose indexes must survive repeated manager callbacks.
+        ReferenceAnalyzer implementation_;
+    };
+    std::vector<TargetDataMutation> target_mutations;
+    // This observer attributes only the fixture target's committed data writes, making the failing final extent
+    // traceable to one analyzer callback without adding hot-loop logging to production analysis.
+    context.set_event_observer([&](const AnalysisContext& observed, const AnalysisMutation& mutation) {
+        if (mutation.kind != EventKind::data_added || mutation.address != target->address_va || mutation.removed) {
+            return;
+        }
+        const auto data = observed.data().find(target->address_va);
+        if (data == observed.data().end()) {
+            return;
+        }
+        target_mutations.push_back(TargetDataMutation{std::string(observed.active_analyzer_name()), mutation.sequence,
+                                                      data->second.size, data->second.type});
+    });
+
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartFunctionAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartPostAnalyzer>());
+    manager.register_analyzer(std::make_unique<FunctionStartDataPostAnalyzer>());
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    manager.register_analyzer(std::make_unique<ConstantPropagationAnalyzer>());
+    manager.register_analyzer(std::make_unique<X86ConstantReferenceAnalyzer>());
+    auto traced_reference = std::make_unique<TracedReferenceAnalyzer>();
+    auto* reference_trace = traced_reference.get();
+    manager.register_analyzer(std::move(traced_reference));
+    manager.register_analyzer(std::make_unique<AsciiStringsAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed)
+        << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
+    ASSERT_TRUE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return reference.analysis_source && reference.target == target->address_va &&
+               reference.kind == ReferenceKind::data && context.function_containing(reference.source) != nullptr &&
+               context.function_containing(reference.source)->entry == store_entry->address_va;
+    })) << "Constant Propagation must expose the stored pointer target to the analyzer worklist";
+
+    const auto found = std::ranges::find_if(context.strings(), [&](const StringRecord& item) {
+        return item.address == target->address_va;
+    });
+    ASSERT_NE(found, context.strings().end());
+    EXPECT_EQ(found->value, "StoredReferenceTarget");
+    std::string mutation_trace;
+    for (const auto& mutation : target_mutations) {
+        mutation_trace += "\n  seq=" + std::to_string(mutation.sequence) + " analyzer=" + mutation.analyzer +
+                          " type=" + mutation.type + " size=" + std::to_string(mutation.size);
+    }
+    for (const auto& reference : context.references()) {
+        if (reference.target != target->address_va || reference.kind != ReferenceKind::data) {
+            continue;
+        }
+        const auto instruction = context.instructions().find(reference.source);
+        const auto* owner = context.function_containing(reference.source);
+        mutation_trace += "\n  target edge source=0x" + std::format("{:X}", reference.source) +
+                          " seq=" + std::to_string(reference.reference_added_sequence) +
+                          " code_seq=" + (instruction == context.instructions().end()
+                                               ? std::string{"<none>"}
+                                               : std::to_string(instruction->second.code_added_sequence)) +
+                          " by_reference=" + (instruction != context.instructions().end() &&
+                                                       instruction->second.code_added_by_reference
+                                                   ? "true"
+                                                   : "false") +
+                          " owner=" + (owner == nullptr ? "<none>" : std::format("0x{:X}", owner->entry));
+    }
+    for (std::size_t invocation_index = 0U; invocation_index < reference_trace->invocations.size(); ++invocation_index) {
+        mutation_trace += "\n  Reference invocation " + std::to_string(invocation_index + 1U) + ":";
+        for (const auto& event : reference_trace->invocations[invocation_index]) {
+            mutation_trace += " " + event;
+        }
+    }
+    EXPECT_EQ(found->size, 24U)
+        << "Ghidra's ASCII Strings pass includes the terminator and two accepted alignment bytes. Target writes:"
+        << (mutation_trace.empty() ? " <none>" : mutation_trace);
 }
 
 } // namespace

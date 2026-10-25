@@ -45,6 +45,7 @@
 | --- | --- | --- |
 | `0x0000000140001000` | `FUN_140001000` | Post-target stack state |
 | `0x0000000140001058` | `entry` | Post-target stack state |
+| `0x0000000140001090` | `FUN_140001090` | Post-target stack state |
 
 #### Stack variables
 
@@ -54,6 +55,8 @@
 | `0x0000000140001000` | `FUN_140001000` | `local_res18` | `Stack[0x18]:4` | `undefined4` | Post-target stack state |
 | `0x0000000140001000` | `FUN_140001000` | `local_res20` | `Stack[0x20]:8` | `undefined8` | Post-target stack state |
 | `0x0000000140001000` | `FUN_140001000` | `local_res8` | `Stack[0x8]:1` | `undefined1` | Post-target stack state |
+| `0x0000000140001090` | `FUN_140001090` | `local_10` | `Stack[-0x10]:4` | `undefined4` | Post-target stack state |
+| `0x0000000140001090` | `FUN_140001090` | `local_18` | `Stack[-0x18]:4` | `undefined4` | Post-target stack state |
 
 #### Stack references
 
@@ -70,6 +73,9 @@
 | `0x0000000140001000` | `FUN_140001000` | `0x000000014000103A` | `Stack[0x8]` | Post-target stack state |
 | `0x0000000140001000` | `FUN_140001000` | `0x000000014000103F` | `Stack[0x18]` | Post-target stack state |
 | `0x0000000140001000` | `FUN_140001000` | `0x0000000140001049` | `Stack[0x10]` | Post-target stack state |
+| `0x0000000140001090` | `FUN_140001090` | `0x0000000140001097` | `Stack[-0x18]` | Post-target stack state |
+| `0x0000000140001090` | `FUN_140001090` | `0x000000014000109B` | `Stack[-0x18]` | Post-target stack state |
+| `0x0000000140001090` | `FUN_140001090` | `0x00000001400010A4` | `Stack[-0x10]` | Post-target stack state |
 
 ## Delta
 
@@ -80,11 +86,13 @@ The target boundary is `project.analyze(program)`. Existing functions, variables
 | Change | Entry | Name |
 | --- | --- | --- |
 | Added | `0x0000000140001000` | `FUN_140001000` |
+| Added | `0x0000000140001090` | `FUN_140001090` |
 ### Stack variable delta
 
 | Change | Function entry | Function | Name | Storage | Data type |
 | --- | --- | --- | --- | --- | --- |
 | Added | `0x0000000140001000` | `FUN_140001000` | `local_res8` | `Stack[0x8]:1` | `undefined1` |
+| Added | `0x0000000140001090` | `FUN_140001090` | `local_18` | `Stack[-0x18]:4` | `undefined4` |
 ### Stack reference delta
 
 | Change | Function entry | Function | Source | Target |
@@ -100,8 +108,11 @@ The target boundary is `project.analyze(program)`. Existing functions, variables
 | Added | `0x0000000140001000` | `FUN_140001000` | `0x000000014000103A` | `Stack[0x8]` |
 | Added | `0x0000000140001000` | `FUN_140001000` | `0x000000014000103F` | `Stack[0x18]` |
 | Added | `0x0000000140001000` | `FUN_140001000` | `0x0000000140001049` | `Stack[0x10]` |
+| Added | `0x0000000140001090` | `FUN_140001090` | `0x0000000140001097` | `Stack[-0x18]` |
+| Added | `0x0000000140001090` | `FUN_140001090` | `0x000000014000109B` | `Stack[-0x18]` |
+| Added | `0x0000000140001090` | `FUN_140001090` | `0x00000001400010A4` | `Stack[-0x10]` |
 
 ### Delta conclusion
 
-- **Exact stack delta rows:** `13`.
+- **Exact stack delta rows:** `18`.
 - Stack references and variables are reported from Ghidra's listing and function model; source-level local names are not assumed.

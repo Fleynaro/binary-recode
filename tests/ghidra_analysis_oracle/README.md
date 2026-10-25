@@ -92,6 +92,13 @@ scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@
 The JSON distinguishes a missing instruction from an address in the middle of
 another instruction. `java_guard_could_fall_through` is diagnostic evidence
 after analysis; it does not claim which analyzer originally created a function.
+Data CodeUnit probes also include the datatype length and up to 16 top-level
+field names, datatypes, lengths, and scalar values. This bounded structure view
+helps explain when Ghidra's loader-owned data blocks a native analyzer candidate.
+Every listing probe also records whether Ghidra treats the loaded program as
+relocatable, the relocation count, and whether a relocation begins at the exact
+probe address. This separates a PE's mere possession of base-relocation rows
+from the relocation-table guard that `AddressTable.getEntry()` actually uses.
 
 The `--shared-return-trace-owner`, `--shared-return-trace-source`, and
 `--shared-return-trace-target` flags set the corresponding properties read by
@@ -323,10 +330,20 @@ results.
   fails, its count is `null` and `call_relationship_errors` explains which
   direction could not be read; this is distinct from a confirmed zero.
 - `--bookmarks-json <path>` optionally exports every post-analysis bookmark
-  address and category, along with category counts. This exposes analyzer
-  products such as Aggressive Instruction Finder discoveries that do not
-  necessarily create functions, so native and Ghidra runs can compare those
-  outputs directly.
+  address, category, bookmark type, and comment, along with category counts.
+  This exposes analyzer products such as Aggressive Instruction Finder
+  discoveries that do not necessarily create functions, so native and Ghidra
+  runs can compare those outputs directly.
+- `--entity-counts-json <path>` optionally captures compact before-analysis
+  and after-analysis counts for instructions, local/external functions,
+  references by kind and source, defined data by datatype, strings, symbols by
+  type and source, stack variables, bookmarks by category, and external entry
+  points. It also captures the Ghidra language, compiler specification, and
+  source-language IDs used by Function ID database filters. Its `net_count_changes` section separates import-time state from
+  aggregate analyzer output. These aggregate counts are diagnostic evidence;
+  exact parity for a family requires comparing its row-level inventory when
+  available. Native-only transient facts such as constant propagation values
+  and function-candidate proposals have no matching persistent Ghidra table.
 
 The JSON object also records `schema_version`, generation time, input path,
 SHA-256, executable format, language ID, and total function count. Function

@@ -6,6 +6,8 @@ associated with that exact branch, adds computed-jump references, and rebuilds
 the owner body after each table. Textual switch labels are not used as target
 evidence because they can belong to another dispatch in the same function.
 The analyzer does not infer targets from ABI conventions or a hardcoded fixture table.
+If a recovered table includes executable destinations outside the owner's body envelope, the analyzer rejects the whole
+table; otherwise plausible local destinations from a speculative table walk could merge unrelated body ranges.
 
 It uses Ghidra's `CODE_ANALYSIS` scheduling priority (`400`). This lets switch recovery inspect established function
 bodies before late speculative analyzers such as Aggressive Instruction Finder.
@@ -16,8 +18,8 @@ before the analyzer checks the function's remaining dispatches. Bounded progress
 instruction count and candidate functions examined, so the CLI remains informative during large passes.
 
 - [`src/decompiler_switch_analysis.cppm`](src/decompiler_switch_analysis.cppm) contains the declaration and implementation.
-- [`tests/decompiler_switch_analysis_tests.cppm`](tests/decompiler_switch_analysis_tests.cppm) covers parser behavior, a dense switch fixture, both recovered `memset` tables, and exact Ghidra body ranges for the integration executable's switch functions.
-- [`tests/data/`](tests/data/) contains the original switch fixture and report.
+- [`tests/decompiler_switch_analysis_tests.cppm`](tests/decompiler_switch_analysis_tests.cppm) covers parser behavior, dense and fragmented-body switch fixtures, an eight-case and a 127-entry call-bearing switch, both recovered `memset` tables, exact Ghidra body ranges for integration switch functions, and a GTA5-shaped malformed-map regression.
+- [`tests/data/`](tests/data/) contains native/Ghidra fixtures for ordinary dispatch, a 127-entry call-bearing table in executable memory, and incomplete GTA5-shaped selector maps.
 - [`CMakeLists.txt`](CMakeLists.txt) defines the library and test target.
 - [`build.bat`](build.bat) selects the focused build from `build.bat`.
 - [`../../decompiler/README.md`](../../decompiler/README.md) documents the frontend.

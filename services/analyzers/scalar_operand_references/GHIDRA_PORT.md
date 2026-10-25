@@ -27,8 +27,9 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 ## Behavior Transferred
 
 - **Complete within the current PE mapped-address path:** the analyzer examines immediate/address operands, rejects
-  absent values, known numeric sentinels, and small values without relocation evidence, then resolves a mapped VA or
-  an RVA converted to a preferred image VA.
+  absent values, known numeric sentinels, and small values without relocation evidence, then accepts the operand only
+  when its value is already a mapped program-space address. Raw scalar values are not rebased from PE RVA to preferred
+  VA; Ghidra's ScalarOperandAnalyzer.addReference() resolves an address-space offset directly.
 - **Complete within the modeled reference contract:** a target inside an instruction or away from a function entry is
   rejected. Existing operand references and matching control-flow references retain precedence over a speculative
   scalar reference. Added references keep the source instruction and operand index.
@@ -44,7 +45,7 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 
 ## Differences, Omissions, and Risks
 
-- **Partial address-space support:** native candidates are mapped PE VAs or RVAs. Ghidra probes its address factory's
+- **Partial address-space support:** native candidates are mapped PE VAs only. Ghidra probes its address factory's
   spaces and excludes overlay spaces; native `AnalysisContext` does not expose that complete address-space model.
 - **Not transferred:** Ghidra's `checkForJumpTable()` can use `AddressTable.getEntry()` to salvage offset references
   from selected computed-jump offcuts. The native scalar analyzer rejects the offcut; address-table recovery is a
@@ -59,5 +60,8 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 - The focused fixture test checks positive mapped references and small/address-like negative controls. The additional
   synthetic overlap test protects the optimized offcut lookup. Run both through
   `cmd /c build.bat scalar_operand_references --test`.
+- ScalarOperandReferencesIntegrationTest.DoesNotRebaseUnrelocatedScalarAsPeRva verifies that an immediate equal to
+  an image RVA does not produce a reference to the preferred-base address, matching Ghidra's direct address-space
+  lookup.
 - Follow-up parity work should compare general symbol-space behavior and jump-table offset salvage against Ghidra
   before claiming broader compatibility. Do not infer full Java equivalence from these PE fixtures.

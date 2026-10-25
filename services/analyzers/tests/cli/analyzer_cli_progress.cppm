@@ -51,6 +51,8 @@ export namespace recode::analyzer::cli {
             return "stack";
         case ReferenceKind::external:
             return "external";
+        case ReferenceKind::parameter:
+            return "parameter";
     }
     return "unknown";
 }
@@ -64,6 +66,19 @@ export namespace recode::analyzer::cli {
             return "none";
         case FlowOverride::call_return:
             return "CALL_RETURN";
+    }
+    return "unknown";
+}
+
+/// Formats a memory-access direction for reference rows retained in address-scoped traces.
+/// @param access Access-direction evidence attached to a native listing reference.
+/// @return Stable English label suitable for progress JSON consumers.
+[[nodiscard]] std::string_view trace_reference_access_label(ReferenceAccess access) noexcept {
+    switch (access) {
+        case ReferenceAccess::unspecified: return "unspecified";
+        case ReferenceAccess::read: return "read";
+        case ReferenceAccess::write: return "write";
+        case ReferenceAccess::read_write: return "read_write";
     }
     return "unknown";
 }
@@ -118,6 +133,8 @@ public:
             analyzer_work_progress_.reset();
             artifact_counts_.clear();
             progress_history_.clear();
+            trace_checkpoint_keys_.clear();
+            trace_checkpoint_key_order_.clear();
             function_event_history_.clear();
             trace_event_history_.clear();
             live_body_candidate_entries_.clear();
@@ -214,8 +231,19 @@ public:
         std::scoped_lock lock{mutex_};
         const bool analyzer_changed = !analyzer_work_progress_ ||
                                       analyzer_work_progress_->analyzer != progress.analyzer;
+        const bool trace_checkpoint = progress.phase.starts_with("TRACE ");
+        const bool important_trace_checkpoint = progress.phase.starts_with("TRACE candidate");
+        if (trace_checkpoint && !remember_trace_checkpoint_locked(progress.phase)) {
+            // Repeated callback snapshots with only a new scheduler sequence do not add decision evidence. Keep the
+            // latest live counters while leaving the bounded history and disk writer alone.
+            analyzer_work_progress_ = progress;
+            update_elapsed_locked();
+            write_progress_throttled_locked(false);
+            return;
+        }
         constexpr auto minimum_publish_interval = std::chrono::seconds{1};
-        if (!analyzer_changed && last_analyzer_work_publish_ != std::chrono::steady_clock::time_point{} &&
+        if (!progress.is_final && !trace_checkpoint && !analyzer_changed &&
+            last_analyzer_work_publish_ != std::chrono::steady_clock::time_point{} &&
             observed_at - last_analyzer_work_publish_ < minimum_publish_interval) {
             // Keep the latest counters visible to the periodic renderer, but avoid formatting and history work for
             // every instruction or candidate in a high-volume analyzer loop.
@@ -241,17 +269,23 @@ public:
         }
         append_progress_event_locked(stage_, message_, progress.analyzer);
         update_elapsed_locked();
-        write_progress_throttled_locked(false);
+        // Final candidate decisions are persisted immediately. Scope/callback snapshots still enter the bounded
+        // history, but follow the normal file-write interval so a wide trace-address selection cannot force thousands
+        // of full progress-document rewrites on a large binary.
+        write_progress_throttled_locked(progress.is_final || important_trace_checkpoint);
     }
 
     /// Retains focused context mutations for configured addresses without logging every instruction insertion.
     /// @param context Current analysis state used to attach instruction and function-body facts to the mutation.
-    /// @param mutation Committed event whose address was explicitly selected for tracing in the JSON profile.
+    /// @param mutation Committed event whose source or directly affected address is selected in the JSON profile.
     /// @param originating_analyzer Active analyzer name, or `analysis_setup` before scheduler dispatch begins.
+    /// @param matched_reference_target Optional configured destination reached by a reference mutation whose event
+    ///                                 address identifies the source instead of the destination.
     /// @return No direct value; the bounded trace event is written to the live progress document.
     /// @sideeffects Appends one sanitized event record to the progress trace history and rewrites its JSON snapshot.
     void on_trace_event(const AnalysisContext& context, const AnalysisMutation& mutation,
-                        std::string_view originating_analyzer) {
+                        std::string_view originating_analyzer,
+                        std::optional<Address> matched_reference_target = std::nullopt) {
         std::scoped_lock lock{mutex_};
         nlohmann::json record{
             {"time_utc", timestamp_utc()},
@@ -341,6 +375,92 @@ public:
                 record["outgoing_references"] = std::move(outgoing_references);
                 record["outgoing_reference_sample_limit"] = outgoing_reference_sample_limit;
             }
+        }
+        if (mutation.kind == EventKind::data_added) {
+            // A selected interior byte may inherit a CodeUnit that began earlier, so resolve the owning data start
+            // instead of reporting only an empty address-level event.
+            if (const auto data_object = data_object_trace_json(context, mutation.address)) {
+                record["data_object"] = *data_object;
+            }
+        }
+        if (mutation.kind == EventKind::address_table_added) {
+            // Table creation events are emitted at the primary start; retain a bounded row sample to show which
+            // pointer targets survived validation and reference-based trimming.
+            constexpr std::size_t address_table_target_sample_limit = 16U;
+            const auto table = std::find_if(context.address_tables().begin(), context.address_tables().end(),
+                                            [&](const AddressTableRecord& candidate) {
+                                                return candidate.address == mutation.address;
+                                            });
+            if (table != context.address_tables().end()) {
+                nlohmann::json targets = nlohmann::json::array();
+                for (std::size_t index = 0U;
+                     index < std::min(table->targets.size(), address_table_target_sample_limit); ++index) {
+                    targets.push_back(address_text(table->targets[index]));
+                }
+                record["address_table"] = {
+                    {"entry_size", table->entry_size},
+                    {"target_count", table->targets.size()},
+                    {"target_sample", std::move(targets)},
+                    {"target_sample_limit", address_table_target_sample_limit},
+                    {"relative", table->relative},
+                    {"relocation_backed", table->relocation_backed},
+                    {"split", table->split},
+                };
+                const Address table_bytes = static_cast<Address>(table->targets.size()) * table->entry_size;
+                if (table_bytes <= std::numeric_limits<Address>::max() - table->address) {
+                    const Address following_cell = table->address + table_bytes;
+                    record["address_table"]["following_cell_address"] = address_text(following_cell);
+                    if (const auto following_data = data_object_trace_json(context, following_cell)) {
+                        record["address_table"]["following_cell_data"] = *following_data;
+                    }
+                }
+            }
+        }
+        if (matched_reference_target) {
+            // Keep both sides of a selected edge: the destination explains why an analyzer accepted a candidate,
+            // while the source shows which instruction or data object introduced that destination.
+            constexpr std::size_t reference_sample_limit = 8U;
+            record["matched_reference_target"] = address_text(*matched_reference_target);
+            if (const auto target_data = data_object_trace_json(context, *matched_reference_target)) {
+                record["target_data_object"] = *target_data;
+            }
+            nlohmann::json incoming_references = nlohmann::json::array();
+            const auto* incoming_indices = context.reference_indices_to(*matched_reference_target);
+            if (incoming_indices != nullptr) {
+                for (const std::size_t reference_index : *incoming_indices) {
+                    if (reference_index >= context.references().size()) {
+                        // Diagnostic serialization must remain safe if an index was invalidated by faulty state.
+                        continue;
+                    }
+                    if (incoming_references.size() < reference_sample_limit) {
+                        incoming_references.push_back(reference_trace_json(context.references()[reference_index]));
+                    }
+                }
+                record["incoming_reference_count"] = incoming_indices->size();
+            } else {
+                record["incoming_reference_count"] = 0U;
+            }
+            record["incoming_references"] = std::move(incoming_references);
+            record["incoming_reference_sample_limit"] = reference_sample_limit;
+
+            nlohmann::json outgoing_references = nlohmann::json::array();
+            const auto* outgoing_indices = context.reference_indices_from(mutation.address);
+            if (outgoing_indices != nullptr) {
+                for (const std::size_t reference_index : *outgoing_indices) {
+                    if (reference_index >= context.references().size()) {
+                        // Keep the trace bounded and robust even if a source index is stale.
+                        continue;
+                    }
+                    if (outgoing_references.size() < reference_sample_limit) {
+                        outgoing_references.push_back(reference_trace_json(context.references()[reference_index]));
+                    }
+                }
+                record["outgoing_reference_count"] = outgoing_indices->size();
+            } else {
+                record["outgoing_reference_count"] = 0U;
+            }
+            record["outgoing_references"] = std::move(outgoing_references);
+            record["outgoing_reference_sample_limit"] = reference_sample_limit;
         }
         if (const auto* function = context.function_at(mutation.address); function != nullptr) {
             record["function_instruction_count"] = function->instruction_starts.size();
@@ -625,6 +745,67 @@ private:
         return output.str();
     }
 
+    /// Encodes one committed reference with enough provenance to explain an address-table or string candidate.
+    /// @param reference Source-to-destination relation selected by the configured trace target.
+    /// @return Bounded JSON fields describing endpoints, classification, provenance, and optional edge metadata.
+    [[nodiscard]] static nlohmann::json reference_trace_json(const Reference& reference) {
+        nlohmann::json encoded{
+            {"source", address_text(reference.source)},
+            {"target", address_text(reference.target)},
+            {"kind", std::string{trace_reference_kind_label(reference.kind)}},
+            {"access", std::string{trace_reference_access_label(reference.access)}},
+            {"analysis_source", reference.analysis_source},
+            {"added_sequence", reference.reference_added_sequence},
+            {"flow_override", std::string{trace_flow_override_label(reference.flow_override)}},
+        };
+        if (reference.operand_index) {
+            encoded["operand_index"] = *reference.operand_index;
+        }
+        if (reference.stack_offset) {
+            encoded["stack_offset"] = *reference.stack_offset;
+        }
+        if (reference.fallthrough) {
+            encoded["fallthrough"] = address_text(*reference.fallthrough);
+        }
+        if (reference.flow_original_kind) {
+            encoded["original_kind"] = std::string{trace_reference_kind_label(*reference.flow_original_kind)};
+        }
+        if (reference.flow_original_fallthrough) {
+            encoded["original_fallthrough"] = address_text(*reference.flow_original_fallthrough);
+        }
+        return encoded;
+    }
+
+    /// Finds the Listing data CodeUnit covering a diagnostic address and describes it without copying its content.
+    /// @param context Analysis state whose ordered data map contains native Listing data objects.
+    /// @param address Exact address whose owning CodeUnit is requested; it may be an interior byte.
+    /// @return Bounded datatype and ownership metadata, or no value when the byte is not covered by data.
+    [[nodiscard]] static std::optional<nlohmann::json> data_object_trace_json(const AnalysisContext& context,
+                                                                               Address address) {
+        auto item = context.data().upper_bound(address);
+        if (item == context.data().begin()) {
+            return std::nullopt;
+        }
+        --item;
+        const DataObject& object = item->second;
+        const Address length = static_cast<Address>(object.size);
+        if (length == 0U || length - 1U > std::numeric_limits<Address>::max() - object.address ||
+            address > object.address + length - 1U) {
+            return std::nullopt;
+        }
+        nlohmann::json encoded{{"start", address_text(object.address)},
+                              {"size", object.size},
+                              {"type", object.type},
+                              {"read_only", object.read_only},
+                              {"alignment", object.alignment},
+                              {"string_data", object.string_data},
+                              {"character_width", object.character_width}};
+        if (object.referenced_address) {
+            encoded["referenced_address"] = address_text(*object.referenced_address);
+        }
+        return encoded;
+    }
+
     /// Returns a stable name for function mutation events stored in the progress JSON.
     /// @param kind Event kind emitted by AnalysisContext.
     /// @return Function event name, or unknown when the event is outside the function lifecycle.
@@ -803,6 +984,32 @@ private:
         append_history_locked(progress_history_, std::move(event));
     }
 
+    /// Remembers one unique trace state while ignoring the callback sequence that changes on identical replays.
+    /// @param phase Address-scoped trace snapshot emitted by an analyzer.
+    /// @return True for a new state; false when an identical state was already retained this pass.
+    bool remember_trace_checkpoint_locked(std::string_view phase) {
+        std::string key{phase};
+        constexpr std::string_view sequence_marker{"callback-seq="};
+        const auto sequence_position = key.find(sequence_marker);
+        if (sequence_position != std::string::npos) {
+            const auto value_start = sequence_position + sequence_marker.size();
+            const auto value_end = key.find(' ', value_start);
+            const auto end = value_end == std::string::npos ? key.size() : value_end;
+            key.replace(sequence_position, end - sequence_position, "callback-seq=*");
+        }
+        if (trace_checkpoint_keys_.contains(key)) {
+            return false;
+        }
+        constexpr std::size_t maximum_trace_checkpoint_keys = 5000U;
+        if (trace_checkpoint_key_order_.size() >= maximum_trace_checkpoint_keys) {
+            trace_checkpoint_keys_.erase(trace_checkpoint_key_order_.front());
+            trace_checkpoint_key_order_.pop_front();
+        }
+        trace_checkpoint_key_order_.push_back(key);
+        trace_checkpoint_keys_.insert(std::move(key));
+        return true;
+    }
+
     /// Adds one structured event to bounded history while counting discarded oldest entries.
     /// @param history JSON history collection to update.
     /// @param item Complete JSON object retained for the next progress-file serialization.
@@ -970,6 +1177,7 @@ private:
                     {"instructions_examined", work.instructions_examined},
                     {"references_examined", work.references_examined},
                     {"functions_examined", work.functions_examined},
+                    {"is_final", work.is_final},
                 };
             } else if (disassembly_progress_) {
                 const auto& work = *disassembly_progress_;
@@ -1323,6 +1531,9 @@ private:
     std::map<std::string, std::size_t, std::less<>> artifact_counts_;
     /// Structured stage history, capped so repeated analyzer updates stay bounded without reparsing JSON text.
     std::deque<nlohmann::json> progress_history_;
+    /// Unique address-scoped trace states retained for the current pass; the key FIFO bounds memory at 5,000 items.
+    std::unordered_set<std::string> trace_checkpoint_keys_;
+    std::deque<std::string> trace_checkpoint_key_order_;
     /// Structured function-added/function-changed audit events retained for the live progress report.
     std::deque<nlohmann::json> function_event_history_;
     /// Structured instruction/function mutations for only user-selected diagnostic addresses.

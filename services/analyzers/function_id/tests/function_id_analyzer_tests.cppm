@@ -106,6 +106,71 @@ TEST(FunctionIdAnalyzerTest, PreservesImportedFunctionName) {
     }));
 }
 
+/// Verifies imported function names suppress the entire FID markup operation, including aliases and bookmarks.
+/// The byte-identical fixture produces a genuine database match, so the assertions distinguish Ghidra's trusted
+/// symbol guard from a false negative caused by a missing hash or database entry.
+TEST(FunctionIdAnalyzerTest, SkipsMarkupWhenTrustedImportedSymbolExists) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+    constexpr Address entry = 0x140001000ULL;
+    ASSERT_TRUE(context.add_symbol(
+        SymbolRecord{entry, {}, "trusted_import_name", {}, "function", false, true, SymbolSource::imported}));
+    ASSERT_TRUE(context.set_function_name(entry, "trusted_import_name", SymbolSource::imported));
+    context.options().function_id_minimum_instructions = 4;
+
+    CancellationToken cancellation;
+    FunctionIdAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::none_of(context.symbols().begin(), context.symbols().end(), [&](const SymbolRecord& symbol) {
+        return symbol.address == entry && symbol.kind == "function_id";
+    }));
+    EXPECT_TRUE(std::none_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == entry && bookmark.category == "Function ID Analyzer";
+    }));
+}
+
+/// Verifies the explicit Ghidra override can attach FID output despite an imported symbol at the function entry.
+/// This guards the opt-in option against default trusted-symbol suppression accidentally becoming unconditional.
+TEST(FunctionIdAnalyzerTest, AppliesMarkupWhenAlwaysApplyFidLabelsIsEnabled) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+    constexpr Address entry = 0x140001000ULL;
+    ASSERT_TRUE(context.add_symbol(
+        SymbolRecord{entry, {}, "trusted_import_name", {}, "function", false, true, SymbolSource::imported}));
+    ASSERT_TRUE(context.set_function_name(entry, "trusted_import_name", SymbolSource::imported));
+    context.options().function_id_minimum_instructions = 4;
+    context.options().function_id_always_apply_labels = true;
+
+    CancellationToken cancellation;
+    FunctionIdAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::any_of(context.symbols().begin(), context.symbols().end(), [&](const SymbolRecord& symbol) {
+        return symbol.address == entry && symbol.kind == "function_id" &&
+               symbol.demangled_name == "known_library_function";
+    }));
+    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
+        return bookmark.address == entry && bookmark.category == "Function ID Analyzer";
+    }));
+}
+
 /// Verifies the real database match is not applied to a thunk, matching ApplyFidEntriesCommand's explicit guard.
 TEST(FunctionIdAnalyzerTest, SkipsThunkFunctions) {
     auto context = load_fixture("function_id");

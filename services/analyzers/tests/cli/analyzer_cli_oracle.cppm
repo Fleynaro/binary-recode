@@ -7,6 +7,9 @@ module;
 
 export module analyzer_cli_oracle;
 
+// Explicit model imports make the module providers used by analyzer_context visible to MSVC's dependency scanner.
+import recode.core;
+import recode.core.struct_field;
 import analyzer_context;
 import analyzer_types;
 import recode.observability.telemetry;
@@ -97,7 +100,8 @@ public:
         if (metadata.contains("call_fixup")) {
             const std::string expected_call_fixup =
                 metadata["call_fixup"].is_string() ? metadata["call_fixup"].get<std::string>() : std::string{};
-            const std::string actual_call_fixup = function->call_fixup_name.value_or(std::string{});
+            const std::string actual_call_fixup =
+                context.effective_call_fixup_name(*function).value_or(std::string{});
             if (actual_call_fixup != expected_call_fixup) {
                 pending_call_fixup_mismatches_[address] =
                     "Function " + address_text(address) + " currently has call_fixup='" +
@@ -160,7 +164,8 @@ public:
                     const std::string expected_call_fixup = metadata->second["call_fixup"].is_string()
                                                                 ? metadata->second["call_fixup"].get<std::string>()
                                                                 : std::string{};
-                    const std::string actual_call_fixup = function.call_fixup_name.value_or(std::string{});
+                    const std::string actual_call_fixup =
+                        context.effective_call_fixup_name(function).value_or(std::string{});
                     if (actual_call_fixup == expected_call_fixup) {
                         pending_call_fixup_mismatches_.erase(entry);
                     } else {
@@ -378,6 +383,7 @@ public:
                             case ReferenceKind::scalar:
                             case ReferenceKind::stack:
                             case ReferenceKind::external:
+                            case ReferenceKind::parameter:
                                 break;
                         }
                         if (reference_sample.size() < 4U) {
@@ -429,6 +435,7 @@ public:
                     case ReferenceKind::data:
                     case ReferenceKind::scalar:
                     case ReferenceKind::stack:
+                    case ReferenceKind::parameter:
                         has_data = true;
                         break;
                     case ReferenceKind::external:
@@ -494,6 +501,8 @@ private:
                 return "stack";
             case ReferenceKind::external:
                 return "external";
+            case ReferenceKind::parameter:
+                return "parameter";
         }
         return "unknown";
     }

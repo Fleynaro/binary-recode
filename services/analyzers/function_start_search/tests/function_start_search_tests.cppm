@@ -17,6 +17,23 @@ namespace {
 /// pre-search phase is injected to ensure it cannot suppress the ordinary x64 Windows corpus scan.
 TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     auto context = load_fixture("function_start_search");
+    const auto first_pattern = std::find_if(context.image().exported_symbols().begin(),
+                                            context.image().exported_symbols().end(), [](const pe::ExportedSymbol& s) {
+                                                return s.name == "function_start_positive_pattern";
+                                            });
+    const auto second_pattern = std::find_if(context.image().exported_symbols().begin(),
+                                             context.image().exported_symbols().end(), [](const pe::ExportedSymbol& s) {
+                                                 return s.name == "function_start_positive_pattern_two";
+                                             });
+    const auto unreferenced_leaf = std::find_if(context.image().exported_symbols().begin(),
+                                                context.image().exported_symbols().end(), [](const pe::ExportedSymbol& s) {
+                                                    return s.name == "function_start_unreferenced_leaf";
+                                                });
+    ASSERT_NE(first_pattern, context.image().exported_symbols().end());
+    ASSERT_NE(second_pattern, context.image().exported_symbols().end());
+    ASSERT_NE(unreferenced_leaf, context.image().exported_symbols().end());
+    const Address first_pattern_mark = first_pattern->address_va + 3U;
+    const Address second_pattern_mark = second_pattern->address_va + 3U;
     for (const Address existing : {0x140001000ULL, 0x140001080ULL, 0x140001100ULL}) {
         ASSERT_TRUE(context.create_function(existing));
     }
@@ -42,24 +59,24 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     manager.register_analyzer(std::make_unique<FunctionStartDataPostAnalyzer>());
     const auto result = manager.analyze();
     ASSERT_TRUE(result.completed);
-    // Copied from the function-start Ghidra Delta rows for both raw patterns.
-    EXPECT_TRUE(context.functions().contains(0x140005003));
-    EXPECT_TRUE(context.functions().contains(0x140005013));
-    // Disassemble Entry Points also promotes the two exported byte-array addresses at 0x140005000 and 0x140005010;
-    // those are separate from the two marked Function Start addresses three bytes into each array.
-    EXPECT_TRUE(context.functions().contains(0x140005000));
-    EXPECT_TRUE(context.functions().contains(0x140005010));
+    // Derive marks from PE exports so adding another independently linked code section does not freeze linker order.
+    EXPECT_TRUE(context.functions().contains(first_pattern_mark));
+    EXPECT_TRUE(context.functions().contains(second_pattern_mark));
+    // Disassemble Entry Points also promotes each exported byte-array base independently of Function Start marks.
+    EXPECT_TRUE(context.functions().contains(first_pattern->address_va));
+    EXPECT_TRUE(context.functions().contains(second_pattern->address_va));
+    EXPECT_TRUE(context.functions().contains(unreferenced_leaf->address_va));
     EXPECT_TRUE(context.functions().contains(0x140001000));
     EXPECT_TRUE(context.functions().contains(0x140001080));
-    EXPECT_EQ(context.functions().size(), 7U);
+    EXPECT_EQ(context.functions().size(), 8U);
     EXPECT_EQ(std::count_if(context.bookmarks().begin(), context.bookmarks().end(),
                             [](const Bookmark& bookmark) { return bookmark.category == "Function Start Search"; }),
               2U);
-    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [](const Bookmark& bookmark) {
-        return bookmark.address == 0x140005003 && bookmark.category == "Function Start Search";
+    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [first_pattern_mark](const Bookmark& bookmark) {
+        return bookmark.address == first_pattern_mark && bookmark.category == "Function Start Search";
     }));
-    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [](const Bookmark& bookmark) {
-        return bookmark.address == 0x140005013 && bookmark.category == "Function Start Search";
+    EXPECT_TRUE(std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [second_pattern_mark](const Bookmark& bookmark) {
+        return bookmark.address == second_pattern_mark && bookmark.category == "Function Start Search";
     }));
 }
 
@@ -99,6 +116,63 @@ TEST(FunctionStartSearchAnalyzerTest, KeepsOneBytePlaceholderWhenCandidateDecode
     EXPECT_TRUE(candidate->instruction_starts.empty());
     EXPECT_FALSE(context.instructions().contains(candidate_entry));
     EXPECT_TRUE(context.instructions().contains(owner_entry));
+}
+
+/// Verifies a named `<funcstart validcode="function">` action renames an existing function.
+/// Ghidra's `FunctionStartAnalyzer.FunctionStartAction` promotes the pattern label to the primary symbol even when
+/// the candidate already has a body; this PE carries the Windows cookie pattern used by the default corpus.
+TEST(FunctionStartSearchAnalyzerTest, AppliesPatternLabelToExistingFunction) {
+    const auto fixture_path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image) << image.error().message;
+    AnalysisContext context(std::move(*image), "x86-64.sla");
+    constexpr Address entry = 0x14000B440U;
+    ASSERT_TRUE(context.create_function(entry));
+
+    FunctionStartProperties properties;
+    properties.valid_code.existing_function = true;
+    properties.label = "__security_check_cookie";
+    ASSERT_TRUE(context.mark_potential_function_start(entry, 22U, std::move(properties)));
+
+    FunctionStartFunctionAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "__security_check_cookie");
+    EXPECT_TRUE(std::ranges::any_of(context.symbols(), [entry](const SymbolRecord& symbol) {
+        return symbol.address == entry && symbol.demangled_name == "__security_check_cookie" && symbol.primary &&
+               symbol.source == SymbolSource::analysis;
+    }));
+}
+
+/// Verifies a valid unreferenced leaf without a corpus pattern stays code rather than becoming a new function.
+/// @details The byte sequence is copied from a Ghidra-only GTA5 function; keeping it as a negative control tests
+/// whether Function Start Search itself can explain that missing entry before investigating surrounding analyzers.
+TEST(FunctionStartSearchAnalyzerTest, DoesNotPromoteUnreferencedLeafWithoutStartPattern) {
+    auto context = load_fixture("function_start_search");
+    const auto leaf = std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                                   [](const pe::ExportedSymbol& symbol) {
+                                       return symbol.name == "function_start_unreferenced_leaf";
+                                   });
+    ASSERT_NE(leaf, context.image().exported_symbols().end());
+    ASSERT_TRUE(context.image().find_memory_region(leaf->address_va).has_value());
+    ASSERT_GT(context.disassemble_flow(leaf->address_va), 0U)
+        << "The unreferenced leaf bytes must be independently decodable before the search callback";
+    ASSERT_TRUE(context.instructions().contains(leaf->address_va));
+    ASSERT_EQ(context.function_at(leaf->address_va), nullptr);
+
+    context.options().pattern_root =
+        std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_start_search" / "data" / "patterns";
+    FunctionStartAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_EQ(context.function_at(leaf->address_va), nullptr)
+        << "The GTA5 leaf has no matching Function Start rule; another analyzer or prior Listing state must explain "
+           "its Ghidra-only function entry";
 }
 
 } // namespace

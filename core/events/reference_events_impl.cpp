@@ -46,6 +46,8 @@ static void append_component(std::string& output, std::string_view value) {
             return "stack";
         case core::ReferenceKind::external:
             return "external";
+        case core::ReferenceKind::parameter:
+            return "parameter";
     }
     return "unknown";
 }
@@ -66,6 +68,7 @@ static void append_component(std::string& output, std::string_view value) {
         std::pair{"scalar", core::ReferenceKind::scalar},
         std::pair{"stack", core::ReferenceKind::stack},
         std::pair{"external", core::ReferenceKind::external},
+        std::pair{"parameter", core::ReferenceKind::parameter},
     };
     const auto found = std::ranges::find(values, value, [](const auto& item) { return std::string_view{item.first}; });
     return found == values.end() ? std::nullopt : std::optional{found->second};

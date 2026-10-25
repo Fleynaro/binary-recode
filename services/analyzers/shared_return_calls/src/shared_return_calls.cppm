@@ -244,6 +244,7 @@ public:
         case ReferenceKind::scalar:
         case ReferenceKind::stack:
         case ReferenceKind::external:
+        case ReferenceKind::parameter:
             return false;
     }
     return false;
@@ -270,6 +271,39 @@ public:
         result = &reference;
     }
     return result;
+}
+
+/// Converts a reference class to a readable label used by address-scoped Shared Return diagnostics.
+/// @param kind Control-flow or data-reference classification observed in the callback snapshot.
+/// @return Stable lowercase name matching the native differential trace schema.
+[[nodiscard]] std::string_view reference_kind_label(ReferenceKind kind) noexcept {
+    switch (kind) {
+    case ReferenceKind::fallthrough:
+        return "fallthrough";
+    case ReferenceKind::conditional_jump:
+        return "conditional_jump";
+    case ReferenceKind::unconditional_jump:
+        return "unconditional_jump";
+    case ReferenceKind::conditional_call:
+        return "conditional_call";
+    case ReferenceKind::unconditional_call:
+        return "unconditional_call";
+    case ReferenceKind::computed_jump:
+        return "computed_jump";
+    case ReferenceKind::computed_call:
+        return "computed_call";
+    case ReferenceKind::data:
+        return "data";
+    case ReferenceKind::scalar:
+        return "scalar";
+    case ReferenceKind::stack:
+        return "stack";
+    case ReferenceKind::external:
+        return "external";
+    case ReferenceKind::parameter:
+        return "parameter";
+    }
+    return "unknown";
 }
 
 /// Determines whether one jump relation was visible when the corresponding Java analyzer callback ran.
@@ -676,10 +710,87 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
         }
     }
     filter_counts.source_instructions_scanned += instruction_index;
+    // Report the callback-time view of user-selected addresses. These checkpoints distinguish a source outside the
+    // Java-compatible scan set from a decoded jump that was late, ambiguous, or otherwise not enumerated.
+    for (const Address trace_address : context.diagnostic_trace_addresses()) {
+        const auto instruction = context.instructions().find(trace_address);
+        const Reference* flow = instruction == context.instructions().end()
+                                    ? nullptr
+                                    : single_flow_reference(context, instruction->second);
+        std::size_t flow_reference_count{};
+        if (instruction != context.instructions().end()) {
+            for (const std::size_t reference_index : instruction->second.reference_indices) {
+                if (reference_index < context.references().size() &&
+                    is_flow_reference(context.references()[reference_index].kind)) {
+                    ++flow_reference_count;
+                }
+            }
+        }
+        const bool flow_visible = flow != nullptr &&
+                                  reference_visible_at_callback(context, *flow, maximum_callback_sequence);
+        // Scan ranges and the instruction map are address-sorted, so candidate sources retain this ordering. Use a
+        // logarithmic diagnostic lookup instead of rescanning the entire candidate list for every selected address.
+        const auto candidate = std::lower_bound(candidates.begin(), candidates.end(), trace_address,
+                                                [](const Reference& candidate_reference, Address address) {
+                                                    return candidate_reference.source < address;
+                                                });
+        const bool candidate_enumerated = candidate != candidates.end() && candidate->source == trace_address;
+        const Function* exact_function = context.function_at(trace_address);
+        const Function* body_owner = context.function_containing(trace_address);
+        const std::string flow_summary = flow == nullptr
+                                             ? "none-or-multiple"
+                                             : std::format("kind={} target=0x{:X} ref-seq={}",
+                                                           reference_kind_label(flow->kind), flow->target,
+                                                           flow->reference_added_sequence);
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "Shared Return Calls",
+            .phase = std::format(
+                "TRACE scope={} address=0x{:X} in-scan-set={} decoded={} code-seq={} callback-seq={} flow-count={} "
+                "flow=[{}] visible={} candidate-enumerated={} exact-function={} body-owner={}",
+                instruction_scope ? "instruction" : "function", trace_address,
+                scan_range_contains(scan_ranges, trace_address), instruction != context.instructions().end(),
+                instruction == context.instructions().end() ? 0U : instruction->second.code_added_sequence,
+                maximum_callback_sequence ? std::to_string(*maximum_callback_sequence) : "unbounded",
+                flow_reference_count, flow_summary, flow_visible, candidate_enumerated,
+                exact_function == nullptr ? "none" : std::format("0x{:X}", exact_function->entry),
+                body_owner == nullptr ? "none" : std::format("0x{:X}", body_owner->entry)),
+            .completed = instruction_index,
+            .total = 0U,
+            .instructions_examined = instruction_index,
+            .functions_examined = context.functions().size(),
+        });
+    }
     std::size_t candidate_index{};
 
     JavaFunctionBoundaryCache boundary_cache;
     deferred_target_set.reserve(deferred_target_set.size() + candidates.size());
+    const auto report_candidate_trace = [&](const Reference& jump, std::string_view decision) {
+        if (!context.is_diagnostic_trace_address(jump.source) &&
+            !context.is_diagnostic_trace_address(jump.target)) {
+            return;
+        }
+        const Function* exact_target = context.function_at(jump.target);
+        const Function* target_owner = context.function_containing(jump.target);
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "Shared Return Calls",
+            .phase = std::format(
+                "TRACE candidate source=0x{:X} target=0x{:X} scope={} decision={} direction={} previous={} "
+                "previous-updated-by={} next={} next-updated-by={} exact-target={} target-owner={} callback-seq={}",
+                jump.source, jump.target, instruction_scope ? "instruction" : "function", decision,
+                jump.source < jump.target ? "forward" : "backward",
+                format_optional_boundary_address(boundary_cache.function_before),
+                format_optional_boundary_address(boundary_cache.function_before_updated_by_source),
+                format_optional_boundary_address(boundary_cache.function_after),
+                format_optional_boundary_address(boundary_cache.function_after_updated_by_source),
+                exact_target == nullptr ? "none" : std::format("0x{:X}", exact_target->entry),
+                target_owner == nullptr ? "none" : std::format("0x{:X}", target_owner->entry),
+                maximum_callback_sequence ? std::to_string(*maximum_callback_sequence) : "unbounded"),
+            .completed = candidate_index,
+            .total = candidates.size(),
+            .references_examined = candidate_index,
+            .functions_examined = context.functions().size(),
+        });
+    };
     for (auto& jump : candidates) {
         if ((candidate_index % 256U) == 0U) {
             context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
@@ -698,10 +809,12 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
         }
         if (context.is_external_iat_address(jump.target)) {
             ++filter_counts.target_is_external_import;
+            report_candidate_trace(jump, "rejected_external_import");
             continue;
         }
         const auto source_instruction = context.instructions().find(jump.source);
         if (source_instruction == context.instructions().end()) {
+            report_candidate_trace(jump, "rejected_source_instruction_missing");
             continue;
         }
         const auto* sole_flow = single_flow_reference(context, source_instruction->second);
@@ -709,6 +822,7 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             (sole_flow->kind != ReferenceKind::unconditional_jump && sole_flow->kind != ReferenceKind::computed_jump) ||
             sole_flow->target != jump.target) {
             ++filter_counts.source_has_multiple_flows;
+            report_candidate_trace(jump, "rejected_source_flow_changed_or_ambiguous");
             continue;
         }
         bool crosses_function_boundary{};
@@ -716,6 +830,7 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             // Preserve SharedReturnAnalysisCmd's next-entry cache. Its NO_ADDRESS sentinel skips the remaining
             // forward candidates once the sorted scan has passed the final function entry.
             if (boundary_cache.function_after_missing) {
+                report_candidate_trace(jump, "rejected_no_function_after_source");
                 continue;
             }
             if (!boundary_cache.function_after || *boundary_cache.function_after <= jump.source) {
@@ -723,6 +838,7 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
                 boundary_cache.function_after_missing = !boundary_cache.function_after.has_value();
                 boundary_cache.function_after_updated_by_source = jump.source;
                 if (boundary_cache.function_after_missing) {
+                    report_candidate_trace(jump, "rejected_no_function_after_source");
                     continue;
                 }
             }
@@ -737,9 +853,11 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             }
             if (boundary_cache.function_before_missing) {
                 if (boundary_cache.function_after_missing) {
+                    report_candidate_trace(jump, "rejected_no_function_after_source_for_backward_jump");
                     continue;
                 }
                 if (boundary_cache.function_after && jump.source < *boundary_cache.function_after) {
+                    report_candidate_trace(jump, "rejected_before_first_function_boundary");
                     continue;
                 }
                 boundary_cache.function_before.reset();
@@ -756,6 +874,7 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
                 boundary_cache.function_before_missing = !boundary_cache.function_before.has_value();
                 boundary_cache.function_before_updated_by_source = jump.source;
                 if (boundary_cache.function_before_missing) {
+                    report_candidate_trace(jump, "rejected_no_function_before_source");
                     continue;
                 }
             }
@@ -763,14 +882,26 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
                                         jump.target < *boundary_cache.function_before;
         }
         if (!crosses_function_boundary) {
+            report_candidate_trace(jump, "rejected_does_not_cross_function_boundary");
             continue;
         }
         if (context.function_at(jump.target) == nullptr) {
             // Java updates its boundary cache before createFunction() rejects a fallthrough, undecoded, or unmapped
             // target. Keeping this guard after the boundary decision preserves the next/previous cache state.
-            if (jump.source == jump.target || context.image().find_memory_region(jump.target) == std::nullopt ||
-                could_have_fallthrough_to(context, jump.target)) {
+            const auto target_region = context.image().find_memory_region(jump.target);
+            if (jump.source == jump.target) {
                 ++filter_counts.target_could_be_fallthrough;
+                report_candidate_trace(jump, "rejected_self_target");
+                continue;
+            }
+            if (target_region == std::nullopt) {
+                ++filter_counts.target_could_be_fallthrough;
+                report_candidate_trace(jump, "rejected_target_unmapped");
+                continue;
+            }
+            if (could_have_fallthrough_to(context, jump.target)) {
+                ++filter_counts.target_could_be_fallthrough;
+                report_candidate_trace(jump, "rejected_target_possible_fallthrough");
                 continue;
             }
             ++filter_counts.accepted_candidates;
@@ -786,6 +917,7 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             // neighbor lookups while this candidate snapshot is still being evaluated. Materialize each target once
             // after the scan; the resulting function-added event revisits incoming jumps in a later pass.
             if (deferred_target_set.insert(jump.target).second) {
+                report_candidate_trace(jump, "accepted_deferred_function_creation");
                 deferred_function_targets.push_back(DeferredFunctionTarget{
                     .target = jump.target,
                     .source = jump.source,
@@ -797,9 +929,12 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
                     .selected_function_before = selected_function_before,
                     .selected_function_after = selected_function_after,
                 });
+            } else {
+                report_candidate_trace(jump, "accepted_target_already_deferred");
             }
         } else {
             ++filter_counts.accepted_candidates;
+            report_candidate_trace(jump, "accepted_existing_target_process_incoming_jumps");
             // Java calls processFunctionJumpReferences when a contiguous target already exists, so revisit every
             // incoming jump instead of converting only the source that happened to encounter the target.
             ++reused_existing_targets;
@@ -1102,8 +1237,11 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
         }
         return maximum_sequence;
     };
-    const auto function_scope_sequence_limit =
-        callback_sequence_limit({EventKind::function_added, EventKind::function_body_changed});
+    // AutoAnalysisManager queues function-defined analyzer work and invokes it later against the live Program state.
+    // SharedReturnAnalysisCmd queries the current ReferenceManager when that callback executes; it does not retain
+    // the reference set from when FUNCTION_ADDED/FUNCTION_BODY_CHANGED was first queued. Keep the function-address
+    // scope, but do not hide references whose mutations occurred after the scheduling event.
+    const std::optional<std::uint64_t> function_scope_sequence_limit = std::nullopt;
     span.attribute("recode.analyzer.function_scope_sequence_limited", function_scope_sequence_limit.has_value());
     span.attribute("recode.analyzer.instruction_scope_sequence_limited",
                    std::ranges::any_of(instruction_callback_scopes, [](const InstructionCallbackScope& scope) {
@@ -1221,9 +1359,99 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                    static_cast<std::int64_t>(instruction_scan_range_count));
     // Ghidra runs two analyzer registrations with independent address sets and command-local boundary caches.
     // Keeping these scans separate prevents one callback's body deletions and candidates from changing the other's cache.
+    // Callback batches frequently replay the same selected-address state while millions of unrelated instructions are
+    // added. Retain and log only state transitions for each address/scope so diagnostics stay useful and bounded.
+    std::map<std::pair<bool, Address>, std::string> last_trace_callback_states;
     const auto discover_scope = [&](const std::vector<AddressRange>& scan_ranges,
                                     const std::set<Address>& selected_entries, bool instruction_scope,
                                     std::optional<std::uint64_t> maximum_callback_sequence) {
+        for (const Address trace_address : context.diagnostic_trace_addresses()) {
+            const auto instruction = context.instructions().find(trace_address);
+            const Reference* flow = instruction == context.instructions().end()
+                                        ? nullptr
+                                        : single_flow_reference(context, instruction->second);
+            std::size_t flow_reference_count{};
+            if (instruction != context.instructions().end()) {
+                for (const std::size_t reference_index : instruction->second.reference_indices) {
+                    if (reference_index < context.references().size() &&
+                        is_flow_reference(context.references()[reference_index].kind)) {
+                        ++flow_reference_count;
+                    }
+                }
+            }
+            const bool in_scan_set = scan_range_contains(scan_ranges, trace_address);
+            const bool flow_visible = flow != nullptr &&
+                                      reference_visible_at_callback(context, *flow, maximum_callback_sequence);
+            const Function* exact_function = context.function_at(trace_address);
+            const Function* body_owner = context.function_containing(trace_address);
+            const std::string callback_sequence = maximum_callback_sequence
+                                                      ? std::to_string(*maximum_callback_sequence)
+                                                      : "unbounded";
+            const std::string flow_target = flow == nullptr ? "none" : std::format("0x{:X}", flow->target);
+            const auto code_sequence = instruction == context.instructions().end()
+                                           ? std::uint64_t{}
+                                           : instruction->second.code_added_sequence;
+            const std::string exact_entry = exact_function == nullptr
+                                                ? "none"
+                                                : std::format("0x{:X}", exact_function->entry);
+            const std::string owner_entry = body_owner == nullptr
+                                                ? "none"
+                                                : std::format("0x{:X}", body_owner->entry);
+            const std::string flow_kind = flow == nullptr
+                                              ? "none-or-multiple"
+                                              : std::string{reference_kind_label(flow->kind)};
+            const std::string callback_state = std::format(
+                "selected-functions={} scan-ranges={} in-scan-set={} decoded={} code-seq={} flow-count={} "
+                "flow-kind={} target={} reference-seq={} visible={} exact-function={} body-owner={}",
+                selected_entries.size(), scan_ranges.size(), in_scan_set, instruction != context.instructions().end(),
+                code_sequence, flow_reference_count, flow_kind, flow_target,
+                flow == nullptr ? 0U : flow->reference_added_sequence, flow_visible, exact_entry, owner_entry);
+            const auto trace_key = std::pair{instruction_scope, trace_address};
+            const auto previous_trace_state = last_trace_callback_states.find(trace_key);
+            if (previous_trace_state != last_trace_callback_states.end() &&
+                previous_trace_state->second == callback_state) {
+                continue;
+            }
+            last_trace_callback_states.insert_or_assign(trace_key, callback_state);
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Shared Return Calls",
+                .phase = std::format(
+                    "TRACE callback scope={} address=0x{:X} selected-functions={} scan-ranges={} in-scan-set={} "
+                    "decoded={} code-seq={} callback-seq={} flow-count={} flow-kind={} target={} visible={} "
+                    "exact-function={} body-owner={}",
+                    instruction_scope ? "instruction" : "function", trace_address, selected_entries.size(),
+                    scan_ranges.size(), in_scan_set, instruction != context.instructions().end(), code_sequence,
+                    callback_sequence, flow_reference_count, flow_kind, flow_target, flow_visible, exact_entry,
+                    owner_entry),
+                .completed = scan_ranges.size(),
+                .total = scan_ranges.size(),
+                .instructions_examined = 0U,
+                .functions_examined = context.functions().size(),
+            });
+            telemetry::log(
+                telemetry::Severity::debug, "analyzer", "Shared Return callback address state",
+                std::array{telemetry::Field{"recode.analyzer.name", std::string{"Shared Return Calls"}},
+                           telemetry::Field{"recode.analyzer.trace.scope",
+                                            std::string{instruction_scope ? "instruction" : "function"}},
+                           telemetry::Field{"recode.analyzer.trace.address", static_cast<std::int64_t>(trace_address)},
+                           telemetry::Field{"recode.analyzer.trace.selected_function_count",
+                                            static_cast<std::int64_t>(selected_entries.size())},
+                           telemetry::Field{"recode.analyzer.trace.scan_range_count",
+                                            static_cast<std::int64_t>(scan_ranges.size())},
+                           telemetry::Field{"recode.analyzer.trace.in_scan_set", in_scan_set},
+                           telemetry::Field{"recode.analyzer.trace.instruction_decoded",
+                                            instruction != context.instructions().end()},
+                           telemetry::Field{"recode.analyzer.trace.code_added_sequence",
+                                            static_cast<std::int64_t>(code_sequence)},
+                           telemetry::Field{"recode.analyzer.trace.callback_sequence", callback_sequence},
+                           telemetry::Field{"recode.analyzer.trace.flow_reference_count",
+                                            static_cast<std::int64_t>(flow_reference_count)},
+                           telemetry::Field{"recode.analyzer.trace.flow_kind", flow_kind},
+                           telemetry::Field{"recode.analyzer.trace.flow_target", flow_target},
+                           telemetry::Field{"recode.analyzer.trace.flow_visible", flow_visible},
+                           telemetry::Field{"recode.analyzer.trace.exact_function", exact_entry},
+                           telemetry::Field{"recode.analyzer.trace.body_owner", owner_entry}});
+        }
         if (cancelled || scan_ranges.empty()) {
             return;
         }
@@ -1332,10 +1560,32 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                 break;
             }
             // Earlier body expansion may have claimed a queued entry before its own creation turn arrives.
-            if (context.function_at(candidate.target) == nullptr &&
-                context.create_function(candidate.target, {}, {}, index + 1U,
-                                        deferred_function_targets.size())) {
+            const bool target_preexisted = context.function_at(candidate.target) != nullptr;
+            const bool target_created =
+                !target_preexisted && context.create_function(candidate.target, {}, {}, index + 1U,
+                                                              deferred_function_targets.size());
+            if (target_created) {
                 ++created_targets;
+            }
+            if (context.is_diagnostic_trace_address(candidate.source) ||
+                context.is_diagnostic_trace_address(candidate.target)) {
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = "Shared Return Calls",
+                    .phase = std::format(
+                        "TRACE materialize source=0x{:X} target=0x{:X} scope={} result={} preexisting={} "
+                        "target-owner={}",
+                        candidate.source, candidate.target,
+                        candidate.instruction_scope ? "instruction" : "function",
+                        target_preexisted ? "already-present"
+                                          : target_created ? "created" : "creation-rejected",
+                        target_preexisted,
+                        context.function_containing(candidate.target) == nullptr
+                            ? "none"
+                            : std::format("0x{:X}", context.function_containing(candidate.target)->entry)),
+                    .completed = index + 1U,
+                    .total = deferred_function_targets.size(),
+                    .functions_examined = context.functions().size(),
+                });
             }
         }
         deferred_creation_span.attribute("recode.analyzer.deferred_target_count",

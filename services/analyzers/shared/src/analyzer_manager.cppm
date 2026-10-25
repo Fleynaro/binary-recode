@@ -111,6 +111,8 @@ private:
         if (analyzer_name == "Scalar Operand References") return options.scalar_operand_references;
         if (analyzer_name == "Shared Return Calls") return options.shared_return_calls;
         if (analyzer_name == "Stack") return options.stack;
+        if (analyzer_name == "Create Thunks Early")
+            return options.subroutine_references && options.create_thunks_early;
         if (analyzer_name == "Subroutine References") return options.subroutine_references;
         if (analyzer_name == "Variadic Function Signature Override") return options.variadic_function_signature_override;
         if (analyzer_name == "WindowsPE x86 Propagate External Parameters")
@@ -416,6 +418,7 @@ public:
     // AnalysisTaskList/AnalysisScheduler dispatch loop.
     [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds,
                                          std::span<const AddressRange> memory_ranges) {
+        const std::uint8_t analysis_run_generation = context_.begin_analysis_run();
         telemetry::Span analysis_span{"analysis.legacy_profile", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "analyzer"};
         analysis_span.attribute("recode.analysis.profile", "legacy");
@@ -424,6 +427,8 @@ public:
         analysis_span.attribute("recode.analysis.analyzer_set_identity", analyzer_set_identity(registry_.analyzers()));
         analysis_span.attribute("recode.analysis.seed_address_count", static_cast<std::int64_t>(seeds.size()));
         analysis_span.attribute("recode.analysis.maximum_events", static_cast<std::int64_t>(context_.options().maximum_events));
+        analysis_span.attribute("recode.analysis.run_generation",
+                                static_cast<std::int64_t>(analysis_run_generation));
         struct PendingTask {
             std::size_t index{};
             std::int32_t priority{};
@@ -684,7 +689,7 @@ public:
             if (image_path.empty()) {
                 throw std::runtime_error("Analyzer phase caching requires an executable file-backed PE image.");
             }
-            mix_text("analysis-context-cache-schema-3");
+            mix_text("analysis-context-cache-schema-7");
             mix_text(context_.analyzer_cache_configuration_identity_);
             mix_file(image_path, true);
             const std::filesystem::path shared_source_directory =
