@@ -166,7 +166,11 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
         !field(output, "function.analysis_status", function.analysis_status) ||
         !field(output, "function.no_return", function.no_return ? "1" : "0") ||
         !field(output, "function.external", function.external ? "1" : "0") ||
+        !number_field(output, "function.external_state", std::to_underlying(function.external_state)) ||
         !field(output, "function.source", function.source) ||
+        !number_field(output, "function.thunk_target_state", std::to_underlying(function.thunk_target_state)) ||
+        !number_field(output, "function.signature_state", std::to_underlying(function.signature_state)) ||
+        !number_field(output, "function.variables_state", std::to_underlying(function.variables_state)) ||
         !number_field(output, "function.body.range_count", function.body.ranges().size()))
         return false;
     for (std::size_t index = 0; index < function.body.ranges().size(); ++index) {
@@ -176,12 +180,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
             !address_fields(output, prefix + ".end", range.end))
             return false;
     }
-    if (!number_field(output, "function.instruction_start.count", function.instruction_starts.size()))
-        return false;
-    for (std::size_t index = 0; index < function.instruction_starts.size(); ++index)
-        if (!number_field(output, "function.instruction_start." + std::to_string(index),
-                          function.instruction_starts[index]))
-            return false;
+    // Instruction membership is derived from the listing and body ranges, so it must not affect durable query identity.
     if (!number_field(output, "function.block.count", function.blocks.size()))
         return false;
     for (std::size_t index = 0; index < function.blocks.size(); ++index) {
@@ -198,11 +197,6 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
                 !address_fields(output, range_prefix + ".end", range.end))
                 return false;
         }
-        if (!number_field(output, prefix + ".instruction_count", block.instruction_starts.size()))
-            return false;
-        for (std::size_t item = 0; item < block.instruction_starts.size(); ++item)
-            if (!number_field(output, prefix + ".instruction." + std::to_string(item), block.instruction_starts[item]))
-                return false;
         if (!number_field(output, prefix + ".successor_count", block.successors.size()))
             return false;
         for (std::size_t item = 0; item < block.successors.size(); ++item)
@@ -221,6 +215,7 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
          !address_fields(output, "function.thunk_target.entry", function.thunk_target->entry)))
         return false;
     if (!variable_storage_fields(output, "function.stack_frame", function.stack_frame) ||
+        !number_field(output, "function.stack_frame.state", std::to_underlying(function.stack_frame_state)) ||
         !field(output, "function.signature.present", function.signature ? "1" : "0"))
         return false;
     if (function.signature && !signature_fields(output, *function.signature))
@@ -231,14 +226,31 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
         const auto prefix = "function.variable." + std::to_string(index);
         const auto& variable = function.variables[index];
         if (!field(output, prefix + ".id", variable.id.value()) || !field(output, prefix + ".name", variable.name) ||
+            !number_field(output, prefix + ".name_state", std::to_underlying(variable.name_state)) ||
             !field(output, prefix + ".type", variable.type.value()) ||
+            !number_field(output, prefix + ".type_state", std::to_underlying(variable.type_state)) ||
             !field(output, prefix + ".source", variable.source) ||
             !field(output, prefix + ".isolated", variable.isolated ? "1" : "0") ||
+            !field(output, prefix + ".committed", variable.committed ? "1" : "0") ||
+            !number_field(output, prefix + ".storage_state", std::to_underlying(variable.storage_state)) ||
+            !number_field(output, prefix + ".live_ranges_state", std::to_underlying(variable.live_ranges_state)) ||
+            !field(output, prefix + ".first_use.present", variable.first_use_address ? "1" : "0") ||
             !number_field(output, prefix + ".storage.count", variable.storage.pieces.size()))
+            return false;
+        if (variable.first_use_address &&
+            !number_field(output, prefix + ".first_use", *variable.first_use_address))
             return false;
         for (std::size_t piece = 0; piece < variable.storage.pieces.size(); ++piece)
             if (!storage_fields(output, prefix + ".storage." + std::to_string(piece), variable.storage.pieces[piece]))
                 return false;
+        if (!number_field(output, prefix + ".live_range.count", variable.live_ranges.size()))
+            return false;
+        for (std::size_t range_index = 0; range_index < variable.live_ranges.size(); ++range_index) {
+            const auto range_prefix = prefix + ".live_range." + std::to_string(range_index);
+            if (!address_fields(output, range_prefix + ".start", variable.live_ranges[range_index].start) ||
+                !address_fields(output, range_prefix + ".end", variable.live_ranges[range_index].end))
+                return false;
+        }
     }
     return true;
 }
@@ -470,13 +482,15 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
         !field(output, "region.file_backed", region.file_backed ? "1" : "0") ||
         !field(output, "region.artifact_range.present", region.artifact_range ? "1" : "0"))
         return false;
+    if (!number_field(output, "region.artifact_range.state", std::to_underlying(region.artifact_range_state)))
+        return false;
     if (region.artifact_range && (!number_field(output, "region.artifact_range.start", region.artifact_range->first) ||
                                   !number_field(output, "region.artifact_range.length", region.artifact_range->second)))
         return false;
     return field(output, "region.provenance", region.provenance);
 }
 
-/// Serializes a data-object row even though the current software-model reducer returns an empty collection.
+/// Serializes every typed-data fact that can change the selected interpretation of a range.
 /// @param output Canonical row bytes being built.
 /// @param object Data object returned by the pinned project query.
 /// @return True when every field fits the individual row budget.
@@ -484,8 +498,11 @@ constexpr std::size_t maximum_enumeration_fingerprint_bytes{16U * 1024U * 1024U}
     return field(output, "data_object.id", object.id.value()) &&
            address_fields(output, "data_object.start", object.range.start) &&
            address_fields(output, "data_object.end", object.range.end) &&
+           field(output, "data_object.type_state", std::to_string(std::to_underlying(object.type_state))) &&
            field(output, "data_object.type", object.type.value()) &&
            field(output, "data_object.display", object.display) && field(output, "data_object.value", object.value) &&
+           field(output, "data_object.value_state", std::to_string(std::to_underlying(object.value_state))) &&
+           field(output, "data_object.selection", std::to_string(std::to_underlying(object.selection))) &&
            field(output, "data_object.read_only", object.read_only ? "1" : "0") &&
            field(output, "data_object.aligned", object.aligned ? "1" : "0") &&
            field(output, "data_object.string", object.string_value ? "1" : "0") &&
@@ -649,7 +666,7 @@ collection_fingerprint(std::string_view collection, contracts::ProjectModelEnume
         if (const auto processed = process_page(*page); !processed)
             return std::unexpected(processed.error());
     }
-    return "project-model-enumeration-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+    return "project-model-enumeration-sha256-v1-" + core::sha256_digest_hex(canonical);
 }
 
 /// Fingerprints an exact instruction range or reference source through bounded provider pages.
@@ -736,7 +753,7 @@ collection_fingerprint(std::string_view collection, contracts::ProjectModelEnume
         if (const auto processed = process_page(*page); !processed)
             return std::unexpected(processed.error());
     }
-    return "project-model-scoped-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+    return "project-model-scoped-sha256-v1-" + core::sha256_digest_hex(canonical);
 }
 
 } // namespace
@@ -794,7 +811,7 @@ project_model_partition_fingerprint(const contracts::ProjectModelPartition& part
     }
     if (!serialized)
         return std::unexpected(row_too_large_error());
-    return "project-model-row-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+    return "project-model-row-sha256-v1-" + core::sha256_digest_hex(canonical);
 }
 
 /// Recomputes a bounded content token for every row in one project-model collection.

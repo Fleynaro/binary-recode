@@ -7,13 +7,21 @@ set(RECODE_RUNTIME_RPC_MODULES
     protocol/methods.cppm
     protocol/parameters.cppm
     service/analysis.cppm
+    service/backend_state.cppm
+    service/backend_source_rpc.cppm
     service/events.cppm
     service/functions.cppm
     service/listing_row.cppm
     service/listing.cppm
     service/project.cppm
+    service/pcode_snapshot_rpc.cppm
     service/runtime_patch.cppm
     service/search.cppm
+    service/task_queue.cppm
+    service/decompilation_index.cppm
+    service/snapshot_targets.cppm
+    service/trace_recording_rpc.cppm
+    service/trace_test_snapshot_rpc.cppm
     service/types.cppm
     service/source/artifact_change_set.cppm
     service/source/function_artifact_builder.cppm
@@ -55,6 +63,8 @@ target_sources(recode_runtime_rpc PUBLIC
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC
     ReCode::RuntimeProject
+    ReCode::PcodeEmulator
+    ghidra_gzf_migrator
     ReCode::WinDbgEng
     ReCode::WinTtdReplay
     ReCode::TtdRecorder

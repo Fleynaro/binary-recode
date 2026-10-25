@@ -1,4 +1,4 @@
-// Module purpose: This module captures and recomputes bounded project, artifact, decoder, and hypothesis input tokens
+// Module purpose: This module captures and recomputes bounded project, artifact, and decoder input tokens
 // against pinned analysis providers. The coordinator uses these tokens to reject analyzer output when any declared
 // dependency changed before publication; unsupported or incomplete providers fail closed.
 module;
@@ -13,16 +13,7 @@ import recode.observability.telemetry;
 
 export namespace recode::runtime::analysis {
 
-/// Recomputes one supported project-backed partition token from a pinned hypothesis query.
-/// @param partition Typed partition declaration whose stable key and kind select the query scope.
-/// @param query Immutable hypothesis query representing the project state used for currentness validation.
-/// @return Canonical versioned token for the current partition, or an error for unsupported, malformed, or
-/// over-budget queries.
-[[nodiscard]] core::Result<std::string>
-current_analyzer_partition_fingerprint(const core::contracts::AnalyzerPartitionRead& partition,
-                                       const core::contracts::IHypothesisQuery& query);
-
-/// Recomputes a supported partition through the project query that owns both model rows and hypothesis state.
+/// Recomputes a supported project-model partition through the pinned project query.
 /// @param partition Typed partition declaration whose stable key and kind select the query scope.
 /// @param query Immutable project query representing the current pinned project revision.
 /// @return Canonical versioned token, or an error for unsupported, malformed, stale, or over-budget queries.
@@ -64,29 +55,20 @@ capture_external_file_resource(std::string_view kind, std::string_view logical_i
 [[nodiscard]] core::Result<core::contracts::AnalyzerPartitionRead>
 capture_decoder_configuration_read(const core::contracts::AnalysisSnapshot& snapshot);
 
-/// Checks exact hypothesis references and supported partition tokens against one immutable current-state view.
-/// @param read_set Analyzer-declared exact identities and partition observations to validate.
-/// @param query Immutable hypothesis query representing the state immediately before publication.
-/// @return Success only if every declared dependency still resolves to the same content; stale or unsupported reads
-/// fail closed before publication.
-[[nodiscard]] core::Result<void>
-validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
-                                       const core::contracts::IHypothesisQuery& query);
-
-/// Checks exact hypothesis references and supported partition tokens through one pinned project query.
-/// @param read_set Analyzer-declared exact identities and partition observations to validate.
+/// Checks supported partition tokens through one pinned project query.
+/// @param read_set Analyzer-declared partition observations to validate.
 /// @param query Immutable project query representing the state immediately before publication.
-/// @return Success only if every dependency still resolves to the same content; stale or unsupported reads fail closed.
+/// @return Success only if every partition retains the same content; stale or unsupported reads fail closed.
 [[nodiscard]] core::Result<void>
 validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
                                        const core::contracts::IProjectQuery& query);
 
-/// Validates model/hypothesis inputs through the current project query and external inputs through the captured
+/// Validates project-model inputs through the current project query and external inputs through the captured
 /// immutable providers before output publication.
-/// @param read_set Analyzer-declared exact identities and typed partition observations.
+/// @param read_set Analyzer-declared typed partition observations.
 /// @param query Fresh pinned query captured immediately before publication.
 /// @param snapshot Analysis snapshot whose immutable artifact and decoder providers were used for the run.
-/// @return Success only when every exact input still matches; stale or unsupported reads fail closed.
+/// @return Success only when every declared input still matches; stale or unsupported reads fail closed.
 [[nodiscard]] core::Result<void>
 validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
                                        const core::contracts::IProjectQuery& query,
@@ -250,12 +232,6 @@ decode_external_partition_key(std::string_view encoded, std::string_view prefix)
     switch (kind) {
         case core::contracts::AnalyzerPartitionKind::project_model:
             return "project_model";
-        case core::contracts::AnalyzerPartitionKind::hypothesis_subject:
-            return "hypothesis_subject";
-        case core::contracts::AnalyzerPartitionKind::function_candidate_set:
-            return "function_candidate_set";
-        case core::contracts::AnalyzerPartitionKind::call_target_set:
-            return "call_target_set";
         case core::contracts::AnalyzerPartitionKind::artifact_content:
             return "artifact_content";
         case core::contracts::AnalyzerPartitionKind::decoder_configuration:
@@ -281,158 +257,10 @@ decode_external_partition_key(std::string_view encoded, std::string_view prefix)
     return true;
 }
 
-/// Recomputes a complete subject candidate partition, including immutable identity and grounded eligibility state.
-/// @param kind Stable partition family selecting an optional proposition-kind filter.
-/// @param subject Stable subject anchor naming the complete candidate collection.
-/// @param scope_filter Optional exact applicability-scope filter; call-target partitions require it.
-/// @param query Immutable hypothesis query whose registry state is being fingerprinted.
-/// @return Versioned digest over all candidates and eligibility bits, or a bounded-query diagnostic.
-[[nodiscard]] core::Result<std::string>
-hypothesis_subject_partition_fingerprint(core::contracts::AnalyzerPartitionKind kind, const core::SubjectRef& subject,
-                                         const std::optional<core::ScopeRef>& scope_filter,
-                                         const core::contracts::IHypothesisQuery& query) {
-    std::optional<std::string> kind_filter;
-    std::string_view stable_kind;
-    switch (kind) {
-        case core::contracts::AnalyzerPartitionKind::hypothesis_subject:
-            stable_kind = "hypothesis-subject";
-            break;
-        case core::contracts::AnalyzerPartitionKind::function_candidate_set: {
-            const auto body_subject = core::decode_function_body_subject(subject);
-            if (!body_subject)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::invalid_argument,
-                                      "Function-candidate partition key is not a canonical resource/entry subject"));
-            kind_filter = "FunctionBodyHypothesis.v1";
-            stable_kind = "function-candidate-set";
-            break;
-        }
-        case core::contracts::AnalyzerPartitionKind::call_target_set:
-            if (!scope_filter || scope_filter->empty())
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::invalid_argument,
-                                      "Call-target currentness requires the exact non-empty applicability scope"));
-            kind_filter = std::string{core::call_target_hypothesis_kind};
-            stable_kind = "call-target-set";
-            break;
-        default:
-            // Unsupported providers must never look current merely because their token is unchanged in the result.
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::unsupported,
-                "Currentness validation is not implemented for this analyzer partition family",
-                "Keep the project mutation lock held and add a provider-backed partition resolver before publishing "
-                "this output."));
-    }
-
-    std::string canonical{"analyzer-hypothesis-partition.v1"};
-    constexpr std::size_t candidate_page_size{64U};
-    auto page = query.hypothesis_candidates(subject, kind_filter, scope_filter, 0U, candidate_page_size);
-    if (!page)
-        return std::unexpected(page.error());
-    if (page->subject != subject || page->offset != 0U)
-        return std::unexpected(
-            core::Error::make(core::DiagnosticCode::event_corrupt,
-                              "Analyzer subject query returned a page for a different subject or offset"));
-    const auto candidate_count = page->total_items;
-    if (candidate_count > maximum_partition_candidates)
-        return std::unexpected(
-            core::Error::make(core::DiagnosticCode::resource_unavailable,
-                              "Analyzer subject partition exceeds the currentness candidate limit",
-                              "Narrow the analyzer partition or increase its reviewed bounded-query budget."));
-    if (!append_partition_component(canonical, stable_kind) ||
-        !append_partition_component(canonical, subject.value()) ||
-        !append_partition_component(canonical, kind_filter.value_or(std::string{})) ||
-        !append_partition_component(canonical, scope_filter ? scope_filter->value() : std::string_view{}) ||
-        !append_partition_component(canonical, std::to_string(candidate_count)))
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                 "Analyzer subject partition exceeds its fingerprint byte limit"));
-
-    std::size_t offset{};
-    std::optional<core::HypothesisId> previous_id;
-    while (true) {
-        if (page->subject != subject || page->offset != offset || page->total_items != candidate_count ||
-            page->candidates.size() > candidate_page_size || (page->candidates.empty() && offset < candidate_count))
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::event_corrupt,
-                "Analyzer subject pages changed identity, completeness, order, or total while being enumerated"));
-        for (const auto& candidate : page->candidates) {
-            if (previous_id && !(*previous_id < candidate.id))
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "Analyzer subject pages are not in unique stable hypothesis-ID order"));
-            const auto record = query.hypothesis(candidate.id);
-            if (!record || record->identity.kind != candidate.kind || record->identity.subject != subject ||
-                record->identity.scope != candidate.scope ||
-                record->identity.required_references != candidate.required_references)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "Analyzer subject index refers to a missing or inconsistent pinned proposition"));
-            if (kind_filter && candidate.kind != *kind_filter)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "Analyzer subject index violated its versioned proposition-kind filter"));
-            if (scope_filter && candidate.scope != *scope_filter)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "Analyzer subject index violated its exact applicability-scope filter"));
-            // The content-derived ID binds the meaning-bearing payload; retaining the canonical key also protects
-            // against any future identity-codec migration that preserves a public ID.
-            if (!append_partition_component(canonical, candidate.id.value()) ||
-                !append_partition_component(canonical, record->canonical_key) ||
-                !append_partition_component(canonical, candidate.eligible ? "eligible" : "unsupported"))
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                      "Analyzer subject partition exceeds its fingerprint byte limit"));
-            previous_id = candidate.id;
-        }
-        offset += page->candidates.size();
-        if (offset == candidate_count)
-            break;
-        if (offset > candidate_count)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Analyzer subject page exceeded its declared candidate count"));
-        // Keep every page under the same exact call-target scope; dropping this filter can make later pages observe a
-        // different candidate universe than the first page and must never be treated as a complete partition.
-        page = query.hypothesis_candidates(subject, kind_filter, scope_filter, offset, candidate_page_size);
-        if (!page)
-            return std::unexpected(page.error());
-    }
-    return "analyzer-partition-sha256-v1-" + core::hypothesis_digest_hex(canonical);
-}
-
-
 
 } // namespace
 
-/// Recomputes one supported project-backed partition token from a pinned hypothesis query.
-/// @param partition Typed partition declaration whose stable key and kind select the query scope.
-/// @param query Immutable hypothesis query representing the project state used for currentness validation.
-/// @return Canonical versioned token for the current partition, or an error for unsupported, malformed, or
-/// over-budget queries.
-[[nodiscard]] core::Result<std::string>
-current_analyzer_partition_fingerprint(const core::contracts::AnalyzerPartitionRead& partition,
-                                       const core::contracts::IHypothesisQuery& query) {
-    if (partition.stable_key.empty())
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "Analyzer partition currentness requires a stable key"));
-    if (partition.kind == core::contracts::AnalyzerPartitionKind::hypothesis_subject ||
-        partition.kind == core::contracts::AnalyzerPartitionKind::function_candidate_set)
-        return hypothesis_subject_partition_fingerprint(partition.kind, core::SubjectRef{partition.stable_key},
-                                                        std::nullopt, query);
-    if (partition.kind == core::contracts::AnalyzerPartitionKind::call_target_set) {
-        const auto decoded = core::contracts::decode_call_target_query_partition_key(partition.stable_key);
-        if (!decoded)
-            return std::unexpected(decoded.error());
-        return hypothesis_subject_partition_fingerprint(partition.kind, decoded->subject, decoded->scope, query);
-    }
-    return std::unexpected(core::Error::make(
-        core::DiagnosticCode::unsupported,
-        "Currentness validation is not implemented for this analyzer partition family",
-        "Keep the project mutation lock held and add a provider-backed partition resolver before publishing this "
-        "output."));
-}
-
-/// Recomputes a supported partition through the project query that owns both model rows and hypothesis state.
+/// Recomputes a supported project-model partition through the pinned project query.
 /// @param partition Typed partition declaration whose stable key and kind select the query scope.
 /// @param query Immutable project query representing the current pinned project revision.
 /// @return Canonical versioned token, or an error for unsupported, malformed, stale, or over-budget queries.
@@ -455,13 +283,11 @@ current_analyzer_partition_fingerprint(const core::contracts::AnalyzerPartitionR
             return std::unexpected(scope.error());
         return query.project_model_partition_fingerprint(*scope);
     }
-    const auto hypothesis_query = query.hypothesis_query();
-    if (!hypothesis_query || hypothesis_query->revision() != query.current_revision())
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::conflict,
-            "Project query provider returned hypothesis state from a different revision",
-            "Capture a project query whose model and hypothesis views are pinned to the same revision."));
-    return current_analyzer_partition_fingerprint(partition, *hypothesis_query);
+    return std::unexpected(core::Error::make(
+        core::DiagnosticCode::unsupported,
+        "Currentness validation is not implemented for this analyzer partition family",
+        "Keep the project mutation lock held and add a provider-backed partition resolver before publishing this "
+        "output."));
 }
 
 /// Recomputes exact artifact and decoder input tokens from the pinned analyzer providers.
@@ -538,7 +364,7 @@ current_analyzer_partition_fingerprint(const core::contracts::AnalyzerPartitionR
                 core::DiagnosticCode::resource_unavailable,
                 "Artifact-content partition exceeds its currentness fingerprint byte limit"));
         // Managed paths are intentionally excluded: they vary by machine while the verified bytes remain identical.
-        return "analyzer-artifact-content-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+        return "analyzer-artifact-content-sha256-v1-" + core::sha256_digest_hex(canonical);
     }
 
     if (partition.kind == core::contracts::AnalyzerPartitionKind::decoder_configuration) {
@@ -573,7 +399,7 @@ current_analyzer_partition_fingerprint(const core::contracts::AnalyzerPartitionR
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
                 "Decoder-configuration partition exceeds its currentness fingerprint byte limit"));
-        return "analyzer-decoder-config-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+        return "analyzer-decoder-config-sha256-v1-" + core::sha256_digest_hex(canonical);
     }
 
     return std::unexpected(core::Error::make(
@@ -648,77 +474,10 @@ capture_decoder_configuration_read(const core::contracts::AnalysisSnapshot& snap
     return partition;
 }
 
-/// Checks exact hypothesis references and supported partition tokens against one immutable current-state view.
-/// @param read_set Analyzer-declared exact identities and partition observations to validate.
-/// @param query Immutable hypothesis query representing the state immediately before publication.
-/// @return Success only if every declared dependency still resolves to the same content; stale or unsupported reads
-/// fail closed before publication.
-[[nodiscard]] core::Result<void>
-validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
-                                       const core::contracts::IHypothesisQuery& query) {
-    telemetry::Span span{"analysis.read_set_currentness", telemetry::current_operation_id(),
-                         telemetry::SpanKind::internal, "analysis"};
-    if (const auto canonical = core::contracts::analyzer_read_set_fingerprint(read_set); !canonical) {
-        span.fail(canonical.error(), "read_set_shape_validation");
-        return std::unexpected(canonical.error());
-    }
-    span.attribute("recode.analysis.read_revision", static_cast<std::int64_t>(query.revision().value));
-    span.attribute("recode.analysis.read_hypothesis_count", static_cast<std::int64_t>(read_set.hypotheses.size()));
-    span.attribute("recode.analysis.read_partition_count", static_cast<std::int64_t>(read_set.partitions.size()));
-    span.attribute("recode.analysis.read_item_count",
-                   static_cast<std::int64_t>(read_set.hypotheses.size() + read_set.partitions.size()));
-    for (std::size_t index = 0; index < read_set.hypotheses.size(); ++index) {
-        const auto& hypothesis_id = read_set.hypotheses[index];
-        if (!query.hypothesis(hypothesis_id)) {
-            span.attribute("recode.analysis.read_set_status", "stale_hypothesis");
-            span.attribute("recode.analysis.read_set_failure_index", static_cast<std::int64_t>(index));
-            span.attribute("recode.analysis.read_set_failure_kind", "hypothesis");
-            span.attribute("recode.analysis.read_set.hypothesis_id", hypothesis_id.value());
-            span.result("stale");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "Analyzer read set references a hypothesis absent from the current project state",
-                "Rerun the analyzer against the current pinned hypothesis view before publishing its output."));
-        }
-    }
-    for (std::size_t index = 0; index < read_set.partitions.size(); ++index) {
-        const auto& partition = read_set.partitions[index];
-        const auto current = current_analyzer_partition_fingerprint(partition, query);
-        if (!current) {
-            span.attribute("recode.analysis.read_set_status", current.error().code == core::DiagnosticCode::unsupported
-                                                                  ? "unsupported_partition"
-                                                                  : "partition_error");
-            span.attribute("recode.analysis.read_set_failure_index",
-                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
-            span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
-            span.attribute("recode.analysis.read_set.observed_revision", static_cast<std::int64_t>(query.revision().value));
-            span.fail(current.error(), "partition_currentness");
-            return std::unexpected(current.error());
-        }
-        if (*current != partition.content_fingerprint) {
-            span.attribute("recode.analysis.read_set_status", "stale_partition");
-            span.attribute("recode.analysis.read_set_failure_index",
-                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
-            span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
-            span.attribute("recode.analysis.read_set.observed_revision", static_cast<std::int64_t>(query.revision().value));
-            span.attribute("recode.analysis.read_set.expected_fingerprint", partition.content_fingerprint);
-            span.attribute("recode.analysis.read_set.current_fingerprint", *current);
-            span.result("stale");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict, "Analyzer input partition changed before its output could be published",
-                "Rerun the analyzer against the current pinned project state; stale producer output cannot replace "
-                "the last completed set."));
-        }
-    }
-    span.attribute("recode.analysis.read_set_status", "current");
-    span.result("current");
-    return {};
-}
-
-/// Checks exact hypothesis references and supported partition tokens through one pinned project query.
-/// @param read_set Analyzer-declared exact identities and partition observations to validate.
+/// Checks supported partition tokens through one pinned project query.
+/// @param read_set Analyzer-declared partition observations to validate.
 /// @param query Immutable project query representing the state immediately before publication.
-/// @return Success only if every dependency still resolves to the same content; stale or unsupported reads fail closed.
+/// @return Success only if every partition retains the same content; stale or unsupported reads fail closed.
 [[nodiscard]] core::Result<void>
 validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
                                        const core::contracts::IProjectQuery& query) {
@@ -728,47 +487,18 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
         span.fail(canonical.error(), "read_set_shape_validation");
         return std::unexpected(canonical.error());
     }
-    const auto hypothesis_query = query.hypothesis_query();
-    if (!hypothesis_query || hypothesis_query->revision() != query.current_revision()) {
-        span.attribute("recode.analysis.read_set_status", "query_revision_mismatch");
-        span.fail("Pinned project query does not expose one consistent currentness revision");
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::conflict,
-            "Project query provider returned model and hypothesis state from different revisions",
-            "Capture a project query whose model and hypothesis views are pinned to the same revision."));
-    }
     span.attribute("recode.analysis.read_revision", static_cast<std::int64_t>(query.current_revision().value));
-    span.attribute("recode.analysis.read_hypothesis_count", static_cast<std::int64_t>(read_set.hypotheses.size()));
     span.attribute("recode.analysis.read_partition_count", static_cast<std::int64_t>(read_set.partitions.size()));
-    span.attribute("recode.analysis.read_item_count",
-                   static_cast<std::int64_t>(read_set.hypotheses.size() + read_set.partitions.size()));
-    for (std::size_t index = 0; index < read_set.hypotheses.size(); ++index) {
-        const auto& hypothesis_id = read_set.hypotheses[index];
-        if (!hypothesis_query->hypothesis(hypothesis_id)) {
-            span.attribute("recode.analysis.read_set_status", "stale_hypothesis");
-            span.attribute("recode.analysis.read_set_failure_index", static_cast<std::int64_t>(index));
-            span.attribute("recode.analysis.read_set_failure_kind", "hypothesis");
-            span.attribute("recode.analysis.read_set.hypothesis_id", hypothesis_id.value());
-            span.result("stale");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "Analyzer read set references a hypothesis absent from the current project state",
-                "Rerun the analyzer against the current pinned hypothesis view before publishing its output."));
-        }
-    }
+    span.attribute("recode.analysis.read_item_count", static_cast<std::int64_t>(read_set.partitions.size()));
     for (std::size_t index = 0; index < read_set.partitions.size(); ++index) {
         const auto& partition = read_set.partitions[index];
-        // Reuse one pinned hypothesis view for every registry partition; project-model tokens use the same outer
-        // project snapshot and are resolved by their typed provider contract.
-        const auto current = partition.kind == core::contracts::AnalyzerPartitionKind::project_model
-                                 ? current_analyzer_partition_fingerprint(partition, query)
-                                 : current_analyzer_partition_fingerprint(partition, *hypothesis_query);
+        const auto current = current_analyzer_partition_fingerprint(partition, query);
         if (!current) {
             span.attribute("recode.analysis.read_set_status", current.error().code == core::DiagnosticCode::unsupported
                                                                   ? "unsupported_partition"
                                                                   : "partition_error");
             span.attribute("recode.analysis.read_set_failure_index",
-                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
+                           static_cast<std::int64_t>(index));
             span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
             span.attribute("recode.analysis.read_set.observed_revision",
                            static_cast<std::int64_t>(query.current_revision().value));
@@ -778,7 +508,7 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
         if (*current != partition.content_fingerprint) {
             span.attribute("recode.analysis.read_set_status", "stale_partition");
             span.attribute("recode.analysis.read_set_failure_index",
-                           static_cast<std::int64_t>(read_set.hypotheses.size() + index));
+                           static_cast<std::int64_t>(index));
             span.attribute("recode.analysis.read_set_failure_kind", partition_kind_name(partition.kind));
             span.attribute("recode.analysis.read_set.observed_revision",
                            static_cast<std::int64_t>(query.current_revision().value));
@@ -796,11 +526,11 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
     return {};
 }
 
-/// Validates model/hypothesis dependencies through a fresh project view and external dependencies through the
+/// Validates project-model dependencies through a fresh project view and external dependencies through the
 /// immutable providers captured by the analyzer run.
-/// @param read_set Analyzer-declared exact identities and typed partition observations.
-/// @param query Fresh pinned project query captured immediately before proposed output is committed.
-/// @param snapshot Revision-stamped providers used to produce the proposed output.
+/// @param read_set Analyzer-declared typed partition observations.
+/// @param query Fresh pinned project query captured immediately before output publication.
+/// @param snapshot Revision-stamped providers used to produce the analyzer output.
 /// @return Success only when every declared dependency still matches the captured content.
 [[nodiscard]] core::Result<void>
 validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& read_set,
@@ -819,11 +549,10 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::conflict,
             "Analyzer input providers do not match the current project revision",
-            "Capture memory, decoder, model, and hypothesis providers together before running the analyzer."));
+            "Capture memory, decoder, and project-model providers together before running the analyzer."));
     }
 
     core::contracts::AnalyzerReadSet project_read_set;
-    project_read_set.hypotheses = read_set.hypotheses;
     std::vector<std::pair<std::size_t, const core::contracts::AnalyzerPartitionRead*>> external_partitions;
     for (std::size_t index{}; index < read_set.partitions.size(); ++index) {
         const auto& partition = read_set.partitions[index];
@@ -834,9 +563,8 @@ validate_analyzer_read_set_currentness(const core::contracts::AnalyzerReadSet& r
             project_read_set.partitions.push_back(partition);
     }
 
-    // A project-only view checks exact hypotheses and typed model/registry partitions in one pinned query. Avoid
-    // invoking its non-empty-read-set contract when all reads are external providers.
-    if (!project_read_set.hypotheses.empty() || !project_read_set.partitions.empty()) {
+    // Avoid invoking the project-only validator when every declared read comes from immutable external providers.
+    if (!project_read_set.partitions.empty()) {
         const auto project_current = validate_analyzer_read_set_currentness(project_read_set, query);
         if (!project_current) {
             span.attribute("recode.analysis.read_set_status", "project_input_stale");

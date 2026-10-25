@@ -1,7 +1,6 @@
-// Module purpose: This module coordinates native and legacy analysis, provider repair, and optional fact promotion
-// while the project session retains commit serialization. It reads the resource's body-authority state so analyzer body
-// proposals remain hypothesis-owned after cutover even while other legacy metadata continues through compatibility
-// events, and restarts the full profile when unlocked compatibility work observes stale inputs.
+// Module purpose: This module coordinates native and legacy analysis, provider repair, and optional direct fact
+// promotion while the project session retains commit serialization. It restarts the full profile when unlocked
+// compatibility work observes stale inputs.
 export module recode.runtime.project.analysis.coordinator;
 
 import analyzer;
@@ -13,6 +12,8 @@ import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.config;
 import recode.runtime.project.state;
 import recode.runtime.projections.software_model;
+import recode.runtime.storage.objects.store;
+import recode.runtime.workers.task;
 import recode.observability.telemetry;
 import recode.service.pe_loader;
 import recode.service.sleigh;
@@ -107,6 +108,7 @@ namespace projections = recode::runtime::projections;
 namespace telemetry = recode::observability::telemetry;
 namespace pe_service = recode::services::pe_loader;
 namespace sleigh_service = recode::services::sleigh;
+namespace storage_objects = recode::runtime::storage::objects;
 
 /// Coordinates full native/compatibility analysis and native post-commit delta waves while borrowing the session's
 /// lifecycle and commit lane.
@@ -127,14 +129,14 @@ public:
     /// @param operation_id Correlation identity propagated to the native operation context.
     /// @param span Active project analysis span receiving errors, bounded attributes, and result state.
     /// @param commit Session callback that serializes durable event commits and advances project revision.
-    /// @param publish Session callback that atomically commits ordinary results with typed hypothesis publications.
     /// @param trigger_batch Optional post-commit delta used instead of the full historical trigger stream.
     /// @param include_legacy_profile Whether to run the compatibility profile after native scheduling.
     /// @param stale_profile_retry_attempt Number of full-profile restarts already used for stale compatibility inputs.
     /// @param operation_control Optional session-owned cancellation state shared with project close.
     /// @param progress_handler Best-effort observer for analyzer and project-publication milestones.
+    /// @param object_store Project-local immutable object store shared with event replay and SQLite reducers.
     /// @return Completed run/revision information or the first lifecycle, scheduler, adapter, or commit diagnostic.
-    template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit, typename Publish>
+    template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit>
     [[nodiscard]] static core::Result<AnalysisSummary>
     run(const ProjectConfig& config, ProjectState& state, std::uint64_t& next_operation,
         event_store::AppendOnlyLog& log, recode::runtime::analysis::AnalysisScheduler& scheduler,
@@ -144,11 +146,12 @@ public:
         const std::shared_ptr<sleigh_service::SleighService>& decoder,
         std::optional<legacy::AnalysisOptions> selected_options, const core::OperationId& operation_id,
         telemetry::Span& span, UnlockCommitLane&& unlock_commit_lane, RelockCommitLane&& relock_commit_lane,
-        Commit&& commit, Publish&& publish,
+        Commit&& commit,
         std::optional<core::events::EventBatch> trigger_batch = std::nullopt, bool include_legacy_profile = true,
         std::size_t stale_profile_retry_attempt = 0U,
-        std::shared_ptr<core::contracts::OperationControl> operation_control = {},
-        legacy::AnalysisProgressHandler progress_handler = {}) {
+        std::shared_ptr<recode::runtime::workers::OperationControl> operation_control = {},
+        legacy::AnalysisProgressHandler progress_handler = {},
+        std::shared_ptr<storage_objects::ObjectStore> object_store = {}) {
         span.attribute("recode.program.id", config.id.value());
         bool progress_observer_available = static_cast<bool>(progress_handler);
         const auto report_progress = [&](legacy::AnalysisProgressSnapshot progress) {
@@ -240,7 +243,7 @@ public:
         const auto log_failure = [&](std::string_view stage, const core::Error& error) {
             span.attribute("recode.analysis.failure_stage", stage);
             telemetry::log(
-                telemetry::Severity::error, "analysis", "Hypothesis analysis stage failed",
+                telemetry::Severity::error, "analysis", "Analysis stage failed",
                 std::array{telemetry::Field{"recode.program.id", config.id.value()},
                            telemetry::Field{"recode.analysis.run_id", run_id.value()},
                            telemetry::Field{"recode.correlation.id", correlation.value()},
@@ -286,7 +289,7 @@ public:
         }
         core::contracts::AnalysisSnapshot snapshot;
         snapshot.project = config.id;
-        // One query object supplies every projected input and the matching hypothesis epoch for this run.
+        // One immutable query object supplies every projected input for this run.
         const auto snapshot_pin_started = std::chrono::steady_clock::now();
         auto pinned_query = projection->pinned_snapshot();
         const auto pinned_revision = pinned_query->current_revision();
@@ -315,7 +318,7 @@ public:
             std::vector<core::ResourceIdentity> analysis_resources{
                 core::ResourceIdentity{"primary", config.primary_artifact.id.value(), config.primary_artifact.sha256,
                                        config.primary_artifact.byte_size, "PE", "", true,
-                                       config.primary_artifact.locator}};
+                                       config.primary_input_content_path().string()}};
             const auto capture_external_resource = [&](std::string_view kind, std::string logical_id,
                                                        const std::filesystem::path& path,
                                                        std::string_view format) -> core::Result<void> {
@@ -372,9 +375,15 @@ public:
         snapshot.query = pinned_query;
         snapshot.memory = image;
         snapshot.decoder = decoder;
+        // In the in-memory SQLite backend, each pinned query holds the database read gate until its last shared
+        // reference is released; analyzer publication must drop both coordinator and snapshot references first.
+        const auto release_query_snapshot = [&] {
+            snapshot.query.reset();
+            pinned_query.reset();
+        };
         // The session shares this handle with close() so a closing project can stop queued analysis cooperatively.
         auto operation = operation_control ? std::move(operation_control)
-                                           : std::make_shared<core::contracts::OperationControl>();
+                                           : std::make_shared<recode::runtime::workers::OperationControl>();
         constexpr std::size_t maximum_stale_retries{2U};
         std::size_t stale_retry_count{};
         std::size_t failed_read_set_index{};
@@ -434,24 +443,28 @@ public:
                            telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(snapshot.revision.value)},
                            telemetry::Field{"recode.analysis.history_event_count",
                                             static_cast<std::int64_t>(history->events.size())}});
-            std::vector<core::events::EventEnvelope> attempt_events;
+            core::events::EventBatch event_batch;
             if (trigger_batch) {
-                attempt_events = trigger_batch->events;
+                event_batch.events = trigger_batch->events;
                 if (attempt != 0U)
                     for (const auto& event : history->events)
                         if (event.global_sequence > trigger_sequence_watermark)
-                            attempt_events.push_back(event);
+                            event_batch.events.push_back(event);
             } else {
-                attempt_events = history->events;
+                // Full-profile runs do not need the history vector after dispatch, so transfer its backing storage.
+                event_batch.events = std::move(history->events);
             }
-            const auto event_batch = core::events::EventBatch{std::move(attempt_events)};
             // Analyzer work sees immutable shared providers while unrelated project operations may commit.
             unlock_commit_lane();
             try {
                 report = scheduler.run(
-                    snapshot, event_batch,
-                    core::contracts::OperationContext{config.id, snapshot.revision, operation->cancellation(),
-                                                      operation, operation_id});
+                    snapshot, std::move(event_batch),
+                    core::contracts::OperationContext{
+                        config.id, snapshot.revision,
+                        core::contracts::CancellationQuery{[operation] {
+                            return operation->cancellation().stop_requested();
+                        }},
+                        operation_id});
             } catch (const std::exception& error) {
                 report = std::unexpected(core::Error::make(
                     core::DiagnosticCode::unknown, "Dependency-aware analyzer scheduler raised an exception",
@@ -535,8 +548,8 @@ public:
                                                  current.error().remediation.substr(0U, 512U)}});
                         return std::unexpected(current.error());
                     }
-                    if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-                        telemetry::log(telemetry::Severity::trace, "hypothesis",
+                    if (telemetry::enabled(telemetry::Severity::trace, "analysis"))
+                        telemetry::log(telemetry::Severity::trace, "analysis",
                                        "Analyzer read set remained current at publication time",
                                        std::array{telemetry::Field{"recode.analysis.run_id", run_id.value()},
                                                   telemetry::Field{"recode.analysis.analyzer_id", declaration.analyzer_id},
@@ -575,27 +588,12 @@ public:
                                                    static_cast<std::int64_t>(report->executed_analyzers.size())},
                                   telemetry::Field{"recode.analysis.command_count",
                                                    static_cast<std::int64_t>(report->commands.size())},
-                                  telemetry::Field{"recode.analysis.hypothesis_event_count",
-                                                   static_cast<std::int64_t>(report->hypothesis_events.size())},
                                   telemetry::Field{"recode.analysis.read_set_count",
                                                    static_cast<std::int64_t>(report->output_read_sets.size())},
                                   telemetry::Field{"recode.analysis.stale_retry_count",
                                                    static_cast<std::int64_t>(stale_retry_count)},
                                   telemetry::Field{"recode.analysis.diagnostic_count",
                                                    static_cast<std::int64_t>(report->diagnostics.size())}});
-        const auto artifact_key = config.primary_artifact.sha256.empty()
-                                      ? config.id.value() + ":" + config.primary_artifact.id.value()
-                                      : config.primary_artifact.sha256;
-        const bool hypothesis_body_authority =
-            pinned_query->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
-            core::contracts::SemanticAuthority::hypothesis;
-        span.attribute("recode.semantic.function_body_authority", hypothesis_body_authority ? "hypothesis" : "legacy");
-        telemetry::log(telemetry::Severity::debug, "hypothesis", "Selected function-body semantic authority",
-                       std::array{telemetry::Field{"recode.program.id", config.id.value()},
-                                  telemetry::Field{"recode.analysis.run_id", run_id.value()},
-                                  telemetry::Field{"recode.analysis.semantic_authority",
-                                                   std::string{hypothesis_body_authority ? "hypothesis" : "legacy"}}});
-        const auto hypothesis_view = pinned_query->hypothesis_query();
         telemetry::Span legacy_span{"analysis.legacy_profile", operation_id, telemetry::SpanKind::internal, "analyzer"};
         legacy_span.attribute("recode.program.id", config.id.value());
         legacy_span.attribute("recode.analysis.run_id", run_id.value());
@@ -604,7 +602,7 @@ public:
                        static_cast<std::int64_t>(legacy_input_revision.value));
         const auto legacy_started = std::chrono::steady_clock::now();
         const auto expected_primary_sha256 =
-            image ? core::hypothesis_digest_hex(image->parsed_image().file_bytes()) : std::string{};
+            image ? core::sha256_digest_hex(image->parsed_image().file_bytes()) : std::string{};
         const auto expected_primary_byte_size = image
                                                     ? static_cast<std::uint64_t>(
                                                           image->parsed_image().file_bytes().size())
@@ -616,6 +614,8 @@ public:
         // work from the abandoned revision combined with fresh legacy output. The superseded marker closes the old run
         // in the durable lifecycle stream before a fresh snapshot and trigger history are captured.
         const auto restart_stale_profile = [&](std::string_view stale_reason) -> core::Result<AnalysisSummary> {
+            // The superseded marker is itself a projection write, so it cannot run while this attempt owns a reader.
+            release_query_snapshot();
             state.status = ProjectStatus::ready;
             const auto superseded =
                 core::events::analysis_run_state_changed(config.id, run_id, "superseded", correlation);
@@ -655,8 +655,8 @@ public:
             // A retry starts from full durable history even when the abandoned call was a delta, ensuring all native
             // trigger work and legacy inputs are rebuilt against the same latest project snapshot.
             return run(config, state, next_operation, log, scheduler, architecture, projection, image, decoder,
-                       selected_options, operation_id, span, unlock_commit_lane, relock_commit_lane, commit, publish,
-                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation, report_progress);
+                       selected_options, operation_id, span, unlock_commit_lane, relock_commit_lane, commit,
+                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation, report_progress, object_store);
         };
         if (include_legacy_profile) {
             // Compatibility analyzers have no general typed reads yet, so only full/manual runs invoke them and retain
@@ -664,10 +664,10 @@ public:
             unlock_commit_lane();
             try {
                 legacy_analysis = LegacyAnalysisAdapter::run(config, selected_options, correlation,
-                                                             legacy_span, *hypothesis_view,
-                                                             hypothesis_body_authority, snapshot,
+                                                             legacy_span, snapshot,
                                                              expected_primary_sha256, expected_primary_byte_size,
-                                                             expected_sla_fingerprint, report_progress);
+                                                             expected_sla_fingerprint, report_progress,
+                                                             object_store, projection);
             } catch (const std::exception& error) {
                 legacy_analysis = std::unexpected(core::Error::make(
                     core::DiagnosticCode::unknown, "Compatibility analyzer adapter raised an exception",
@@ -728,23 +728,29 @@ public:
         const auto& legacy_input_read_set = legacy_analysis->input_read_set;
         // Compatibility analysis runs without the project lane; validate its typed external inputs against both a
         // fresh query and the immutable providers before merging any promoted result into the commit batch.
-        if (!legacy_input_read_set.hypotheses.empty() || !legacy_input_read_set.partitions.empty()) {
-            const auto current_query = projection->pinned_snapshot();
-            if (!current_query || current_query->current_revision() != state.revision) {
-                // A read set cannot establish freshness unless its project query is pinned to the durable revision.
-                state.status = ProjectStatus::ready;
-                span.attribute("recode.analysis.legacy_read_set_status", "current_snapshot_unavailable");
-                const auto error = core::Error::make(
-                    core::DiagnosticCode::projection_failure,
-                    "Project query changed before compatibility output read-set validation",
-                    "Rebuild the projection from durable history before retrying analysis.");
-                legacy_span.fail(error, "legacy_read_set_snapshot");
-                log_failure("legacy_read_set_snapshot", error);
-                return std::unexpected(error);
-            }
-            const auto current = recode::runtime::analysis::validate_analyzer_read_set_currentness(
-                legacy_input_read_set, *current_query, snapshot);
+        if (!legacy_input_read_set.partitions.empty()) {
+            // Scope the validation snapshot so retry commits do not inherit its in-memory read gate.
+            bool legacy_snapshot_unavailable{};
+            const auto current = [&]() -> core::Result<void> {
+                const auto current_query = projection->pinned_snapshot();
+                if (!current_query || current_query->current_revision() != state.revision) {
+                    legacy_snapshot_unavailable = true;
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Project query changed before compatibility output read-set validation",
+                        "Rebuild the projection from durable history before retrying analysis."));
+                }
+                return recode::runtime::analysis::validate_analyzer_read_set_currentness(
+                    legacy_input_read_set, *current_query, snapshot);
+            }();
             if (!current) {
+                if (legacy_snapshot_unavailable) {
+                    state.status = ProjectStatus::ready;
+                    span.attribute("recode.analysis.legacy_read_set_status", "current_snapshot_unavailable");
+                    legacy_span.fail(current.error(), "legacy_read_set_snapshot");
+                    log_failure("legacy_read_set_snapshot", current.error());
+                    return std::unexpected(current.error());
+                }
                 // Conflicts are retryable stale evidence; malformed or unsupported contracts indicate rejected output.
                 const auto stale = current.error().code == core::DiagnosticCode::conflict;
                 if (stale)
@@ -760,6 +766,8 @@ public:
             span.attribute("recode.analysis.legacy_read_partition_count",
                            static_cast<std::int64_t>(legacy_input_read_set.partitions.size()));
         }
+        // Every input freshness check is complete; releasing these pins lets bounded result batches commit safely.
+        release_query_snapshot();
         if (include_legacy_profile)
             legacy_span.result("completed");
         const auto merge_started = std::chrono::steady_clock::now();
@@ -773,81 +781,147 @@ public:
                                                    static_cast<std::int64_t>(legacy_output.unique_analyzer_count)},
                                   telemetry::Field{"recode.analysis.promoted_mutation_count",
                                                    static_cast<std::int64_t>(legacy_output.promoted_mutations.size())},
-                                  telemetry::Field{"recode.analysis.legacy_hypothesis_event_count",
-                                                   static_cast<std::int64_t>(legacy_output.hypothesis_events.size())}});
+                                  telemetry::Field{"recode.analysis.reference_count",
+                                                   static_cast<std::int64_t>(legacy_output.reference_publication
+                                                                                ? legacy_output.reference_publication->references.size()
+                                                                                : 0U)},
+                                  telemetry::Field{"recode.analysis.unique_legacy_analyzer_count",
+                                                   static_cast<std::int64_t>(legacy_output.unique_analyzer_count)}});
         report->executed_analyzers.insert(report->executed_analyzers.end(), legacy_output.executed_analyzers.begin(),
                                           legacy_output.executed_analyzers.end());
         std::ranges::sort(report->executed_analyzers);
         report->executed_analyzers.erase(std::ranges::unique(report->executed_analyzers).begin(),
                                          report->executed_analyzers.end());
-        std::vector<core::events::HypothesisEvent> hypothesis_events;
-        hypothesis_events.reserve(report->hypothesis_events.size() + legacy_output.hypothesis_events.size());
-        hypothesis_events.insert(hypothesis_events.end(), report->hypothesis_events.begin(),
-                                 report->hypothesis_events.end());
-        hypothesis_events.insert(hypothesis_events.end(), legacy_output.hypothesis_events.begin(),
-                                 legacy_output.hypothesis_events.end());
         span.attribute("recode.analysis.merge_duration_ms",
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - merge_started)
                            .count());
-        span.attribute("recode.analysis.combined_hypothesis_event_count",
-                       static_cast<std::int64_t>(hypothesis_events.size()));
         span.attribute("recode.analysis.combined_command_count",
-                       static_cast<std::int64_t>(report->commands.size() + legacy_output.promoted_mutations.size()));
-        if (!report->commands.empty() || !legacy_output.promoted_mutations.empty() || !hypothesis_events.empty()) {
+                       static_cast<std::int64_t>(report->commands.size() + legacy_output.promoted_mutations.size() +
+                                                 (legacy_output.reference_publication ? 1U : 0U)));
+        if (!report->commands.empty() || !legacy_output.promoted_mutations.empty() ||
+            legacy_output.reference_publication.has_value()) {
             report_progress(legacy::AnalysisProgressSnapshot{
                 .phase = legacy::AnalysisProgressPhase::finalizing,
                 .stage = "publishing_analysis_results",
                 .message = "Publishing validated analyzer results to the project",
             });
-            std::vector<core::events::EventDraft> mutations;
-            mutations.reserve(report->commands.size() + legacy_output.promoted_mutations.size());
-            for (const auto& command : report->commands)
-                mutations.push_back(core::events::EventDraft{
+            const auto publication_started = std::chrono::steady_clock::now();
+            constexpr std::size_t maximum_automatic_events_per_commit{128U};
+            std::vector<core::events::EventDraft> mutation_batch;
+            mutation_batch.reserve(maximum_automatic_events_per_commit);
+            std::size_t published_mutation_count{};
+            std::size_t publication_batch_count{};
+            const auto commit_mutation_batch = [&]() -> core::Result<void> {
+                if (mutation_batch.empty())
+                    return {};
+                // Automatic upserts are independently replayable facts; bounded batches cap SQLite and envelope
+                // staging memory while the run-complete event remains behind every successful batch.
+                const auto committed = commit(mutation_batch, state.revision);
+                if (!committed)
+                    return std::unexpected(committed.error());
+                published_mutation_count += mutation_batch.size();
+                ++publication_batch_count;
+                mutation_batch.clear();
+                return {};
+            };
+            const auto append_mutation = [&](core::events::EventDraft event) -> core::Result<void> {
+                mutation_batch.push_back(std::move(event));
+                if (mutation_batch.size() == maximum_automatic_events_per_commit)
+                    return commit_mutation_batch();
+                return {};
+            };
+            core::Result<void> publication_result;
+            for (auto& command : report->commands) {
+                // Move serialized payloads into the bounded commit buffer so the full result does not retain a second copy.
+                auto appended = append_mutation(core::events::EventDraft{
                     config.id, command.aggregate_kind, command.aggregate_id, command.event_type, 1, correlation,
                     std::nullopt, command.source_service,
                     "mutation-" + command.aggregate_kind + "-" + command.aggregate_id + "-" + command.event_type,
-                    command.payload});
-            mutations.insert(mutations.end(), std::make_move_iterator(legacy_output.promoted_mutations.begin()),
-                             std::make_move_iterator(legacy_output.promoted_mutations.end()));
-            telemetry::log(
-                telemetry::Severity::debug, "hypothesis", "Publishing combined analysis proposals",
-                std::array{
-                    telemetry::Field{"recode.program.id", config.id.value()},
-                    telemetry::Field{"recode.analysis.run_id", run_id.value()},
-                    telemetry::Field{"recode.correlation.id", correlation.value()},
-                    telemetry::Field{"recode.analysis.mutation_count", static_cast<std::int64_t>(mutations.size())},
-                    telemetry::Field{"recode.analysis.hypothesis_event_count",
-                                     static_cast<std::int64_t>(hypothesis_events.size())},
-                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state.revision.value)}});
-            // Ordinary compatibility facts and the completed set share one append boundary, so recovery cannot expose
-            // the new legacy view while leaving its old producer output active.
-            const auto publication_started = std::chrono::steady_clock::now();
-            if (const auto committed = publish(mutations, hypothesis_events, state.revision, correlation); !committed) {
+                    std::move(command.payload)});
+                if (!appended) {
+                    publication_result = std::unexpected(appended.error());
+                    break;
+                }
+            }
+            if (publication_result)
+                for (auto& mutation : legacy_output.promoted_mutations) {
+                    auto appended = append_mutation(std::move(mutation));
+                    if (!appended) {
+                        publication_result = std::unexpected(appended.error());
+                        break;
+                    }
+                }
+            if (publication_result && legacy_output.reference_publication) {
+                const auto& reference_set = *legacy_output.reference_publication;
+                constexpr std::size_t part_row_limit = core::events::maximum_analyzer_reference_set_part_rows;
+                constexpr std::size_t maximum_reference_parts_per_commit{4U};
+                const auto reference_count = reference_set.references.size();
+                const auto part_count = reference_count == 0U ? 0U : 1U + (reference_count - 1U) / part_row_limit;
+                if (part_count > core::events::maximum_analyzer_reference_set_parts) {
+                    publication_result = std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "The complete analyzer reference set exceeds the bounded manifest part count"));
+                } else {
+                    std::vector<std::string> part_digests;
+                    part_digests.reserve(part_count);
+                    for (std::size_t part_index = 0; part_index < part_count; ++part_index) {
+                        auto part = LegacyAnalysisAdapter::make_reference_set_part(
+                            reference_set, part_index, part_count, correlation);
+                        if (!part) {
+                            publication_result = std::unexpected(part.error());
+                            break;
+                        }
+                        part_digests.push_back(core::sha256_digest_hex(part->payload));
+                        auto appended = append_mutation(std::move(*part));
+                        if (!appended) {
+                            publication_result = std::unexpected(appended.error());
+                            break;
+                        }
+                        // A small part batch bounds retained serialized payloads even when each row carries long names.
+                        if ((part_index + 1U) % maximum_reference_parts_per_commit == 0U ||
+                            part_index + 1U == part_count) {
+                            publication_result = commit_mutation_batch();
+                            if (!publication_result)
+                                break;
+                        }
+                    }
+                    if (publication_result) {
+                        auto manifest = LegacyAnalysisAdapter::make_reference_set_manifest(
+                            reference_set, part_digests, correlation);
+                        if (!manifest)
+                            publication_result = std::unexpected(manifest.error());
+                        else
+                            publication_result = append_mutation(std::move(*manifest));
+                    }
+                }
+            }
+            if (publication_result)
+                publication_result = commit_mutation_batch();
+            span.attribute("recode.analysis.reference_set.part_count",
+                           static_cast<std::int64_t>(legacy_output.reference_publication
+                                                         ? (legacy_output.reference_publication->references.empty()
+                                                                ? 0U
+                                                                : 1U + (legacy_output.reference_publication->references.size() - 1U) /
+                                                                           core::events::maximum_analyzer_reference_set_part_rows)
+                                                         : 0U));
+            span.attribute("recode.analysis.publication_mutation_count",
+                           static_cast<std::int64_t>(published_mutation_count));
+            span.attribute("recode.analysis.publication_batch_count",
+                           static_cast<std::int64_t>(publication_batch_count));
+            if (!publication_result) {
                 span.attribute("recode.analysis.publication_duration_ms",
                                std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - publication_started)
                                    .count());
                 state.status = ProjectStatus::failed;
                 span.fail("Analysis result commit failed");
-                log_failure("combined_result_publication", committed.error());
-                return std::unexpected(committed.error());
+                log_failure("combined_result_publication", publication_result.error());
+                return std::unexpected(publication_result.error());
             }
             span.attribute("recode.analysis.publication_duration_ms",
                            std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - publication_started)
                                .count());
-            span.attribute("recode.analysis.hypothesis_event_count",
-                           static_cast<std::int64_t>(hypothesis_events.size()));
-            telemetry::log(
-                telemetry::Severity::info, "hypothesis", "Combined analysis proposals were committed",
-                std::array{
-                    telemetry::Field{"recode.program.id", config.id.value()},
-                    telemetry::Field{"recode.analysis.run_id", run_id.value()},
-                    telemetry::Field{"recode.correlation.id", correlation.value()},
-                    telemetry::Field{"recode.analysis.mutation_count", static_cast<std::int64_t>(mutations.size())},
-                    telemetry::Field{"recode.analysis.hypothesis_event_count",
-                                     static_cast<std::int64_t>(hypothesis_events.size())},
-                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state.revision.value)}});
         } else {
             telemetry::log(telemetry::Severity::debug, "analysis", "Analysis produced no publishable proposals",
                            std::array{telemetry::Field{"recode.program.id", config.id.value()},
@@ -893,8 +967,6 @@ public:
                 telemetry::Field{"recode.analysis.legacy_analyzer_count",
                                  static_cast<std::int64_t>(legacy_output.unique_analyzer_count)},
                 telemetry::Field{"recode.analysis.command_count", static_cast<std::int64_t>(report->commands.size())},
-                telemetry::Field{"recode.analysis.hypothesis_event_count",
-                                 static_cast<std::int64_t>(hypothesis_events.size())},
                 telemetry::Field{"recode.project.read_revision",
                                  static_cast<std::int64_t>(report->read_revision.value)},
                 telemetry::Field{"recode.project.committed_revision", static_cast<std::int64_t>(state.revision.value)},

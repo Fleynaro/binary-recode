@@ -154,16 +154,17 @@ public:
         const bool payload_complete = (**detail).payload.size() == (**detail).summary.payload_length;
         const bool payload_is_text = (**detail).payload_encoding == "recode-fields-v1";
         const auto raw_payload = payload_is_text ? (**detail).payload : base64_encode((**detail).payload);
-        span.attribute("recode.events.payload_bytes", static_cast<std::int64_t>(
-            std::min<std::uint64_t>((**detail).summary.payload_length, 65536U)));
+        // Record only size metadata; the selected event bytes belong in the RPC result, never telemetry.
+        const auto payload_bytes = static_cast<std::int64_t>(std::min<std::uint64_t>(
+            (**detail).summary.payload_length,
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.events.payload_bytes", payload_bytes);
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "rpc", "Selected project event detail read",
                        std::array{telemetry::Field{"rpc.method", std::string{"events/get"}},
                                   telemetry::Field{"recode.result.category", std::string{"ok"}},
                                   telemetry::Field{"recode.events.field_count", static_cast<std::int64_t>(fields.size())},
-                                  telemetry::Field{"recode.events.payload_bytes",
-                                                   static_cast<std::int64_t>(std::min<std::uint64_t>(
-                                                       (**detail).summary.payload_length, 65536U))}});
+                                  telemetry::Field{"recode.events.payload_bytes", payload_bytes}});
         return object({{"summary", summary_json((**detail).summary)},
                        {"eventId", (**detail).summary.event_id},
                        {"sequence", std::to_string((**detail).summary.global_sequence)},

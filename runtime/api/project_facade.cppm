@@ -9,8 +9,14 @@ import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.project.session;
 import recode.runtime.project.state;
+import recode.runtime.workers.task;
+import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.decompilation_index.index;
 
 export namespace recode::runtime::api {
+
+namespace task_queue = recode::runtime::task_queue;
+namespace decompilation_index = recode::runtime::decompilation_index;
 
 /// Exposes a narrow native C++ project API without leaking runtime/service implementation types.
 class ProjectFacade final {
@@ -31,9 +37,26 @@ public:
         return session_->load_primary_binary();
     }
 
+    /// Installs native decoder and decompiler services over an imported project image without emitting model events.
+    /// @param executable_path Project-local executable reconstructed from the common migration source-byte entity.
+    /// @param overlays Saved initialized memory slices that replace bytes from the original executable image.
+    /// @return Preferred image base for presentation, or the underlying PE, architecture, or Sleigh diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
+        const std::filesystem::path& executable_path,
+        std::vector<project::ProjectMemoryOverlaySegment> overlays = {}) {
+        return session_->initialize_migration_decompiler(executable_path, std::move(overlays));
+    }
+
     /// Runs the project analysis lifecycle and returns committed revision evidence.
     [[nodiscard]] core::Result<project::AnalysisSummary> analyze() {
         return session_->analyze();
+    }
+
+    /// Starts deferred automatic native analysis after project-specific initialization writes are complete.
+    /// @post Queues a full refresh so events committed while analysis was deferred are included.
+    /// @return None; project lifecycle state changes and background analysis may begin after this call.
+    void enable_automatic_analysis() {
+        session_->enable_automatic_analysis();
     }
 
     /// Runs analysis using the caller's selected analyzer options.
@@ -84,48 +107,179 @@ public:
         return session_->query();
     }
 
-    /// Returns body alternatives and their durable selection without exposing the artifact-scoped subject key.
-    /// @param entry Space-aware function entry whose candidate bodies are requested.
-    /// @return Complete candidate listing pinned to one project revision.
-    [[nodiscard]] core::contracts::FunctionBodyCandidateListing
-    function_body_candidates_at(const core::Address& entry) const {
-        return session_->function_body_candidates_at(entry);
+    /// Returns the durable task store for queue status, task listing, and runtime-owned dispatch.
+    /// @return Shared task queue associated with the active project session.
+    [[nodiscard]] std::shared_ptr<task_queue::SqliteTaskQueue> runtime_task_queue() const {
+        return session_->runtime_task_queue();
     }
 
-    /// Publishes one ordered hypothesis batch through the durable project commit lane.
-    /// @param events Typed hypothesis records, recipes, activations, and withdrawals in dependency order.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    /// @return Revision committed for the complete batch, or an error without publishing a prefix.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_hypothesis_events(std::span<const core::events::HypothesisEvent> events,
-                              std::optional<core::Revision> expected = std::nullopt) {
-        return session_->publish_hypothesis_events(events, expected);
+    /// Returns the durable artifact/dependency index for exact dependent-function lookups and cache reads.
+    /// @return Shared dependency index associated with the active project session.
+    [[nodiscard]] std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index() const {
+        return session_->dependency_index();
     }
 
-    /// Publishes compatibility facts and typed hypothesis output in one prevalidated analysis commit.
-    /// @param ordinary_drafts Ordinary analysis events that must commit with the typed producer result.
-    /// @param events Typed records, derivations, assertions, withdrawals, and completed producer sets.
-    /// @param expected Expected revision used to validate the completed output against its pinned read view.
-    /// @param correlation Operation identity shared by ordinary and typed event envelopes.
-    /// @return Revision committed for the whole analysis result, or an error without appending any prefix.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch(std::span<const core::events::EventDraft> ordinary_drafts,
-                           std::span<const core::events::HypothesisEvent> events,
-                           std::optional<core::Revision> expected, const core::CorrelationId& correlation) {
-        return session_->publish_analysis_batch(ordinary_drafts, events, expected, correlation);
+    /// Registers the backend-owned source publisher required by opted-in durable tasks.
+    /// @param publisher Callback that writes both generated function files before the queue task becomes complete.
+    /// @post Deferred tasks remain paused until decompilation processing is explicitly activated after startup analysis.
+    void set_generated_source_task_publisher(project::GeneratedSourceTaskPublisher publisher) {
+        session_->set_generated_source_task_publisher(std::move(publisher));
     }
 
+    /// Registers the backend cache invalidator used before background dependency fan-out admits function tasks.
+    /// @param invalidator Callback that evicts generated source only for the supplied bounded function page.
+    void set_generated_source_function_invalidator(project::GeneratedSourceFunctionInvalidator invalidator) {
+        session_->set_generated_source_function_invalidator(std::move(invalidator));
+    }
 
+    /// Registers project-wide source headers as a prerequisite to releasing durable function work.
+    /// @param publisher Callback that materializes current type and global headers from the active SQLite projection.
+    /// @post Decompilation processing waits for successful completion of this callback.
+    void set_generated_project_headers_publisher(project::GeneratedProjectHeadersPublisher publisher) {
+        session_->set_generated_project_headers_publisher(std::move(publisher));
+    }
 
+    /// Starts deferred decompilation after the backend's callback and initial analysis setup are complete.
+    /// @return Success when the request is retained, or a project lifecycle/output configuration diagnostic.
+    [[nodiscard]] core::Result<void> enable_decompilation_processing() const {
+        return session_->enable_decompilation_processing();
+    }
 
+    /// Queries stable reverse dependency edges through the durable project index.
+    /// @param key Stable entity category, identity, and optional facet to resolve.
+    /// @param after_function_identity Exclusive identity cursor, or empty to begin the result page.
+    /// @param limit Maximum returned functions, bounded to 500 by the index.
+    /// @return Function identities and index-coverage evidence, or a query/storage error.
+    [[nodiscard]] core::Result<decompilation_index::DependentFunctionPage>
+    dependent_functions(const decompilation_index::DependencyKey& key, std::string_view after_function_identity,
+                        std::uint32_t limit) const {
+        return session_->dependent_functions(key, after_function_identity, limit);
+    }
 
+    /// Reads compact queue counts for status panels without loading individual task records.
+    /// @return Current durable decompilation lane counts or a storage diagnostic.
+    [[nodiscard]] core::Result<task_queue::QueueCounts> runtime_task_counts() const {
+        return session_->runtime_task_counts();
+    }
 
+    /// Reads dependency-backfill state so background observers do not mistake admission gaps for a drained queue.
+    /// @return Durable cursor and enumeration completion evidence, or a project storage diagnostic.
+    [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
+    runtime_dependency_backfill_progress() const {
+        return session_->runtime_dependency_backfill_progress();
+    }
+
+    /// Queues the selected functions and reverse-indexed dependents as durable work without waiting for native output.
+    /// @param refresh_keys Stable semantic dependencies whose indexed users need regenerated artifacts.
+    /// @param direct_refresh_functions Function identities that need work even without a reverse edge.
+    /// @param force_native_decompilation Whether matching durable native artifacts must be recomputed.
+    /// @param publish_generated_source Whether workers must publish the matching function `.cpp` and `.h` files.
+    /// @param priority Queue scheduling priority; smaller values run before background tasks.
+    /// @param on_functions_queued Optional callback invoked after each function page is durably admitted.
+    /// @return Success once the bounded task pages are durable, or a project/index/queue diagnostic.
+    [[nodiscard]] core::Result<void> enqueue_decompilation_refresh(
+        const std::vector<decompilation_index::DependencyKey>& refresh_keys,
+        const std::vector<std::string>& direct_refresh_functions, bool force_native_decompilation,
+        bool publish_generated_source, std::int32_t priority = 0,
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) const {
+        return session_->enqueue_mutation_refresh(refresh_keys, direct_refresh_functions, force_native_decompilation,
+                                                  publish_generated_source, priority, on_functions_queued);
+    }
+
+    /// Reads the current decompilation lane concurrency and enabled state.
+    /// @return Persisted queue policy, or a storage diagnostic.
+    [[nodiscard]] core::Result<task_queue::QueueConfiguration> runtime_task_configuration() const {
+        return session_->runtime_task_configuration();
+    }
+
+    /// Reads one bounded metadata page from the durable decompilation task history.
+    /// @param after_task_id Exclusive stable task cursor; zero starts at the oldest retained task.
+    /// @param limit Maximum page size, bounded to 500 by the queue.
+    /// @param status Optional exact task lifecycle state.
+    /// @param function_identity Optional literal function identity prefix.
+    /// @param search_text Optional literal substring matched by the SQLite task-history index.
+    /// @return Lifecycle metadata without task payload JSON, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<task_queue::TaskPageRecord>>
+    runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
+                      std::optional<std::string_view> status = std::nullopt,
+                      std::optional<std::string_view> function_identity = std::nullopt,
+                      std::optional<std::string_view> search_text = std::nullopt) const {
+        return session_->runtime_task_page(after_task_id, limit, status, function_identity, search_text);
+    }
+
+    /// Reads a revision-matching durable decompilation artifact for one function identity.
+    /// @param function_identity Stable function ID to resolve from the current project revision.
+    /// @return Complete matching artifact, empty for a cold or removed function, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::optional<decompilation_index::FunctionArtifactEnvelope>>
+    durable_artifact(std::string_view function_identity) const {
+        return session_->durable_artifact(function_identity);
+    }
+
+    /// Returns terminal no-code identities so generated-source inventory can omit functions with no decodable body.
+    /// @return Sorted identities from the durable decompilation index, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::vector<std::string>> no_code_function_identities() const {
+        return session_->no_code_function_identities();
+    }
+
+    /// Ensures the current native result is produced by the durable queue and waits for required output publication.
+    /// @param function_identity Stable function ID selected from the current project revision.
+    /// @param timeout Maximum caller wait; queued work remains durable if this caller stops waiting.
+    /// @param force_refresh Whether to enqueue a successor when a current artifact is present but lacks supported input.
+    /// @param cancellation Caller-owned signal that ends this wait without cancelling durable queued work.
+    /// @param publish_generated_source Whether this queue task must also publish the matching `.cpp` and `.h` files.
+    /// @return Current native artifact or a queue/worker/output/timeout/cancellation/revision diagnostic.
+    [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope>
+    materialize_durable_artifact(std::string_view function_identity,
+                                 std::chrono::milliseconds timeout = std::chrono::minutes{10},
+                                 bool force_refresh = false,
+                                 std::stop_token cancellation = {},
+                                 bool publish_generated_source = false) const {
+        return session_->materialize_durable_artifact(function_identity, timeout, force_refresh, cancellation,
+                                                      publish_generated_source);
+    }
+
+    /// Persists one RPC-ready function presentation beside the exact durable native artifact generation.
+    /// @param function_identity Stable function ID whose generated source/graph projection is being cached.
+    /// @param input_fingerprint Native artifact fingerprint that the presentation was built from.
+    /// @param presentation_json Versioned JSON projection containing RPC source, graph, local, and mapping fields.
+    /// @return Success or a stale-generation/storage diagnostic.
+    [[nodiscard]] core::Result<void> cache_presentation_artifact(std::string_view function_identity,
+                                                                  std::string_view input_fingerprint,
+                                                                  std::string_view presentation_json) const {
+        return session_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
+    }
+
+    /// Commits a normalized source snapshot through the project's immutable-object, event, and projection path.
+    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// @param format_id Stable source-format identity registered by a migration provider.
+    /// @param source_name Display-safe source Program name.
+    /// @param source_path Canonical source file or folder selected for migration.
+    /// @param source_snapshot_id Provider identity or digest describing the exported source state.
+    /// @param entity_counts_json Compact JSON object with exact normalized entity family counts.
+    /// @param source_metadata_json Provider-neutral source metadata retained with the event.
+    /// @return Durable revision and measured project storage totals, or a persistence diagnostic.
+    [[nodiscard]] core::Result<project::ProjectMigrationCommitSummary> import_migration_snapshot(
+        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+        std::string source_metadata_json) {
+        return session_->import_migration_snapshot(snapshot_path, std::move(format_id), std::move(source_name),
+                                                   std::move(source_path), std::move(source_snapshot_id),
+                                                   std::move(entity_counts_json), std::move(source_metadata_json));
+    }
 
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::DecodedInstruction>
     decode_instruction(const core::contracts::DecodeRequest& request) const {
         return session_->decode_instruction(request);
+    }
+
+    /// Reads a bounded byte range from the immutable primary PE image through its lock-free read handle.
+    /// @param address Starting preferred-image address requested by the Listing renderer.
+    /// @param size Number of bytes to copy, bounded by the caller's page size.
+    /// @return Exact primary-image bytes or a lifecycle/range diagnostic.
+    [[nodiscard]] core::Result<core::Bytes> read_primary_image(core::Address address, std::size_t size) const {
+        return session_->read_primary_image(address, size);
     }
 
     /// Returns the processor register name for one storage range using the project's Sleigh decoder.
@@ -135,6 +289,13 @@ public:
     [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
                                             std::uint32_t size) const {
         return session_->register_name(space_name, offset, size);
+    }
+
+    /// Resolves one named processor register to its exact address-space storage through the project decoder.
+    /// @param name Processor register name declared by the active Sleigh specification.
+    /// @return Exact register bank and byte range, or no value when the register is unknown.
+    [[nodiscard]] std::optional<core::StorageLocation> register_storage(std::string_view name) const {
+        return session_->register_storage(name);
     }
 
     /// Commits one complete data-type descriptor and returns its revision.
@@ -186,10 +347,10 @@ public:
     /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
     /// @param signature_override Optional ABI snapshot to keep local type edits from changing an inferred function
     /// prototype.
-    /// @return A queued decompilation task, or a failed task when the current function is unavailable.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    /// @return A runtime task, or a failed task when the current function is unavailable.
+    [[nodiscard]] recode::runtime::workers::Task<core::Result<core::Decompilation>>
     decompile(core::FunctionKey function,
-              core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
+              recode::runtime::workers::WorkPriority priority = recode::runtime::workers::WorkPriority::interactive,
               bool wait_for_capacity = false,
               std::vector<core::VariableDescription> local_variable_overrides = {},
               std::optional<core::FunctionSignature> signature_override = std::nullopt) {
@@ -197,21 +358,31 @@ public:
                                    std::move(local_variable_overrides), std::move(signature_override));
     }
 
-    /// Queues decompilation of one supported body hypothesis and keeps its stable ID on the result.
-    /// @param candidate_id Durable identity of the body interpretation to decompile.
-    /// @return Task tagged with the requested candidate, or an error if it is stale, unsupported, or foreign.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile_candidate(core::HypothesisId candidate_id) {
-        return session_->decompile_candidate(std::move(candidate_id));
+    /// Queues native decompilation from an immutable project or migration function snapshot.
+    /// @param function Function snapshot selected by the current project model.
+    /// @param priority Scheduling class; interactive work can outrank source-tree generation.
+    /// @param wait_for_capacity Whether submission waits for worker-queue capacity.
+    /// @param local_variable_overrides Function-scoped local type selections applied only to this request.
+    /// @param signature_override Optional ABI snapshot that preserves an inferred prototype during local type edits.
+    /// @return A queued decompilation task, or a failed task when the native context is unavailable.
+    [[nodiscard]] recode::runtime::workers::Task<core::Result<core::Decompilation>>
+    decompile(core::FunctionSnapshot function,
+              recode::runtime::workers::WorkPriority priority =
+                  recode::runtime::workers::WorkPriority::interactive,
+              bool wait_for_capacity = false,
+              std::vector<core::VariableDescription> local_variable_overrides = {},
+              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
+        return session_->decompile(std::move(function), priority, wait_for_capacity,
+                                   std::move(local_variable_overrides), std::move(signature_override));
     }
 
-    /// Decompiles functions in bounded waves and consumes each result span before releasing its storage.
+    /// Decompiles function snapshots in bounded waves and consumes each result span before releasing its storage.
     ///
     /// `functions` retain input ordering; the consumer receives a non-retainable span and its first input index.
     /// It returns an error if a function fails or the consumer rejects a completed wave.
-    /// @param functions Function identities or snapshots to decompile as one batch.
+    /// @param functions Immutable function snapshots to decompile as one batch.
     /// @param consume_wave Callback that consumes one coalesced trigger wave.
-    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
+    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionSnapshot> functions,
                                                      const core::contracts::DecompilationBatchConsumer& consume_wave) {
         return session_->decompile_batch(functions, consume_wave);
     }

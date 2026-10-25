@@ -75,6 +75,22 @@ private:
         return "unknown";
     }
 
+    /// Records a scheduler event cap without narrowing an unbounded sentinel into a negative telemetry value.
+    /// @param span Analysis span that owns the event-budget attribute.
+    /// @param key Stable attribute name used for the configured event budget.
+    /// @param maximum_events Configured cap; the largest size_t value means no policy cap.
+    static void record_event_budget(telemetry::Span& span, std::string_view key, std::size_t maximum_events) {
+        if (maximum_events == std::numeric_limits<std::size_t>::max()) {
+            // Preserve the product default as an explicit, readable state instead of serializing SIZE_MAX as -1.
+            span.attribute(key, "unbounded");
+        } else if (maximum_events > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            // Keep deliberately large caller-supplied limits accurate when OpenTelemetry's integer type is signed.
+            span.attribute(key, std::to_string(maximum_events));
+        } else {
+            span.attribute(key, static_cast<std::int64_t>(maximum_events));
+        }
+    }
+
     /// Resolves each legacy analyzer name to the option that gates its implementation.
     /// @param options Effective configuration snapshot used for this analysis run.
     /// @param analyzer_name Stable descriptor name supplied by the analyzer registry.
@@ -168,7 +184,6 @@ private:
         std::size_t external_entries{};
         std::size_t strings{};
         std::size_t candidate_starts{};
-        std::size_t candidate_proposals{};
         std::size_t named_functions{};
         std::size_t committed_signatures{};
         std::size_t no_return_functions{};
@@ -238,8 +253,6 @@ private:
         analyzer.entity_delta.external_entries += delta(after.external_entries, before.external_entries);
         analyzer.entity_delta.strings += delta(after.strings, before.strings);
         analyzer.entity_delta.function_start_candidates += delta(after.candidate_starts, before.candidate_starts);
-        analyzer.entity_delta.function_candidate_proposals +=
-            delta(after.candidate_proposals, before.candidate_proposals);
     }
 
     /// Accumulates monotonic callback time without charging scheduler dispatch or progress serialization.
@@ -282,8 +295,6 @@ private:
         record("strings", counts.strings, previous == nullptr ? 0U : previous->strings);
         record("function_start_candidates", counts.candidate_starts,
                previous == nullptr ? 0U : previous->candidate_starts);
-        record("function_candidate_proposals", counts.candidate_proposals,
-               previous == nullptr ? 0U : previous->candidate_proposals);
         record("named_functions", counts.named_functions, previous == nullptr ? 0U : previous->named_functions);
         record("committed_signatures", counts.committed_signatures,
                previous == nullptr ? 0U : previous->committed_signatures);
@@ -426,9 +437,9 @@ public:
                                 static_cast<std::int64_t>(registry_.analyzers().size()));
         analysis_span.attribute("recode.analysis.analyzer_set_identity", analyzer_set_identity(registry_.analyzers()));
         analysis_span.attribute("recode.analysis.seed_address_count", static_cast<std::int64_t>(seeds.size()));
-        analysis_span.attribute("recode.analysis.maximum_events", static_cast<std::int64_t>(context_.options().maximum_events));
         analysis_span.attribute("recode.analysis.run_generation",
                                 static_cast<std::int64_t>(analysis_run_generation));
+        record_event_budget(analysis_span, "recode.analysis.maximum_events", context_.options().maximum_events);
         struct PendingTask {
             std::size_t index{};
             std::int32_t priority{};
@@ -1416,7 +1427,7 @@ public:
             const auto& options = context_.options();
             analyzer_span.attribute("recode.analysis.config.maximum_disassembly_instructions",
                                     static_cast<std::int64_t>(options.maximum_disassembly_instructions));
-            analyzer_span.attribute("recode.analysis.config.maximum_events", static_cast<std::int64_t>(options.maximum_events));
+            record_event_budget(analyzer_span, "recode.analysis.config.maximum_events", options.maximum_events);
             analyzer_span.attribute("recode.analysis.config.non_return_threshold",
                                     static_cast<std::int64_t>(options.non_return_threshold));
             analyzer_span.attribute("recode.analysis.config.function_id_minimum_instructions",
@@ -1521,7 +1532,6 @@ public:
                                      artifacts_after.external_entries != artifacts_before.external_entries ||
                                      artifacts_after.strings != artifacts_before.strings ||
                                      artifacts_after.candidate_starts != artifacts_before.candidate_starts ||
-                                     artifacts_after.candidate_proposals != artifacts_before.candidate_proposals ||
                                      artifacts_after.named_functions != artifacts_before.named_functions ||
                                      artifacts_after.committed_signatures != artifacts_before.committed_signatures ||
                                      artifacts_after.no_return_functions != artifacts_before.no_return_functions ||

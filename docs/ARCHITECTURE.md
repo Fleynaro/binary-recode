@@ -979,7 +979,7 @@ The current `AnalysisContext` collections map as follows:
 | Current collection/state | MVP event or status |
 | --- | --- |
 | `image_`, memory regions, relocations, imports/exports | `ProjectInputsChanged`, `MemoryStateChanged` |
-| `instructions_`, `data_`, `references_` | `ListingStateChanged` |
+| `instructions_`, `data_` | `ListingStateChanged`; direct call/jump references are materialized in SQLite `references_projection` |
 | `functions_`, function signatures, stack variables, flags, body/CFG | `FunctionStateChanged` |
 | `symbols_`, external entries, PDB symbols | `SymbolStateChanged` |
 | `data_archives_`, parsed PDB types when a future importer publishes them, data assignments | `TypeStateChanged` |
@@ -1000,7 +1000,7 @@ The initial envelope should contain:
 | `aggregate_kind`/`aggregate_id` | Yes | Identifies function, instruction batch, artifact, or project entity affected. |
 | `aggregate_revision` | Optional in MVP; entity revision later | MVP uses the project `global_sequence`/`base_revision` as the single conflict token. Per-entity revisions are retained as payload metadata when available but are not required for commit. |
 | `event_type` | Yes | Stable codec lookup key, not a C++ RTTI name. |
-| `schema_version` | Yes | Payload migrations. |
+| `schema_version` | Yes | Exact active event schema checked before append and projection; superseded versions are rejected without upcasting. |
 | `created_at` | Yes | Audit/history; replay does not use wall-clock time for behavior. |
 | `correlation_id` | Yes | Groups one command/analysis run and its events. |
 | `causation_id` | Optional | Points to the triggering event or command. Useful for analyzer provenance. |
@@ -1245,7 +1245,7 @@ The current analyzer-side FID cache uses path, size, and modification time. The 
 
 ### 12.1 Separation
 
-The current hypothesis is correct:
+The current architectural division remains correct:
 
 - analyzer **implementation** belongs in `services/analyzers`;
 - analyzer **registration, dependency validation, trigger coalescing, execution, progress, retries, and lifecycle** belong in `runtime/analysis`.
@@ -1942,7 +1942,10 @@ The catalog below is the implementation blueprint for the most important final c
 | `IDecompiler` | `core/contracts/decompiler.cppm` | Structured C/p-code analysis | Decompiler service; async default, optional sync | Decomp cache optional; signature/switch facts evented | Native architecture/decompiler and Java commands | `services/decompiler/src/decompiler.cppm` facade / `decompiler_impl.cppm` |
 | `IAnalyzer` | `core/contracts/analyzer.cppm` | Read snapshot, return mutation proposals | Analyzer service; pool execution; no mutable context | Run status and emitted domain events | `AbstractAnalyzer`, analyzer classes | `services/analyzers/shared/src/analyzer_base.cppm` |
 | `AnalysisSnapshot` | `core/contracts/analyzer.cppm` | Immutable revision-stamped bundle of query/memory/architecture/decoder providers | Contract value; safe to share with worker tasks; built by runtime | No direct persistence; revision is recorded in analysis-run events | `Program`/provider state passed to `Analyzer.added` | `services/analyzers/shared/src/analyzer_context.cppm` plus local decompiler adapters |
-| `CommandDispatcher` | `runtime/dispatcher/dispatcher.cppm` | Route/execute typed commands | Runtime services/project; sync or task-returning | No; responses transient | Ghidra commands plus runtime orchestration | No current equivalent |
+| `CommandDispatcher` | `runtime/dispatcher/dispatcher.cppm` | Route/execute typed commands | Runtime services/project; sync or task-returning | No; responses transient | Ghidra commands plus runtime orchestration | No current equivalent; this is not the durable task queue |
+| `SqliteTaskQueue` | `runtime/task_queue/sqlite_task_queue.cppm` | Persist named task lanes, claims, retries, and searchable history | Runtime; SQLite-backed | `runtime.sqlite` task tables | Generic durable-work facility | Domain handlers registered by project runtime |
+| `DurableTaskDispatcher` | `runtime/task_queue/dispatcher.cppm` | Claim durable tasks and execute registered handlers | Per project lane; shared worker-pool bounded | Task lifecycle rows and leases | Runtime task scheduling | Project session composition |
+| `SqliteDependencyIndex` | `runtime/decompilation_index/dependency_index.cppm` | Persist decompilation artifacts, dependency edges, and coverage | Decompiler domain; SQLite-backed | `runtime.sqlite` artifact/index tables | No direct equivalent | Decompilation snapshot publication |
 | `WorkerPool` | `runtime/workers/worker_pool.cppm` | Shared bounded CPU scheduling | Runtime; thread-safe; async | No | `AutoAnalysisManager` shared analysis pool concept | Current FID `std::async`, manager single-thread loop |
 | `EventBus` | `runtime/event_bus/event_bus.cppm` | Publish committed envelopes to subscribers | Runtime; ordered per project; async delivery | No, resumes from store/checkpoint | Ghidra event queues/listeners, not a direct equivalent | `services/analyzers/shared/src/analyzer_context.cppm` `pending_events_` is only an ephemeral queue |
 | `EventStore` | `runtime/event_store/append_only_log.cppm` | Append/read/recover/replay log | One writer per project; sync commit with flush policy | Yes, `events.log` | No direct equivalent; inspired by event sourcing | No current equivalent |
@@ -2025,30 +2028,6 @@ Cancellation is cooperative:
 - release native/resource leases before `Closed` is reported.
 
 This deliberately corrects the current behavior where cancellation clears `AnalysisContext::pending_events_` while earlier direct mutations remain. In the final architecture, committed mutations always have their event history; only uncommitted proposals are discarded.
-
-## 20. Future Knowledge/Facts/Hypotheses Layer
-
-The initial projection is conventional and must remain the default. The architecture leaves room for a future knowledge projection as another event subscriber:
-
-```mermaid
-flowchart TB
-    E[Event store]
-    N[Normal software-model projection]
-    K[Knowledge projection]
-    F[Facts]
-    EV[Evidence]
-    H[Hypotheses]
-    PR[Provenance]
-
-    E --> N
-    E --> K
-    K --> F
-    K --> EV
-    K --> H
-    K --> PR
-```
-
-The event payload should preserve source service, confidence/score, revision, and evidence references so that a future fact/hypothesis projection can construct provenance. The normal projection should not require RDF libraries, triples, or hypothesis resolution. A `ConstantFact`, `FunctionIdMatch`, or `SwitchFact` can initially be an ordinary typed row and later be projected into a knowledge graph without changing the source event.
 
 ## Architectural Decisions
 
@@ -2237,7 +2216,7 @@ These questions do not invalidate the architecture, but must be resolved during 
 1. Initial scope is one primary `.exe` per `Project`, although the artifact model can later support auxiliary files/libraries.
 2. C++23 modules, MSVC, CMake, Ninja, vcpkg, GoogleTest, and the repository's build wrappers remain the supported toolchain.
 3. The original Ghidra Java and native C++ sources remain available in this repository as port references and are not runtime dependencies of the final C++ system.
-4. The first conventional projection is sufficient for current users; RDF/fact/hypothesis storage is a future projection, not a prerequisite.
+4. The first conventional projection is sufficient for current users; secondary graph storage is a future projection, not a prerequisite.
 5. A project is an in-process object; no network service boundary is required.
 6. The event log is authoritative for project history, but input artifact bytes remain an external/managed resource and are not necessarily copied into the log.
 7. Service results are immutable snapshots/proposals. A service may maintain private caches but cannot mutate another service's state or projection.

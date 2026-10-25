@@ -9,6 +9,77 @@ elseif(EXISTS "${CMAKE_BINARY_DIR}/.env")
     file(REMOVE "${CMAKE_BINARY_DIR}/.env")
 endif()
 
+# Resolve only this boolean build setting from the process environment or root .env.
+# Reading one named key avoids evaluating unrelated local credentials or shell expressions.
+set(_recode_disable_pdb_raw "")
+set(_recode_disable_pdb_source "default")
+if(DEFINED ENV{RECODE_DISABLE_PDB})
+    set(_recode_disable_pdb_raw "$ENV{RECODE_DISABLE_PDB}")
+    set(_recode_disable_pdb_source "process environment")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/.env")
+    file(STRINGS "${CMAKE_SOURCE_DIR}/.env" _recode_disable_pdb_entries
+        REGEX "^[ \t]*(export[ \t]+)?RECODE_DISABLE_PDB[ \t]*="
+    )
+    list(LENGTH _recode_disable_pdb_entries _recode_disable_pdb_entry_count)
+    if(_recode_disable_pdb_entry_count GREATER 1)
+        message(FATAL_ERROR "Root .env contains multiple RECODE_DISABLE_PDB assignments; keep exactly one.")
+    elseif(_recode_disable_pdb_entry_count EQUAL 1)
+        list(GET _recode_disable_pdb_entries 0 _recode_disable_pdb_entry)
+        string(REGEX REPLACE "^[ \t]*(export[ \t]+)?RECODE_DISABLE_PDB[ \t]*=[ \t]*" ""
+            _recode_disable_pdb_raw "${_recode_disable_pdb_entry}"
+        )
+        string(REGEX REPLACE "[ \t]+#.*$" "" _recode_disable_pdb_raw "${_recode_disable_pdb_raw}")
+        string(STRIP "${_recode_disable_pdb_raw}" _recode_disable_pdb_raw)
+        set(_recode_disable_pdb_source "root .env")
+    endif()
+endif()
+if(_recode_disable_pdb_source STREQUAL "default")
+    set(_recode_disable_pdb_raw "0")
+endif()
+if(_recode_disable_pdb_raw MATCHES "^\"(.*)\"$")
+    set(_recode_disable_pdb_raw "${CMAKE_MATCH_1}")
+elseif(_recode_disable_pdb_raw MATCHES "^'(.*)'$")
+    set(_recode_disable_pdb_raw "${CMAKE_MATCH_1}")
+endif()
+string(TOLOWER "${_recode_disable_pdb_raw}" _recode_disable_pdb_normalized)
+if(_recode_disable_pdb_normalized MATCHES "^(1|true|yes|on)$")
+    set(_recode_disable_pdb_value ON)
+elseif(_recode_disable_pdb_normalized MATCHES "^(0|false|no|off)$")
+    set(_recode_disable_pdb_value OFF)
+else()
+    message(FATAL_ERROR
+        "RECODE_DISABLE_PDB from ${_recode_disable_pdb_source} must be one of "
+        "1/true/yes/on or 0/false/no/off."
+    )
+endif()
+set(RECODE_DISABLE_PDB "${_recode_disable_pdb_value}" CACHE BOOL
+    "Disable MSVC compiler and linker PDB generation" FORCE
+)
+
+# PDB-free builds avoid compiler symbol databases and strip CMake's default linker debug switches.
+# This leaves optimized RelWithDebInfo code enabled while removing the large sidecar files.
+if(MSVC AND RECODE_DISABLE_PDB)
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "")
+    set(_recode_linker_flag_variables)
+    foreach(_recode_linker_kind IN ITEMS EXE SHARED MODULE)
+        list(APPEND _recode_linker_flag_variables "CMAKE_${_recode_linker_kind}_LINKER_FLAGS")
+        foreach(_recode_configuration IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+            list(APPEND _recode_linker_flag_variables
+                "CMAKE_${_recode_linker_kind}_LINKER_FLAGS_${_recode_configuration}"
+            )
+        endforeach()
+    endforeach()
+    foreach(_recode_linker_flag_variable IN LISTS _recode_linker_flag_variables)
+        if(DEFINED ${_recode_linker_flag_variable})
+            string(REGEX REPLACE "(^|[ \t])/[Dd][Ee][Bb][Uu][Gg](:[^ \t]*)?" ""
+                _recode_linker_flags "${${_recode_linker_flag_variable}}"
+            )
+            string(STRIP "${_recode_linker_flags}" _recode_linker_flags)
+            set(${_recode_linker_flag_variable} "${_recode_linker_flags}")
+        endif()
+    endforeach()
+    message(STATUS "MSVC PDB generation disabled by RECODE_DISABLE_PDB (${_recode_disable_pdb_source})")
+endif()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

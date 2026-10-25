@@ -952,10 +952,10 @@ public:
 
     /// Queues process creation and resolves only after DbgEng returns from the launch's initial stop event.
     /// @param request Executable, arguments, working directory, and environment policy for the child process.
-    /// @param context Cancellation and operation identity propagated through queueing and stop completion.
-    /// @return A task yielding the launched process snapshot, or a structured validation/native failure.
-    [[nodiscard]] api::Task<core::Result<model::Process>> launch(model::LaunchRequest request,
-                                                                 api::OperationContext context) override {
+    /// @param context Read-only cancellation and logical operation identity propagated through stop completion.
+    /// @return Launched process snapshot, or a structured validation/native failure.
+    [[nodiscard]] core::Result<model::Process> launch(model::LaunchRequest request,
+                                                      api::OperationContext context) override {
         return enqueue_wait<model::Process>([this, request = std::move(request)] { return begin_launch(request); },
                                             [this](const model::StopReason&) { return current_process_native(); },
                                             std::move(context));
@@ -963,30 +963,30 @@ public:
 
     /// Queues attachment to a local process and resolves after DbgEng reports its initial attach stop.
     /// @param request Process identity and attach policy supplied by the portable debugger contract.
-    /// @param context Cancellation and operation identity propagated through queueing and stop completion.
-    /// @return A task yielding the attached process snapshot, or a structured validation/native failure.
-    [[nodiscard]] api::Task<core::Result<model::Process>> attach(model::AttachRequest request,
-                                                                 api::OperationContext context) override {
+    /// @param context Read-only cancellation and logical operation identity propagated through stop completion.
+    /// @return Attached process snapshot, or a structured validation/native failure.
+    [[nodiscard]] core::Result<model::Process> attach(model::AttachRequest request,
+                                                      api::OperationContext context) override {
         return enqueue_wait<model::Process>([this, request] { return begin_attach(request); },
                                             [this](const model::StopReason&) { return current_process_native(); },
                                             std::move(context));
     }
 
     /// Queues a GO request and leaves the task pending until the engine reports the next target stop.
-    /// @param context Cancellation and operation identity for this execution interval.
-    /// @return A task containing the translated stop reason, or an error if execution cannot begin or wait safely.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>>
+    /// @param context Read-only cancellation and logical operation identity for this execution interval.
+    /// @return Translated stop reason, or an error if execution cannot begin or wait safely.
+    [[nodiscard]] core::Result<model::StopReason>
     continue_execution(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_go, model::StopReasonKind::unknown); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
     }
 
     /// Requests a target break, including through the documented interrupt path when DbgEng is already waiting.
-    /// @param context Cancellation and operation identity for this pause request.
-    /// @return A task containing the resulting stop reason, or an error if the pause conflicts with session state.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> pause(api::OperationContext context) override {
+    /// @param context Read-only cancellation and logical operation identity for this pause request.
+    /// @return Resulting stop reason, or an error if the pause conflicts with session state.
+    [[nodiscard]] core::Result<model::StopReason> pause(api::OperationContext context) override {
 #ifdef _WIN32
         if (state() == model::SessionState::running) {
             pause_requested_hint_.store(true, std::memory_order_release);
@@ -997,20 +997,20 @@ public:
     }
 
     /// Requests DbgEng's instruction-level step-into status and waits for its resulting stop event.
-    /// @param context Cancellation and operation identity for this execution interval.
-    /// @return A task containing the translated step stop, or a structured error when stepping cannot start.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_into(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+    /// @param context Read-only cancellation and logical operation identity for this execution interval.
+    /// @return Translated step stop, or a structured error when stepping cannot start.
+    [[nodiscard]] core::Result<model::StopReason> step_into(api::OperationContext context) override {
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_step_into, model::StopReasonKind::step_complete); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
     }
 
     /// Requests DbgEng's instruction-level step-over status and waits for its resulting stop event.
-    /// @param context Cancellation and operation identity for this execution interval.
-    /// @return A task containing the translated step stop, or a structured error when stepping cannot start.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_over(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+    /// @param context Read-only cancellation and logical operation identity for this execution interval.
+    /// @return Translated step stop, or a structured error when stepping cannot start.
+    [[nodiscard]] core::Result<model::StopReason> step_over(api::OperationContext context) override {
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_execution(detail::execution_step_over, model::StopReasonKind::step_complete); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -1018,11 +1018,11 @@ public:
 
     /// Requests one PDB source-line step and restores the engine's prior interpretation level when the stop returns.
     /// @param step_into True to enter a called source function; false to run over it.
-    /// @param context Cancellation and operation identity propagated through the queued wait.
-    /// @return Task containing the translated stop reason or a validation/native execution error.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_source_line(bool step_into,
-                                                                              api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+    /// @param context Read-only cancellation and logical identity propagated through the queued wait.
+    /// @return Translated stop reason or a validation/native execution error.
+    [[nodiscard]] core::Result<model::StopReason> step_source_line(bool step_into,
+                                                                   api::OperationContext context) override {
+        return enqueue_execution_wait<model::StopReason>(
             [this, step_into] { return begin_source_line_step(step_into); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -1032,9 +1032,9 @@ public:
     /// status.
     /// @param context Cancellation and operation identity for the wait that begins after the return breakpoint is
     /// armed.
-    /// @return A task containing the stop at the caller, or an error when no caller frame or breakpoint is available.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> step_out(api::OperationContext context) override {
-        return enqueue_wait<model::StopReason>(
+    /// @return Stop at the caller, or an error when no caller frame or breakpoint is available.
+    [[nodiscard]] core::Result<model::StopReason> step_out(api::OperationContext context) override {
+        return enqueue_execution_wait<model::StopReason>(
             [this] { return begin_step_out(); },
             [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
             std::move(context));
@@ -1314,31 +1314,30 @@ public:
     /// Loads a library into the selected stopped process and waits for its requested initializer to finish.
     /// @param request Session/process identity, library path, and initializer policy validated before remote work
     /// begins.
-    /// @param context Cancellation token and operation identity propagated through helper-thread and event completion.
-    /// @return A task with the loaded module/initializer outcome, or a structured validation, loader, cancellation, or
-    /// timeout failure.
-    [[nodiscard]] api::Task<core::Result<core::RuntimeLibraryLoadOutcome>>
+    /// @param context Read-only cancellation query and operation identity propagated through helper-thread and event
+    /// completion.
+    /// @return Loaded module/initializer outcome, or a structured validation, loader, cancellation, or timeout failure.
+    [[nodiscard]] core::Result<core::RuntimeLibraryLoadOutcome>
     load_runtime_library(core::RuntimeLibraryLoadRequest request, api::OperationContext context) override {
         using Outcome = core::RuntimeLibraryLoadOutcome;
         const auto operation_id =
             context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
         const auto context_snapshot = telemetry::capture_context(operation_id);
-        auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
+        auto cancellation = std::move(context.cancellation);
         auto promise = std::make_shared<std::promise<core::Result<Outcome>>>();
-        auto future = promise->get_future().share();
-        Command command = [this, request = std::move(request), promise, control, context_snapshot]() mutable {
+        auto future = promise->get_future();
+        Command command = [this, request = std::move(request), promise, cancellation, context_snapshot]() mutable {
             telemetry::ContextScope active_context{context_snapshot};
             telemetry::Span span{"debugger.library.load", context_snapshot.operation_id(),
                                  telemetry::SpanKind::internal, "debugger"};
-            if (control->cancellation().stop_requested()) {
-                control->set_status(api::OperationStatus::cancelled);
+            if (cancellation.stop_requested()) {
                 promise->set_value(std::unexpected(core::Error::make(
                     core::DiagnosticCode::cancelled, "Runtime library load was cancelled before it started")));
                 span.result("cancelled");
                 return;
             }
             if (runtime_library_load_) {
-                complete_library_task(promise, control,
+                complete_library(promise,
                                       detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
                                                               "Another runtime library operation is active",
                                                               "Wait for the active load to finish before retrying."));
@@ -1346,8 +1345,8 @@ public:
                 return;
             }
             if (request.session_id != id_) {
-                complete_library_task(
-                    promise, control,
+                complete_library(
+                    promise,
                     detail::library_failure(core::RuntimeLibraryLoadErrorCode::invalid_request,
                                             "The runtime library request names a different debugger session",
                                             "Use the session identity returned by this debugger session."));
@@ -1355,38 +1354,32 @@ public:
                 return;
             }
             if (state() != model::SessionState::stopped) {
-                complete_library_task(
-                    promise, control,
+                complete_library(
+                    promise,
                     detail::library_failure(core::RuntimeLibraryLoadErrorCode::process_unavailable,
                                             "The target must be stopped before a runtime library can be loaded",
                                             "Pause the target and retry the load."));
                 span.result("invalid_state");
                 return;
             }
-            if (control->cancellation().stop_requested()) {
-                control->set_status(api::OperationStatus::cancelled);
+            if (cancellation.stop_requested()) {
                 promise->set_value(std::unexpected(core::Error::make(
                     core::DiagnosticCode::cancelled, "Runtime library load was cancelled before it started")));
                 span.result("cancelled");
                 return;
             }
-            auto started = begin_runtime_library_load(std::move(request), promise, control, context_snapshot);
+            auto started = begin_runtime_library_load(std::move(request), promise, context_snapshot);
             if (!started) {
-                complete_library_task(promise, control,
+                complete_library(promise,
                                       detail::library_failure(core::RuntimeLibraryLoadErrorCode::loader_unavailable,
                                                               started.error().message, started.error().remediation));
                 span.fail("WinDbgEng could not start the runtime library operation");
                 return;
             }
-            if (control->status() == api::OperationStatus::queued) {
-                control->set_status(api::OperationStatus::running);
-                span.result("waiting_for_loader_events");
-            } else {
-                span.result(control->status() == api::OperationStatus::completed ? "completed" : "failed");
-            }
+            span.result(runtime_library_load_ ? "waiting_for_loader_events" : "completed");
         };
         enqueue(std::move(command), promise, context_snapshot);
-        return api::Task<core::Result<Outcome>>{std::move(future), std::move(control)};
+        return future.get();
     }
 
 private:
@@ -1440,8 +1433,6 @@ private:
         core::RuntimeLibraryLoadRequest request;
         /// Promise completed exactly once when the operation succeeds, fails safely, or is explicitly abandoned.
         std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>> promise;
-        /// Cancellation/status control shared with the task returned to the caller.
-        std::shared_ptr<api::OperationControl> control;
         /// Captured logical operation context restored around later callback-driven completion.
         telemetry::ContextSnapshot context;
         /// Loader phase used to interpret callbacks, timeouts, and the expected remote thread exit.
@@ -1491,24 +1482,12 @@ private:
         bool caller_completed{};
     };
 
-    /// Couples a runtime-library promise with its task control while keeping it separate from stop waiters.
-    struct RuntimeLibraryCompletion final {
-        /// Caller-facing result promise completed when the loader reaches a safe final boundary.
-        std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>> promise;
-        /// Shared cancellation and lifecycle status object returned in the task handle.
-        std::shared_ptr<api::OperationControl> control;
-    };
-
-    /// Resolves an immediate runtime-library result exactly once and synchronizes task status with its outcome.
+    /// Resolves an immediate runtime-library result exactly once.
     /// @param promise Caller-facing promise that receives either the load outcome or its structured failure.
-    /// @param control Shared task state updated to `completed` or `failed` before notification.
     /// @param outcome Owned success/failure value moved into the promise; success means no remote work remains pending.
     static void
-    complete_library_task(const std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>>& promise,
-                          const std::shared_ptr<api::OperationControl>& control,
-                          core::RuntimeLibraryLoadOutcome outcome) {
-        const bool succeeded = outcome.has_value();
-        control->set_status(succeeded ? api::OperationStatus::completed : api::OperationStatus::failed);
+    complete_library(const std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>>& promise,
+                     core::RuntimeLibraryLoadOutcome outcome) {
         promise->set_value(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)});
     }
 
@@ -1597,7 +1576,7 @@ private:
                 span.attribute("recode.runtime_library.failure_code", static_cast<std::int64_t>(outcome.error().code));
                 span.fail("Runtime library operation failed");
             }
-            complete_library_task(operation.promise, operation.control, std::move(outcome));
+            complete_library(operation.promise, std::move(outcome));
         }
     }
 
@@ -1609,7 +1588,6 @@ private:
             return;
         auto& operation = *runtime_library_load_;
         operation.caller_completed = true;
-        operation.control->set_status(api::OperationStatus::failed);
         operation.promise->set_value(core::Result<core::RuntimeLibraryLoadOutcome>{std::move(outcome)});
     }
 
@@ -1618,18 +1596,16 @@ private:
     /// session.
     /// @param request Request to consume; its process and path are checked before remote memory is touched.
     /// @param promise Caller completion channel for immediate validation results and later callback-driven completion.
-    /// @param control Shared cancellation and task-status state.
     /// @param context Captured operation context propagated to subsequent loader events and telemetry.
     /// @return Success when accepted or completed through the loader result channel; an error for direct setup
     /// failures.
     [[nodiscard]] core::Result<void> begin_runtime_library_load(
         core::RuntimeLibraryLoadRequest request,
         const std::shared_ptr<std::promise<core::Result<core::RuntimeLibraryLoadOutcome>>>& promise,
-        const std::shared_ptr<api::OperationControl>& control, telemetry::ContextSnapshot context) {
+        telemetry::ContextSnapshot context) {
 #ifndef _WIN32
         static_cast<void>(request);
         static_cast<void>(promise);
-        static_cast<void>(control);
         static_cast<void>(context);
         return std::unexpected(detail::unsupported_platform());
 #else
@@ -1656,8 +1632,8 @@ private:
         const DWORD attributes = GetFileAttributesW(canonical->c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             const DWORD error = GetLastError();
-            complete_library_task(
-                promise, control,
+            complete_library(
+                promise,
                 detail::library_failure(core::RuntimeLibraryLoadErrorCode::library_not_found,
                                         "Runtime library file was not found or is not a file (Win32 error " +
                                             std::to_string(error) + ")",
@@ -1665,8 +1641,8 @@ private:
             return {};
         }
         if (detail::read_image_machine(*canonical) != IMAGE_FILE_MACHINE_AMD64) {
-            complete_library_task(
-                promise, control,
+            complete_library(
+                promise,
                 detail::library_failure(core::RuntimeLibraryLoadErrorCode::architecture_mismatch,
                                         "The runtime library is not a valid x64 PE image",
                                         "Build the patch DLL for the same x64 architecture as the target."));
@@ -1678,8 +1654,8 @@ private:
                                                  FALSE, *process_id)};
         if (!process) {
             const DWORD error = GetLastError();
-            complete_library_task(
-                promise, control,
+            complete_library(
+                promise,
                 detail::library_failure(core::RuntimeLibraryLoadErrorCode::access_denied,
                                         "Unable to open the target process for runtime library loading (Win32 error " +
                                             std::to_string(error) + ")",
@@ -1687,8 +1663,8 @@ private:
             return {};
         }
         if (!detail::is_x64_process(process.get())) {
-            complete_library_task(
-                promise, control,
+            complete_library(
+                promise,
                 detail::library_failure(
                     core::RuntimeLibraryLoadErrorCode::architecture_mismatch,
                     "The selected target is not an x64 process or its architecture could not be queried",
@@ -1724,7 +1700,6 @@ private:
         RuntimeLibraryOperation operation;
         operation.request = std::move(request);
         operation.promise = promise;
-        operation.control = control;
         operation.context = std::move(context);
         operation.library_path = *canonical;
         operation.initializer_symbol = std::move(initializer);
@@ -2009,8 +1984,8 @@ private:
     /// Stores one caller completion while DbgEng blocks waiting for the next translated stop.
     /// Only the engine thread consumes or clears a pending wait, preventing competing execution completions.
     struct PendingWait {
-        /// Operation state updated for completion, cancellation, or failure.
-        std::shared_ptr<api::OperationControl> control;
+        /// Read-only runtime cancellation state checked before a stop result is published.
+        api::CancellationQuery cancellation;
         /// Callback that turns a stop reason into the requested value and fulfills its promise.
         std::function<void(const model::StopReason&)> complete;
         /// Callback that fulfills the promise with an error when waiting cannot produce a normal stop.
@@ -2021,23 +1996,22 @@ private:
     /// @tparam Value Result type ultimately delivered to the caller's promise.
     /// @tparam Finish Callable that converts a stop reason into `core::Result<Value>`.
     /// @param promise Shared result channel owned by the returned callbacks.
-    /// @param control Cancellation and status state updated as the stop is processed.
+    /// @param cancellation Read-only runtime cancellation state checked as the stop is processed.
     /// @param finish Operation-specific projection from a generic stop reason to the requested result.
     /// @param context Captured trace context restored when the engine later resolves the wait.
     /// @return Move-ready callbacks that complete or fail the same promise exactly once.
     template <class Value, class Finish>
     [[nodiscard]] PendingWait make_pending_wait(std::shared_ptr<std::promise<core::Result<Value>>> promise,
-                                                std::shared_ptr<api::OperationControl> control, Finish finish,
+                                                api::CancellationQuery cancellation, Finish finish,
                                                 telemetry::ContextSnapshot context) {
         return PendingWait{
-            control,
-            [promise, control, finish = std::move(finish), context](const model::StopReason& reason) mutable {
+            cancellation,
+            [promise, cancellation, finish = std::move(finish), context](const model::StopReason& reason) mutable {
                 telemetry::ContextScope active_context{context};
                 telemetry::Span span{"debugger.stop_completion", context.operation_id(), telemetry::SpanKind::internal,
                                      "debugger"};
                 span.attribute("recode.debugger.stop_kind", static_cast<std::int64_t>(reason.kind));
-                if (control->cancellation().stop_requested()) {
-                    control->set_status(api::OperationStatus::cancelled);
+                if (cancellation.stop_requested()) {
                     promise->set_value(std::unexpected(
                         core::Error::make(core::DiagnosticCode::cancelled, "Debugger operation was cancelled")));
                     span.result("cancelled");
@@ -2045,47 +2019,43 @@ private:
                 }
                 try {
                     auto result = finish(reason);
-                    control->set_status(result ? api::OperationStatus::completed : api::OperationStatus::failed);
                     if (result)
                         span.result("ok");
                     else
                         span.fail("Debugger stop completion failed");
                     promise->set_value(std::move(result));
                 } catch (...) {
-                    control->set_status(api::OperationStatus::failed);
                     span.fail("Debugger stop completion raised an exception");
                     promise->set_exception(std::current_exception());
                 }
             },
-            [promise, control, context](core::Error error) mutable {
+            [promise, context](core::Error error) mutable {
                 telemetry::ContextScope active_context{context};
                 telemetry::Span span{"debugger.stop_failure", context.operation_id(), telemetry::SpanKind::internal,
                                      "debugger"};
-                control->set_status(api::OperationStatus::failed);
                 span.fail("Debugger wait ended with an error");
                 promise->set_value(std::unexpected(std::move(error)));
             }};
     }
 
-    /// Queues an execution command and keeps its task pending until a translated stop event arrives.
+    /// Queues an execution command and blocks the runtime caller until a translated stop event arrives.
     /// @tparam Value Value produced after the target stops.
     /// @tparam Begin Callable that starts the operation on the engine thread and returns a structured result.
     /// @tparam Finish Callable that maps the observed stop reason to `Value`.
     /// @param begin Operation-specific DbgEng start action; never runs on the caller thread.
     /// @param finish Result conversion executed after `WaitForEvent` returns.
-    /// @param context Cancellation control and logical identity propagated through the wait.
-    /// @return Task fulfilled at stop, cancellation, timeout, shutdown, or start failure.
+    /// @param context Read-only cancellation query and logical identity propagated through the wait.
+    /// @return Result fulfilled at stop, cancellation, timeout, shutdown, or start failure.
     template <class Value, class Begin, class Finish>
-    [[nodiscard]] api::Task<core::Result<Value>> enqueue_wait(Begin begin, Finish finish,
-                                                              api::OperationContext context) {
+    [[nodiscard]] core::Result<Value> enqueue_wait(Begin begin, Finish finish, api::OperationContext context) {
         const auto current_operation_id =
             context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
         const auto context_snapshot = telemetry::capture_context(current_operation_id);
         const auto enqueued_at = std::chrono::steady_clock::now();
-        auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
+        auto cancellation = std::move(context.cancellation);
         auto promise = std::make_shared<std::promise<core::Result<Value>>>();
-        auto future = promise->get_future().share();
-        Command command = [this, begin = std::move(begin), finish = std::move(finish), promise, control,
+        auto future = promise->get_future();
+        Command command = [this, begin = std::move(begin), finish = std::move(finish), promise, cancellation,
                            context_snapshot, enqueued_at]() mutable {
             telemetry::ContextScope active_context{context_snapshot};
             telemetry::Span span{"debugger.command", context_snapshot.operation_id(), telemetry::SpanKind::internal,
@@ -2093,57 +2063,90 @@ private:
             const auto queue_wait =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued_at);
             span.attribute("recode.debugger.queue_wait_ms", static_cast<std::int64_t>(queue_wait.count()));
-            if (control->cancellation().stop_requested()) {
-                control->set_status(api::OperationStatus::cancelled);
+            if (cancellation.stop_requested()) {
                 span.result("cancelled");
                 promise->set_value(std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
                                                                      "Debugger operation was cancelled before start")));
                 return;
             }
             if (pending_) {
-                control->set_status(api::OperationStatus::rejected);
                 span.result("rejected");
                 promise->set_value(std::unexpected(core::Error::make(
                     core::DiagnosticCode::conflict, "Another debugger execution operation is already waiting")));
                 return;
             }
-            control->set_status(api::OperationStatus::running);
             auto started = begin();
             if (!started) {
-                control->set_status(api::OperationStatus::failed);
                 span.fail("DbgEng rejected the command start");
                 promise->set_value(std::unexpected(started.error()));
                 return;
             }
-            pending_ = make_pending_wait<Value>(promise, control, std::move(finish), context_snapshot);
+            pending_ = make_pending_wait<Value>(promise, cancellation, std::move(finish), context_snapshot);
             arm_deadline();
             span.result("waiting_for_stop");
         };
         enqueue(std::move(command), promise, context_snapshot);
-        return api::Task<core::Result<Value>>{std::move(future), std::move(control)};
+        return future.get();
+    }
+
+    /// Reserves the single active execution slot before queueing work behind DbgEng's blocking event wait.
+    /// @tparam Value Value produced after the target stops.
+    /// @tparam Begin Callable that starts the operation on the engine thread and returns a structured result.
+    /// @tparam Finish Callable that maps the observed stop reason to `Value`.
+    /// @param begin Operation-specific DbgEng start action; never runs on the caller thread.
+    /// @param finish Result conversion executed after `WaitForEvent` returns.
+    /// @param context Read-only cancellation query and logical identity propagated through the wait.
+    /// @return Result fulfilled at stop or a conflict when another execution wait already owns the slot.
+    /// @post The admission slot is released for success, error, or exception so subsequent steps can proceed.
+    template <class Value, class Begin, class Finish>
+    [[nodiscard]] core::Result<Value> enqueue_execution_wait(Begin begin, Finish finish,
+                                                             api::OperationContext context) {
+        const auto current_operation_id =
+            context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
+        telemetry::Span span{"debugger.execution.admission", current_operation_id, telemetry::SpanKind::internal,
+                             "debugger"};
+        bool expected = false;
+        // DbgEng's engine thread may be blocked in WaitForEvent, so a queued duplicate cannot reach the older
+        // `pending_` check until the first run ends; reject it on the caller thread before it enters that queue.
+        if (!execution_wait_admitted_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            span.result("rejected_duplicate");
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict, "Another debugger execution operation is already waiting"));
+        }
+
+        try {
+            auto result = enqueue_wait<Value>(std::move(begin), std::move(finish), std::move(context));
+            // Keep the slot held until the stop result has been observed, then make the next run/step admissible.
+            execution_wait_admitted_.store(false, std::memory_order_release);
+            span.result(result ? "completed" : "failed");
+            return result;
+        } catch (...) {
+            // Allocation or promise setup may throw before a result exists; never strand the execution admission slot.
+            execution_wait_admitted_.store(false, std::memory_order_release);
+            span.fail("Debugger execution wait threw before returning a result");
+            throw;
+        }
     }
 
     /// Queues a pause request and attaches it to an existing DbgEng wait when the target is already running.
-    /// @param context Cancellation control and logical identity for this pause operation.
-    /// @return Task containing the resulting stop reason, including an immediate pause result for an already-stopped
-    /// target.
-    [[nodiscard]] api::Task<core::Result<model::StopReason>> enqueue_pause(api::OperationContext context) {
+    /// @param context Read-only cancellation query and logical identity for this pause operation.
+    /// @return Resulting stop reason, including an immediate pause result for an already-stopped target.
+    [[nodiscard]] core::Result<model::StopReason> enqueue_pause(api::OperationContext context) {
         const auto current_operation_id =
             context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
         const auto context_snapshot = telemetry::capture_context(current_operation_id);
         const auto enqueued_at = std::chrono::steady_clock::now();
-        auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
+        auto cancellation = std::move(context.cancellation);
         auto promise = std::make_shared<std::promise<core::Result<model::StopReason>>>();
-        auto future = promise->get_future().share();
-        Command command = [this, promise, control, context_snapshot, enqueued_at]() mutable {
+        auto future = promise->get_future();
+        Command command = [this, promise, cancellation, context_snapshot, enqueued_at]() mutable {
             telemetry::ContextScope active_context{context_snapshot};
             telemetry::Span span{"debugger.pause", context_snapshot.operation_id(), telemetry::SpanKind::internal,
                                  "debugger"};
             const auto queue_wait =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued_at);
             span.attribute("recode.debugger.queue_wait_ms", static_cast<std::int64_t>(queue_wait.count()));
-            if (control->cancellation().stop_requested()) {
-                control->set_status(api::OperationStatus::cancelled);
+            if (cancellation.stop_requested()) {
                 span.result("cancelled");
                 promise->set_value(std::unexpected(
                     core::Error::make(core::DiagnosticCode::cancelled, "Debugger pause was cancelled before start")));
@@ -2151,7 +2154,6 @@ private:
             }
             if (pending_) {
                 if (state() != model::SessionState::running || !waiting_for_event_) {
-                    control->set_status(api::OperationStatus::rejected);
                     span.result("rejected");
                     promise->set_value(std::unexpected(core::Error::make(
                         core::DiagnosticCode::conflict, "Debugger pause conflicts with another pending operation")));
@@ -2166,9 +2168,8 @@ private:
 #else
                 pause_requested_ = true;
 #endif
-                control->set_status(api::OperationStatus::running);
                 pause_pending_ = make_pending_wait<model::StopReason>(
-                    promise, control,
+                    promise, cancellation,
                     [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
                     context_snapshot);
                 arm_deadline();
@@ -2176,29 +2177,26 @@ private:
                 return;
             }
             if (state() == model::SessionState::stopped) {
-                control->set_status(api::OperationStatus::completed);
                 span.result("ok");
                 promise->set_value(core::Result<model::StopReason>{model::StopReason{
                     model::StopReasonKind::pause, {}, {}, current_thread_id_, {}, "Target was already stopped"}});
                 return;
             }
-            control->set_status(api::OperationStatus::running);
             auto started = begin_execution(detail::execution_break, model::StopReasonKind::pause);
             if (!started) {
-                control->set_status(api::OperationStatus::failed);
                 span.fail("DbgEng rejected the pause request");
                 promise->set_value(std::unexpected(started.error()));
                 return;
             }
             pending_ = make_pending_wait<model::StopReason>(
-                promise, control,
+                promise, cancellation,
                 [](const model::StopReason& reason) -> core::Result<model::StopReason> { return reason; },
                 context_snapshot);
             arm_deadline();
             span.result("waiting_for_stop");
         };
         enqueue(std::move(command), promise, context_snapshot);
-        return api::Task<core::Result<model::StopReason>>{std::move(future), std::move(control)};
+        return future.get();
     }
 
     /// Runs a small query through the engine queue and blocks the caller until its task resolves.
@@ -2209,56 +2207,51 @@ private:
     template <class Value, class Callable> [[nodiscard]] core::Result<Value> invoke_sync(Callable callable) const {
         auto* self = const_cast<WinDbgEngSession*>(this);
         api::OperationContext context;
-        auto task = self->enqueue_immediate<Value>(std::move(callable), std::move(context));
-        return task.get();
+        return self->enqueue_immediate<Value>(std::move(callable), std::move(context));
     }
 
-    /// Queues a non-waiting engine-thread command and exposes its completion through the repository task type.
+    /// Queues an engine-thread query and blocks the runtime caller until the command is resolved.
     /// @tparam Value Result value produced by the operation.
     /// @tparam Callable Engine-thread operation returning `core::Result<Value>`.
     /// @param callable Work item moved into the queue and invoked after cancellation checks.
-    /// @param context Cancellation and telemetry context associated with the caller.
-    /// @return Task fulfilled after the operation runs or is rejected/cancelled.
+    /// @param context Read-only cancellation and telemetry context associated with the caller.
+    /// @return Operation result after it runs or is rejected/cancelled.
     template <class Value, class Callable>
-    [[nodiscard]] api::Task<core::Result<Value>> enqueue_immediate(Callable callable, api::OperationContext context) {
+    [[nodiscard]] core::Result<Value> enqueue_immediate(Callable callable, api::OperationContext context) {
         const auto current_operation_id =
             context.operation_id.empty() ? telemetry::current_operation_id() : context.operation_id;
         const auto context_snapshot = telemetry::capture_context(current_operation_id);
         const auto enqueued_at = std::chrono::steady_clock::now();
-        auto control = context.operation ? context.operation : std::make_shared<api::OperationControl>();
+        auto cancellation = std::move(context.cancellation);
         auto promise = std::make_shared<std::promise<core::Result<Value>>>();
-        auto future = promise->get_future().share();
-        Command command = [callable = std::move(callable), promise, control, context_snapshot, enqueued_at]() mutable {
+        auto future = promise->get_future();
+        Command command = [callable = std::move(callable), promise, cancellation, context_snapshot, enqueued_at]() mutable {
             telemetry::ContextScope active_context{context_snapshot};
             telemetry::Span span{"debugger.query", context_snapshot.operation_id(), telemetry::SpanKind::internal,
                                  "debugger"};
             const auto queue_wait =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - enqueued_at);
             span.attribute("recode.debugger.queue_wait_ms", static_cast<std::int64_t>(queue_wait.count()));
-            if (control->cancellation().stop_requested()) {
-                control->set_status(api::OperationStatus::cancelled);
+            if (cancellation.stop_requested()) {
                 span.result("cancelled");
                 promise->set_value(std::unexpected(
                     core::Error::make(core::DiagnosticCode::cancelled, "Debugger query was cancelled before start")));
                 return;
             }
-            control->set_status(api::OperationStatus::running);
             try {
                 auto result = callable();
-                control->set_status(result ? api::OperationStatus::completed : api::OperationStatus::failed);
                 if (result)
                     span.result("ok");
                 else
                     span.fail("Debugger query returned an error");
                 promise->set_value(std::move(result));
             } catch (...) {
-                control->set_status(api::OperationStatus::failed);
                 span.fail("Debugger query raised an exception");
                 promise->set_exception(std::current_exception());
             }
         };
         enqueue(std::move(command), promise, context_snapshot);
-        return api::Task<core::Result<Value>>{std::move(future), std::move(control)};
+        return future.get();
     }
 
     /// Places work on the serialized engine queue and installs a shutdown rejection that cannot strand its promise.
@@ -2290,23 +2283,21 @@ private:
         queue_condition_.notify_one();
     }
 
-    /// Cancels active execution and pause waiters before native interfaces and callback state are released.
-    /// Their completion callbacks receive a synthetic shutdown stop under each caller's captured operation context.
+    /// Completes active execution and pause waiters before native interfaces and callback state are released.
+    /// Shutdown uses the same cancelled result category as an explicitly cancelled wait.
     void cancel_pending_waits() noexcept {
         clear_deadline();
         const model::StopReason shutdown_reason{model::StopReasonKind::unknown,     {}, {}, {}, {},
                                                 "Debugger session is shutting down"};
         if (pending_) {
-            pending_->control->request_cancel();
             auto pending = std::move(*pending_);
             pending_.reset();
-            pending.complete(shutdown_reason);
+            pending.fail(core::Error::make(core::DiagnosticCode::cancelled, shutdown_reason.description));
         }
         if (pause_pending_) {
-            pause_pending_->control->request_cancel();
             auto pause = std::move(*pause_pending_);
             pause_pending_.reset();
-            pause.complete(shutdown_reason);
+            pause.fail(core::Error::make(core::DiagnosticCode::cancelled, shutdown_reason.description));
         }
     }
 
@@ -2607,6 +2598,14 @@ private:
         const HRESULT result = control_.get()->SetExecutionStatus(status);
         if (FAILED(result))
             return std::unexpected(detail::hresult_error("IDebugControl::SetExecutionStatus", result));
+        {
+            std::scoped_lock lock(interrupt_mutex_);
+            // Publish a new wait generation before exposing `running`, so a racing pause can target this wait even
+            // when its first SetInterrupt arrives just before WaitForEvent begins.
+            active_execution_wait_id_ = ++next_execution_wait_id_;
+            if (active_execution_wait_id_ == 0U)
+                active_execution_wait_id_ = ++next_execution_wait_id_;
+        }
         state_.store(model::SessionState::running, std::memory_order_release);
         waiting_for_event_ = true;
         return {};
@@ -2737,16 +2736,18 @@ private:
         return {};
     }
 
-    /// Sets the interrupt-worker request bit and wakes its condition variable; it performs no DbgEng call itself.
+    /// Records the currently active wait generation and wakes its helper; it performs no DbgEng call itself.
     void request_interrupt() noexcept {
         {
             std::scoped_lock lock(interrupt_mutex_);
             interrupt_requested_ = true;
+            interrupt_requested_wait_id_ = active_execution_wait_id_;
         }
         interrupt_condition_.notify_one();
     }
 
-    /// Waits for pause, timeout, or shutdown and invokes only `SetInterrupt`, the DbgEng call permitted off-thread.
+    /// Waits for pause, timeout, or shutdown and retries `SetInterrupt` only while the targeted wait generation is
+    /// active. This closes the race where a one-shot interrupt arrives just before DbgEng enters `WaitForEvent`.
     /// @param stop Stop token used to end the helper after the engine thread has joined.
     void interrupt_loop(std::stop_token stop) noexcept {
         std::unique_lock lock(interrupt_mutex_);
@@ -2777,21 +2778,47 @@ private:
                 });
             if (stop.stop_requested())
                 break;
-            // Keep the interrupt worker alive while the engine thread is
-            // shutting down. The first SetInterrupt can race with the
-            // engine entering WaitForEvent, so repeated calls are required
-            // until the engine has left that call and joined successfully.
             const bool should_interrupt =
                 interrupt_requested_ || timed_out || stopping_.load(std::memory_order_acquire);
+            // Timeout and shutdown apply to the current wait. Ordinary queued interrupts keep the generation captured
+            // by request_interrupt(), so a late request cannot spill into the next execution operation.
+            const auto wait_id = timed_out || stopping_.load(std::memory_order_acquire)
+                                     ? active_execution_wait_id_
+                                     : interrupt_requested_ ? interrupt_requested_wait_id_ : active_execution_wait_id_;
             interrupt_requested_ = false;
+            interrupt_requested_wait_id_ = 0U;
             if (!should_interrupt)
                 continue;
-            lock.unlock();
-            if (control_) {
-                const HRESULT result = control_.get()->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
-                static_cast<void>(result);
+
+            // DbgEng may accept an interrupt just before entering WaitForEvent and then block in that call anyway.
+            // Repeat at a short cadence while the same engine-thread wait remains active; the generation check avoids
+            // interrupting a later request after the original stop has been delivered.
+            for (;;) {
+                if (wait_id == 0U && active_execution_wait_id_ != 0U &&
+                    !stopping_.load(std::memory_order_acquire))
+                    break;
+                if (wait_id != 0U && active_execution_wait_id_ != wait_id)
+                    break;
+                lock.unlock();
+                if (control_) {
+                    const HRESULT result = control_.get()->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
+                    static_cast<void>(result);
+                }
+                lock.lock();
+                if (wait_id == 0U || active_execution_wait_id_ != wait_id || stop.stop_requested())
+                    break;
+                interrupt_condition_.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                    return stop.stop_requested() || active_execution_wait_id_ != wait_id;
+                });
+                if (stop.stop_requested() || active_execution_wait_id_ != wait_id)
+                    break;
             }
-            lock.lock();
+            // Coalesce repeated pause/timeout notifications for the same wait without consuming a newer generation's
+            // interrupt request that may have arrived while the native call was in flight.
+            if (interrupt_requested_ && interrupt_requested_wait_id_ == wait_id) {
+                interrupt_requested_ = false;
+                interrupt_requested_wait_id_ = 0U;
+            }
         }
     }
 
@@ -2835,9 +2862,20 @@ private:
     /// callbacks return. The interrupt/watchdog thread bounds this otherwise blocking call; callback paths only capture
     /// immutable data.
     void pump_event() {
-        if (pending_ && pending_->control->cancellation().stop_requested())
+        if (pending_ && pending_->cancellation.stop_requested())
             request_interrupt();
+        std::uint64_t wait_id{};
+        {
+            std::scoped_lock lock(interrupt_mutex_);
+            wait_id = active_execution_wait_id_;
+        }
         const HRESULT result = control_.get()->WaitForEvent(DEBUG_WAIT_DEFAULT, INFINITE);
+        {
+            std::scoped_lock lock(interrupt_mutex_);
+            if (active_execution_wait_id_ == wait_id)
+                active_execution_wait_id_ = 0U;
+        }
+        interrupt_condition_.notify_all();
         if (result == S_FALSE)
             return;
         if (FAILED(result)) {
@@ -4847,6 +4885,8 @@ private:
     model::SessionOptions options_;
     /// Lock-free lifecycle snapshot published to API callers without entering DbgEng.
     std::atomic<model::SessionState> state_{model::SessionState::created};
+    /// Rejects duplicate run/step waits before they queue behind DbgEng's blocking event wait.
+    std::atomic_bool execution_wait_admitted_{};
     /// Stops queue admission and both worker loops during destruction.
     std::atomic_bool stopping_{};
     /// Sole owner of DbgEng interfaces and serialized native target operations.
@@ -4860,6 +4900,12 @@ private:
     std::condition_variable interrupt_condition_;
     /// Coalesced cross-thread request consumed by the interrupt worker.
     bool interrupt_requested_{};
+    /// Monotonic identity assigned to each new DbgEng event wait; protected by `interrupt_mutex_`.
+    std::uint64_t next_execution_wait_id_{};
+    /// Identity of the active `WaitForEvent` generation, or zero when the engine is outside that wait.
+    std::uint64_t active_execution_wait_id_{};
+    /// Generation captured by the most recent queued interrupt, preventing stale requests from reaching later waits.
+    std::uint64_t interrupt_requested_wait_id_{};
     /// Deadline for the current execution wait; absent means no watchdog is armed.
     std::optional<std::chrono::steady_clock::time_point> deadline_;
     /// Cross-thread timeout latch consumed after `WaitForEvent` returns to its owner thread.

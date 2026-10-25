@@ -1710,8 +1710,11 @@ JumpBasicOverride::JumpBasicOverride(JumpTable* jt) : JumpBasic(jt) {
     istrivial = false;
 }
 
-/// \param adtable is the list of externally provided addresses, which will be deduped
+/// Stores selector-ordered slots while retaining the unique-address index used by the conservative fallback.
+/// \param adtable Selector-ordered destination slots; duplicate addresses remain separate switch cases.
 void JumpBasicOverride::setAddresses(const vector<Address>& adtable) {
+    override_addresses = adtable;
+    adset.clear();
     for (int4 i = 0; i < adtable.size(); ++i)
         adset.insert(adtable[i]);
 }
@@ -1741,12 +1744,9 @@ int4 JumpBasicOverride::findStartOp(Varnode* vn) {
 
 /// \brief Test a given Varnode as a potential normalized switch variable
 ///
-/// This method tries to figure out the set of values for the Varnode that
-/// produce the manually provided set of addresses.   Starting with \e startingvalue
-/// and simply incrementing by one to obtain new values, the path from the potential variable
-/// to the BRANCHIND is emulated to produce addresses in the manual set.  Duplicates and
-/// misses are allowed. Once we see all addresses in the manual set,
-/// the method returns the index of the starting op, otherwise -1 is returned.
+/// This method proves a candidate selector by emulating consecutive values and matching each result against the
+/// corresponding supplied slot. Repeated destination addresses remain separate slots, so a duplicate target cannot
+/// make validation stop before the table's final selector value.
 /// \param fd is the function containing the switch
 /// \param trialvn is the given trial normalized switch variable
 /// \param tolerance is the number of misses that will be tolerated
@@ -1767,10 +1767,8 @@ int4 JumpBasicOverride::trialNorm(Funcdata* fd, Varnode* trialvn, uint4 toleranc
     AddrSpace* spc = startop->getAddr().getSpace();
     uintb val = startingvalue;
     uintb addr;
-    uint4 total = 0;
     uint4 miss = 0;
-    set<Address> alreadyseen;
-    while (total < adset.size()) {
+    while (values.size() < override_addresses.size()) {
         try {
             addr = emul.emulatePath(val, pathMeld, startop, trialvn);
         } catch (LowlevelError& err) { // Something went wrong with emulation
@@ -1779,17 +1777,13 @@ int4 JumpBasicOverride::trialNorm(Funcdata* fd, Varnode* trialvn, uint4 toleranc
         }
         addr = AddrSpace::addressToByte(addr, spc->getWordSize());
         Address newaddr(spc, addr);
-        if (adset.find(newaddr) != adset.end()) {
-            if (alreadyseen.insert(newaddr).second) // If this is the first time we've seen this address
-                total += 1;                         // Count it
+        if (newaddr == override_addresses[values.size()]) {
+            // Matching the next ordered slot proves selector order while preserving duplicate destinations.
             values.push_back(val);
             addrtable.push_back(newaddr);
-            // We may be seeing the same (valid) address over and over, without seeing others in -adset-
-            // Terminate if things get too large
-            if (values.size() > adset.size() + 100)
-                break;
             miss = 0;
         } else {
+            // A candidate selector may visit unrelated guarded values; stop after the existing bounded miss budget.
             miss += 1;
             if (miss >= tolerance)
                 break;
@@ -1797,9 +1791,9 @@ int4 JumpBasicOverride::trialNorm(Funcdata* fd, Varnode* trialvn, uint4 toleranc
         val += 1;
     }
 
-    //  if ((loadpoint != (vector<LoadTable> *)0)&&(total == adset.size()))
+    //  if ((loadpoint != (vector<LoadTable> *)0)&&(values.size() == override_addresses.size()))
     //    emul.collectLoadPoints(*loadpoints);
-    if (total == adset.size())
+    if (values.size() == override_addresses.size())
         return opi;
     values.clear();
     addrtable.clear();
@@ -1927,9 +1921,13 @@ void JumpBasicOverride::buildLabels(Funcdata* fd, vector<Address>& addresstable,
     }
 }
 
+/// Clones the override's permanent target evidence and any selector analysis already recovered.
+/// @param jt Destination jump table that owns the cloned model.
+/// @return Newly allocated model with independent analysis state and the same ordered destination slots.
 JumpModel* JumpBasicOverride::clone(JumpTable* jt) const {
     JumpBasicOverride* res = new JumpBasicOverride(jt);
     res->adset = adset;
+    res->override_addresses = override_addresses;
     res->values = values;
     res->addrtable = addrtable;
     res->startingvalue = startingvalue;
@@ -1938,8 +1936,10 @@ JumpModel* JumpBasicOverride::clone(JumpTable* jt) const {
     return res;
 }
 
+/// Clears transient selector-analysis results while retaining the immutable manual override evidence.
 void JumpBasicOverride::clear(void) {
     // -adset- is a permanent feature, do no clear
+    // -override_addresses- is the corresponding ordered permanent feature.
     // -startingvalue- is permanent
     // -normaddress- is permanent
     // -hash- is permanent
@@ -1948,14 +1948,15 @@ void JumpBasicOverride::clear(void) {
     istrivial = false;
 }
 
+/// Serializes the override with duplicate destination slots intact for a later decode and analysis pass.
+/// @param encoder Destination stream that owns the encoded jump-table override.
 void JumpBasicOverride::encode(Encoder& encoder) const {
-    set<Address>::const_iterator iter;
-
     encoder.openElement(ELEM_BASICOVERRIDE);
-    for (iter = adset.begin(); iter != adset.end(); ++iter) {
+    // Retain the explicit slot list so a round trip does not erase duplicate selector destinations.
+    for (const Address& address : override_addresses) {
         encoder.openElement(ELEM_DEST);
-        AddrSpace* spc = (*iter).getSpace();
-        uintb off = (*iter).getOffset();
+        AddrSpace* spc = address.getSpace();
+        uintb off = address.getOffset();
         spc->encodeAttributes(encoder, off);
         encoder.closeElement(ELEM_DEST);
     }
@@ -1975,6 +1976,9 @@ void JumpBasicOverride::encode(Encoder& encoder) const {
     encoder.closeElement(ELEM_BASICOVERRIDE);
 }
 
+/// Restores ordered override slots and the unique destination index from a serialized jump-table element.
+/// @param decoder Source stream positioned at the override element.
+/// @throws LowlevelError if the decoded override contains no destination slots; decoder errors propagate unchanged.
 void JumpBasicOverride::decode(Decoder& decoder) {
     uint4 elemId = decoder.openElement(ELEM_BASICOVERRIDE);
     for (;;) {
@@ -1984,7 +1988,9 @@ void JumpBasicOverride::decode(Decoder& decoder) {
         if (subId == ELEM_DEST) {
             VarnodeData vData;
             vData.decodeFromAttributes(decoder);
-            adset.insert(vData.getAddr());
+            const Address address = vData.getAddr();
+            override_addresses.push_back(address);
+            adset.insert(address);
         } else if (subId == ELEM_NORMADDR) {
             VarnodeData vData;
             vData.decodeFromAttributes(decoder);

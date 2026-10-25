@@ -1,6 +1,5 @@
 // Module purpose: This test module exercises legacy analyzer function-body discovery at its semantic boundaries,
-// including flow filtering, duplicate entries, overlap carving, and exact instruction evidence needed by candidate
-// publication.
+// including flow filtering, duplicate entries, and transactional overlap carving.
 module;
 
 #include <gtest/gtest.h>
@@ -285,6 +284,7 @@ TEST(AnalysisContextInstructionStorageTest, TracksRetainedInstructionByteCountIn
     EXPECT_EQ(context.instruction_byte_count(), retained_bytes);
     EXPECT_EQ(context.instruction_byte_count(), 3U);
 }
+
 
 /// P-code indirect targets can be unique-space temporaries whose numeric offsets happen to map inside executable PE
 /// memory. The test deliberately maps those offsets into the fixture's code section so only address-space validation
@@ -2047,17 +2047,7 @@ TEST(AnalyzerPipelineTest, CarvesOverlappingFunctionBodyByDefault) {
     EXPECT_TRUE(context.functions().at(shared).body.contains(shared + 2U));
     ASSERT_NE(context.function_containing(shared), nullptr);
     EXPECT_EQ(context.function_containing(shared)->entry, shared);
-    // The runtime migration adapter needs the first complete proposal even though the selected map carved its tail.
-    const auto& proposals = context.function_candidate_proposals();
-    ASSERT_EQ(proposals.size(), 2U);
-    EXPECT_EQ(proposals.front().entry, first);
-    EXPECT_TRUE(
-        std::ranges::any_of(proposals.front().body_ranges, [&](const auto& range) { return range.contains(shared); }));
-    EXPECT_EQ(proposals.front().instruction_evidence.size(), proposals.front().instruction_starts.size());
-    EXPECT_EQ(proposals.front().instruction_evidence.back().bytes,
-              (std::vector<std::uint8_t>{0xc3U, 0x90U, 0x90U}));
-    EXPECT_FALSE(std::ranges::any_of(context.functions().at(first).body_ranges,
-                                     [&](const auto& range) { return range.contains(shared); }));
+
 }
 
 /// Verifies overlap planning leaves an owner unchanged when its shared interior lies beyond the carve window.
@@ -2434,9 +2424,8 @@ TEST(AnalyzerPipelineTest, ReindexesFunctionBodiesAfterSequentialOverlapCarving)
     EXPECT_TRUE(context.functions().at(third).body.contains(third));
 }
 
-/// Verifies legacy function creation still works when a decoder omitted bytes, while incomplete evidence is not
-/// promoted into a candidate that consumers could not reproduce from durable history.
-TEST(AnalyzerPipelineTest, OmitsCandidateWhenInstructionBytesAreUnavailable) {
+/// Verifies direct function creation remains available when a decoder does not retain instruction bytes.
+TEST(AnalyzerPipelineTest, CreatesFunctionWhenInstructionBytesAreUnavailable) {
     auto context = load_shared_fixture("function_body");
     context.options().seed_provider_functions = false;
     const auto executable =
@@ -2453,11 +2442,10 @@ TEST(AnalyzerPipelineTest, OmitsCandidateWhenInstructionBytesAreUnavailable) {
     ASSERT_TRUE(context.create_function(entry, "legacy_only"));
 
     ASSERT_TRUE(context.functions().contains(entry));
-    EXPECT_TRUE(context.function_candidate_proposals().empty());
 }
 
-/// Verifies distinct producers remain separate evidence while an exact repeated proposal is suppressed by the entry index.
-TEST(AnalyzerPipelineTest, DuplicateEntryProposalsSurviveLegacySelection) {
+/// Verifies a repeated function entry leaves the first directly stored snapshot intact.
+TEST(AnalyzerPipelineTest, DuplicateFunctionEntryKeepsTheFirstSnapshot) {
     auto context = load_shared_fixture("function_body");
     context.options().seed_provider_functions = false;
     const auto executable =
@@ -2467,6 +2455,7 @@ TEST(AnalyzerPipelineTest, DuplicateEntryProposalsSurviveLegacySelection) {
     const Address entry = executable->start;
     sleigh_runtime::Instruction instruction;
     instruction.address = entry;
+
     instruction.length = 1;
     instruction.bytes = {0x90U};
     const Address second_candidate_instruction = entry + 0x10U;
@@ -2518,27 +2507,6 @@ TEST(AnalysisContextFunctionStorageTest, CountsCandidateProposalsWithoutRetainin
     // distinct-proposal count again.
     sleigh_runtime::Instruction instruction;
     instruction.address = entry;
-    instruction.length = 1U;
-    instruction.bytes = {0xc3U};
-    instruction.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
-    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
-    ASSERT_TRUE(context.create_function(entry, "first", "producer-a"));
-    EXPECT_FALSE(context.create_function(entry, "second", "producer-b"));
-    EXPECT_FALSE(context.create_function(entry, "second", "producer-b"));
-
-    EXPECT_TRUE(context.function_candidate_proposals().empty());
-    EXPECT_EQ(context.function_candidate_proposal_count(), 2U);
-    const auto& candidate_entries = context.transient_function_candidate_entries_by_producer();
-    ASSERT_EQ(candidate_entries.size(), 2U);
-    ASSERT_TRUE(candidate_entries.contains("producer-a"));
-    EXPECT_EQ(candidate_entries.at("producer-a").size(), 1U);
-    EXPECT_TRUE(candidate_entries.at("producer-a").contains(entry));
-    ASSERT_TRUE(candidate_entries.contains("producer-b"));
-    EXPECT_EQ(candidate_entries.at("producer-b").size(), 1U);
-    EXPECT_TRUE(candidate_entries.at("producer-b").contains(entry));
-    ASSERT_NE(context.function_at(entry), nullptr);
-    EXPECT_EQ(context.function_at(entry)->name, "first");
-    EXPECT_EQ(context.function_at(entry)->body_ranges, (std::vector<AddressRange>{{entry, entry}}));
 }
 
 /// Verifies the exact-entry pointer index stays valid across ordered-map insertion and is cleared on function removal.

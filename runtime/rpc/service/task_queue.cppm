@@ -1,0 +1,280 @@
+// Module purpose: This module exposes bounded durable task-queue status and task-history reads over the project sidecar.
+// Dependency-index entities and coverage are owned by the separate decompilation-index RPC service.
+export module recode.runtime.rpc.service.task_queue;
+
+import recode.core;
+import recode.runtime.api.project;
+import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
+import recode.observability.telemetry;
+import std;
+
+export namespace recode::runtime::rpc::service {
+
+namespace core = recode::core;
+namespace api = recode::runtime::api;
+namespace task_queue = recode::runtime::task_queue;
+namespace telemetry = recode::observability::telemetry;
+using recode::runtime::rpc::JsonValue;
+using recode::runtime::rpc::object;
+using recode::runtime::rpc::RpcError;
+
+/// Owns the RPC projection for durable task-lane status and bounded task history.
+class TaskQueueRpcService final {
+public:
+    /// Binds one active project facade for the lifetime of the current serialized RPC request.
+    /// @param facade Project facade that owns durable task state, or null when no project is open.
+    explicit TaskQueueRpcService(std::shared_ptr<api::ProjectFacade> facade) : facade_(std::move(facade)) {}
+
+    /// Returns aggregate queue state without materializing task rows.
+    /// @param params JSON-RPC parameter object; reserved for forward-compatible optional filters.
+    /// @return Counts for each durable queue state.
+    /// @throws RpcError when no project is open or durable state cannot be read.
+    [[nodiscard]] JsonValue status(const JsonValue& params) const {
+        static_cast<void>(params);
+        const auto facade = require_facade();
+        telemetry::Span span{"rpc.task_queue.status", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        const auto counts = facade->runtime_task_counts();
+        if (!counts)
+            throw RpcError{-32000, counts.error().message};
+        const auto configuration = facade->runtime_task_configuration();
+        if (!configuration)
+            throw RpcError{-32000, configuration.error().message};
+        const auto backfill = facade->runtime_dependency_backfill_progress();
+        if (!backfill)
+            throw RpcError{-32000, backfill.error().message};
+        JsonValue backfill_status = object({{"registryInitialized", false},
+                                            {"enumerationComplete", false},
+                                            {"projectRevision", std::int64_t{0}},
+                                            {"totalFunctions", std::int64_t{0}},
+                                            {"cursorFunctionId", ""},
+                                            {"leaseActive", false}});
+        if (backfill->has_value()) {
+            const auto& progress = backfill->value();
+            auto cursor_function_id = progress.cursor_function_identity;
+            if (cursor_function_id.size() > 256U)
+                cursor_function_id.resize(256U);
+            backfill_status = object({{"registryInitialized", progress.registry_initialized},
+                                      {"enumerationComplete", progress.enumeration_complete},
+                                      {"projectRevision", bounded_count(progress.project_revision)},
+                                      {"totalFunctions", bounded_count(progress.total_functions)},
+                                      {"cursorFunctionId", std::move(cursor_function_id)},
+                                      {"leaseActive", progress.lease_active}});
+        }
+        span.attribute("recode.task_queue.pending_count", static_cast<std::int64_t>(counts->pending));
+        span.attribute("recode.task_queue.running_count", static_cast<std::int64_t>(counts->running));
+        span.attribute("recode.task_queue.concurrency_limit",
+                       static_cast<std::int64_t>(configuration->concurrency_limit));
+        span.attribute("recode.backfill.enumeration_complete",
+                       backfill_status.at("enumerationComplete").boolean());
+        span.attribute("recode.backfill.total_functions",
+                       backfill_status.at("totalFunctions").integer());
+        span.result("ok");
+        return object({{"queue", "decompilation"},
+                       {"enabled", configuration->enabled},
+                       {"concurrencyLimit", static_cast<std::int64_t>(configuration->concurrency_limit)},
+                       {"activeWorkers", bounded_count(counts->running)},
+                       {"queueRevision", bounded_count(counts->revision)},
+                       {"backfill", std::move(backfill_status)},
+                       {"counts", object({{"pending", bounded_count(counts->pending)},
+                                          {"running", bounded_count(counts->running)},
+                                          {"retryWait", bounded_count(counts->retry_wait)},
+                                          {"completed", bounded_count(counts->completed)},
+                                          {"failed", bounded_count(counts->failed)},
+                                          {"cancelled", bounded_count(counts->cancelled)},
+                                          {"superseded", bounded_count(counts->superseded)}})}});
+    }
+
+    /// Returns a bounded keyset page of queue metadata for the queue view.
+    /// @param params JSON-RPC object with optional afterTaskId, limit, status, functionIdPrefix, and query fields.
+    /// @return Task state rows and a next cursor when a full page was returned.
+    /// @throws RpcError for invalid pagination, missing project state, or storage failures.
+    [[nodiscard]] JsonValue list(const JsonValue& params) const {
+        const auto facade = require_facade();
+        const auto cursor = optional_nonnegative_integer(params, "afterTaskId", 0);
+        const auto limit = bounded_limit(params, 100U);
+        const auto state_text = optional_string(params, "status");
+        const auto function_text = optional_string(params, "functionIdPrefix");
+        const auto search_text = optional_string(params, "query");
+        if (state_text.size() > 32U || function_text.size() > 256U || search_text.size() > 256U)
+            throw RpcError{-32602, "Task status, function prefix, and search filters must remain within their size limits"};
+        if (!state_text.empty() && state_text != "all" &&
+            !std::ranges::contains(std::array<std::string_view, 7>{"pending", "running", "retry_wait", "completed",
+                                                                   "failed", "cancelled", "superseded"},
+                                   state_text))
+            throw RpcError{-32602, "status must be a supported task state"};
+        const std::optional<std::string_view> state_filter = state_text.empty() || state_text == "all"
+                                                                 ? std::nullopt
+                                                                 : std::optional<std::string_view>{state_text};
+        const std::optional<std::string_view> function_filter = function_text.empty()
+                                                                    ? std::nullopt
+                                                                    : std::optional<std::string_view>{function_text};
+        const std::optional<std::string_view> search_filter = search_text.empty()
+                                                                  ? std::nullopt
+                                                                  : std::optional<std::string_view>{search_text};
+        telemetry::Span span{"rpc.task_queue.list", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.task_queue.search_enabled", search_filter.has_value());
+        const auto records = facade->runtime_task_page(cursor, limit, state_filter, function_filter, search_filter);
+        if (!records)
+            throw RpcError{-32000, records.error().message};
+        std::vector<std::string> function_identities;
+        function_identities.reserve(records->size());
+        std::unordered_set<std::string> unique_function_identities;
+        unique_function_identities.reserve(records->size());
+        for (const auto& task : *records)
+            if (!task.function_identity.empty() && unique_function_identities.insert(task.function_identity).second)
+                function_identities.push_back(task.function_identity);
+
+        std::unordered_map<std::string, core::contracts::FunctionIdentityMetadata> functions_by_identity;
+        std::string function_metadata_status{"not_requested"};
+        if (!function_identities.empty()) {
+            function_metadata_status = "unavailable";
+            const auto live_query = facade->query();
+            const auto function_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (function_query) {
+                const auto metadata = function_query->function_metadata_by_identity(function_identities);
+                if (metadata) {
+                    functions_by_identity.reserve(metadata->size());
+                    for (const auto& function : *metadata)
+                        functions_by_identity.emplace(function.identity.value(), function);
+                    function_metadata_status = "loaded";
+                } else {
+                    function_metadata_status = "failed";
+                }
+            }
+        }
+        span.attribute("recode.task_queue.function_identity_count",
+                       static_cast<std::int64_t>(function_identities.size()));
+        span.attribute("recode.task_queue.function_metadata_count",
+                       static_cast<std::int64_t>(functions_by_identity.size()));
+        span.attribute("recode.task_queue.function_metadata_status", function_metadata_status);
+        JsonValue::Array tasks;
+        tasks.reserve(records->size());
+        for (const auto& task : *records) {
+            JsonValue::Object row{{"taskId", task.task_id},
+                                  {"queue", task.queue_name},
+                                  {"kind", task.task_kind},
+                                  {"functionId", task.function_identity},
+                                  {"status", task.status},
+                                  {"attemptCount", static_cast<std::int64_t>(task.attempt_count)},
+                                  {"requestedRevision", bounded_count(task.requested_revision)},
+                                  {"createdAtMs", task.created_at_ms},
+                                  {"updatedAtMs", task.updated_at_ms},
+                                  {"startedAtMs", task.started_at_ms},
+                                  {"completedAtMs", task.completed_at_ms},
+                                  {"leaseExpiresAtMs", task.lease_expires_at_ms},
+                                  {"stage", task.status == "retry_wait" ? "retry_backoff" : task.status},
+                                  {"workerLane", task.status == "running" ? task.queue_name + "-dispatcher" : ""},
+                                  {"resultKey", task.result_key}};
+            if (!task.operation_id.empty())
+                row.emplace("operationId", task.operation_id);
+            if (!task.input_fingerprint.empty())
+                row.emplace("inputFingerprint", task.input_fingerprint);
+            if (!task.function_identity.empty()) {
+                const auto function = functions_by_identity.find(task.function_identity);
+                if (function != functions_by_identity.end()) {
+                    row.emplace("functionName", function->second.name);
+                    row.emplace("entryAddress", core::format_address(function->second.entry));
+                }
+            }
+            if (!task.last_error.empty())
+                row.emplace("lastError", bounded_error(task.last_error));
+            tasks.emplace_back(std::move(row));
+        }
+        std::optional<std::int64_t> next_cursor;
+        if (records->size() == limit && !records->empty())
+            next_cursor = records->back().task_id;
+        span.attribute("recode.task_queue.page_size", static_cast<std::int64_t>(records->size()));
+        span.result(records->empty() ? "empty" : "ok");
+        return object({{"queue", "decompilation"},
+                       {"tasks", std::move(tasks)},
+                       {"nextCursor", next_cursor ? JsonValue{*next_cursor} : JsonValue{}}});
+    }
+
+private:
+    /// Requires an active facade before any endpoint attempts to read project-owned SQLite state.
+    /// @return Project facade borrowed through shared ownership for this synchronous request.
+    /// @throws RpcError when the backend has no open project.
+    [[nodiscard]] std::shared_ptr<api::ProjectFacade> require_facade() const {
+        if (!facade_)
+            throw RpcError{-32001, "No project is open"};
+        return facade_;
+    }
+
+    /// Parses an optional text member without silently accepting another JSON value type.
+    /// @param params JSON object to inspect.
+    /// @param key Member name to read.
+    /// @return Text value or empty string when absent.
+    /// @throws RpcError when a present value is not a string.
+    [[nodiscard]] static std::string optional_string(const JsonValue& params, std::string_view key) {
+        const auto* value = params.find(key);
+        if (value == nullptr)
+            return {};
+        if (!value->is_string())
+            throw RpcError{-32602, std::string(key) + " must be a string"};
+        return value->string();
+    }
+
+    /// Parses a nonnegative integer cursor while preserving strict page-boundary semantics.
+    /// @param params JSON object to inspect.
+    /// @param key Member name to read.
+    /// @param fallback Value used when the member is absent.
+    /// @return Nonnegative cursor value.
+    /// @throws RpcError for a noninteger, negative, or out-of-range value.
+    [[nodiscard]] static std::int64_t optional_nonnegative_integer(const JsonValue& params, std::string_view key,
+                                                                   std::int64_t fallback) {
+        const auto* value = params.find(key);
+        if (value == nullptr)
+            return fallback;
+        if (!value->is_integer() || value->integer() < 0)
+            throw RpcError{-32602, std::string(key) + " must be a nonnegative integer"};
+        return value->integer();
+    }
+
+    /// Parses and bounds one RPC page size before SQLite access.
+    /// @param params JSON object to inspect.
+    /// @param fallback Default page size when omitted.
+    /// @return Page size between one and the queue/index hard limit.
+    /// @throws RpcError for noninteger or out-of-range values.
+    [[nodiscard]] static std::uint32_t bounded_limit(const JsonValue& params, std::uint32_t fallback) {
+        const auto* value = params.find("limit");
+        if (value == nullptr)
+            return fallback;
+        if (!value->is_integer() || value->integer() <= 0 || value->integer() > 500)
+            throw RpcError{-32602, "limit must be an integer from 1 through 500"};
+        return static_cast<std::uint32_t>(value->integer());
+    }
+
+    /// Saturates unsigned database values at JSON's signed integer limit.
+    /// @param value Nonnegative durable counter or revision.
+    /// @return A representable JSON integer that cannot wrap on large projects.
+    [[nodiscard]] static std::int64_t bounded_count(std::uint64_t value) noexcept {
+        return value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                   ? std::numeric_limits<std::int64_t>::max()
+                   : static_cast<std::int64_t>(value);
+    }
+
+    /// Limits and sanitizes queue diagnostics before returning them to UI clients.
+    /// @param value Persisted bounded queue error text.
+    /// @return At most 240 printable characters with line breaks collapsed.
+    [[nodiscard]] static std::string bounded_error(std::string_view value) {
+        constexpr std::size_t maximum_bytes = 240U;
+        std::string result;
+        result.reserve(std::min(value.size(), maximum_bytes));
+        for (const unsigned char character : value) {
+            if (result.size() >= maximum_bytes)
+                break;
+            result.push_back(std::isspace(character) != 0 ? ' ' : static_cast<char>(character));
+        }
+        return result;
+    }
+
+    /// Project lifecycle owner retained only for the duration of a serialized request.
+    /// Project lifecycle owner retained only for the duration of a serialized request.
+    std::shared_ptr<api::ProjectFacade> facade_;
+};
+
+} // namespace recode::runtime::rpc::service

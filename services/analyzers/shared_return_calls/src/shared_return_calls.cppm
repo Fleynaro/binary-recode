@@ -825,6 +825,7 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             report_candidate_trace(jump, "rejected_source_flow_changed_or_ambiguous");
             continue;
         }
+
         bool crosses_function_boundary{};
         if (jump.source < jump.target) {
             // Preserve SharedReturnAnalysisCmd's next-entry cache. Its NO_ADDRESS sentinel skips the remaining

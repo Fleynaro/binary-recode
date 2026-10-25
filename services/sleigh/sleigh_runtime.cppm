@@ -23,18 +23,19 @@ using ContextValue = std::pair<std::string, std::uint64_t>;
 using Instruction = recode::core::DecodedInstruction;
 using DecodeError = recode::core::DecodeError;
 
-/// Selects how a Decoder owns the mutable legacy Sleigh translator behind its public decode calls.
-enum class RuntimeSharingPolicy {
-    /// Reuse the process-wide translator protected by its decode mutex; this is the default for ordinary callers.
+/// Selects whether a decoder shares immutable language tables with peers or owns its mutable translator state.
+enum class DecoderRuntimeSharing {
+    /// Uses the process-wide specification cache and mutex; this keeps normal single-request decoders memory efficient.
     shared,
-    /// Load an independent translator so one worker can decode without contending with other worker runtimes.
-    isolated
+    /// Loads an independent translator runtime so CPU-bound decodes can proceed without a global translator lock.
+    isolated,
 };
 
-/// Carries only the byte-level instruction identity needed by hash-based scans.
-/// This avoids constructing operands, flow, and p-code when a caller only needs
-/// the exact instruction length and Ghidra-compatible fixed-bit mask.
-struct InstructionShape {
+/// Compatibility spelling retained by analyzer workers that predate the storage decoder API.
+using RuntimeSharingPolicy = DecoderRuntimeSharing;
+
+/// Carries only byte-level instruction identity for hash scans that do not need operands or p-code.
+struct InstructionShape final {
     /// Address at which the shaped instruction begins.
     std::uint64_t address{};
     /// Number of bytes occupied by the instruction.
@@ -48,15 +49,14 @@ struct InstructionShape {
 /// Owns a compiled SLA runtime and decodes bounded instruction windows.
 class Decoder final {
 public:
-    /// Loads and validates the specified binary SLA file.
+    /// Loads and validates the specified binary SLA file with the requested translator-sharing policy.
     ///
     /// Throws `std::runtime_error` when the file cannot be opened or has an
     /// unsupported SLA format version.
-    /// @param sla_path Compiled SLA specification selected for this decoder.
-    /// @param sharing_policy Shared preserves the process cache; isolated owns a translator for independent workers.
-    /// @sideeffects Reuses the fingerprint-keyed shared translator or loads an isolated translator according to policy.
+    /// @param sla_path Compiled language specification path or filename resolved by this module.
+    /// @param runtime_sharing Shared mode reuses cached tables; isolated mode owns an independent mutable translator.
     explicit Decoder(std::filesystem::path sla_path,
-                     RuntimeSharingPolicy sharing_policy = RuntimeSharingPolicy::shared);
+                     DecoderRuntimeSharing runtime_sharing = DecoderRuntimeSharing::shared);
 
     /// Releases all compiled SLA state and owned runtime resources.
     ~Decoder();
@@ -80,10 +80,10 @@ public:
     [[nodiscard]] std::expected<Instruction, DecodeError>
     decode(std::uint64_t address, std::span<const std::uint8_t> bytes, const ProcessorContext& context = {});
 
-    /// Decodes only the byte shape and fixed-bit mask without emitting p-code or materializing operand objects.
+    /// Decodes the byte shape and fixed-bit mask without emitting p-code or materializing operands.
     /// @param address Preferred address of the instruction.
-    /// @param bytes Bounded instruction window; at most 16 bytes are accepted.
-    /// @param context Processor context values used by the compiled SLA parser.
+    /// @param bytes Bounded byte window supplied by the caller; at most 16 bytes are accepted.
+    /// @param context Processor context values used to select the same constructor as full decode.
     /// @return Exact instruction identity fields, or a checked decode error.
     [[nodiscard]] std::expected<InstructionShape, DecodeError>
     decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes,

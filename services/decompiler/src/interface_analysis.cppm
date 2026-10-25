@@ -1426,12 +1426,13 @@ public:
 
 /// \brief A basic jump-table model incorporating manual override information
 ///
-/// The list of potential target addresses produced by the BRANCHIND is not recovered by \b this
-/// model, but must provided explicitly via setAddresses().
-/// The model tries to repurpose some of the analysis that JumpBasic does to recover the switch variable.
-/// But it will revert to the trivial model if it can't find a suitable switch variable.
+/// The list of potential BRANCHIND targets is provided explicitly by the caller. The model retains both a unique
+/// destination set for its conservative fallback and the original selector-ordered slot list, because repeated
+/// destinations represent distinct cases. It reuses JumpBasic analysis to recover selector values before falling back.
 class JumpBasicOverride : public JumpBasic {
-    set<Address> adset;        ///< Absolute address table (manually specified)
+    set<Address> adset; ///< Unique destinations used by the conservative fallback model.
+    /// Selector-ordered manual slots, retaining duplicate destinations needed to preserve switch cases.
+    vector<Address> override_addresses;
     vector<uintb> values;      ///< Normalized switch variable values associated with addresses
     vector<Address> addrtable; ///< Address associated with each value
     uintb startingvalue;       ///< Possible start for guessing values that match addresses
@@ -1446,7 +1447,9 @@ class JumpBasicOverride : public JumpBasic {
 
 public:
     JumpBasicOverride(JumpTable* jt);                  ///< Constructor
-    void setAddresses(const vector<Address>& adtable); ///< Manually set the address table for \b this model
+    /// Stores ordered destinations supplied for the indirect branch.
+    /// @param adtable Table slots in selector order; repeated addresses represent distinct selector values.
+    void setAddresses(const vector<Address>& adtable);
     void setNorm(const Address& addr, uintb h) {
         normaddress = addr;
         hash = h;

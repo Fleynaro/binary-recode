@@ -1,12 +1,5 @@
-// Module purpose: This module provides cooperative cancellation state for long-running operations, allowing workers to
-// stop promptly without owning operation lifecycle.
+// Module purpose: This compatibility import exposes runtime cancellation primitives without requiring callers to
+// import the worker-pool implementation or any core scheduling abstraction.
 export module recode.runtime.workers.cancellation;
 
-export import recode.core.contracts.operation;
-
-export namespace recode::runtime::workers {
-
-/// Provides the runtime name for the core cooperative cancellation token.
-using CancellationToken = recode::core::contracts::CancellationToken;
-
-} // namespace recode::runtime::workers
+export import recode.runtime.workers.task;

@@ -38,6 +38,43 @@ TEST(ObservabilityTelemetryTest, ExtractsW3CParentAndRejectsMalformedTraceContex
     EXPECT_EQ(invalid.operation_id(), operation_id);
 }
 
+/// Verifies a durable task can start a new trace root, serialize it, and restore child spans after an asynchronous delay.
+TEST(ObservabilityTelemetryTest, PersistsAndRestoresIndependentTaskTraceContext) {
+    telemetry::initialize("observability-task-context-test");
+    const core::OperationId bulk_operation_id{"op_bulk_enqueue_context"};
+    const core::OperationId task_operation_id{"op_independent_task_context"};
+    telemetry::Span bulk_span{"test.task.bulk_enqueue", bulk_operation_id, telemetry::SpanKind::internal, "test"};
+    ASSERT_TRUE(bulk_span.valid());
+    const auto bulk_trace_id = bulk_span.trace_id();
+
+    const auto root = telemetry::create_root_context(task_operation_id);
+    std::string traceparent;
+    std::string task_trace_id;
+    {
+        telemetry::Span enqueued{"test.task.enqueued", task_operation_id, telemetry::SpanKind::internal, "test", &root};
+        ASSERT_TRUE(enqueued.valid());
+        task_trace_id = enqueued.trace_id();
+        traceparent = telemetry::capture_context(task_operation_id).traceparent();
+        enqueued.end();
+        EXPECT_FALSE(enqueued.valid());
+        EXPECT_EQ(telemetry::current_operation_id(), bulk_operation_id);
+    }
+    ASSERT_EQ(traceparent.size(), 55U);
+    EXPECT_TRUE(traceparent.starts_with("00-"));
+    EXPECT_NE(task_trace_id, bulk_trace_id);
+
+    const auto restored = telemetry::extract_context(traceparent, "", task_operation_id);
+    ASSERT_TRUE(restored.valid());
+    EXPECT_EQ(restored.trace_id(), task_trace_id);
+    {
+        telemetry::ContextScope restored_scope{restored};
+        telemetry::Span execution{"test.task.execution", task_operation_id, telemetry::SpanKind::internal, "test"};
+        ASSERT_TRUE(execution.valid());
+        EXPECT_EQ(execution.trace_id(), task_trace_id);
+        EXPECT_EQ(telemetry::current_operation_id(), task_operation_id);
+    }
+}
+
 /// Verifies nested spans and explicit context restoration return to their parent before sibling spans start.
 TEST(ObservabilityTelemetryTest, NestedSpanAndContextScopesRestoreTheirParentContext) {
     telemetry::initialize("observability-test");

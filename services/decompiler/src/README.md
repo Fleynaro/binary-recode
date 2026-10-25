@@ -84,7 +84,7 @@ intervals in one native flow pass. Explicit branches may cross between owned
 intervals, while sequential flow stops at each interval boundary and the gap is
 never decoded. Empty fields preserve the legacy contiguous range behavior. This
 keeps a candidate body with gaps from borrowing bytes that belong to another
-function candidate; the provider-boundary regression is in
+direct function snapshot; the provider-boundary regression is in
 [`../tests/provider_contract_tests.cppm`](../tests/provider_contract_tests.cppm).
 
 Native flow also exposes recovered jump-table branch addresses and destinations as structured artifacts in

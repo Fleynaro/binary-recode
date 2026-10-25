@@ -1,0 +1,55 @@
+﻿# Execution Report: Split the RPC Backend Service Module
+
+## Task Statement
+
+Refactor the oversized `runtime/rpc/backend_service.cppm` by dividing it into smaller, logically organized C++ module interface files under `runtime/rpc/service`. The user noted that a similar refactoring was done previously, but the file has grown substantially again, so this is a renewed start to the decomposition.
+
+Follow-up requirement: continue the refactor to completion and substantially reduce the file's line count. The active goal sets a measurable acceptance target of 3,000 lines or fewer, with the focused RPC build succeeding and no unintended wire-contract changes.
+
+## Execution Timeline
+
+- 2026-10-15 20:27:30 UTC — Started the task and created this report before implementation. Began checking repository guidance, current working tree, the oversized source, and the existing `runtime/rpc/service` layout.
+- 2026-10-15 20:29 UTC (approx.) — Confirmed `backend_service.cppm` contains 6,910 lines; the current worktree is otherwise clean. The largest newly inlined block is snapshot PDB/ABI target preparation (moved into the backend by the earlier `inline-snapshot-target-facts` cleanup). Selected that stateless block and trace-recorder JSON orchestration as the first extraction boundaries.
+- 2026-10-15 20:31–20:34 UTC (approx.) — Moved the snapshot facts/PDB helpers and trace-recorder RPC DTO logic into two modules under `runtime/rpc/service`. Added the new modules to the CMake file set and documented their ownership and navigation.
+- 2026-10-15 20:35 UTC (approx.) — First RPC build found a global `pe` namespace alias collision in `snapshot_targets.cppm`; moved the aliases into the feature namespace.
+- 2026-10-15 20:36 UTC (approx.) — Second RPC build found that the backend needed an explicit `using` declaration for the moved runtime-entry resolver. Added it; the reported `std::array` and iterator diagnostics were cascading from the unresolved resolver.
+- 2026-10-15 20:37 UTC (approx.) — Focused RPC build completed successfully after the two compile fixes.
+- 2026-10-15 20:39–20:40 UTC — Compared direct dispatcher and trace-recorder method strings to `API.md`, reviewed the final diff and comments, and completed the final whitespace checks.
+
+## Implementation Details
+
+- Added [`runtime/rpc/service/snapshot_targets.cppm`](../runtime/rpc/service/snapshot_targets.cppm). It now owns `SnapshotAbiTypeFacts`, `SnapshotCallTargetFacts`, and `SnapshotTargetFacts`, along with conservative PDB type recovery, same-image and allowlisted import candidate preparation, and TTD runtime-entry resolution. The helpers depend on the runtime RPC snapshot flow rather than a core contract.
+- Added [`runtime/rpc/service/trace_recording_rpc.cppm`](../runtime/rpc/service/trace_recording_rpc.cppm). `TraceRecordingRpcService` now owns trace-recorder request parsing, method dispatch, provider/session JSON mapping, and error translation. It borrows the backend-owned `TraceRecordingCoordinator` and copies the active project binary, architecture, and root for the request.
+- Reduced [`runtime/rpc/backend_service.cppm`](../runtime/rpc/backend_service.cppm) from 6,910 to 5,940 lines (970 fewer lines, about 14%). The composition root retains project/session ownership and delegates to the new focused services.
+- Registered both modules in [`runtime/rpc/CMakeLists.txt`](../runtime/rpc/CMakeLists.txt), and documented the module boundaries in [`runtime/rpc/service/README.md`](../runtime/rpc/service/README.md) and [`runtime/rpc/README.md`](../runtime/rpc/README.md).
+- Added [`runtime/rpc/service/trace_test_snapshot_rpc.cppm`](../runtime/rpc/service/trace_test_snapshot_rpc.cppm), moving generated-test snapshot target discovery, custom and High-Pcode schema preparation, TTD replay traversal, file publication, and per-target telemetry/result mapping behind a borrowed request context. `BackendService` retains the active facade, canonical indexes, trace-path policy, and request locking.
+- Registered the new snapshot RPC module and updated the service and parent RPC navigation documents. The backend was 4,507 lines after snapshot extraction; source-generation integration has since moved into a persistent service, and the current file is 2,768 lines.
+
+- Added [`runtime/rpc/service/backend_state.cppm`](../runtime/rpc/service/backend_state.cppm) and [`runtime/rpc/service/backend_source_rpc.cppm`](../runtime/rpc/service/backend_source_rpc.cppm), moving state value types and source-tree/source-map/mutation/type integration into focused modules. `backend_service.cppm` is now 2,768 lines, down 3,172 lines (about 53%) from the 5,940-line follow-up baseline.
+
+## Problems and Resolutions
+
+- The first build failed with MSVC C2386 because `snapshot_targets.cppm` declared `namespace pe = ::pe` at global scope, where the imported PE module already supplied that namespace. Moving aliases into the service namespaces resolved it.
+- The second build failed because the backend called the moved `resolve_snapshot_runtime_entry` helper without importing it. Adding the explicit `using` declaration resolved the primary C3861 error and its cascading type diagnostics.
+- A separate staged task report appeared under `tasks/` during this work. It was left untouched because it is unrelated to this refactor.
+- The new snapshot service was created by extracting the existing method bodies and adapting state access to an explicit request context. Its first compile exposed missing ABI/processor callbacks, helper dependencies, and namespace alias collisions; request-context callbacks and a local path-containment helper resolved these issues.
+- The source RPC extraction initially referenced the backend state mutex and direct-callee helper from the old composition root, and two address conversion lambdas lacked `this` capture. Added the mutex reference, retained the deterministic direct-callee lookup in the service, and captured the persistent adapter in those callbacks.
+- A final import cleanup removed `source/tree.cppm`, which still defines `FunctionGenerationConfiguration` used by the backend constructor. Restoring that one import fixed the focused compile.
+- Whole-tree `git diff --check HEAD` reported an extra blank line at EOF in the pre-existing, unrelated `tasks/2026-10-15_20-29-41_core-runtime-cppm-audit.md`; this file was present before the final review and was left unchanged. A scoped check of this task's files passed.
+
+## Validation
+
+- Initial phase: `.\build.bat rpc` ran three times with tests disabled. Attempt 1 failed on C2386 after about 108.4 seconds; attempt 2 failed on the missing runtime-entry resolver after about 27.2 seconds; attempt 3 passed after about 36.5 seconds.
+- Follow-up phase: `.\build.bat rpc` ran seven times with tests disabled. Attempt 1 failed after about 34.2 seconds on snapshot module aliases/callback dependencies; attempt 2 failed after 26.0 seconds on a duplicated `source` alias; attempt 3 failed after 4.5 seconds on missing backend mutex/callee lookup dependencies and lambda captures; attempt 4 failed after about 30 seconds on two stale source-renderer calls; attempt 5 passed after 22.1 seconds. After removing obsolete imports, attempt 6 failed after 3.5 seconds because the backend still consumes `FunctionGenerationConfiguration` from `source/tree.cppm`; attempt 7 passed after 24.3 seconds.
+- Final result: the focused RPC target compiled and linked successfully in `RelWithDebInfo`. The mode builds the RPC backend/library and helper executables; tests were disabled.
+- `git diff --check HEAD -- runtime/rpc/CMakeLists.txt runtime/rpc/README.md runtime/rpc/backend_service.cppm runtime/rpc/service/README.md tasks/2026-10-15_20-27-30_split-backend-service.md` - passed. `rg -n '[\t ]+$' runtime/rpc/service/backend_state.cppm runtime/rpc/service/backend_source_rpc.cppm runtime/rpc/service/trace_test_snapshot_rpc.cppm runtime/rpc/service/snapshot_targets.cppm runtime/rpc/service/trace_recording_rpc.cppm runtime/rpc/CMakeLists.txt runtime/rpc/README.md runtime/rpc/service/README.md tasks/2026-10-15_20-27-30_split-backend-service.md` - no trailing whitespace.
+- Audited the moved `traceTestSnapshot/create` and `traceTestSnapshot/createAll` method names against [`runtime/rpc/API.md`](../runtime/rpc/API.md) and the protocol method catalog; both remain documented and registered. No API reference, DTO contract, or protocol catalog files were changed.
+- Current `backend_service.cppm` length: 2,768 lines, down from 5,940 at the start of the follow-up (3,172 fewer, about 53%). No tests were added or run; this is a structural refactor and the user did not request test execution. No formatter or static-analysis tool was run.
+
+## Performance and Process Reflection
+
+Total wall-clock duration was about 29 minutes 44 seconds, from 20:27:30 to 20:57:14 UTC. The initial phase took about 12 minutes 35 seconds; the follow-up took about 13 minutes 24 seconds. Estimated follow-up effort was roughly 3 minutes investigating boundaries, 5 minutes editing/extracting and documenting, 2 minutes 25 seconds waiting across seven RPC build attempts, and about 3 minutes reviewing, fixing imports, and updating this report. The follow-up compile attempts lasted approximately 34.2, 26.0, 4.5, 30, 22.1, 3.5, and 24.3 seconds; four failed attempts before the first passing build consumed about 94.7 seconds, and the import-cleanup retry added a 3.5-second failure before the final pass. Including initial-phase builds, ten RPC builds were run across the task. The RPC-only mode was appropriate because every production change is in the RPC module set; no full-project build was run. Tests were intentionally skipped because they were not requested, and no formatter/static-analysis command was run. A few compile retries came from dependencies that were implicit in the old class scope; documenting callbacks and aliases before the first extraction compile would make a similar refactor faster. No agents, worktrees, rebases, or parallel editing conflicts were used. A pre-existing staged task report had an unrelated extra blank line at EOF and was left untouched.
+
+## Final Outcome
+
+The refactor is complete. `BackendService` now composes project/runtime state with focused modules under `runtime/rpc/service`: shared backend state, source RPC adaptation, snapshot target discovery, trace-recorder DTO mapping, and trace-test snapshot orchestration. `backend_service.cppm` is 2,768 lines, reduced by 3,172 lines (about 53%) from the 5,940-line follow-up baseline and by 4,142 lines from the original 6,910-line file. All new modules are registered in CMake and documented in the service and parent RPC READMEs. The focused RPC build passes; no API contract changes were made. Runtime tests were not run, so verification is compile/link plus method catalog, comments, documentation, and diff review.

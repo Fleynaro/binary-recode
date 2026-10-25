@@ -8,6 +8,8 @@ add_subdirectory(bsim)
 add_subdirectory(analyzers)
 add_subdirectory(debugger)
 add_subdirectory(test_snapshots)
+add_subdirectory(pcode_emulator)
+add_subdirectory(migrators)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
@@ -29,4 +31,9 @@ add_dependencies(recode_services
     recode_win_ttd_replay
     recode_ttd_recorder
     recode_test_snapshots
+    recode_pcode_emulator
+    recode_migrators
 )
+if(BUILD_TESTING)
+    add_dependencies(recode_services recode_migrator_tests)
+endif()

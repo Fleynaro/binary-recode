@@ -15,7 +15,7 @@ dependency.
 - [`authentication.cppm`](authentication.cppm) compares supplied and expected
   bearer values without returning early on the first differing byte. Token
   creation, storage, and HTTP response policy remain with the listener.
-- [`../tests/rpc_tests.cppm`](../tests/rpc_tests.cppm) covers parser framing,
+- [`../tests/rpc_tests.cppm`](../tests/unit/rpc_tests.cppm) covers parser framing,
   size boundaries, normalization, and token-match outcomes.
 - [`../CMakeLists.txt`](../CMakeLists.txt) registers both modules in the RPC
   C++ module file set. The parent package overview is in

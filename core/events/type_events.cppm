@@ -7,9 +7,87 @@ import std;
 import recode.core.data_type;
 import recode.core.diagnostics;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.identifiers;
 
 export namespace recode::core::events {
+
+/// Current durable schema for complete TypeStateChanged descriptors.
+inline constexpr std::uint32_t type_event_schema_version{event_schema_versions::type_state_changed};
+/// Active event schema for generated type-file snapshots and both type removal tombstones.
+inline constexpr std::uint32_t type_file_event_schema_version{event_schema_versions::type_file_state_changed};
+
+/// Validates the exact key set emitted by the active complete type-descriptor schema.
+/// @param fields Decoded key-value payload fields from one type event.
+/// @return True only when declared child counts match all indexed fields and no unsupported key exists.
+[[nodiscard]] inline bool has_supported_type_event_fields_v2(const std::map<std::string, std::string>& fields) {
+    const auto unsigned_field = [&](std::string_view key) -> std::optional<std::uint64_t> {
+        const auto iterator = fields.find(std::string{key});
+        if (iterator == fields.end() || iterator->second.empty())
+            return std::nullopt;
+        std::uint64_t value{};
+        const auto& text = iterator->second;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end != text.data() + text.size())
+            return std::nullopt;
+        return value;
+    };
+    static constexpr std::array<std::string_view, 19> required_fields{
+        "id", "path", "name", "namespace", "kind", "size", "alignment", "signed", "element_type",
+        "element_count", "source_archive", "declaration", "comment", "file_id", "source_priority",
+        "revision", "field_count", "enum_count", "has_signature"};
+    if (fields.size() < required_fields.size() ||
+        !std::ranges::all_of(required_fields, [&](std::string_view field) {
+            return fields.contains(std::string{field});
+        }))
+        return false;
+    const auto field_count = unsigned_field("field_count");
+    const auto enum_count = unsigned_field("enum_count");
+    const auto has_signature = fields.find("has_signature");
+    const auto signed_value = fields.find("signed");
+    if (!field_count || !enum_count || *field_count > fields.size() || *enum_count > fields.size() ||
+        has_signature == fields.end() || (has_signature->second != "0" && has_signature->second != "1") ||
+        signed_value == fields.end() || (signed_value->second != "0" && signed_value->second != "1"))
+        return false;
+
+    std::set<std::string> expected;
+    for (const auto field : required_fields)
+        expected.emplace(field);
+    for (std::uint64_t index = 0; index < *field_count; ++index) {
+        const auto prefix = "field." + std::to_string(index) + ".";
+        for (const auto field : {"id", "name", "type_id", "offset", "length", "bit_offset", "bit_size",
+                                 "ordinal", "comment"})
+            expected.insert(prefix + field);
+    }
+    for (std::uint64_t index = 0; index < *enum_count; ++index) {
+        const auto prefix = "enum." + std::to_string(index) + ".";
+        for (const auto field : {"id", "name", "value", "ordinal", "comment"})
+            expected.insert(prefix + field);
+    }
+    if (has_signature->second == "1") {
+        static constexpr std::array<std::string_view, 8> signature_fields{
+            "signature.return_type", "signature.calling_convention", "signature.variadic", "signature.no_return",
+            "signature.inline", "signature.this_call", "signature.return_storage", "signature.parameter_count"};
+        for (const auto field : signature_fields)
+            expected.emplace(field);
+        for (const auto field : {"signature.variadic", "signature.no_return", "signature.inline",
+                                 "signature.this_call"}) {
+            const auto flag = fields.find(field);
+            if (flag == fields.end() || (flag->second != "0" && flag->second != "1"))
+                return false;
+        }
+        const auto parameter_count = unsigned_field("signature.parameter_count");
+        if (!parameter_count || *parameter_count > fields.size())
+            return false;
+        for (std::uint64_t index = 0; index < *parameter_count; ++index) {
+            const auto prefix = "signature.parameter." + std::to_string(index) + ".";
+            for (const auto field : {"id", "name", "type_id", "ordinal", "storage", "comment"})
+                expected.insert(prefix + field);
+        }
+    }
+    return fields.size() == expected.size() &&
+           std::ranges::all_of(fields, [&](const auto& field) { return expected.contains(field.first); });
+}
 
 /// Converts a canonical kind to the stable event spelling used by RPC/source adapters.
 /// @param kind Data-type category whose stable wire name is requested.
@@ -131,7 +209,7 @@ export namespace recode::core::events {
                       "type",
                       type.id,
                       "TypeStateChanged",
-                      2,
+                      type_event_schema_version,
                       correlation,
                       std::nullopt,
                       "type",
@@ -159,7 +237,7 @@ export namespace recode::core::events {
                       "type_file",
                       file.id,
                       "TypeFileStateChanged",
-                      1,
+                      type_file_event_schema_version,
                       correlation,
                       std::nullopt,
                       "type",
@@ -178,7 +256,7 @@ export namespace recode::core::events {
                       "type",
                       type_id,
                       "TypeRemoved",
-                      1,
+                      event_schema_versions::type_removed,
                       correlation,
                       std::nullopt,
                       "type",
@@ -197,7 +275,7 @@ export namespace recode::core::events {
                       "type_file",
                       file_id,
                       "TypeFileRemoved",
-                      1,
+                      event_schema_versions::type_file_removed,
                       correlation,
                       std::nullopt,
                       "type",

@@ -21,252 +21,8 @@ using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
 using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
+using recode::runtime::rpc::service::source::GeneratedArtifactHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
-
-/// Records one hypothesis RPC handler lifecycle without copying request values or response payloads into telemetry.
-/// The existing handler span carries operation-specific counts; this companion supplies consistent boundary logs.
-class HypothesisRpcTelemetry final {
-public:
-    /// Starts bounded TRACE logging for one handler and captures its elapsed-time baseline.
-    /// @param method Stable JSON-RPC method name; arbitrary request fields must not be passed here.
-    explicit HypothesisRpcTelemetry(std::string_view method)
-        : method_(method), started_at_(std::chrono::steady_clock::now()),
-          uncaught_on_entry_(std::uncaught_exceptions()) {
-        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-            telemetry::log(telemetry::Severity::trace, "hypothesis", "Hypothesis RPC handler started",
-                           std::array{telemetry::Field{"recode.rpc.method", std::string{method_}}});
-    }
-
-    /// Emits a completion summary or a fallback failure record when a handler exits unexpectedly.
-    ~HypothesisRpcTelemetry() {
-        const auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at_)
-                .count();
-        if (!failure_reported_ && std::uncaught_exceptions() > uncaught_on_entry_) {
-            telemetry::log(
-                telemetry::Severity::error, "hypothesis", "Hypothesis RPC handler exited during exception unwinding",
-                std::array{telemetry::Field{"recode.rpc.method", std::string{method_}},
-                           telemetry::Field{"recode.rpc.duration_ms", static_cast<std::int64_t>(elapsed)},
-                           telemetry::Field{"recode.error.type", std::string{"unreported_exception"}},
-                           telemetry::Field{"recode.error.remediation",
-                                            std::string{"Inspect the correlated RPC span and backend logs."}}});
-            return;
-        }
-        if (!failure_reported_)
-            telemetry::log(telemetry::Severity::debug, "hypothesis", "Hypothesis RPC handler completed",
-                           std::array{telemetry::Field{"recode.rpc.method", std::string{method_}},
-                                      telemetry::Field{"recode.rpc.duration_ms", static_cast<std::int64_t>(elapsed)},
-                                      telemetry::Field{"recode.result", std::string{"ok"}}});
-    }
-
-    /// Prevents duplicate lifecycle records from copying one handler's completion ownership.
-    HypothesisRpcTelemetry(const HypothesisRpcTelemetry&) = delete;
-
-    /// Prevents duplicate lifecycle records from copying one handler's completion ownership.
-    HypothesisRpcTelemetry& operator=(const HypothesisRpcTelemetry&) = delete;
-
-    /// Logs the active handler exception with its public RPC code or bounded exception summary.
-    /// @param exception Exception currently handled by a hypothesis RPC catch block.
-    void fail(std::exception_ptr exception) noexcept {
-        failure_reported_ = true;
-        const auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at_)
-                .count();
-        try {
-            if (exception)
-                std::rethrow_exception(exception);
-            log_failure("unknown_exception", 0, "No active exception was available to the RPC diagnostic", false,
-                        elapsed);
-        } catch (const RpcError& error) {
-            // These codes describe caller-recoverable request shape, missing-project, page-budget, or stale-snapshot
-            // cases.
-            const bool expected = error.code() == -32600 || error.code() == -32601 || error.code() == -32602 ||
-                                  error.code() == -32001 || error.code() == -32002 || error.code() == -32009;
-            log_failure("rpc_error", error.code(), error.what(), expected, elapsed);
-        } catch (const std::exception& error) {
-            log_failure("std_exception", 0, error.what(), false, elapsed);
-        } catch (...) {
-            log_failure("non_standard_exception", 0, "The handler raised a non-standard exception", false, elapsed);
-        }
-    }
-
-private:
-    /// Emits one bounded failure record with severity based on recoverability.
-    /// @param type Stable exception category that does not expose implementation-specific type names.
-    /// @param code JSON-RPC code, or zero when the exception has no protocol code.
-    /// @param message Public diagnostic text or exception summary to normalize before logging.
-    /// @param expected Whether the caller can recover by correcting request bounds or restarting a snapshot.
-    /// @param elapsed Elapsed handler time in milliseconds at the failure boundary.
-    void log_failure(std::string_view type, std::int64_t code, std::string_view message, bool expected,
-                     std::int64_t elapsed) const noexcept {
-        try {
-            std::string bounded_message;
-            bounded_message.reserve(std::min<std::size_t>(message.size(), 512U));
-            for (const unsigned char character : message) {
-                if (bounded_message.size() >= 512U)
-                    break;
-                bounded_message.push_back(character < 0x20U || character == 0x7fU ? ' ' : static_cast<char>(character));
-            }
-            std::string remediation{"Inspect the correlated RPC span and backend logs before retrying."};
-            if (code == -32602)
-                remediation = "Correct the request fields or cursor and retry.";
-            else if (code == -32002)
-                remediation = "Reduce the requested page size or use the byte-paged payload endpoint.";
-            else if (code == -32009)
-                remediation = "Restart paging from its first page against the current hypothesis snapshot.";
-            const auto severity = expected ? telemetry::Severity::warning : telemetry::Severity::error;
-            telemetry::log(severity, "hypothesis",
-                           expected ? "Hypothesis RPC request was rejected" : "Hypothesis RPC handler failed",
-                           std::array{telemetry::Field{"recode.rpc.method", std::string{method_}},
-                                      telemetry::Field{"recode.rpc.duration_ms", elapsed},
-                                      telemetry::Field{"recode.error.type", std::string{type}},
-                                      telemetry::Field{"recode.error.code", code},
-                                      telemetry::Field{"recode.error.message", std::move(bounded_message)},
-                                      telemetry::Field{"recode.error.remediation", std::move(remediation)}});
-        } catch (...) {
-            // Telemetry formatting is best-effort and must never mask the endpoint's original exception.
-        }
-    }
-
-    /// Stable handler name attached to each lifecycle log, never request-provided text.
-    std::string method_;
-    /// Monotonic entry time used for duration metadata.
-    std::chrono::steady_clock::time_point started_at_;
-    /// Exception nesting depth used to detect an unreported escape during stack unwinding.
-    int uncaught_on_entry_{};
-    /// Whether a catch block already emitted the detailed failure record.
-    bool failure_reported_{};
-};
-
-/// Keeps a bounded set of immutable hypothesis query epochs alive while clients page or compare read results.
-/// Leases are intentionally process-local; durable historical reconstruction is owned by event/history storage.
-class HypothesisSnapshotLeaseRegistry final {
-    /// One query epoch retained until its idle lease expires or capacity pressure evicts it.
-    struct Lease final {
-        /// Immutable registry/query object captured at the leased revision.
-        std::shared_ptr<const core::contracts::IHypothesisQuery> query;
-        /// Project revision used to deduplicate same-epoch requests within one active project.
-        std::uint64_t revision{};
-        /// Idle expiry refreshed whenever the lease is used by a request.
-        std::chrono::steady_clock::time_point expires_at;
-    };
-
-public:
-    /// Retains or refreshes the exact query epoch and returns its opaque client token.
-    /// @param query Immutable query object captured from the project projection.
-    /// @return Snapshot token shared by requests for the same retained revision.
-    [[nodiscard]] std::string retain(std::shared_ptr<const core::contracts::IHypothesisQuery> query) {
-        const auto now = std::chrono::steady_clock::now();
-        std::scoped_lock lock{mutex_};
-        prune_expired(now);
-        const auto revision = query->revision().value;
-        for (auto& [snapshot_id, lease] : leases_) {
-            if (lease.revision == revision) {
-                lease.expires_at = now + idle_lifetime;
-                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-                    telemetry::log(telemetry::Severity::trace, "hypothesis",
-                                   "Reused a live hypothesis snapshot lease for the same revision",
-                                   std::array{telemetry::Field{"recode.hypothesis.snapshot_id", snapshot_id},
-                                              telemetry::Field{"recode.hypothesis.snapshot_revision",
-                                                               static_cast<std::int64_t>(revision)},
-                                              telemetry::Field{"recode.hypothesis.live_lease_count",
-                                                               static_cast<std::int64_t>(leases_.size())}});
-                return snapshot_id;
-            }
-        }
-        if (leases_.size() >= maximum_leases) {
-            auto oldest = leases_.begin();
-            for (auto candidate = std::next(leases_.begin()); candidate != leases_.end(); ++candidate)
-                if (candidate->second.expires_at < oldest->second.expires_at)
-                    oldest = candidate;
-            telemetry::log(
-                telemetry::Severity::debug, "hypothesis",
-                "Evicted the least-recently-used hypothesis snapshot lease at capacity",
-                std::array{
-                    telemetry::Field{"recode.hypothesis.evicted_snapshot_id", oldest->first},
-                    telemetry::Field{"recode.hypothesis.evicted_snapshot_revision",
-                                     static_cast<std::int64_t>(oldest->second.revision)},
-                    telemetry::Field{"recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision)},
-                    telemetry::Field{"recode.hypothesis.lease_capacity", static_cast<std::int64_t>(maximum_leases)}});
-            leases_.erase(oldest);
-        }
-        const auto snapshot_id = "hsl1." + std::to_string(revision) + "." + std::to_string(next_id_++);
-        leases_.emplace(snapshot_id, Lease{std::move(query), revision, now + idle_lifetime});
-        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-            telemetry::log(
-                telemetry::Severity::trace, "hypothesis", "Retained a hypothesis snapshot lease",
-                std::array{
-                    telemetry::Field{"recode.hypothesis.snapshot_id", snapshot_id},
-                    telemetry::Field{"recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision)},
-                    telemetry::Field{"recode.hypothesis.live_lease_count", static_cast<std::int64_t>(leases_.size())}});
-        return snapshot_id;
-    }
-
-    /// Resolves a live snapshot token and refreshes its bounded idle lifetime.
-    /// @param snapshot_id Client token returned by an earlier hypothesis response.
-    /// @return The exact immutable query epoch, or an empty pointer after expiry, eviction, or an unknown token.
-    [[nodiscard]] std::shared_ptr<const core::contracts::IHypothesisQuery> resolve(std::string_view snapshot_id) {
-        const auto now = std::chrono::steady_clock::now();
-        std::scoped_lock lock{mutex_};
-        prune_expired(now);
-        const auto found = leases_.find(std::string{snapshot_id});
-        if (found == leases_.end()) {
-            telemetry::log(telemetry::Severity::debug, "hypothesis",
-                           "Hypothesis snapshot lease was unavailable during resolution",
-                           std::array{telemetry::Field{"recode.hypothesis.snapshot_id", std::string{snapshot_id}},
-                                      telemetry::Field{"recode.hypothesis.live_lease_count",
-                                                       static_cast<std::int64_t>(leases_.size())}});
-            return {};
-        }
-        found->second.expires_at = now + idle_lifetime;
-        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-            telemetry::log(telemetry::Severity::trace, "hypothesis",
-                           "Resolved and refreshed a hypothesis snapshot lease",
-                           std::array{telemetry::Field{"recode.hypothesis.snapshot_id", std::string{snapshot_id}},
-                                      telemetry::Field{"recode.hypothesis.snapshot_revision",
-                                                       static_cast<std::int64_t>(found->second.revision)}});
-        return found->second.query;
-    }
-
-    /// Drops every lease when the backend closes or replaces its active project.
-    void clear() {
-        std::scoped_lock lock{mutex_};
-        if (!leases_.empty())
-            telemetry::log(telemetry::Severity::debug, "hypothesis", "Cleared retained hypothesis snapshot leases",
-                           std::array{telemetry::Field{"recode.hypothesis.cleared_lease_count",
-                                                       static_cast<std::int64_t>(leases_.size())}});
-        leases_.clear();
-    }
-
-private:
-    /// Removes idle-expired epochs before admitting or resolving a snapshot token.
-    /// @param now Monotonic time captured once by the public operation.
-    void prune_expired(std::chrono::steady_clock::time_point now) {
-        for (auto lease = leases_.begin(); lease != leases_.end();) {
-            if (lease->second.expires_at <= now) {
-                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-                    telemetry::log(telemetry::Severity::trace, "hypothesis",
-                                   "Expired an idle hypothesis snapshot lease",
-                                   std::array{telemetry::Field{"recode.hypothesis.snapshot_id", lease->first},
-                                              telemetry::Field{"recode.hypothesis.snapshot_revision",
-                                                               static_cast<std::int64_t>(lease->second.revision)}});
-                lease = leases_.erase(lease);
-            } else
-                ++lease;
-        }
-    }
-
-    /// Maximum number of immutable project epochs held for cross-request queries.
-    static constexpr std::size_t maximum_leases{8U};
-    /// Idle expiration bound that allows active paging without retaining stale epochs indefinitely.
-    static constexpr std::chrono::minutes idle_lifetime{10};
-    /// Protects lease lookup, refresh, eviction, and project-close cleanup.
-    std::mutex mutex_;
-    /// Live snapshot tokens and the immutable query objects that keep their store epochs alive.
-    std::map<std::string, Lease> leases_;
-    /// Monotonic disambiguator prevents a new process-local lease from reusing an earlier token.
-    std::uint64_t next_id_{1U};
-};
 
 /// Provides function snapshots and narrow DTO, lookup, and address conversion callbacks.
 /// Snapshot references and mutable state are borrowed from BackendService and require its request lock to remain held
@@ -276,14 +32,18 @@ struct FunctionRpcContext final {
     const std::vector<core::FunctionSnapshot>& functions;
     /// Decoded instructions that make up the represented function or range.
     const std::vector<core::Instruction>& instructions;
-    /// Instruction positions indexed by their program addresses.
-    const std::map<core::Address, std::size_t>& instruction_index_by_address;
+    /// Function positions indexed by their unique entry addresses in the current model snapshot.
+    const std::map<core::Address, std::size_t>& function_index_by_entry;
+    /// Existing instruction ownership rows built with the model snapshot, avoiding new listing-cache admissions.
+    const std::vector<std::vector<std::size_t>>& function_instruction_indices;
     /// Identity of the binary image loaded into the project.
     const std::string& image_id;
     /// Version of listing state associated with this snapshot.
     const std::uint64_t& listing_version;
     /// Public API facade through which project operations are invoked.
     std::shared_ptr<api::ProjectFacade> facade;
+    /// Live query used for bounded lazy reads; each query method owns a short snapshot so decompilation can await commits.
+    std::shared_ptr<const core::contracts::IProjectQuery> project_query;
     /// Callback that resolves a function identity to its immutable snapshot.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Callback that builds the summary JSON value for a function.
@@ -308,170 +68,29 @@ struct FunctionRpcContext final {
     std::uint64_t& source_revision;
     /// Callback that returns generated function source and reports whether it was cached.
     std::function<std::string(const core::FunctionSnapshot&, bool&)> generated_source;
+    /// Callback that returns an unmodified current durable source artifact when no process-local source overlays apply.
+    std::function<std::optional<std::string>(const core::FunctionSnapshot&)> durable_source;
     /// Callback that returns the current generated-source version.
     std::function<std::uint64_t()> source_version;
     /// Callback that retrieves the generated high-P-code artifact for a function.
-    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> high_pcode_artifact;
+    std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> high_pcode_artifact;
     /// Callback that recovers a function signature for generated source.
     std::function<std::optional<core::FunctionSignature>(const core::FunctionSnapshot&, std::string_view)>
         recover_signature;
-    /// Callback that refreshes the project model and optionally retains unaffected generated function artifacts.
-    std::function<void(bool)> refresh_model;
+    /// Callback that refreshes the full model after an instruction-history edit that may change candidate membership.
+    std::function<void()> refresh_model;
+    /// Callback that replaces one canonical function snapshot without rebuilding unrelated project indexes.
+    std::function<void(std::string_view)> refresh_function_snapshot;
+    /// Callback that advances Listing revision and drops cached P-Code for one overridden instruction address.
+    std::function<void(const core::Address&)> refresh_instruction_override;
     /// Callback that removes cached generated source for one changed function identity.
     std::function<void(std::string_view)> invalidate_function_source_artifacts;
     /// Callback that builds the RPC result for a data-type mutation.
     std::function<JsonValue(std::string, std::uint64_t, std::string)> type_mutation_result;
-    /// Shared process-local query-epoch leases used across per-request function service instances.
-    std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases{
-        std::make_shared<HypothesisSnapshotLeaseRegistry>()};
 };
 
 /// Owns function search, address, CFG, instruction-range, and dependency RPC endpoints.
 class FunctionRpcService final {
-    /// Binds a continuation cursor to one immutable identity and registry revision.
-    struct HypothesisPayloadCursor final {
-        /// Snapshot revision captured before the first payload chunk was returned.
-        std::uint64_t revision{};
-        /// Byte offset of the next payload chunk in the opaque canonical payload.
-        std::size_t offset{};
-        /// Stable hypothesis ID whose canonical payload is being paged.
-        std::string hypothesis_id;
-        /// Lease that pins the immutable registry epoch referenced by this cursor.
-        std::string snapshot_id;
-    };
-
-
-
-    /// Binds a direct support-explanation page to one hypothesis and project revision.
-    struct HypothesisExplainCursor final {
-        /// Snapshot revision represented by the first explanation page.
-        std::uint64_t revision{};
-        /// Index of the next stable derivation ID in the conclusion index.
-        std::size_t offset{};
-        /// Immutable hypothesis whose direct recipes are being explained.
-        std::string hypothesis_id;
-        /// Lease that pins the immutable registry epoch referenced by this cursor.
-        std::string snapshot_id;
-    };
-
-    /// Tracks one hypothesis branch while a bounded depth-first explanation is paged.
-    enum class HypothesisExpansionPhase : std::uint8_t {
-        /// The hypothesis summary has not been emitted yet.
-        hypothesis,
-        /// The next alternative recipe for this conclusion should be inspected.
-        recipe,
-        /// The current recipe's premises are being visited in their recorded order.
-        premise
-    };
-
-    /// Stores enough traversal state to resume one branch without serializing the full proof graph.
-    struct HypothesisExpansionFrame final {
-        /// Stable hypothesis whose direct proof alternatives are being walked.
-        std::string hypothesis_id;
-        /// Premise-edge depth from the requested root; the root is depth zero.
-        std::size_t depth{};
-        /// First recipe offset not yet emitted for this conclusion.
-        std::size_t next_recipe_offset{};
-        /// First premise index not yet visited in the currently emitted recipe.
-        std::size_t next_premise_offset{};
-        /// Operation the traversal must resume for this hypothesis.
-        HypothesisExpansionPhase phase{HypothesisExpansionPhase::hypothesis};
-    };
-
-    /// Binds a recursive explanation continuation to one root, depth cap, revision, and bounded stack.
-    struct HypothesisExpansionCursor final {
-        /// Project event revision represented by every item in the continued explanation.
-        std::uint64_t revision{};
-        /// Maximum premise depth selected by the first request.
-        std::size_t max_depth{};
-        /// Number of explanation items emitted before this continuation.
-        std::size_t offset{};
-        /// Whether any branch was stopped by the configured depth cap before this page.
-        bool truncated_by_depth{};
-        /// Exact root hypothesis whose proof tree is being expanded.
-        std::string root_id;
-        /// Depth-first frames from the root through the next pending hypothesis branch.
-        std::vector<HypothesisExpansionFrame> frames;
-        /// Lease that pins the immutable registry epoch referenced by this cursor.
-        std::string snapshot_id;
-    };
-
-    /// Binds a direct dependency page to one hypothesis, relation kind, and project revision.
-    struct HypothesisDependencyCursor final {
-        /// Snapshot revision represented by the first dependency page.
-        std::uint64_t revision{};
-        /// Index of the next stable dependency reference in its relation-specific index.
-        std::size_t offset{};
-        /// Relation kind selected for the original request.
-        std::string mode;
-        /// Owner, conclusion, or evidence premise whose direct references are listed.
-        std::string hypothesis_id;
-        /// Lease that pins the immutable registry epoch referenced by this cursor.
-        std::string snapshot_id;
-    };
-
-    /// Binds one graph-neighborhood relation page to its stable focus and immutable project snapshot.
-    struct HypothesisGraphNeighborhoodCursor final {
-        /// Project revision represented by the neighborhood page sequence.
-        std::uint64_t revision{};
-        /// Stable offset within the selected direct relation index.
-        std::size_t offset{};
-        /// Kind of stable public record being expanded.
-        std::string focus_type;
-        /// Exact relation stream being paged for the focus record.
-        std::string relation;
-        /// Stable hypothesis or derivation identity used as the expansion center.
-        std::string focus_id;
-        /// Lease that pins the immutable hypothesis query epoch.
-        std::string snapshot_id;
-    };
-
-    /// Binds a subject candidate page to its exact optional filters and project revision.
-    struct HypothesisCandidatesCursor final {
-        /// Snapshot revision represented by the first candidate page.
-        std::uint64_t revision{};
-        /// Index of the next filtered proposition in stable hypothesis-ID order.
-        std::size_t offset{};
-        /// Exact semantic subject selected for the candidate query.
-        std::string subject;
-        /// Optional versioned-kind filter included in the first page request.
-        std::optional<std::string> kind;
-        /// Optional exact scope filter included in the first page request.
-        std::optional<std::string> scope;
-        /// Lease that pins the immutable registry epoch referenced by this cursor.
-        std::string snapshot_id;
-    };
-
-    /// Binds a hypothesis-list continuation to one exact scope, page offset, and snapshot lease.
-    struct HypothesisListCursor final {
-        /// Project event revision represented by this page sequence.
-        std::uint64_t revision{};
-        /// Next stable hypothesis row offset.
-        std::size_t offset{};
-        /// Scope discriminator included in the initial request.
-        std::string scope_type;
-        /// Exact function hypothesis or semantic subject for this list.
-        std::string scope_value;
-        /// Lease that keeps every row and relationship at the same project epoch.
-        std::string snapshot_id;
-    };
-
-    /// Couples a response token to the immutable query view it names.
-    struct ResolvedHypothesisSnapshot final {
-        /// Client-visible lease token echoed across hypothesis endpoints.
-        std::string snapshot_id;
-        /// Query object whose registry and revision remain immutable for the lease lifetime.
-        std::shared_ptr<const core::contracts::IHypothesisQuery> query;
-    };
-
-    /// Separates the lease identity from one versioned endpoint-specific cursor body.
-    struct HypothesisCursorEnvelope final {
-        /// Snapshot lease whose immutable query epoch the inner cursor resumes.
-        std::string snapshot_id;
-        /// Existing endpoint cursor body containing its specific ID, filter, and offset.
-        std::string inner_cursor;
-    };
-
 public:
     /// Creates an endpoint service over the active function snapshots and DTO callbacks.
     /// @param context RPC context containing the project services needed by this endpoint.
@@ -518,10 +137,16 @@ public:
 
             std::vector<const core::FunctionSnapshot*> selected;
             selected.reserve(requested_ids.empty() ? context_.functions.size() : requested_ids.size());
-            for (const auto& function : context_.functions)
+            std::vector<std::size_t> selected_function_indices;
+            selected_function_indices.reserve(selected.capacity());
+            for (std::size_t function_index{}; function_index < context_.functions.size(); ++function_index) {
+                const auto& function = context_.functions[function_index];
                 if (!function.external &&
-                    (requested_ids.empty() || requested_ids.contains(function.key.entity.value())))
+                    (requested_ids.empty() || requested_ids.contains(function.key.entity.value()))) {
                     selected.push_back(std::addressof(function));
+                    selected_function_indices.push_back(function_index);
+                }
+            }
             // The oracle orders by entry address regardless of how a caller arranged an explicit ID list.
             std::ranges::sort(selected, [](const auto* left, const auto* right) {
                 if (left->key.entry != right->key.entry)
@@ -537,33 +162,189 @@ public:
             std::set<std::string> exported_function_ids;
             for (const auto* function : selected)
                 exported_function_ids.insert(function->key.entity.value());
+            const FunctionCallRelationships no_call_relationships;
 
+            // A small fixed batch hides durable decompilation waits without creating one thread per function or
+            // retaining an unbounded set of in-flight report documents for large projects.
+            constexpr std::size_t maximum_report_workers{4U};
+            constexpr std::size_t maximum_in_flight_report_instructions{16'384U};
+            const auto hardware_worker_count = static_cast<std::size_t>(std::thread::hardware_concurrency());
+            const auto worker_count = selected.empty()
+                                          ? 0U
+                                          : std::min({selected.size(), maximum_report_workers,
+                                                      std::max<std::size_t>(hardware_worker_count, 1U)});
+            span.attribute("recode.function_report.worker_count", static_cast<std::int64_t>(worker_count));
+            span.attribute("recode.function_report.in_flight_instruction_budget",
+                           static_cast<std::int64_t>(maximum_in_flight_report_instructions));
+            // Instruction ownership sizes estimate temporary listing and low-P-Code rows without copying any rows.
+            const auto estimate_report_instruction_count = [&](const auto& function, std::size_t function_index) {
+                if (function_index < context_.function_instruction_indices.size() &&
+                    function_index < context_.functions.size() &&
+                    context_.functions[function_index].key.entity == function.key.entity)
+                    return context_.function_instruction_indices[function_index].size();
+                return static_cast<std::size_t>(std::ranges::count_if(context_.instructions, [&](const auto& instruction) {
+                    return instruction.key.address.space == function.key.entry.space &&
+                           function.body.contains(instruction.key.address);
+                }));
+            };
+            std::vector<std::size_t> report_instruction_counts;
+            report_instruction_counts.reserve(selected.size());
+            for (std::size_t index{}; index < selected.size(); ++index)
+                report_instruction_counts.push_back(
+                    estimate_report_instruction_count(*selected[index], selected_function_indices[index]));
             JsonValue::Array reports;
             reports.reserve(selected.size());
             std::size_t original_instruction_total{};
             std::size_t pcode_operation_total{};
             std::size_t markdown_byte_total{};
             std::size_t tail_branch_call_site_total{};
-            const FunctionCallRelationships no_call_relationships;
-            for (const auto* function : selected) {
+            // Completed Markdown is moved into the response immediately, so temporary report memory stays inside
+            // the fixed-size worker window instead of growing with the project's function count.
+            const auto append_rendered_report = [&](std::size_t index, RenderedFunctionReport rendered) {
+                const auto* function = selected[index];
                 const auto relationships = call_relationships.find(function->key.entity.value());
                 if (relationships != call_relationships.end())
                     tail_branch_call_site_total += relationships->second.tail_branch_call_site_count;
-                const auto rendered = render_function_report(
-                    *function,
-                    relationships == call_relationships.end() ? no_call_relationships : relationships->second,
-                    exported_function_ids);
                 original_instruction_total += rendered.original_instruction_count;
                 pcode_operation_total += rendered.pcode_operation_count;
                 markdown_byte_total += rendered.markdown.size();
                 reports.push_back(object({{"functionId", function->key.entity.value()},
-                                          {"name", rendered.name},
+                                          {"name", std::move(rendered.name)},
                                           {"entryAddress", context_.address_string(function->key.entry)},
                                           {"originalInstructionCount",
                                            static_cast<std::int64_t>(rendered.original_instruction_count)},
                                           {"pcodeOperationCount",
                                            static_cast<std::int64_t>(rendered.pcode_operation_count)},
-                                          {"markdown", rendered.markdown}}));
+                                          {"markdown", std::move(rendered.markdown)}}));
+            };
+            const auto worker_context = telemetry::capture_context(telemetry::current_operation_id());
+            if (worker_count == 1U) {
+                for (std::size_t index{}; index < selected.size(); ++index) {
+                    const auto* function = selected[index];
+                    const auto relationships = call_relationships.find(function->key.entity.value());
+                    append_rendered_report(
+                        index, render_function_report(
+                                   *function, selected_function_indices[index],
+                                   relationships == call_relationships.end() ? no_call_relationships
+                                                                             : relationships->second,
+                                   exported_function_ids));
+                }
+            } else if (worker_count > 1U) {
+                // Each slot holds one in-flight report; modulo reuse is allowed only after the main thread consumes it.
+                std::vector<std::optional<RenderedFunctionReport>> completed_reports(worker_count);
+                std::vector<std::size_t> completed_indices(worker_count, std::numeric_limits<std::size_t>::max());
+                std::vector<std::size_t> completed_instruction_charges(worker_count);
+                std::mutex report_window_mutex;
+                std::condition_variable report_window_changed;
+                std::size_t next_to_schedule{};
+                std::size_t next_to_consume{};
+                std::size_t in_flight_instruction_count{};
+                bool stop_workers{};
+                std::exception_ptr report_failure;
+                const auto render_reports = [&] {
+                    const telemetry::ContextScope context_scope{worker_context};
+                    while (true) {
+                        std::size_t index{};
+                        {
+                            std::unique_lock lock{report_window_mutex};
+                            report_window_changed.wait(lock, [&] {
+                                if (stop_workers || next_to_schedule >= selected.size())
+                                    return true;
+                                const auto window_available = next_to_schedule < next_to_consume + worker_count;
+                                const auto estimated_instructions = report_instruction_counts[next_to_schedule];
+                                const auto instruction_budget_available =
+                                    in_flight_instruction_count == 0U ||
+                                    (in_flight_instruction_count <= maximum_in_flight_report_instructions &&
+                                     estimated_instructions <=
+                                         maximum_in_flight_report_instructions - in_flight_instruction_count);
+                                return window_available && instruction_budget_available;
+                            });
+                            if (stop_workers || next_to_schedule >= selected.size())
+                                return;
+                            index = next_to_schedule++;
+                            const auto estimated_instructions = report_instruction_counts[index];
+                            const auto charge = std::min(estimated_instructions,
+                                                         maximum_in_flight_report_instructions);
+                            in_flight_instruction_count += charge;
+                            completed_instruction_charges[index % worker_count] = charge;
+                        }
+
+                        RenderedFunctionReport rendered;
+                        try {
+                            const auto* function = selected[index];
+                            const auto relationships = call_relationships.find(function->key.entity.value());
+                            rendered = render_function_report(
+                                *function, selected_function_indices[index],
+                                relationships == call_relationships.end() ? no_call_relationships
+                                                                          : relationships->second,
+                                exported_function_ids);
+                        } catch (...) {
+                            {
+                                const std::scoped_lock lock{report_window_mutex};
+                                if (!report_failure)
+                                    report_failure = std::current_exception();
+                                stop_workers = true;
+                            }
+                            report_window_changed.notify_all();
+                            return;
+                        }
+                        {
+                            const std::scoped_lock lock{report_window_mutex};
+                            const auto slot = index % worker_count;
+                            completed_reports[slot].emplace(std::move(rendered));
+                            completed_indices[slot] = index;
+                        }
+                        report_window_changed.notify_all();
+                    }
+                };
+
+                std::vector<std::jthread> workers;
+                workers.reserve(worker_count);
+                try {
+                    for (std::size_t index = 0U; index < worker_count; ++index)
+                        workers.emplace_back(render_reports);
+                    for (std::size_t expected_index = 0U; expected_index < selected.size(); ++expected_index) {
+                        std::optional<RenderedFunctionReport> rendered;
+                        {
+                            std::unique_lock lock{report_window_mutex};
+                            const auto slot = expected_index % worker_count;
+                            report_window_changed.wait(lock, [&] {
+                                return report_failure || completed_indices[slot] == expected_index;
+                            });
+                            if (report_failure) {
+                                stop_workers = true;
+                                lock.unlock();
+                                report_window_changed.notify_all();
+                                std::rethrow_exception(report_failure);
+                            }
+                            rendered = std::move(completed_reports[slot]);
+                            completed_reports[slot].reset();
+                            completed_indices[slot] = std::numeric_limits<std::size_t>::max();
+                            in_flight_instruction_count -= completed_instruction_charges[slot];
+                            completed_instruction_charges[slot] = 0U;
+                            ++next_to_consume;
+                        }
+                        report_window_changed.notify_all();
+                        append_rendered_report(expected_index, std::move(*rendered));
+                    }
+                } catch (...) {
+                    {
+                        const std::scoped_lock lock{report_window_mutex};
+                        stop_workers = true;
+                    }
+                    report_window_changed.notify_all();
+                    for (auto& worker : workers)
+                        if (worker.joinable())
+                            worker.join();
+                    throw;
+                }
+                {
+                    const std::scoped_lock lock{report_window_mutex};
+                    stop_workers = true;
+                }
+                report_window_changed.notify_all();
+                for (auto& worker : workers)
+                    worker.join();
             }
 
             span.attribute("recode.function_report.total_local_function_count",
@@ -616,1484 +397,6 @@ public:
     /// @param params JSON-RPC parameter object containing `functionId`.
     /// @return Revision-pinned candidate bodies, support state, and the current selection conflict.
     /// @throws RpcError when no project is open or the requested compatibility function is unknown.
-    [[nodiscard]] JsonValue function_candidates(const JsonValue& params) const {
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        const auto function = context_.find_function(required_string(params, "functionId"));
-        const auto listing = context_.facade->function_body_candidates_at(function.key.entry);
-        JsonValue::Array candidates;
-        candidates.reserve(listing.candidates.size());
-        for (const auto& candidate : listing.candidates) {
-            JsonValue::Array ranges;
-            ranges.reserve(candidate.body.body_ranges.size());
-            for (const auto& range : candidate.body.body_ranges)
-                ranges.push_back(
-                    object({{"start", context_.address_string(core::Address{function.key.entry.space, range.start})},
-                            {"endExclusive",
-                             context_.address_string(core::Address{function.key.entry.space, range.end_exclusive})}}));
-            JsonValue::Array instruction_starts;
-            instruction_starts.reserve(candidate.body.instruction_starts.size());
-            for (const auto address : candidate.body.instruction_starts)
-                instruction_starts.emplace_back(
-                    context_.address_string(core::Address{function.key.entry.space, address}));
-            JsonValue::Array names;
-            names.reserve(candidate.names.size());
-            for (const auto& name : candidate.names)
-                names.push_back(
-                    object({{"hypothesisId", name.id.value()}, {"name", name.name}, {"eligible", name.eligible}}));
-            candidates.push_back(object({{"candidateId", candidate.id.value()},
-                                         {"eligible", candidate.eligible},
-                                         {"bodyRanges", JsonValue{std::move(ranges)}},
-                                         {"instructionStarts", JsonValue{std::move(instruction_starts)}},
-                                         {"names", JsonValue{std::move(names)}}}));
-        }
-        JsonValue::Array conflicts;
-        conflicts.reserve(listing.selection.conflicting_candidates.size());
-        for (const auto& candidate : listing.selection.conflicting_candidates)
-            conflicts.emplace_back(candidate.value());
-        const JsonValue selected = listing.selection.selected_candidate
-                                       ? JsonValue{listing.selection.selected_candidate->value()}
-                                       : JsonValue{};
-        return object({{"functionId", function.key.entity.value()},
-                       {"entry", context_.address_string(function.key.entry)},
-                       {"revision", static_cast<std::int64_t>(listing.revision.value)},
-                       {"selectedCandidateId", selected},
-                       {"conflictingCandidateIds", JsonValue{std::move(conflicts)}},
-                       {"candidates", JsonValue{std::move(candidates)}}});
-    }
-
-    /// Returns one immutable hypothesis identity and a bounded chunk of its portable payload.
-    /// @param params JSON-RPC parameter object containing `hypothesisId` and optional `snapshot`, `cursor`, and
-    /// `maxBytes`.
-    /// @return Stable record metadata, a snapshot lease, and a Base64 payload page with a leased continuation cursor.
-    /// @throws RpcError when the project/record is unavailable, the cursor is malformed or stale, or the page
-    /// budget is invalid. Clients restart at the first page after a stale-snapshot error.
-    [[nodiscard]] JsonValue hypothesis_get(const JsonValue& params) const {
-        telemetry::Span span{"hypothesis.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "hypothesis"};
-        HypothesisRpcTelemetry call{"hypothesis/get"};
-        try {
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
-            const auto hypothesis_id = required_string(params, "hypothesisId");
-            std::optional<HypothesisPayloadCursor> cursor;
-            std::size_t offset = 0U;
-            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
-                if (!cursor_value->is_string())
-                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/get"};
-                cursor = parse_hypothesis_payload_cursor(cursor_value->string());
-                if (!cursor)
-                    throw RpcError{-32602, "cursor is malformed; restart payload retrieval from the first page"};
-                if (cursor->hypothesis_id != hypothesis_id)
-                    throw RpcError{-32602, "cursor belongs to a different hypothesis"};
-                offset = cursor->offset;
-            }
-            const auto snapshot = resolve_hypothesis_snapshot(
-                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
-                                                               : std::nullopt);
-            const auto& query = snapshot.query;
-            const auto revision = query->revision();
-            if (cursor && cursor->revision != revision.value)
-                throw RpcError{-32009,
-                               "Cursor revision does not match its retained snapshot; restart payload retrieval"};
-
-            constexpr std::size_t default_page_bytes = 64U * 1024U;
-            constexpr std::size_t maximum_page_bytes = 1024U * 1024U;
-            std::size_t page_bytes = default_page_bytes;
-            if (const auto* requested = params.find("maxBytes"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_bytes)
-                    throw RpcError{-32602, "maxBytes must be an integer from 1 through 1048576"};
-                page_bytes = static_cast<std::size_t>(*integer);
-            }
-
-            const auto slice = query->hypothesis_payload_slice(core::HypothesisId{hypothesis_id}, offset, page_bytes);
-            if (!slice)
-                throw RpcError{-32602, offset == 0U ? "Unknown hypothesis ID"
-                                                    : "cursor offset is outside the hypothesis payload"};
-
-            JsonValue::Array required_references;
-            required_references.reserve(slice->required_references.size());
-            for (const auto& required : slice->required_references)
-                required_references.emplace_back(required.value());
-            const auto next_offset = offset + slice->chunk_bytes.size();
-            const auto next_cursor =
-                slice->has_more ? JsonValue{make_hypothesis_cursor_envelope(
-                                      snapshot.snapshot_id,
-                                      make_hypothesis_payload_cursor(slice->hypothesis_id, revision, next_offset))}
-                                : JsonValue{};
-            span.attribute("recode.hypothesis.kind", slice->kind);
-            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
-            span.attribute("recode.hypothesis.payload_bytes", static_cast<std::int64_t>(slice->payload_byte_count));
-            span.attribute("recode.hypothesis.page_bytes", static_cast<std::int64_t>(slice->chunk_bytes.size()));
-            span.attribute("recode.hypothesis.has_next_page", slice->has_more);
-            span.result("completed");
-            return object({{"hypothesisId", slice->hypothesis_id.value()},
-                           {"kind", slice->kind},
-                           {"subject", slice->subject.value()},
-                           {"scope", slice->scope.value()},
-                           {"requiredReferences", JsonValue{std::move(required_references)}},
-                           {"revision", static_cast<std::int64_t>(revision.value)},
-                           {"snapshotId", snapshot.snapshot_id},
-                           {"payloadBytes", static_cast<std::int64_t>(slice->payload_byte_count)},
-                           {"payloadOffset", static_cast<std::int64_t>(slice->byte_offset)},
-                           {"payloadEncoding", "base64"},
-                           {"payloadChunkBase64", base64_encode(slice->chunk_bytes)},
-                           {"nextCursor", next_cursor}});
-        } catch (...) {
-            call.fail(std::current_exception());
-            span.fail("Hypothesis payload retrieval failed");
-            throw;
-        }
-    }
-
-
-
-
-
-    /// Returns a bounded direct proof page and optionally a resumable depth-limited support tree.
-    /// @param params JSON-RPC object containing `hypothesisId`, optional `snapshot`, direct/expansion cursors, and
-    /// budgets.
-    /// @return Immutable owner metadata, a snapshot lease, direct OR-of-AND recipes, and an optional recursive page.
-    /// @throws RpcError when the hypothesis, cursor, page bound, snapshot, or encoded byte budget is invalid.
-    [[nodiscard]] JsonValue hypothesis_explain(const JsonValue& params) const {
-        telemetry::Span span{"hypothesis.explain", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "hypothesis"};
-        HypothesisRpcTelemetry call{"hypothesis/explain"};
-        try {
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
-            const auto hypothesis_id = required_string(params, "hypothesisId");
-            constexpr std::size_t maximum_depth_limit = 16U;
-            constexpr std::size_t default_expansion_page_size = 32U;
-            constexpr std::size_t maximum_expansion_page_size = 64U;
-            constexpr std::size_t maximum_response_limit = 1024U * 1024U;
-            std::size_t maximum_response_bytes = maximum_response_limit;
-            if (const auto* requested = params.find("maxBytes"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_response_limit)
-                    throw RpcError{-32602, "maxBytes must be an integer from 1 through 1048576"};
-                maximum_response_bytes = static_cast<std::size_t>(*integer);
-            }
-
-            std::optional<std::size_t> requested_max_depth;
-            if (const auto* requested = params.find("maxDepth"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 0 || static_cast<std::uint64_t>(*integer) > maximum_depth_limit)
-                    throw RpcError{-32602, "maxDepth must be an integer from 0 through 16"};
-                requested_max_depth = static_cast<std::size_t>(*integer);
-            }
-            const auto* expansion_cursor_value = params.find("expansionCursor");
-            const bool expansion_requested = requested_max_depth.has_value() || expansion_cursor_value != nullptr;
-            std::size_t expansion_page_size = default_expansion_page_size;
-            if (const auto* requested = params.find("maxItems"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 ||
-                    static_cast<std::uint64_t>(*integer) > maximum_expansion_page_size)
-                    throw RpcError{-32602, "maxItems must be an integer from 1 through 64"};
-                if (!expansion_requested)
-                    throw RpcError{-32602, "maxItems requires maxDepth or an expansionCursor"};
-                expansion_page_size = static_cast<std::size_t>(*integer);
-            }
-            std::optional<HypothesisExpansionCursor> expansion_cursor;
-            if (expansion_cursor_value != nullptr) {
-                if (!expansion_cursor_value->is_string())
-                    throw RpcError{-32602, "expansionCursor must be a string returned by hypothesis/explain"};
-                expansion_cursor = parse_hypothesis_expansion_cursor(expansion_cursor_value->string());
-                if (!expansion_cursor)
-                    throw RpcError{-32602, "expansionCursor is malformed; restart explanation from the root"};
-                if (expansion_cursor->root_id != hypothesis_id)
-                    throw RpcError{-32602, "expansionCursor belongs to a different root hypothesis"};
-                if (requested_max_depth && *requested_max_depth != expansion_cursor->max_depth)
-                    throw RpcError{-32602, "expansionCursor belongs to a different maxDepth"};
-                if (expansion_cursor->frames.empty())
-                    throw RpcError{-32602, "expansionCursor contains no pending explanation work"};
-            }
-            if (expansion_requested && !requested_max_depth && !expansion_cursor)
-                throw RpcError{-32602, "maxDepth is required when starting recursive explanation"};
-            const auto expansion_max_depth =
-                requested_max_depth.value_or(expansion_cursor ? expansion_cursor->max_depth : 0U);
-            std::size_t expansion_offset = expansion_cursor ? expansion_cursor->offset : 0U;
-            bool expansion_truncated_by_depth = expansion_cursor && expansion_cursor->truncated_by_depth;
-            std::vector<HypothesisExpansionFrame> expansion_frames;
-            if (expansion_cursor)
-                expansion_frames = std::move(expansion_cursor->frames);
-            else if (expansion_requested)
-                expansion_frames.push_back(
-                    HypothesisExpansionFrame{hypothesis_id, 0U, 0U, 0U, HypothesisExpansionPhase::hypothesis});
-
-            std::optional<HypothesisExplainCursor> direct_cursor;
-            std::size_t offset = 0U;
-            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
-                if (!cursor_value->is_string())
-                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/explain"};
-                direct_cursor = parse_hypothesis_explain_cursor(cursor_value->string());
-                if (!direct_cursor)
-                    throw RpcError{-32602, "cursor is malformed; restart explanation from the first page"};
-                if (direct_cursor->hypothesis_id != hypothesis_id)
-                    throw RpcError{-32602, "cursor belongs to a different hypothesis"};
-                offset = direct_cursor->offset;
-            }
-
-            std::optional<std::string_view> cursor_snapshot_id;
-            if (expansion_cursor && !expansion_cursor->snapshot_id.empty())
-                cursor_snapshot_id = expansion_cursor->snapshot_id;
-            if (direct_cursor && !direct_cursor->snapshot_id.empty()) {
-                if (cursor_snapshot_id && *cursor_snapshot_id != direct_cursor->snapshot_id)
-                    throw RpcError{-32602, "direct and expansion cursors refer to different query epochs"};
-                cursor_snapshot_id = direct_cursor->snapshot_id;
-            }
-            const auto snapshot = resolve_hypothesis_snapshot(params, cursor_snapshot_id);
-            const auto& query = snapshot.query;
-            const auto revision = query->revision();
-            if (expansion_cursor && expansion_cursor->revision != revision.value)
-                throw RpcError{-32009, "Recursive explanation cursor revision does not match its retained snapshot"};
-            if (direct_cursor && direct_cursor->revision != revision.value)
-                throw RpcError{-32009, "Explanation cursor revision does not match its retained snapshot"};
-
-            constexpr std::size_t default_recipe_limit = 16U;
-            constexpr std::size_t maximum_recipe_limit = 64U;
-            std::size_t recipe_limit = default_recipe_limit;
-            if (const auto* requested = params.find("maxRecipes"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_recipe_limit)
-                    throw RpcError{-32602, "maxRecipes must be an integer from 1 through 64"};
-                recipe_limit = static_cast<std::size_t>(*integer);
-            }
-
-            // The slice carries only immutable identity metadata, avoiding a full payload copy for a support summary.
-            const auto metadata = query->hypothesis_payload_slice(core::HypothesisId{hypothesis_id}, 0U, 1U);
-            if (!metadata)
-                throw RpcError{-32602, "Unknown hypothesis ID"};
-            const auto support_page =
-                query->supporting_derivations(core::HypothesisId{hypothesis_id}, offset, recipe_limit);
-            if (!support_page)
-                throw RpcError{-32602, "cursor offset is outside the hypothesis recipe list"};
-            const auto count = support_page->derivation_ids.size();
-
-            // Bound string expansion before constructing recipe JSON; the serializer escapes controls by at most six
-            // bytes and leaves other UTF-8 bytes intact.
-            std::size_t estimated_response_bytes = 512U;
-            /// Adds one non-negative estimate without allowing arithmetic past the protocol's page ceiling.
-            /// @param bytes Number of additional encoded bytes reserved in the response estimate.
-            /// @return Whether the new estimate remains within the protocol response limit.
-            const auto add_estimate = [&](std::size_t bytes) {
-                if (estimated_response_bytes > maximum_response_bytes ||
-                    bytes > maximum_response_bytes - estimated_response_bytes)
-                    return false;
-                estimated_response_bytes += bytes;
-                return true;
-            };
-            /// Counts one JSON string's encoded size before its potentially large value is copied into the response.
-            /// @param value UTF-8 bytes whose compact JSON representation is estimated.
-            /// @return Whether the string fits inside the remaining response budget.
-            const auto add_string_estimate = [&](std::string_view value) {
-                std::size_t bytes = 2U;
-                if (bytes > maximum_response_bytes)
-                    return false;
-                for (const unsigned char character : value) {
-                    const std::size_t extra = character < 0x20U                         ? 6U
-                                              : (character == '"' || character == '\\') ? 2U
-                                                                                        : 1U;
-                    if (extra > maximum_response_bytes - bytes)
-                        return false;
-                    bytes += extra;
-                }
-                return add_estimate(bytes);
-            };
-            bool within_response_budget = add_string_estimate(hypothesis_id) && add_string_estimate(metadata->kind) &&
-                                          add_string_estimate(metadata->subject.value()) &&
-                                          add_string_estimate(metadata->scope.value());
-            for (const auto& owner : metadata->required_references)
-                within_response_budget =
-                    within_response_budget && add_estimate(1U) && add_string_estimate(owner.value());
-            if (!within_response_budget)
-                throw RpcError{-32002, "Support explanation metadata exceeds the requested maxBytes limit"};
-            JsonValue::Array owner_references;
-            owner_references.reserve(metadata->required_references.size());
-            for (const auto& owner : metadata->required_references)
-                owner_references.emplace_back(owner.value());
-
-            std::size_t encoded_recipe_bytes = 0U;
-            std::size_t active_assertion_count = 0U;
-            JsonValue::Array recipes;
-            recipes.reserve(count);
-            for (const auto& derivation_id : support_page->derivation_ids) {
-                const auto recipe = query->derivation(derivation_id);
-                if (!recipe || recipe->conclusion.value() != hypothesis_id)
-                    throw RpcError{-32000, "The pinned support index refers to a missing or mismatched recipe"};
-                const auto active_ids = query->active_activations_of(recipe->id);
-                // A conservative per-row reserve covers field names, commas, array delimiters, and bounded numbers.
-                bool recipe_within_budget = add_estimate(512U) && add_string_estimate(recipe->id.value()) &&
-                                            add_string_estimate(recipe->recipe_key) &&
-                                            add_string_estimate(recipe->scope.value());
-                for (const auto& premise : recipe->premises)
-                    recipe_within_budget =
-                        recipe_within_budget && add_estimate(1U) && add_string_estimate(premise.value());
-                for (const auto& activation : active_ids)
-                    recipe_within_budget =
-                        recipe_within_budget && add_estimate(1U) && add_string_estimate(activation.value());
-                if (!recipe_within_budget)
-                    throw RpcError{
-                        -32002,
-                        "Support explanation page exceeds maxBytes; reduce maxRecipes or inspect fewer recipes"};
-                JsonValue::Array premises;
-                premises.reserve(recipe->premises.size());
-                for (const auto& premise : recipe->premises)
-                    premises.emplace_back(premise.value());
-                active_assertion_count += active_ids.size();
-                JsonValue::Array active_activations;
-                active_activations.reserve(active_ids.size());
-                for (const auto& activation : active_ids)
-                    active_activations.emplace_back(activation.value());
-                auto item = object({{"derivationId", recipe->id.value()},
-                                    {"recipeKey", recipe->recipe_key},
-                                    {"scope", recipe->scope.value()},
-                                    {"premises", JsonValue{std::move(premises)}},
-                                    {"activeActivationIds", JsonValue{std::move(active_activations)}}});
-                const auto item_bytes = item.stringify().size() + 1U;
-                encoded_recipe_bytes += item_bytes;
-                recipes.push_back(std::move(item));
-            }
-
-            const auto next_offset = offset + count;
-            const auto has_more = next_offset < support_page->total_items;
-            if (has_more && (!add_estimate(64U) || !add_string_estimate(hypothesis_id)))
-                throw RpcError{-32002, "Support explanation cursor exceeds the requested maxBytes limit"};
-            const auto next_cursor =
-                has_more ? JsonValue{make_hypothesis_cursor_envelope(
-                               snapshot.snapshot_id,
-                               make_hypothesis_explain_cursor(hypothesis_id, revision.value, next_offset))}
-                         : JsonValue{};
-            auto response = object({{"hypothesisId", hypothesis_id},
-                                    {"kind", metadata->kind},
-                                    {"subject", metadata->subject.value()},
-                                    {"scope", metadata->scope.value()},
-                                    {"ownerReferences", JsonValue{std::move(owner_references)}},
-                                    {"revision", static_cast<std::int64_t>(revision.value)},
-                                    {"snapshotId", snapshot.snapshot_id},
-                                    {"offset", static_cast<std::int64_t>(offset)},
-                                    {"totalRecipes", static_cast<std::int64_t>(support_page->total_items)},
-                                    {"recipes", JsonValue{std::move(recipes)}},
-                                    {"complete", !has_more},
-                                    {"nextCursor", next_cursor}});
-
-            const auto base_response_bytes = response.stringify().size();
-            if (base_response_bytes > maximum_response_bytes)
-                throw RpcError{-32002, "Support explanation page exceeds the requested maxBytes limit"};
-
-            if (expansion_requested) {
-                estimated_response_bytes = base_response_bytes;
-                if (!add_estimate(256U))
-                    throw RpcError{-32002, "Recursive explanation page exceeds the requested maxBytes limit"};
-                const auto eligible_hypotheses = query->eligible_hypotheses();
-                JsonValue::Array expansion_items;
-                expansion_items.reserve(expansion_page_size);
-
-                while (!expansion_frames.empty()) {
-                    auto& frame = expansion_frames.back();
-                    // Emit each proposition once before visiting its alternatives so the row stream is pre-order.
-                    if (frame.phase == HypothesisExpansionPhase::hypothesis) {
-                        if (expansion_items.size() >= expansion_page_size)
-                            break;
-                        const auto branch =
-                            query->hypothesis_payload_slice(core::HypothesisId{frame.hypothesis_id}, 0U, 1U);
-                        if (!branch)
-                            throw RpcError{-32000, "A pinned explanation premise references a missing hypothesis"};
-                        bool branch_fits = add_estimate(192U) && add_string_estimate(branch->hypothesis_id.value()) &&
-                                           add_string_estimate(branch->kind) &&
-                                           add_string_estimate(branch->subject.value()) &&
-                                           add_string_estimate(branch->scope.value());
-                        for (const auto& owner : branch->required_references)
-                            branch_fits = branch_fits && add_estimate(1U) && add_string_estimate(owner.value());
-                        if (!branch_fits)
-                            throw RpcError{-32002,
-                                           "Recursive hypothesis item exceeds maxBytes; reduce maxItems or owners"};
-                        JsonValue::Array branch_owners;
-                        branch_owners.reserve(branch->required_references.size());
-                        for (const auto& owner : branch->required_references)
-                            branch_owners.emplace_back(owner.value());
-                        expansion_items.emplace_back(object(
-                            {{"recordType", "hypothesis"},
-                             {"hypothesisId", branch->hypothesis_id.value()},
-                             {"depth", static_cast<std::int64_t>(frame.depth)},
-                             {"kind", branch->kind},
-                             {"subject", branch->subject.value()},
-                             {"scope", branch->scope.value()},
-                             {"ownerReferences", JsonValue{std::move(branch_owners)}},
-                             {"eligible", std::ranges::binary_search(eligible_hypotheses, branch->hypothesis_id)}}));
-                        frame.phase = HypothesisExpansionPhase::recipe;
-                        continue;
-                    }
-
-                    // Query alternatives one at a time so a page boundary can resume at the exact stable recipe ID.
-                    if (frame.phase == HypothesisExpansionPhase::recipe) {
-                        const auto recipe_page = query->supporting_derivations(core::HypothesisId{frame.hypothesis_id},
-                                                                               frame.next_recipe_offset, 1U);
-                        if (!recipe_page)
-                            throw RpcError{-32000, "The pinned explanation recipe offset is inconsistent"};
-                        if (recipe_page->derivation_ids.empty()) {
-                            // Exhausted branches are removed before returning a cursor, avoiding empty continuation
-                            // pages.
-                            expansion_frames.pop_back();
-                            continue;
-                        }
-                        if (expansion_items.size() >= expansion_page_size)
-                            break;
-                        const auto recipe = query->derivation(recipe_page->derivation_ids.front());
-                        if (!recipe || recipe->conclusion.value() != frame.hypothesis_id)
-                            throw RpcError{-32000, "The pinned support index refers to a missing or mismatched recipe"};
-                        const auto activations = query->active_activations_of(recipe->id);
-                        // Keep evidence IDs visible at the boundary but do not claim that their support was expanded.
-                        const bool depth_limited = frame.depth >= expansion_max_depth && !recipe->premises.empty();
-                        bool recipe_fits = add_estimate(384U) && add_string_estimate(recipe->id.value()) &&
-                                           add_string_estimate(recipe->conclusion.value()) &&
-                                           add_string_estimate(recipe->recipe_key) &&
-                                           add_string_estimate(recipe->scope.value());
-                        for (const auto& premise : recipe->premises)
-                            recipe_fits = recipe_fits && add_estimate(1U) && add_string_estimate(premise.value());
-                        for (const auto& activation : activations)
-                            recipe_fits = recipe_fits && add_estimate(1U) && add_string_estimate(activation.value());
-                        if (!recipe_fits)
-                            throw RpcError{
-                                -32002,
-                                "Recursive recipe item exceeds maxBytes; reduce maxItems or inspect fewer premises"};
-                        JsonValue::Array premises;
-                        premises.reserve(recipe->premises.size());
-                        for (const auto& premise : recipe->premises)
-                            premises.emplace_back(premise.value());
-                        JsonValue::Array active_ids;
-                        active_ids.reserve(activations.size());
-                        for (const auto& activation : activations)
-                            active_ids.emplace_back(activation.value());
-                        expansion_items.emplace_back(object({{"recordType", "derivation"},
-                                                             {"derivationId", recipe->id.value()},
-                                                             {"conclusionHypothesisId", recipe->conclusion.value()},
-                                                             {"depth", static_cast<std::int64_t>(frame.depth)},
-                                                             {"recipeKey", recipe->recipe_key},
-                                                             {"scope", recipe->scope.value()},
-                                                             {"premises", JsonValue{std::move(premises)}},
-                                                             {"activeActivationIds", JsonValue{std::move(active_ids)}},
-                                                             {"depthLimited", depth_limited}}));
-                        ++frame.next_recipe_offset;
-                        frame.next_premise_offset = 0U;
-                        if (depth_limited) {
-                            expansion_truncated_by_depth = true;
-                            // Continue with sibling alternatives while preserving the explicit incompleteness flag.
-                            frame.phase = HypothesisExpansionPhase::recipe;
-                        } else if (recipe->premises.empty()) {
-                            frame.phase = HypothesisExpansionPhase::recipe;
-                        } else {
-                            frame.phase = HypothesisExpansionPhase::premise;
-                        }
-                        continue;
-                    }
-
-                    if (frame.next_recipe_offset == 0U)
-                        throw RpcError{-32000, "The pinned explanation cursor has an invalid premise phase"};
-                    // Re-read the immutable current recipe instead of copying the whole proof graph into the cursor.
-                    const auto current_recipe_page = query->supporting_derivations(
-                        core::HypothesisId{frame.hypothesis_id}, frame.next_recipe_offset - 1U, 1U);
-                    if (!current_recipe_page || current_recipe_page->derivation_ids.size() != 1U)
-                        throw RpcError{-32000, "The pinned explanation cursor lost its current recipe"};
-                    const auto current_recipe = query->derivation(current_recipe_page->derivation_ids.front());
-                    if (!current_recipe || current_recipe->conclusion.value() != frame.hypothesis_id)
-                        throw RpcError{-32000, "The pinned support index refers to a missing or mismatched recipe"};
-                    if (frame.next_premise_offset >= current_recipe->premises.size()) {
-                        frame.phase = HypothesisExpansionPhase::recipe;
-                        frame.next_premise_offset = 0U;
-                        continue;
-                    }
-                    if (expansion_items.size() >= expansion_page_size)
-                        break;
-                    const auto premise_id = current_recipe->premises[frame.next_premise_offset++];
-                    const auto child_depth = frame.depth + 1U;
-                    expansion_frames.push_back(HypothesisExpansionFrame{premise_id.value(), child_depth, 0U, 0U,
-                                                                        HypothesisExpansionPhase::hypothesis});
-                }
-
-                const auto expanded_item_count = expansion_items.size();
-                const auto maximum_offset = static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max());
-                if (expansion_offset > maximum_offset || expanded_item_count > maximum_offset - expansion_offset)
-                    throw RpcError{-32002, "Recursive explanation offset exceeds the supported integer range"};
-                const auto expansion_has_more = !expansion_frames.empty();
-                const auto expansion_complete = !expansion_has_more && !expansion_truncated_by_depth;
-                JsonValue expansion_next_cursor;
-                if (expansion_has_more) {
-                    const auto cursor_offset = expansion_offset + expanded_item_count;
-                    const auto cursor = make_hypothesis_cursor_envelope(
-                        snapshot.snapshot_id, make_hypothesis_expansion_cursor(
-                                                  hypothesis_id, revision.value, expansion_max_depth, cursor_offset,
-                                                  expansion_truncated_by_depth, expansion_frames));
-                    if (!add_estimate(128U) || !add_string_estimate(cursor))
-                        throw RpcError{-32002, "Recursive explanation cursor exceeds the requested maxBytes limit"};
-                    expansion_next_cursor = JsonValue{cursor};
-                }
-                response.object().emplace("expansion",
-                                          object({{"maxDepth", static_cast<std::int64_t>(expansion_max_depth)},
-                                                  {"offset", static_cast<std::int64_t>(expansion_offset)},
-                                                  {"items", JsonValue{std::move(expansion_items)}},
-                                                  {"complete", expansion_complete},
-                                                  {"truncatedByDepth", expansion_truncated_by_depth},
-                                                  {"nextCursor", expansion_next_cursor}}));
-                span.attribute("recode.hypothesis.expansion_depth_limit",
-                               static_cast<std::int64_t>(expansion_max_depth));
-                span.attribute("recode.hypothesis.expansion_item_count",
-                               static_cast<std::int64_t>(expanded_item_count));
-                span.attribute("recode.hypothesis.expansion_truncated_by_depth", expansion_truncated_by_depth);
-                span.attribute("recode.hypothesis.expansion_complete", expansion_complete);
-            }
-
-            const auto exact_response_bytes = response.stringify().size();
-            if (exact_response_bytes > maximum_response_bytes)
-                throw RpcError{-32002, "Support explanation page exceeds the requested maxBytes limit"};
-            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
-            span.attribute("recode.hypothesis.support_recipe_count", static_cast<std::int64_t>(count));
-            span.attribute("recode.hypothesis.support_total_recipe_count",
-                           static_cast<std::int64_t>(support_page->total_items));
-            span.attribute("recode.hypothesis.active_assertion_count",
-                           static_cast<std::int64_t>(active_assertion_count));
-            span.attribute("recode.hypothesis.explanation_complete", !has_more);
-            span.attribute("recode.hypothesis.explanation_page_bytes", static_cast<std::int64_t>(exact_response_bytes));
-            span.attribute("recode.hypothesis.recipe_item_bytes", static_cast<std::int64_t>(encoded_recipe_bytes));
-            span.result("completed");
-            return response;
-        } catch (...) {
-            call.fail(std::current_exception());
-            span.fail("Hypothesis support explanation failed");
-            throw;
-        }
-    }
-
-    /// Returns one bounded page of direct ownership or proof-premise dependencies for a hypothesis.
-    /// @param params JSON-RPC object containing `hypothesisId`, `mode`, and optional `snapshot`, `cursor`, and
-    /// `pageSize`.
-    /// @return Stable direct references from one project revision with a cursor when more rows remain.
-    /// @throws RpcError when the project, hypothesis, mode, cursor, page bounds, or response budget is invalid.
-    [[nodiscard]] JsonValue hypothesis_dependencies(const JsonValue& params) const {
-        telemetry::Span span{"hypothesis.dependencies", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "hypothesis"};
-        HypothesisRpcTelemetry call{"hypothesis/dependencies"};
-        try {
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
-            const auto hypothesis_id = required_string(params, "hypothesisId");
-            const auto mode = required_string(params, "mode");
-            const auto mode_value = parse_hypothesis_dependency_mode(mode);
-            if (!mode_value)
-                throw RpcError{-32602, "mode must be ownership, premises, or dependents"};
-            std::optional<HypothesisDependencyCursor> cursor;
-            std::size_t offset = 0U;
-            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
-                if (!cursor_value->is_string())
-                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/dependencies"};
-                cursor = parse_hypothesis_dependency_cursor(cursor_value->string());
-                if (!cursor)
-                    throw RpcError{-32602, "cursor is malformed; restart dependencies from the first page"};
-                if (cursor->hypothesis_id != hypothesis_id || cursor->mode != mode)
-                    throw RpcError{-32602, "cursor belongs to a different hypothesis or dependency mode"};
-                offset = cursor->offset;
-            }
-            const auto snapshot = resolve_hypothesis_snapshot(
-                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
-                                                               : std::nullopt);
-            const auto& query = snapshot.query;
-            const auto revision = query->revision();
-            if (cursor && cursor->revision != revision.value)
-                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart dependencies"};
-
-            constexpr std::size_t default_page_size = 32U;
-            constexpr std::size_t maximum_page_size = 64U;
-            std::size_t page_size = default_page_size;
-            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
-                    throw RpcError{-32602, "pageSize must be an integer from 1 through 64"};
-                page_size = static_cast<std::size_t>(*integer);
-            }
-
-            const auto metadata = query->hypothesis_payload_slice(core::HypothesisId{hypothesis_id}, 0U, 1U);
-            if (!metadata)
-                throw RpcError{-32602, "Unknown hypothesis ID"};
-            const auto page =
-                query->hypothesis_dependencies(core::HypothesisId{hypothesis_id}, *mode_value, offset, page_size);
-            if (!page)
-                throw RpcError{-32602, page.error().message};
-
-            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
-            std::size_t estimated_response_bytes = 512U;
-            /// Adds a bounded estimate while preventing arithmetic from exceeding the response ceiling.
-            /// @param bytes Number of estimated encoded bytes to reserve.
-            /// @return Whether the estimate remains within the 1 MiB response limit.
-            const auto add_estimate = [&](std::size_t bytes) {
-                if (bytes > maximum_response_bytes - estimated_response_bytes)
-                    return false;
-                estimated_response_bytes += bytes;
-                return true;
-            };
-            /// Reserves a conservative compact-JSON size for an ID before copying it into a response object.
-            /// @param value Opaque UTF-8 identity included in the page.
-            /// @return Whether this string fits within the remaining encoded response budget.
-            const auto add_string_estimate = [&](std::string_view value) {
-                std::size_t bytes = 2U;
-                for (const unsigned char character : value) {
-                    const std::size_t extra = character < 0x20U                         ? 6U
-                                              : (character == '"' || character == '\\') ? 2U
-                                                                                        : 1U;
-                    if (extra > maximum_response_bytes - bytes)
-                        return false;
-                    bytes += extra;
-                }
-                return add_estimate(bytes);
-            };
-            bool within_response_budget = add_string_estimate(hypothesis_id) && add_string_estimate(mode);
-            for (const auto& item : page->items) {
-                // Reserve space for the exact identity fields selected by this relation's discriminated row.
-                const bool item_fits = std::visit(
-                    [&](const auto& dependency) {
-                        using Item = std::remove_cvref_t<decltype(dependency)>;
-                        if constexpr (std::is_same_v<Item, core::OwnedHypothesisDependency>)
-                            return add_estimate(80U) && add_string_estimate(dependency.child_id.value());
-                        else if constexpr (std::is_same_v<Item, core::PremiseRecipeDependency>)
-                            return add_estimate(80U) && add_string_estimate(dependency.derivation_id.value());
-                        else
-                            return add_estimate(112U) && add_string_estimate(dependency.derivation_id.value()) &&
-                                   add_string_estimate(dependency.conclusion_id.value());
-                    },
-                    item);
-                within_response_budget = within_response_budget && item_fits;
-            }
-            const auto next_offset = offset + page->items.size();
-            const auto has_more = next_offset < page->total_items;
-            if (has_more)
-                within_response_budget = within_response_budget && add_estimate(96U) &&
-                                         add_string_estimate(hypothesis_id) && add_string_estimate(mode);
-            if (!within_response_budget)
-                throw RpcError{-32002, "Hypothesis dependency page exceeds the 1 MiB response limit"};
-
-            JsonValue::Array items;
-            items.reserve(page->items.size());
-            for (const auto& item : page->items) {
-                // Keep ownership, concluding alternatives, and reverse evidence uses distinct on the wire.
-                items.push_back(std::visit(
-                    [](const auto& dependency) -> JsonValue {
-                        using Item = std::remove_cvref_t<decltype(dependency)>;
-                        if constexpr (std::is_same_v<Item, core::OwnedHypothesisDependency>)
-                            return object(
-                                {{"recordType", "ownedHypothesis"}, {"hypothesisId", dependency.child_id.value()}});
-                        else if constexpr (std::is_same_v<Item, core::PremiseRecipeDependency>)
-                            return object(
-                                {{"recordType", "premiseRecipe"}, {"derivationId", dependency.derivation_id.value()}});
-                        else
-                            return object({{"recordType", "premiseDependent"},
-                                           {"derivationId", dependency.derivation_id.value()},
-                                           {"conclusionHypothesisId", dependency.conclusion_id.value()}});
-                    },
-                    item));
-            }
-            const auto next_cursor =
-                has_more ? JsonValue{make_hypothesis_cursor_envelope(
-                               snapshot.snapshot_id,
-                               make_hypothesis_dependency_cursor(hypothesis_id, mode, revision.value, next_offset))}
-                         : JsonValue{};
-            auto response = object({{"hypothesisId", hypothesis_id},
-                                    {"mode", mode},
-                                    {"revision", static_cast<std::int64_t>(revision.value)},
-                                    {"snapshotId", snapshot.snapshot_id},
-                                    {"offset", static_cast<std::int64_t>(offset)},
-                                    {"totalItems", static_cast<std::int64_t>(page->total_items)},
-                                    {"items", JsonValue{std::move(items)}},
-                                    {"nextCursor", next_cursor}});
-            const auto exact_response_bytes = response.stringify().size();
-            if (exact_response_bytes > maximum_response_bytes)
-                throw RpcError{-32002, "Hypothesis dependency page exceeds the 1 MiB response limit"};
-            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
-            span.attribute("recode.hypothesis.dependency_mode", mode);
-            span.attribute("recode.hypothesis.dependency_page_count", static_cast<std::int64_t>(page->items.size()));
-            span.attribute("recode.hypothesis.dependency_total_count", static_cast<std::int64_t>(page->total_items));
-            span.attribute("recode.hypothesis.dependency_page_bytes", static_cast<std::int64_t>(exact_response_bytes));
-            span.result(has_more ? "page" : "complete");
-            return response;
-        } catch (...) {
-            call.fail(std::current_exception());
-            span.fail("Hypothesis dependency page retrieval failed");
-            throw;
-        }
-    }
-
-    /// Returns a bounded one-hop provenance neighborhood from one immutable hypothesis snapshot.
-    /// @param params JSON-RPC object containing `focusType`, `focusId`, `relation`, and optional page controls.
-    /// @return Deduplicated stable hypothesis/derivation nodes, typed edges, and relation-specific cursors.
-    /// @throws RpcError when the focus, relation, snapshot, cursor, or requested bounds are invalid.
-    [[nodiscard]] JsonValue hypothesis_graph_neighborhood(const JsonValue& params) const {
-        telemetry::Span span{"hypothesis.graph.neighborhood", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "hypothesis"};
-        HypothesisRpcTelemetry call{"hypothesis/graph/neighborhood"};
-        try {
-            const auto focus_type = required_string(params, "focusType");
-            const auto focus_id = required_string(params, "focusId");
-            const auto relation = required_string(params, "relation");
-            const bool hypothesis_focus = focus_type == "hypothesis";
-            const bool derivation_focus = focus_type == "derivation";
-            if ((!hypothesis_focus && !derivation_focus) || focus_id.empty())
-                throw RpcError{-32602, "focusType must be hypothesis or derivation and focusId must be non-empty"};
-            if ((hypothesis_focus && relation != "all" && relation != "supports" && relation != "dependents" &&
-                 relation != "ownership") ||
-                (derivation_focus && relation != "premises"))
-                throw RpcError{-32602, "relation is not available for this focus type"};
-
-            constexpr std::size_t default_page_size = 8U;
-            constexpr std::size_t maximum_page_size = 24U;
-            std::size_t page_size = default_page_size;
-            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
-                    throw RpcError{-32602, "pageSize must be an integer from 1 through 24"};
-                page_size = static_cast<std::size_t>(*integer);
-            }
-
-            std::optional<HypothesisGraphNeighborhoodCursor> cursor;
-            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
-                if (!cursor_value->is_string())
-                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/graph/neighborhood"};
-                cursor = parse_hypothesis_graph_neighborhood_cursor(cursor_value->string());
-                if (!cursor)
-                    throw RpcError{-32602, "cursor is malformed; restart this neighborhood relation"};
-                if (cursor->focus_type != focus_type || cursor->focus_id != focus_id || cursor->relation != relation)
-                    throw RpcError{-32602, "cursor belongs to a different focus or relation"};
-            }
-            if (relation == "all" && cursor)
-                throw RpcError{-32602, "the all relation is an initial bundle; continue its relation pages separately"};
-
-            const auto snapshot = resolve_hypothesis_snapshot(
-                params, cursor ? std::optional<std::string_view>{cursor->snapshot_id} : std::nullopt);
-            const auto& query = snapshot.query;
-            const auto revision = query->revision();
-            if (cursor && cursor->revision != revision.value)
-                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart neighborhood"};
-            const std::size_t offset = cursor ? cursor->offset : 0U;
-
-            JsonValue::Array nodes;
-            JsonValue::Array edges;
-            JsonValue::Array relation_pages;
-            std::map<std::string, bool> emitted_nodes;
-            std::map<std::string, bool> emitted_edges;
-            /// Adds one hypothesis's identity-only view; payload bytes remain on the existing bounded get endpoint.
-            /// @param id Stable public hypothesis identity resolved inside the retained query epoch.
-            /// @return Whether the hypothesis could be resolved and was emitted or had already been emitted.
-            const auto add_hypothesis = [&](const core::HypothesisId& id) {
-                const auto public_id = id.value();
-                const auto node_key = "hypothesis:" + public_id;
-                if (emitted_nodes.contains(node_key))
-                    return true;
-                const auto record = query->hypothesis(id);
-                const auto payload = query->hypothesis_payload_slice(id, 0U, 1U);
-                if (!record || !payload)
-                    return false;
-                JsonValue::Array required_references;
-                required_references.reserve(record->identity.required_references.size());
-                for (const auto& required : record->identity.required_references)
-                    required_references.emplace_back(required.value());
-                nodes.push_back(object({{"nodeType", "hypothesis"},
-                                        {"hypothesisId", public_id},
-                                        {"kind", record->identity.kind},
-                                        {"subject", record->identity.subject.value()},
-                                        {"scope", record->identity.scope.value()},
-                                        {"requiredReferences", JsonValue{std::move(required_references)}},
-                                        {"payloadBytes", static_cast<std::int64_t>(payload->payload_byte_count)},
-                                        {"eligibility", "unknown"}}));
-                emitted_nodes.emplace(node_key, true);
-                return true;
-            };
-            /// Adds a derivation summary without copying its full premise collection into each graph response.
-            /// @param id Stable public derivation identity resolved from the same immutable epoch.
-            /// @return Whether the derivation was resolved and emitted or had already been emitted.
-            const auto add_derivation = [&](const core::DerivationId& id) {
-                const auto public_id = id.value();
-                const auto node_key = "derivation:" + public_id;
-                if (emitted_nodes.contains(node_key))
-                    return true;
-                const auto record = query->derivation(id);
-                if (!record)
-                    return false;
-                const auto active_count = query->active_activations_of(id).size();
-                nodes.push_back(object({{"nodeType", "derivation"},
-                                        {"derivationId", public_id},
-                                        {"conclusionHypothesisId", record->conclusion.value()},
-                                        {"recipeKey", record->recipe_key},
-                                        {"scope", record->scope.value()},
-                                        {"premiseCount", static_cast<std::int64_t>(record->premises.size())},
-                                        {"activeActivationCount", static_cast<std::int64_t>(active_count)},
-                                        {"state", active_count == 0U ? "inactive" : "active"}}));
-                emitted_nodes.emplace(node_key, true);
-                return true;
-            };
-            /// Emits each typed relationship once even when records occur in several returned relation pages.
-            /// @param sourceType Type discriminator for the directed edge's source.
-            /// @param sourceId Stable source identity.
-            /// @param targetType Type discriminator for the directed edge's target.
-            /// @param targetId Stable target identity.
-            /// @param edgeRelation Meaning carried by the backend relationship.
-            const auto add_edge = [&](std::string_view source_type, std::string_view source_id,
-                                      std::string_view target_type, std::string_view target_id,
-                                      std::string_view edge_relation) {
-                const std::string edge_key = std::string{source_type} + ":" + std::string{source_id} + ">" +
-                                             std::string{target_type} + ":" + std::string{target_id} + ":" +
-                                             std::string{edge_relation};
-                if (!emitted_edges.emplace(edge_key, true).second)
-                    return;
-                edges.push_back(object({{"sourceType", std::string{source_type}},
-                                        {"sourceId", std::string{source_id}},
-                                        {"targetType", std::string{target_type}},
-                                        {"targetId", std::string{target_id}},
-                                        {"relation", std::string{edge_relation}}}));
-            };
-            /// Records the count and continuation token for a paged direct relation.
-            /// @param relation_name Direct index being represented by this result row.
-            /// @param total Number of available items in the retained relation index.
-            /// @param item_count Number of items returned at the current offset.
-            const auto add_relation_page = [&](std::string_view relation_name, std::size_t total,
-                                               std::size_t item_count) {
-                const auto next_offset = offset + item_count;
-                const bool has_more = next_offset < total;
-                JsonValue next_cursor;
-                if (has_more) {
-                    const auto inner = make_hypothesis_graph_neighborhood_cursor(focus_type, relation_name, focus_id,
-                                                                                 revision.value, next_offset);
-                    next_cursor = JsonValue{make_hypothesis_cursor_envelope(snapshot.snapshot_id, inner)};
-                }
-                relation_pages.push_back(object({{"relation", std::string{relation_name}},
-                                                 {"offset", static_cast<std::int64_t>(offset)},
-                                                 {"totalItems", static_cast<std::int64_t>(total)},
-                                                 {"nextCursor", next_cursor}}));
-            };
-
-            if (hypothesis_focus) {
-                const auto focus = core::HypothesisId{focus_id};
-                if (!add_hypothesis(focus))
-                    throw RpcError{-32602, "Unknown hypothesis ID"};
-                const auto emit_hypothesis_relation = [&](std::string_view relation_name) {
-                    if (relation_name == "supports") {
-                        const auto page = query->supporting_derivations(focus, offset, page_size);
-                        if (!page)
-                            throw RpcError{-32602, page.error().message};
-                        for (const auto& derivation_id : page->derivation_ids) {
-                            if (!add_derivation(derivation_id))
-                                throw RpcError{-32000, "A support recipe could not be resolved in its snapshot"};
-                            add_edge("derivation", derivation_id.value(), "hypothesis", focus_id, "conclusion");
-                        }
-                        add_relation_page(relation_name, page->total_items, page->derivation_ids.size());
-                    } else {
-                        const auto mode = relation_name == "ownership" ? core::HypothesisDependencyMode::ownership
-                                                                       : core::HypothesisDependencyMode::dependents;
-                        const auto page = query->hypothesis_dependencies(focus, mode, offset, page_size);
-                        if (!page)
-                            throw RpcError{-32602, page.error().message};
-                        for (const auto& item : page->items) {
-                            if (const auto* owned = std::get_if<core::OwnedHypothesisDependency>(&item)) {
-                                if (!add_hypothesis(owned->child_id))
-                                    throw RpcError{-32000, "An owned hypothesis could not be resolved in its snapshot"};
-                                add_edge("hypothesis", focus_id, "hypothesis", owned->child_id.value(), "owner");
-                            } else if (const auto* dependent = std::get_if<core::PremiseDependentDependency>(&item)) {
-                                if (!add_derivation(dependent->derivation_id) ||
-                                    !add_hypothesis(dependent->conclusion_id))
-                                    throw RpcError{-32000, "A dependent recipe could not be resolved in its snapshot"};
-                                add_edge("hypothesis", focus_id, "derivation", dependent->derivation_id.value(),
-                                         "premise");
-                                add_edge("derivation", dependent->derivation_id.value(), "hypothesis",
-                                         dependent->conclusion_id.value(), "conclusion");
-                            }
-                        }
-                        add_relation_page(relation_name, page->total_items, page->items.size());
-                    }
-                };
-                if (relation == "all") {
-                    emit_hypothesis_relation("supports");
-                    emit_hypothesis_relation("dependents");
-                    emit_hypothesis_relation("ownership");
-                } else {
-                    emit_hypothesis_relation(relation);
-                }
-            } else {
-                const auto derivation_id = core::DerivationId{focus_id};
-                if (!add_derivation(derivation_id))
-                    throw RpcError{-32602, "Unknown derivation ID"};
-                const auto record = query->derivation(derivation_id);
-                if (!record || !add_hypothesis(record->conclusion))
-                    throw RpcError{-32000, "The derivation conclusion could not be resolved in its snapshot"};
-                if (offset > record->premises.size())
-                    throw RpcError{-32602, "cursor offset exceeds the derivation's premise count"};
-                add_edge("derivation", focus_id, "hypothesis", record->conclusion.value(), "conclusion");
-                const auto end = offset + std::min(page_size, record->premises.size() - offset);
-                for (std::size_t index = offset; index < end; ++index) {
-                    const auto& premise = record->premises[index];
-                    if (!add_hypothesis(premise))
-                        throw RpcError{-32000, "A derivation premise could not be resolved in its snapshot"};
-                    add_edge("hypothesis", premise.value(), "derivation", focus_id, "premise");
-                }
-                add_relation_page("premises", record->premises.size(), end - offset);
-            }
-
-            const auto graph_node_count = nodes.size();
-            const auto graph_edge_count = edges.size();
-            auto response = object({{"focusType", focus_type},
-                                    {"focusId", focus_id},
-                                    {"relation", relation},
-                                    {"revision", static_cast<std::int64_t>(revision.value)},
-                                    {"snapshotId", snapshot.snapshot_id},
-                                    {"nodes", JsonValue{std::move(nodes)}},
-                                    {"edges", JsonValue{std::move(edges)}},
-                                    {"relationPages", JsonValue{std::move(relation_pages)}}});
-            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
-            const auto response_bytes = response.stringify().size();
-            if (response_bytes > maximum_response_bytes)
-                throw RpcError{-32002, "Hypothesis graph neighborhood exceeds the 1 MiB response limit"};
-            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
-            span.attribute("recode.hypothesis.graph_node_count", static_cast<std::int64_t>(graph_node_count));
-            span.attribute("recode.hypothesis.graph_edge_count", static_cast<std::int64_t>(graph_edge_count));
-            span.attribute("recode.hypothesis.graph_page_bytes", static_cast<std::int64_t>(response_bytes));
-            span.result("completed");
-            return response;
-        } catch (...) {
-            call.fail(std::current_exception());
-            span.fail("Hypothesis graph neighborhood retrieval failed");
-            throw;
-        }
-    }
-
-    /// Lists proposition alternatives for one semantic subject without returning their full payloads.
-    /// @param params JSON-RPC object containing `subject` and optional `kind`, `scope`, `snapshot`, `cursor`, and
-    /// `pageSize`.
-    /// @return Stable bounded proposition summaries, current grounded-support state, and a filtered continuation.
-    /// @throws RpcError when a filter, cursor, page bound, project snapshot, or encoded response is invalid.
-    [[nodiscard]] JsonValue hypothesis_candidates(const JsonValue& params) const {
-        telemetry::Span span{"hypothesis.candidates", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "hypothesis"};
-        HypothesisRpcTelemetry call{"hypothesis/candidates"};
-        try {
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
-            const auto subject = required_string(params, "subject");
-            std::optional<std::string> kind;
-            if (const auto* value = params.find("kind"); value != nullptr) {
-                if (!value->is_string() || value->string().empty())
-                    throw RpcError{-32602, "kind must be a non-empty versioned hypothesis kind string"};
-                kind = value->string();
-            }
-            std::optional<std::string> scope;
-            if (const auto* value = params.find("scope"); value != nullptr) {
-                if (!value->is_string() || value->string().empty())
-                    throw RpcError{-32602, "scope must be a non-empty applicability scope string"};
-                scope = value->string();
-            }
-
-            std::optional<HypothesisCandidatesCursor> cursor;
-            std::size_t offset = 0U;
-            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
-                if (!cursor_value->is_string())
-                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/candidates"};
-                cursor = parse_hypothesis_candidates_cursor(cursor_value->string());
-                if (!cursor)
-                    throw RpcError{-32602, "cursor is malformed; restart candidates from the first page"};
-                if (cursor->subject != subject || cursor->kind != kind || cursor->scope != scope)
-                    throw RpcError{-32602, "cursor belongs to a different subject or candidate filter"};
-                offset = cursor->offset;
-            }
-            const auto snapshot = resolve_hypothesis_snapshot(
-                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
-                                                               : std::nullopt);
-            const auto& query = snapshot.query;
-            const auto revision = query->revision();
-            if (cursor && cursor->revision != revision.value)
-                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart candidates"};
-
-            constexpr std::size_t default_page_size = 32U;
-            constexpr std::size_t maximum_page_size = 64U;
-            std::size_t page_size = default_page_size;
-            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
-                    throw RpcError{-32602, "pageSize must be an integer from 1 through 64"};
-                page_size = static_cast<std::size_t>(*integer);
-            }
-
-            const auto scope_filter = scope ? std::optional<core::ScopeRef>{core::ScopeRef{*scope}} : std::nullopt;
-            const auto page =
-                query->hypothesis_candidates(core::SubjectRef{subject}, kind, scope_filter, offset, page_size);
-            if (!page)
-                throw RpcError{-32602, page.error().message};
-
-            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
-            std::size_t estimated_response_bytes = 512U;
-            /// Adds a conservative byte estimate without allowing arithmetic beyond the response ceiling.
-            /// @param bytes Number of additional encoded bytes reserved in the candidate page estimate.
-            /// @return Whether the estimate remains within the 1 MiB wire response limit.
-            const auto add_estimate = [&](std::size_t bytes) {
-                if (bytes > maximum_response_bytes - estimated_response_bytes)
-                    return false;
-                estimated_response_bytes += bytes;
-                return true;
-            };
-            /// Counts one compact JSON string before the large value is copied into an RPC DTO.
-            /// @param value UTF-8 bytes whose encoded response length is being estimated.
-            /// @return Whether this value fits inside the remaining page byte budget.
-            const auto add_string_estimate = [&](std::string_view value) {
-                std::size_t bytes = 2U;
-                for (const unsigned char character : value) {
-                    const std::size_t extra = character < 0x20U                         ? 6U
-                                              : (character == '"' || character == '\\') ? 2U
-                                                                                        : 1U;
-                    if (extra > maximum_response_bytes - bytes)
-                        return false;
-                    bytes += extra;
-                }
-                return add_estimate(bytes);
-            };
-            bool within_response_budget = add_string_estimate(subject);
-            if (kind)
-                within_response_budget = within_response_budget && add_estimate(16U) && add_string_estimate(*kind);
-            if (scope)
-                within_response_budget = within_response_budget && add_estimate(16U) && add_string_estimate(*scope);
-            for (const auto& candidate : page->candidates) {
-                bool candidate_fits =
-                    within_response_budget && add_estimate(192U) && add_string_estimate(candidate.id.value()) &&
-                    add_string_estimate(candidate.kind) && add_string_estimate(candidate.subject.value()) &&
-                    add_string_estimate(candidate.scope.value());
-                for (const auto& owner : candidate.required_references)
-                    candidate_fits = candidate_fits && add_estimate(1U) && add_string_estimate(owner.value());
-                within_response_budget = within_response_budget && candidate_fits;
-            }
-            const auto next_offset = offset + page->candidates.size();
-            const auto has_more = next_offset < page->total_items;
-            if (has_more) {
-                std::size_t cursor_filter_bytes = 0U;
-                /// Accounts for one cursor filter without allowing the encoded-length sum to overflow.
-                /// @param value_bytes Source bytes that will be hexadecimal-encoded into the cursor.
-                /// @return Whether this value fits in the cursor's bounded response allowance.
-                const auto add_cursor_filter_size = [&](std::size_t value_bytes) {
-                    // Candidate filter text is hex-encoded in the inner cursor and the complete cursor is hex-framed
-                    // again with its snapshot lease, so reserve four wire bytes per source byte.
-                    const auto maximum_cursor_filter_bytes = maximum_response_bytes / 4U;
-                    if (value_bytes > maximum_cursor_filter_bytes - cursor_filter_bytes)
-                        return false;
-                    cursor_filter_bytes += value_bytes;
-                    return true;
-                };
-                const auto filters_fit = add_cursor_filter_size(subject.size()) &&
-                                         (!kind || add_cursor_filter_size(kind->size())) &&
-                                         (!scope || add_cursor_filter_size(scope->size()));
-                within_response_budget =
-                    within_response_budget && filters_fit && add_estimate(192U + cursor_filter_bytes * 4U);
-            }
-            if (!within_response_budget)
-                throw RpcError{-32002, "Hypothesis candidate page exceeds the 1 MiB response limit"};
-
-            JsonValue::Array candidates;
-            candidates.reserve(page->candidates.size());
-            for (const auto& candidate : page->candidates) {
-                JsonValue::Array owners;
-                owners.reserve(candidate.required_references.size());
-                for (const auto& owner : candidate.required_references)
-                    owners.emplace_back(owner.value());
-                candidates.emplace_back(
-                    object({{"hypothesisId", candidate.id.value()},
-                            {"kind", candidate.kind},
-                            {"subject", candidate.subject.value()},
-                            {"scope", candidate.scope.value()},
-                            {"ownerReferences", JsonValue{std::move(owners)}},
-                            {"payloadBytes", static_cast<std::int64_t>(candidate.payload_byte_count)},
-                            {"eligible", candidate.eligible}}));
-            }
-            const auto next_cursor =
-                has_more ? JsonValue{make_hypothesis_cursor_envelope(
-                               snapshot.snapshot_id,
-                               make_hypothesis_candidates_cursor(subject, kind, scope, revision.value, next_offset))}
-                         : JsonValue{};
-            auto response = object({{"subject", subject},
-                                    {"revision", static_cast<std::int64_t>(revision.value)},
-                                    {"snapshotId", snapshot.snapshot_id},
-                                    {"offset", static_cast<std::int64_t>(offset)},
-                                    {"totalItems", static_cast<std::int64_t>(page->total_items)},
-                                    {"candidates", JsonValue{std::move(candidates)}},
-                                    {"nextCursor", next_cursor}});
-            const auto exact_response_bytes = response.stringify().size();
-            if (exact_response_bytes > maximum_response_bytes)
-                throw RpcError{-32002, "Hypothesis candidate page exceeds the 1 MiB response limit"};
-            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
-            span.attribute("recode.hypothesis.candidate_page_count",
-                           static_cast<std::int64_t>(page->candidates.size()));
-            span.attribute("recode.hypothesis.candidate_total_count", static_cast<std::int64_t>(page->total_items));
-            span.attribute("recode.hypothesis.candidate_page_bytes", static_cast<std::int64_t>(exact_response_bytes));
-            span.attribute("recode.hypothesis.candidate_filter_kind", kind.has_value());
-            span.attribute("recode.hypothesis.candidate_filter_scope", scope.has_value());
-            span.result(has_more ? "page" : "complete");
-            return response;
-        } catch (...) {
-            call.fail(std::current_exception());
-            span.fail("Hypothesis candidate page retrieval failed");
-            throw;
-        }
-    }
-
-    /// Lists semantic proposition rows in one bounded, snapshot-pinned owner scope.
-    /// @param params JSON-RPC object containing a function/subject `scope` and optional `snapshot`, `cursor`, and
-    /// `pageSize`.
-    /// @return Semantic identities, bounded payload previews, support counts, and available graph dimensions.
-    /// @throws RpcError when the scope, cursor, page bound, retained snapshot, or response budget is invalid.
-    [[nodiscard]] JsonValue hypothesis_list(const JsonValue& params) const {
-        telemetry::Span span{"hypothesis.list", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "hypothesis"};
-        HypothesisRpcTelemetry call{"hypothesis/list"};
-        try {
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
-            const auto* scope = params.find("scope");
-            if (scope == nullptr || !scope->is_object())
-                throw RpcError{-32602, "scope must be a function, subject, or global object"};
-            const auto* scope_type_value = scope->find("type");
-            if (scope_type_value == nullptr || !scope_type_value->is_string())
-                throw RpcError{-32602, "scope.type must be function, subject, or global"};
-            const auto scope_type = scope_type_value->string();
-            std::string scope_value;
-            if (scope_type == "function") {
-                const auto* function_id = scope->find("functionHypothesisId");
-                if (function_id == nullptr || !function_id->is_string() || function_id->string().empty())
-                    throw RpcError{-32602, "function scope requires functionHypothesisId"};
-                scope_value = function_id->string();
-            } else if (scope_type == "subject") {
-                const auto* subject = scope->find("subject");
-                if (subject == nullptr || !subject->is_string() || subject->string().empty())
-                    throw RpcError{-32602, "subject scope requires a non-empty subject"};
-                scope_value = subject->string();
-            } else if (scope_type == "global") {
-                throw RpcError{-32602, "Global hypothesis browsing is not supported yet"};
-            } else {
-                throw RpcError{-32602, "scope.type must be function, subject, or global"};
-            }
-
-            std::optional<HypothesisListCursor> cursor;
-            std::size_t offset = 0U;
-            if (const auto* cursor_value = params.find("cursor"); cursor_value != nullptr) {
-                if (!cursor_value->is_string())
-                    throw RpcError{-32602, "cursor must be a string returned by hypothesis/list"};
-                cursor = parse_hypothesis_list_cursor(cursor_value->string());
-                if (!cursor)
-                    throw RpcError{-32602, "cursor is malformed; restart the hypothesis list"};
-                if (cursor->scope_type != scope_type || cursor->scope_value != scope_value)
-                    throw RpcError{-32602, "cursor belongs to a different hypothesis-list scope"};
-                offset = cursor->offset;
-            }
-            const auto snapshot = resolve_hypothesis_snapshot(
-                params, cursor && !cursor->snapshot_id.empty() ? std::optional<std::string_view>{cursor->snapshot_id}
-                                                               : std::nullopt);
-            const auto& query = snapshot.query;
-            const auto revision = query->revision();
-            if (cursor && cursor->revision != revision.value)
-                throw RpcError{-32009, "Cursor revision does not match its retained snapshot; restart the list"};
-
-            constexpr std::size_t default_page_size = 32U;
-            constexpr std::size_t maximum_page_size = 48U;
-            constexpr std::size_t maximum_scope_rows = 256U;
-            constexpr std::size_t maximum_owner_depth = 4U;
-            constexpr std::size_t maximum_evidence_depth = 4U;
-            constexpr std::size_t maximum_evidence_links = 4096U;
-            constexpr std::size_t ownership_page_size = 64U;
-            constexpr std::size_t payload_preview_bytes = 4096U;
-            std::size_t page_size = default_page_size;
-            if (const auto* requested = params.find("pageSize"); requested != nullptr) {
-                const auto* integer = std::get_if<std::int64_t>(&requested->storage());
-                if (integer == nullptr || *integer < 1 || static_cast<std::uint64_t>(*integer) > maximum_page_size)
-                    throw RpcError{-32602, "pageSize must be an integer from 1 through 48"};
-                page_size = static_cast<std::size_t>(*integer);
-            }
-
-            std::map<std::string, std::size_t> row_depths;
-            std::map<std::string, std::set<std::string>> evidence_sources;
-            std::set<std::string> evidence_rows;
-            std::size_t evidence_links_examined = 0U;
-            bool scope_truncated = false;
-            if (scope_type == "function") {
-                const core::HypothesisId root_id{scope_value};
-                const auto root = query->hypothesis(root_id);
-                if (!root || !root->identity.kind.starts_with("FunctionBodyHypothesis"))
-                    throw RpcError{-32602, "functionHypothesisId must identify a Function Body hypothesis"};
-
-                std::deque<std::pair<core::HypothesisId, std::size_t>> owners;
-                row_depths.emplace(root_id.value(), 0U);
-                owners.emplace_back(root_id, 0U);
-                while (!owners.empty() && !scope_truncated) {
-                    const auto [owner_id, owner_depth] = owners.front();
-                    owners.pop_front();
-                    if (owner_depth >= maximum_owner_depth) {
-                        // Report a truncated owner closure only when the cap actually hides descendants.
-                        const auto boundary =
-                            query->hypothesis_dependencies(owner_id, core::HypothesisDependencyMode::ownership, 0U, 1U);
-                        if (!boundary)
-                            throw RpcError{-32000, boundary.error().message};
-                        scope_truncated = boundary->total_items > 0U;
-                        continue;
-                    }
-
-                    std::size_t relation_offset = 0U;
-                    for (;;) {
-                        const auto dependencies = query->hypothesis_dependencies(
-                            owner_id, core::HypothesisDependencyMode::ownership, relation_offset, ownership_page_size);
-                        if (!dependencies)
-                            throw RpcError{-32000, dependencies.error().message};
-                        for (const auto& item : dependencies->items) {
-                            const auto* child = std::get_if<core::OwnedHypothesisDependency>(&item);
-                            if (child == nullptr)
-                                throw RpcError{-32000, "Ownership query returned a non-owner dependency"};
-                            if (row_depths.contains(child->child_id.value()))
-                                continue;
-                            if (row_depths.size() >= maximum_scope_rows) {
-                                scope_truncated = true;
-                                break;
-                            }
-                            const auto child_depth = owner_depth + 1U;
-                            row_depths.emplace(child->child_id.value(), child_depth);
-                            owners.emplace_back(child->child_id, child_depth);
-                        }
-                        if (scope_truncated || dependencies->items.empty())
-                            break;
-                        relation_offset += dependencies->items.size();
-                        if (relation_offset >= dependencies->total_items)
-                            break;
-                    }
-                }
-
-                // Ownership answers which records require this body/graph; proof dependents answer which other
-                // propositions use that owned evidence. Keep both paths explicit so evidence never becomes an owner.
-                std::deque<std::pair<core::HypothesisId, std::size_t>> evidence_work;
-                for (const auto& [owned_id, owner_depth] : row_depths) {
-                    static_cast<void>(owner_depth);
-                    evidence_work.emplace_back(core::HypothesisId{owned_id}, 0U);
-                }
-                std::set<std::string> processed_evidence;
-                while (!evidence_work.empty() && !scope_truncated) {
-                    const auto [evidence_id, evidence_depth] = evidence_work.front();
-                    evidence_work.pop_front();
-                    if (!processed_evidence.insert(evidence_id.value()).second)
-                        continue;
-
-                    std::size_t relation_offset = 0U;
-                    for (;;) {
-                        const auto dependents =
-                            query->hypothesis_dependencies(evidence_id, core::HypothesisDependencyMode::dependents,
-                                                           relation_offset, ownership_page_size);
-                        if (!dependents)
-                            throw RpcError{-32000, dependents.error().message};
-                        for (const auto& dependency : dependents->items) {
-                            if (evidence_links_examined >= maximum_evidence_links) {
-                                scope_truncated = true;
-                                break;
-                            }
-                            ++evidence_links_examined;
-                            const auto* dependent = std::get_if<core::PremiseDependentDependency>(&dependency);
-                            if (dependent == nullptr)
-                                throw RpcError{-32000, "Dependent query returned a non-premise dependency"};
-                            const auto& conclusion = dependent->conclusion_id;
-                            evidence_sources[conclusion.value()].insert(evidence_id.value());
-                            if (row_depths.contains(conclusion.value()) || evidence_rows.contains(conclusion.value()))
-                                continue;
-                            if (evidence_depth >= maximum_evidence_depth ||
-                                row_depths.size() + evidence_rows.size() >= maximum_scope_rows) {
-                                scope_truncated = true;
-                                break;
-                            }
-                            evidence_rows.emplace(conclusion.value());
-                            evidence_work.emplace_back(conclusion, evidence_depth + 1U);
-                        }
-                        if (scope_truncated || dependents->items.empty())
-                            break;
-                        relation_offset += dependents->items.size();
-                        if (relation_offset >= dependents->total_items)
-                            break;
-                    }
-                }
-            } else {
-                std::size_t subject_offset = 0U;
-                for (;;) {
-                    const auto candidates = query->hypothesis_candidates(
-                        core::SubjectRef{scope_value}, std::nullopt, std::nullopt, subject_offset,
-                        std::min(ownership_page_size, maximum_scope_rows - row_depths.size()));
-                    if (!candidates)
-                        throw RpcError{-32602, candidates.error().message};
-                    if (candidates->candidates.empty() && subject_offset < candidates->total_items)
-                        throw RpcError{-32000, "Subject index returned an empty page before its reported end"};
-                    for (const auto& candidate : candidates->candidates)
-                        row_depths.emplace(candidate.id.value(), 0U);
-                    subject_offset += candidates->candidates.size();
-                    if (subject_offset >= candidates->total_items || row_depths.size() >= maximum_scope_rows) {
-                        scope_truncated = subject_offset < candidates->total_items;
-                        break;
-                    }
-                }
-            }
-
-            std::vector<std::string> ordered_rows;
-            ordered_rows.reserve(row_depths.size() + evidence_rows.size());
-            for (const auto& [hypothesis_id, owner_depth] : row_depths) {
-                static_cast<void>(owner_depth);
-                ordered_rows.push_back(hypothesis_id);
-            }
-            ordered_rows.insert(ordered_rows.end(), evidence_rows.begin(), evidence_rows.end());
-            std::sort(ordered_rows.begin(), ordered_rows.end());
-            if (offset > ordered_rows.size())
-                throw RpcError{-32602, "cursor offset exceeds the bounded hypothesis-list size"};
-
-            // The query exposes a pinned grounded closure; materializing it once avoids a per-row state RPC.
-            const auto eligible_ids = query->eligible_hypotheses();
-            std::set<std::string> eligible;
-            for (const auto& id : eligible_ids)
-                eligible.emplace(id.value());
-            const auto end = offset + std::min(page_size, ordered_rows.size() - offset);
-            JsonValue::Array items;
-            items.reserve(end - offset);
-            for (std::size_t index = offset; index < end; ++index) {
-                const auto& hypothesis_id = ordered_rows[index];
-                const core::HypothesisId id{hypothesis_id};
-                const auto owner_depth = row_depths.find(hypothesis_id);
-                const auto record = query->hypothesis(id);
-                const auto payload = query->hypothesis_payload_slice(id, 0U, payload_preview_bytes);
-                const auto supports = query->supporting_derivations(id, 0U, 1U);
-                if (!record || !payload || !supports)
-                    throw RpcError{-32000, "A hypothesis-list row could not be resolved in its snapshot"};
-
-                JsonValue::Array owners_json;
-                owners_json.reserve(record->identity.required_references.size());
-                for (const auto& owner : record->identity.required_references)
-                    owners_json.emplace_back(owner.value());
-                JsonValue::Array evidence_sources_json;
-                if (const auto evidence = evidence_sources.find(hypothesis_id); evidence != evidence_sources.end()) {
-                    evidence_sources_json.reserve(evidence->second.size());
-                    for (const auto& source_id : evidence->second)
-                        evidence_sources_json.emplace_back(source_id);
-                }
-                const auto scope_relation = scope_type == "subject"           ? std::string{"subject"}
-                                            : owner_depth == row_depths.end() ? std::string{"evidence"}
-                                            : owner_depth->second == 0U       ? std::string{"root"}
-                                                                              : std::string{"owned"};
-                JsonValue::Object item{
-                    {"hypothesisId", id.value()},
-                    {"kind", record->identity.kind},
-                    {"subject", record->identity.subject.value()},
-                    {"scope", record->identity.scope.value()},
-                    {"ownerReferences", JsonValue{std::move(owners_json)}},
-                    {"scopeRelation", scope_relation},
-                    {"scopeEvidenceReferences", JsonValue{std::move(evidence_sources_json)}},
-                    {"payloadBytes", static_cast<std::int64_t>(payload->payload_byte_count)},
-                    {"payloadPreviewBase64", base64_encode(payload->chunk_bytes)},
-                    {"payloadPreviewComplete", !payload->has_more},
-                    {"eligible", eligible.contains(id.value())},
-                    {"supportRecipeCount", static_cast<std::int64_t>(supports->total_items)},
-                    {"ownerDepth", owner_depth == row_depths.end()
-                                       ? JsonValue{}
-                                       : JsonValue{static_cast<std::int64_t>(owner_depth->second)}},
-                };
-                items.emplace_back(std::move(item));
-            }
-
-            const auto next_offset = end;
-            const bool has_more = next_offset < ordered_rows.size();
-            const JsonValue next_cursor =
-                has_more ? JsonValue{make_hypothesis_cursor_envelope(
-                               snapshot.snapshot_id,
-                               make_hypothesis_list_cursor(scope_type, scope_value, revision.value, next_offset))}
-                         : JsonValue{};
-            JsonValue::Object scope_json{{"type", scope_type}};
-            if (scope_type == "function")
-                scope_json.insert_or_assign("functionHypothesisId", JsonValue{scope_value});
-            else
-                scope_json.insert_or_assign("subject", JsonValue{scope_value});
-            auto response = object({{"scope", JsonValue{std::move(scope_json)}},
-                                    {"revision", static_cast<std::int64_t>(revision.value)},
-                                    {"snapshotId", snapshot.snapshot_id},
-                                    {"offset", static_cast<std::int64_t>(offset)},
-                                    {"totalItems", static_cast<std::int64_t>(ordered_rows.size())},
-                                    {"items", JsonValue{std::move(items)}},
-                                    {"nextCursor", next_cursor},
-                                    {"scopeTruncated", scope_truncated}});
-            constexpr std::size_t maximum_response_bytes = 1024U * 1024U;
-            const auto response_bytes = response.stringify().size();
-            if (response_bytes > maximum_response_bytes)
-                throw RpcError{-32002, "Hypothesis-list page exceeds the 1 MiB response limit"};
-            span.attribute("recode.hypothesis.scope_type", scope_type);
-            span.attribute("recode.hypothesis.snapshot_revision", static_cast<std::int64_t>(revision.value));
-            span.attribute("recode.hypothesis.list_row_count", static_cast<std::int64_t>(end - offset));
-            span.attribute("recode.hypothesis.list_total_count", static_cast<std::int64_t>(ordered_rows.size()));
-            span.attribute("recode.hypothesis.list_owner_row_count", static_cast<std::int64_t>(row_depths.size()));
-            span.attribute("recode.hypothesis.list_evidence_row_count",
-                           static_cast<std::int64_t>(evidence_rows.size()));
-            span.attribute("recode.hypothesis.list_evidence_link_count",
-                           static_cast<std::int64_t>(evidence_links_examined));
-            span.attribute("recode.hypothesis.list_scope_truncated", scope_truncated);
-            span.attribute("recode.hypothesis.list_page_bytes", static_cast<std::int64_t>(response_bytes));
-            span.result(scope_truncated ? "bounded_scope" : (has_more ? "page" : "complete"));
-            return response;
-        } catch (...) {
-            call.fail(std::current_exception());
-            span.fail("Hypothesis list retrieval failed");
-            throw;
-        }
-    }
-
-
-
-
-
-    /// Commits one durable candidate selection through the facade's optimistic project command lane.
-    /// @param params JSON-RPC parameter object containing `functionId`, `candidateId`, and optional revision.
-    /// @return The committed selection identity, revision, and generated documents invalidated by the selection.
-    /// @throws RpcError when the project/function/candidate is invalid, the expected revision is stale, or the
-    /// command cannot be completed. The project query and generated-artifact cache are refreshed after commit.
-    [[nodiscard]] JsonValue function_candidate_select(const JsonValue& params) const {
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        // Copy the snapshot because a successful command refresh replaces the indexed vector it came from.
-        const auto function = context_.find_function(required_string(params, "functionId"));
-        const auto candidate_id = required_string(params, "candidateId");
-        auto operation_id = telemetry::current_operation_id();
-        if (operation_id.empty())
-            operation_id = telemetry::make_operation_id();
-        const auto current_revision = context_.facade->query()->current_revision();
-        const auto expected = expected_revision(params).value_or(current_revision);
-        const core::contracts::CommandRequest request{
-            core::CommandId{"rpc-function-candidate-select:" + operation_id.value()},
-            core::ProjectId{context_.project_id},
-            core::CorrelationId{operation_id.value()},
-            std::nullopt,
-            expected,
-            core::contracts::ExecutionMode::inline_mode,
-            core::contracts::WorkPriority::interactive,
-            core::contracts::SelectFunctionCandidate{function.key, core::HypothesisId{candidate_id}}};
-        const auto result = context_.facade->execute(request);
-        if (!result)
-            throw_project_error(result.error());
-        // Inline execution is required because this write reports the committed compatibility projection revision.
-        if (result->status != core::contracts::CommandStatus::completed)
-            throw RpcError{-32001, "Function candidate selection did not complete"};
-        // Candidate selection changes one function body; unrelated generated functions remain valid and reusable.
-        context_.refresh_model(true);
-        context_.invalidate_function_source_artifacts(function.key.entity.value());
-        const auto selected_view = context_.facade->function_body_candidates_at(function.key.entry);
-        // The persistent preference and compatibility adapter must be published in the same canonical commit.
-        if (selected_view.selection.selected_candidate != core::HypothesisId{candidate_id})
-            throw RpcError{-32009, "The candidate selection did not resolve to the requested body"};
-        const auto invalidated_source = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-        const auto invalidated_header = GeneratedSourceRepository::function_source_relative_path(function, ".h");
-        return object({{"functionId", function.key.entity.value()},
-                       {"candidateId", candidate_id},
-                       {"revision", static_cast<std::int64_t>(result->committed_revision.value_or(expected).value)},
-                       {"changedFiles", JsonValue::Array{}},
-                       {"removedFiles", JsonValue::Array{}},
-                       {"invalidatedFiles", JsonValue::Array{JsonValue{invalidated_source.generic_string()},
-                                                             JsonValue{invalidated_header.generic_string()}}},
-                       {"sourceVersion", static_cast<std::int64_t>(context_.source_version())}});
-    }
-
-    /// Searches function prototypes and signature types on the backend, returning only a bounded ranked page.
-    /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_prototype_search(const JsonValue& params) const {
         if (!context_.facade)
             throw RpcError{-32001, "No project is open"};
@@ -2194,42 +497,80 @@ public:
         return JsonValue{};
     }
 
-    /// Returns a CFG DTO from native basic block ownership and successors.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Returns a CFG DTO, recovering omitted blocks only for the requested function.
+    /// @param params JSON-RPC parameter object containing the selected function identity.
+    /// @return Basic blocks, entry identity, and typed intra-function edges.
+    /// @throws RpcError when the requested function identity is invalid.
     [[nodiscard]] JsonValue cfg_get(const JsonValue& params) const {
         const auto& function = context_.find_function(required_string(params, "functionId"));
+        std::vector<core::BasicBlock> recovered_blocks;
+        if (function.blocks.empty() && !function.listing_state_stale) {
+            // The function reference belongs to the stable query snapshot, whose per-function instruction indices
+            // were built once during model refresh. Recovering this one CFG avoids eager work across the full project.
+            const auto function_index = static_cast<std::size_t>(std::addressof(function) - context_.functions.data());
+            if (function_index < context_.function_instruction_indices.size()) {
+                telemetry::Span cfg_recovery_span{"rpc.backend.cfg.recover_missing_blocks",
+                                                  telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                  "project"};
+                cfg_recovery_span.attribute(
+                    "recode.cfg.candidate_instruction_count",
+                    static_cast<std::int64_t>(context_.function_instruction_indices[function_index].size()));
+                recovered_blocks = core::build_basic_blocks_from_instruction_indices(
+                    function, context_.instructions, context_.function_instruction_indices[function_index]);
+                cfg_recovery_span.attribute("recode.cfg.block_count", static_cast<std::int64_t>(recovered_blocks.size()));
+                cfg_recovery_span.result("recovered");
+            }
+        }
+        const auto& function_blocks = recovered_blocks.empty() ? function.blocks : recovered_blocks;
         JsonValue::Array blocks;
         JsonValue::Array edges;
-        const auto entry_block =
-            std::ranges::find(function.blocks, core::BasicBlockKind::entry, &core::BasicBlock::kind);
-        std::string entry_id = entry_block != function.blocks.end() ? entry_block->id.value()
-                               : function.blocks.empty()            ? "block.unknown"
-                                                                    : function.blocks.front().id.value();
-        for (const auto& block : function.blocks) {
+        const auto entry_block = std::ranges::find(function_blocks, core::BasicBlockKind::entry,
+                                                   &core::BasicBlock::kind);
+        std::string entry_id = entry_block != function_blocks.end() ? entry_block->id.value()
+                               : function_blocks.empty()             ? "block.unknown"
+                                                                     : function_blocks.front().id.value();
+        const auto block_instruction_facts = [&](const core::BasicBlock& block)
+            -> std::pair<std::size_t, const core::Instruction*> {
+            std::size_t count{};
+            const core::Instruction* last{};
+            // The sorted instruction vector is the canonical address index, so range traversal avoids a duplicate tree.
+            for (const auto& range : block.ranges.ranges()) {
+                auto current = std::ranges::lower_bound(
+                    context_.instructions, range.start, std::ranges::less{},
+                    [](const core::Instruction& instruction) -> const core::Address& {
+                        return instruction.key.address;
+                    });
+                while (current != context_.instructions.end() && current->key.address <= range.end) {
+                    ++count;
+                    last = std::addressof(*current);
+                    const auto& current_address = current->key.address;
+                    current = std::ranges::upper_bound(
+                        context_.instructions, current_address, std::ranges::less{},
+                        [](const core::Instruction& instruction) -> const core::Address& {
+                            return instruction.key.address;
+                        });
+                }
+            }
+            return {count, last};
+        };
+        for (const auto& block : function_blocks) {
             const auto start = block.ranges.ranges().empty() ? function.key.entry : block.ranges.ranges().front().start;
             const auto end = block.ranges.ranges().empty() ? start : block.ranges.ranges().back().end;
+            const auto [instruction_count, terminal_instruction] = block_instruction_facts(block);
             blocks.push_back(object({{"id", block.id.value()},
                                      {"functionId", function.key.entity.value()},
                                      {"start", context_.address_string(start)},
                                      {"end", context_.address_string(end)},
-                                     {"instructionCount", static_cast<std::int64_t>(block.instruction_starts.size())},
+                                     {"instructionCount", static_cast<std::int64_t>(instruction_count)},
                                      {"isEntry", block.id.value() == entry_id}}));
-            const core::Instruction* terminal_instruction = nullptr;
-            if (!block.instruction_starts.empty()) {
-                const auto address = core::Address{function.key.entry.space, block.instruction_starts.back()};
-                if (const auto found = context_.instruction_index_by_address.find(address);
-                    found != context_.instruction_index_by_address.end())
-                    terminal_instruction = &context_.instructions[found->second];
-            }
             for (const auto& successor : block.successors) {
                 std::string kind = "unconditional";
                 std::string label;
-                const auto target_block = std::ranges::find(function.blocks, successor, &core::BasicBlock::id);
+                const auto target_block = std::ranges::find(function_blocks, successor, &core::BasicBlock::id);
                 if (terminal_instruction != nullptr &&
                     terminal_instruction->flow.kind == core::FlowKind::conditional_branch &&
-                    target_block != function.blocks.end() && !target_block->instruction_starts.empty()) {
-                    const auto target_start =
-                        core::Address{function.key.entry.space, target_block->instruction_starts.front()};
+                    target_block != function_blocks.end() && !target_block->ranges.ranges().empty()) {
+                    const auto target_start = target_block->ranges.ranges().front().start;
                     if (terminal_instruction->flow.target == target_start) {
                         kind = "conditional-true";
                         label = "taken";
@@ -2259,13 +600,17 @@ public:
                        {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
-    /// Returns a bounded instruction address range.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Returns one bounded instruction address range from the revision-pinned lazy listing query.
+    /// @param params JSON-RPC parameter object containing image ID, inclusive address bounds, and an optional cap.
+    /// @return First active candidate per instruction boundary, with an accurate continuation flag.
+    /// @throws RpcError when the image, address range, cap, or pinned project listing is invalid.
     [[nodiscard]] JsonValue instructions_get(const JsonValue& params) const {
         if (required_string(params, "imageId") != context_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
         const auto start = context_.parse_address(required_string(params, "startAddress"));
         const auto end = context_.parse_address(required_string(params, "endAddress"));
+        if (start.space != end.space)
+            throw RpcError{-32602, "startAddress and endAddress must use the same address space"};
         if (start.offset > end.offset)
             throw RpcError{-32602, "startAddress must not exceed endAddress"};
         std::size_t limit = 512U;
@@ -2274,14 +619,58 @@ public:
                 throw RpcError{-32602, "maxInstructions must be positive"};
             limit = std::min<std::size_t>(static_cast<std::size_t>(max->integer()), 512U);
         }
+        std::map<core::Address, core::Instruction> instructions_by_address;
+        bool has_more_after{};
+        bool lazy_listing_available = static_cast<bool>(context_.project_query);
+        if (context_.project_query) {
+            const auto& query = context_.project_query;
+            std::size_t offset{};
+            for (;;) {
+                const core::contracts::ListingQueryRange range{
+                    .address_space = start.space,
+                    .start_offset = start.offset,
+                    .end_offset_inclusive = end.offset,
+                    .offset = offset,
+                    .limit = core::contracts::maximum_listing_query_page_size,
+                    .direction = core::contracts::ListingQueryDirection::forward,
+                };
+                const auto page = query->listing_range_page(
+                    range, {}, core::contracts::QueryAccessPattern::interactive);
+                if (!page && page.error().code == core::DiagnosticCode::unsupported) {
+                    // Older focused providers can still answer through their direct instruction snapshot.
+                    lazy_listing_available = false;
+                    break;
+                }
+                if (!page)
+                    throw RpcError{-32001, "Unable to read the active instruction range: " + page.error().message};
+                // Candidate pages retain alternatives; this compatibility endpoint presents one deterministic row per
+                // instruction boundary and keeps the first active candidate returned by the ordered query.
+                for (const auto& candidate : page->records)
+                    instructions_by_address.try_emplace(candidate.instruction.key.address, candidate.instruction);
+                if (instructions_by_address.size() > limit) {
+                    has_more_after = true;
+                    break;
+                }
+                if (!page->has_more || page->records.empty())
+                    break;
+                offset += page->records.size();
+            }
+        }
+        // Direct snapshots remain a fallback for project query providers that only implement the earlier row contract.
+        if (!lazy_listing_available || !context_.project_query)
+            for (const auto& instruction : context_.instructions)
+                if (instruction.key.address.space == start.space && instruction.key.address.offset >= start.offset &&
+                    instruction.key.address.offset <= end.offset)
+                    instructions_by_address.try_emplace(instruction.key.address, instruction);
+        has_more_after = has_more_after || instructions_by_address.size() > limit;
+
         JsonValue::Array values;
-        for (const auto& instruction : context_.instructions) {
-            if (instruction.key.address.space != start.space || instruction.key.address.offset < start.offset ||
-                instruction.key.address.offset > end.offset)
-                continue;
-            values.push_back(context_.instruction_dto(instruction));
-            if (values.size() >= limit)
+        values.reserve(std::min(limit, instructions_by_address.size()));
+        for (const auto& [address, instruction] : instructions_by_address) {
+            static_cast<void>(address);
+            if (values.size() == limit)
                 break;
+            values.push_back(context_.instruction_dto(instruction));
         }
         return object(
             {{"imageId", context_.image_id},
@@ -2289,15 +678,22 @@ public:
              {"endAddress", values.empty() ? context_.address_string(end) : values.back().at("address").string()},
              {"instructions", std::move(values)},
              {"hasMoreBefore", false},
-             {"hasMoreAfter", false},
+             {"hasMoreAfter", has_more_after},
              {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
-    /// Rejects unsupported destructive instruction mutation rather than lying
-    /// about the native projection after deleting only a presentation row.
-    [[nodiscard]] JsonValue instruction_delete(
-        const JsonValue& /* JSON request payload for the unsupported instruction deletion operation. */) const {
-        throw RpcError{-32001, "Instruction deletion is not yet supported by the native event model"};
+    /// Deletes one selected instruction interpretation by appending an undefinition overlay event.
+    /// @param params JSON-RPC request containing image, optional function/candidate identity, and address.
+    /// @return Existing delete response shape refreshed from the committed project revision.
+    [[nodiscard]] JsonValue instruction_delete(const JsonValue& params) const {
+        return instruction_override_impl(params, std::string_view{"undefine"}, true);
+    }
+
+    /// Applies a replacement, alternative, mask, context, undefinition, or history toggle to one listing candidate.
+    /// @param params JSON-RPC request containing the candidate's base publication precondition and operation fields.
+    /// @return Stable override identity, candidate identity, and committed project revision.
+    [[nodiscard]] JsonValue instruction_override(const JsonValue& params) const {
+        return instruction_override_impl(params, std::nullopt, false);
     }
 
     /// Validates and durably replaces an ordinary function prototype through the shared core command.
@@ -2366,17 +762,16 @@ public:
         }
         auto previous_signature = function.signature;
         std::vector<std::string> native_source_parameter_names;
-        if (!previous_signature && context_.facade) {
-            const auto decompiled = context_.facade->decompile(function.key).get();
-            if (decompiled && !decompiled->c_source.empty()) {
-                previous_signature = context_.recover_signature(function, decompiled->c_source);
-                native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
+        if (context_.high_pcode_artifact) {
+            // Prototype edits need the native declaration's parameter spellings, but a durable RPC artifact already
+            // owns that source and can recover it without starting another native decompilation pass.
+            const auto generated = context_.high_pcode_artifact(function);
+            if (generated && !generated->source.empty()) {
+                if (!previous_signature)
+                    previous_signature = context_.recover_signature(function, generated->source);
+                // An analyzed signature can use PDB names while its body retains native param_N identifiers.
+                native_source_parameter_names = source_parameter_names(generated->source, function.name);
             }
-        } else if (context_.facade) {
-            // The analyzed signature can use PDB names while the body still uses the decompiler's `param_N` names.
-            const auto decompiled = context_.facade->decompile(function.key).get();
-            if (decompiled && !decompiled->c_source.empty())
-                native_source_parameter_names = source_parameter_names(decompiled->c_source, function.name);
         }
         std::vector<std::string> native_parameter_names;
         std::vector<std::string> requested_parameter_names;
@@ -2437,8 +832,6 @@ public:
             core::CorrelationId{"rpc-set-function-prototype-correlation-" + function_id},
             std::nullopt,
             context_.facade->query()->current_revision(),
-            core::contracts::ExecutionMode::inline_mode,
-            core::contracts::WorkPriority::interactive,
             core::contracts::AssignFunctionSignature{function.key, std::move(signature)}};
         auto committed = context_.facade->execute(request);
         // A completing native delta wave can publish several small revisions after this RPC reads the current
@@ -2448,7 +841,7 @@ public:
         while (!committed && revision_conflict_retries < maximum_revision_conflict_retries &&
                committed.error().message.find("Project revision changed before commit") != std::string::npos) {
             // This RPC has no caller-supplied revision fence; retrying its unchanged explicit prototype is safe when
-            // a hypothesis delta wins the short interval between our fresh query and the project writer commit.
+            // an analysis update wins the short interval between our fresh query and the project writer commit.
             ++revision_conflict_retries;
             telemetry::log(
                 telemetry::Severity::debug, "rpc",
@@ -2479,8 +872,8 @@ public:
                 context_.variable_renames[parameter_id] = {native_name, requested_name};
             context_.parameter_symbol_names[parameter_id] = requested_name;
         }
-        // A full prototype edit affects only this function's declaration and source artifact.
-        context_.refresh_model(true);
+        // A full prototype edit changes one function snapshot; unrelated indexes and source artifacts remain valid.
+        context_.refresh_function_snapshot(function_id);
         context_.invalidate_function_source_artifacts(function_id);
         ++context_.source_revision;
         const auto revision = committed->committed_revision.value_or(core::Revision{context_.source_version()});
@@ -2496,16 +889,38 @@ public:
         try {
             const auto function_id = required_string(params, "functionId");
             span.attribute("recode.function.id", function_id);
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
             const auto& function = context_.find_function(function_id);
             span.attribute("recode.function.address", static_cast<std::int64_t>(function.key.entry.offset));
 
-            const auto& artifact = context_.generated_source(function, cache_hit);
+            std::string durable_text;
+            std::string generated_text;
+            // Prefer the RPC artifact builder whenever it is wired: native durable C can be empty or omit current
+            // prototype and symbol overlays, while the builder reconciles those with SQLite-backed provenance.
+            const bool can_build_current_artifact = static_cast<bool>(context_.generated_source);
+            const auto durable = !can_build_current_artifact && context_.durable_source
+                                     ? context_.durable_source(function)
+                                     : std::nullopt;
+            if (!can_build_current_artifact && !durable)
+                throw RpcError{-32001, "No project is open"};
+            const std::string* artifact{};
+            if (!can_build_current_artifact) {
+                durable_text = *durable;
+                artifact = &durable_text;
+                cache_hit = true;
+                span.attribute("recode.decompiler.source_artifact.durable_hit", true);
+            } else {
+                // The callback returns by value; retain its bytes until the JSON response has copied them.
+                generated_text = context_.generated_source(function, cache_hit);
+                if (generated_text.empty())
+                    throw RpcError{-32001, "Generated function artifact has no C source for " + function_id};
+                artifact = &generated_text;
+                span.attribute("recode.decompiler.source_artifact.durable_hit", false);
+            }
             span.attribute("recode.decompiler.source_artifact.cache_hit", cache_hit);
-            span.attribute("recode.decompiler.source_artifact.cache_outcome", cache_hit ? "hit" : "generated");
+            span.attribute("recode.decompiler.source_artifact.cache_outcome",
+                           durable ? "durable_hit" : cache_hit ? "memory_hit" : "generated");
             span.attribute("recode.source.version", static_cast<std::int64_t>(context_.source_version()));
-            const std::string_view cache_outcome = cache_hit ? "cache_hit" : "generated";
+            const std::string_view cache_outcome = durable ? "durable_hit" : cache_hit ? "cache_hit" : "generated";
             span.result(cache_outcome);
             // One bounded DEBUG record makes cache-only reads visible in focused decompiler Loki queries.
             telemetry::log(
@@ -2519,61 +934,23 @@ public:
                     telemetry::Field{"recode.result", std::string{cache_outcome}}});
             return object({{"functionId", function.key.entity.value()},
                            {"language", "c"},
-                           {"source", artifact},
+                           {"source", *artifact},
                            {"version", static_cast<std::int64_t>(context_.source_version())}});
+        } catch (const std::exception& error) {
+            // Keep the failed source stage useful in Tempo while the span helper bounds and sanitizes the exception.
+            span.exception("std.exception", error.what());
+            throw;
         } catch (...) {
-            span.fail("Function source artifact retrieval failed");
+            // Preserve a bounded diagnostic for non-standard exceptions without exposing request or source payloads.
+            span.exception("unknown", "Function source artifact retrieval failed with a non-standard exception");
             throw;
         }
     }
 
-    /// Decompiles one candidate by durable identity and keeps that identity in the source response.
-    /// @param params JSON-RPC parameter object containing `candidateId`.
-    /// @return Candidate-specific C, High P-Code, control-flow text, status, and pinned revision.
-    /// @throws RpcError when the project/candidate is unavailable, the worker fails, or the decompiler returns a
-    /// different body identity.
-    [[nodiscard]] JsonValue candidate_decompiler_get(const JsonValue& params) const {
-        telemetry::Span span{"decompiler.candidate.get", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "decompiler"};
-        const auto candidate_id = required_string(params, "candidateId");
-        span.attribute("recode.hypothesis.candidate_decompile", true);
-        try {
-            if (!context_.facade)
-                throw RpcError{-32001, "No project is open"};
-            core::Result<core::Decompilation> result = std::unexpected(
-                core::Error::make(core::DiagnosticCode::resource_unavailable, "Candidate decompilation did not run"));
-            try {
-                result = context_.facade->decompile_candidate(core::HypothesisId{candidate_id}).get();
-            } catch (const std::exception& error) {
-                throw RpcError{-32000, "Candidate decompilation failed: " + std::string{error.what()}};
-            } catch (...) {
-                throw RpcError{-32000, "Candidate decompilation failed with an unknown worker exception"};
-            }
-            if (!result)
-                throw_project_error(result.error());
-            if (result->body_hypothesis != core::HypothesisId{candidate_id})
-                throw RpcError{-32000, "Candidate decompiler returned a mismatched body identity"};
-            span.attribute("recode.function.id", result->function.entity.value());
-            span.attribute("recode.function.address", static_cast<std::int64_t>(result->function.entry.offset));
-            span.attribute("recode.source.version", static_cast<std::int64_t>(result->read_revision.value));
-            span.result("completed");
-            return object({{"candidateId", candidate_id},
-                           {"functionId", result->function.entity.value()},
-                           {"entry", context_.address_string(result->function.entry)},
-                           {"revision", static_cast<std::int64_t>(result->read_revision.value)},
-                           {"status", std::string{decompilation_status(result->status)}},
-                           {"language", "c"},
-                           {"source", result->c_source},
-                           {"highPcode", result->high_pcode},
-                           {"controlFlow", result->control_flow_text}});
-        } catch (...) {
-            span.fail("Candidate decompilation retrieval failed");
-            throw;
-        }
-    }
-
-    /// Returns the requested Full SSA or backend-simplified graph with bounded mode and result telemetry.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Returns one function's native High P-Code graph with exact local storage and stable function identity.
+    /// @param params JSON-RPC object containing `functionId` and an optional `mode` selector.
+    /// @return Function-specific C, High P-Code values, recovered local storage, control-flow data, and source revision.
+    /// @throws RpcError when the function or mode is invalid, the project/function is unavailable, or graph generation fails.
     [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
         telemetry::Span span{"high_pcode.graph.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompiler"};
@@ -2587,16 +964,18 @@ public:
                 throw RpcError{-32602, "mode must be either full or simplified"};
 
             const auto& function = context_.find_function(function_id);
-            const auto& artifact = context_.high_pcode_artifact(function);
+            const auto artifact = context_.high_pcode_artifact(function);
+            if (!artifact)
+                throw RpcError{-32001, "Generated High-Pcode artifact could not be pinned for this request"};
             auto graph = object({
                 {"functionId", function.key.entity.value()},
                 {"version", static_cast<std::int64_t>(context_.source_version())},
-                {"text", artifact.high_pcode},
-                {"operations", artifact.high_pcode_operations},
-                {"values", artifact.high_pcode_values},
-                {"instructions", artifact.high_pcode_instructions},
-                {"highControlFlowBlocks", artifact.high_control_flow_blocks},
-                {"highControlFlowEdges", artifact.high_control_flow_edges},
+                {"text", artifact->high_pcode},
+                {"operations", artifact->high_pcode_operations},
+                {"values", artifact->high_pcode_values},
+                {"instructions", artifact->high_pcode_instructions},
+                {"highControlFlowBlocks", artifact->high_control_flow_blocks},
+                {"highControlFlowEdges", artifact->high_control_flow_edges},
                 {"mode", "full"},
             });
             const auto original_operation_count = graph.at("operations").array().size();
@@ -2640,6 +1019,12 @@ public:
                 }
             }
 
+            // Keep source symbols beside SSA values in either graph mode; this includes recovered arrays that do
+            // not emit a selectable Clang variable token and therefore cannot be reconstructed from values alone.
+            graph.object().emplace("localVariables", artifact->high_pcode_local_variables);
+            span.attribute("recode.high_pcode.local_variable_count",
+                           static_cast<std::int64_t>(artifact->high_pcode_local_variables.size()));
+
             span.attribute("recode.high_pcode.output_operation_count",
                            static_cast<std::int64_t>(graph.at("operations").array().size()));
             span.result(mode);
@@ -2651,6 +1036,263 @@ public:
     }
 
 private:
+    /// Decodes byte text for an instruction edit without accepting separators or partial hex pairs.
+    /// @param text Even-length hexadecimal byte string from an RPC request.
+    /// @return Decoded bytes, or an invalid-parameter RPC error for malformed user input.
+    [[nodiscard]] static std::vector<std::uint8_t> parse_instruction_bytes(std::string_view text) {
+        if (text.empty() || (text.size() % 2U) != 0U)
+            throw RpcError{-32602, "Instruction bytes must be a non-empty even-length hexadecimal string"};
+        const auto nibble = [](char value) -> std::optional<std::uint8_t> {
+            if (value >= '0' && value <= '9')
+                return static_cast<std::uint8_t>(value - '0');
+            if (value >= 'a' && value <= 'f')
+                return static_cast<std::uint8_t>(value - 'a' + 10);
+            if (value >= 'A' && value <= 'F')
+                return static_cast<std::uint8_t>(value - 'A' + 10);
+            return std::nullopt;
+        };
+        std::vector<std::uint8_t> result;
+        result.reserve(text.size() / 2U);
+        for (std::size_t index = 0U; index < text.size(); index += 2U) {
+            const auto high = nibble(text[index]);
+            const auto low = nibble(text[index + 1U]);
+            if (!high || !low)
+                throw RpcError{-32602, "Instruction bytes contain a non-hexadecimal character"};
+            result.push_back(static_cast<std::uint8_t>((*high << 4U) | *low));
+        }
+        return result;
+    }
+
+    /// Resolves an overlay request against the selected base candidate and commits one typed project command.
+    /// @param params JSON-RPC request containing image, address, scope, and operation-specific fields.
+    /// @param forced_operation Optional operation name used by the legacy delete endpoint.
+    /// @param legacy_delete True when the response must preserve DeleteInstructionResponse compatibility.
+    /// @return Mutation response after refreshing only affected source artifacts.
+    [[nodiscard]] JsonValue instruction_override_impl(const JsonValue& params,
+                                                       std::optional<std::string_view> forced_operation,
+                                                       bool legacy_delete) const {
+        if (!context_.facade)
+            throw RpcError{-32001, "No project is open"};
+        if (required_string(params, "imageId") != context_.image_id)
+            throw RpcError{-32602, "Unknown image ID"};
+
+        const auto operation_name = forced_operation ? std::string{*forced_operation}
+                                                     : required_string(params, "operation");
+        core::events::InstructionOverrideOperation operation;
+        // Keep the wire spelling explicit so unknown operations cannot fall through to a destructive default.
+        if (operation_name == "replace")
+            operation = core::events::InstructionOverrideOperation::replace;
+        else if (operation_name == "undefine")
+            operation = core::events::InstructionOverrideOperation::undefine;
+        else if (operation_name == "alternative")
+            operation = core::events::InstructionOverrideOperation::alternative;
+        else if (operation_name == "set_mask")
+            operation = core::events::InstructionOverrideOperation::set_mask;
+        else if (operation_name == "set_context")
+            operation = core::events::InstructionOverrideOperation::set_context;
+        else if (operation_name == "revert")
+            operation = core::events::InstructionOverrideOperation::revert;
+        else if (operation_name == "restore")
+            operation = core::events::InstructionOverrideOperation::restore;
+        else
+            throw RpcError{-32602, "Unsupported instruction override operation"};
+
+        const auto project_query = context_.facade->query();
+        core::events::InstructionOverride edit;
+        edit.operation = operation;
+        edit.override_identity = descriptor_string(params, "overrideId");
+        edit.target_override_identity = descriptor_string(params, "targetOverrideId");
+        const auto expected_revision = [&]() -> std::optional<core::Revision> {
+            const auto* value = params.find("expectedRevision");
+            if (value == nullptr)
+                return std::nullopt;
+            if (!value->is_integer() || value->integer() < 0)
+                throw RpcError{-32602, "expectedRevision must be a non-negative integer"};
+            return core::Revision{static_cast<std::uint64_t>(value->integer())};
+        }();
+        // Reverts and restores address an earlier stable event; edits address a currently visible candidate.
+        const bool toggles_history = operation == core::events::InstructionOverrideOperation::revert ||
+                                     operation == core::events::InstructionOverrideOperation::restore;
+        std::vector<std::string> affected_function_ids;
+        core::Address edited_address{};
+        std::string legacy_function_id;
+        if (toggles_history) {
+            if (edit.target_override_identity.empty())
+                throw RpcError{-32602, "targetOverrideId is required for revert and restore"};
+        } else {
+            edited_address = context_.parse_address(required_string(params, "address"));
+            if (legacy_delete) {
+                legacy_function_id = required_string(params, "functionId");
+                const auto& function = context_.find_function(legacy_function_id);
+                if (!function.body.contains(edited_address))
+                    throw RpcError{-32602, "Instruction address is outside the selected function"};
+            }
+            const auto lookup = project_query->lookup_listing_address(edited_address);
+            if (!lookup)
+                throw RpcError{-32001, lookup.error().message};
+            const bool alternative_edit = operation == core::events::InstructionOverrideOperation::alternative;
+            auto requested_candidate = descriptor_string(params, "targetCandidateId");
+            if (requested_candidate.empty() && !alternative_edit)
+                requested_candidate = descriptor_string(params, "candidateId");
+            const auto requested_base_candidate = descriptor_string(params, "baseCandidateId");
+            const auto matches_selection = [&](const auto& candidate) {
+                const auto base_id = candidate.base_candidate_identity.empty() ? candidate.candidate_identity
+                                                                               : candidate.base_candidate_identity;
+                return candidate.instruction.key.address == edited_address &&
+                       candidate.candidate_identity == (requested_candidate.empty() ? base_id : requested_candidate) &&
+                       (requested_base_candidate.empty() || base_id == requested_base_candidate);
+            };
+            auto selected = lookup->candidates.end();
+            if (requested_candidate.empty() && requested_base_candidate.empty()) {
+                // The legacy delete contract has no candidate identity, so permit it only for an unambiguous start.
+                for (auto candidate = lookup->candidates.begin(); candidate != lookup->candidates.end(); ++candidate) {
+                    if (candidate->instruction.key.address != edited_address)
+                        continue;
+                    if (selected != lookup->candidates.end())
+                        throw RpcError{-32602, "candidateId is required when an address has multiple candidates"};
+                    selected = candidate;
+                }
+            } else {
+                selected = std::ranges::find_if(lookup->candidates, matches_selection);
+            }
+            if (selected == lookup->candidates.end())
+                throw RpcError{-32009, "Instruction candidate or its base publication is stale"};
+
+            edit.address = edited_address;
+            edit.module_identity = descriptor_string(params, "moduleId", selected->module_id);
+            edit.base_candidate_identity = requested_base_candidate.empty()
+                                               ? (selected->base_candidate_identity.empty()
+                                                      ? selected->candidate_identity
+                                                      : selected->base_candidate_identity)
+                                               : requested_base_candidate;
+            edit.candidate_identity = operation == core::events::InstructionOverrideOperation::alternative
+                                          ? descriptor_string(params, "candidateId")
+                                          : selected->candidate_identity;
+            edit.base_producer_identity = descriptor_string(
+                params, "baseProducerId",
+                selected->base_producer_identity.empty() ? selected->producer_id : selected->base_producer_identity);
+            edit.base_publication_identity = descriptor_string(
+                params, "basePublicationId",
+                selected->base_publication_identity.empty() ? selected->publication_identity
+                                                            : selected->base_publication_identity);
+            if (edit.base_candidate_identity.empty() ||
+                (edit.candidate_identity.empty() && !alternative_edit) ||
+                edit.base_producer_identity.empty() || edit.module_identity.empty())
+                throw RpcError{-32602, "Instruction override requires complete candidate publication metadata"};
+            if (!selected->base_publication_identity.empty() &&
+                selected->base_publication_identity != edit.base_publication_identity)
+                throw RpcError{-32009, "Instruction candidate base publication has changed"};
+
+            if (operation == core::events::InstructionOverrideOperation::replace ||
+                operation == core::events::InstructionOverrideOperation::alternative) {
+                const auto bytes = parse_instruction_bytes(required_string(params, "bytes"));
+                core::ProcessorContext processor_context;
+                if (const auto* context = params.find("context"); context != nullptr) {
+                    if (!context->is_object())
+                        throw RpcError{-32602, "context must be an object of processor register values"};
+                    for (const auto& [name, value] : context->object()) {
+                        if (!value.is_integer() || value.integer() < 0)
+                            throw RpcError{-32602, "processor context values must be non-negative integers"};
+                        processor_context.values.emplace_back(name, static_cast<std::uint64_t>(value.integer()));
+                    }
+                    std::ranges::sort(processor_context.values, {},
+                                      &std::pair<std::string, std::uint64_t>::first);
+                }
+                const core::contracts::DecodeRequest decode_request{
+                    edited_address, core::Bytes{bytes}, processor_context};
+                const auto decoded = context_.facade->decode_instruction(decode_request);
+                if (!decoded)
+                    throw RpcError{-32602, "Instruction bytes could not be decoded: " + decoded.error().message};
+                edit.instruction = core::materialize_decoded_instruction(*decoded, edited_address);
+                edit.processor_context = std::move(processor_context);
+            } else if (operation == core::events::InstructionOverrideOperation::set_mask) {
+                edit.instruction_mask = parse_instruction_bytes(required_string(params, "instructionMask"));
+            } else if (operation == core::events::InstructionOverrideOperation::set_context) {
+                const auto* context = params.find("context");
+                if (context == nullptr || !context->is_object() || context->object().empty())
+                    throw RpcError{-32602, "context must contain at least one processor register value"};
+                for (const auto& [name, value] : context->object()) {
+                    if (name.empty() || !value.is_integer() || value.integer() < 0)
+                        throw RpcError{-32602, "processor context values must have names and non-negative integers"};
+                    edit.processor_context.values.emplace_back(name, static_cast<std::uint64_t>(value.integer()));
+                }
+            }
+
+            // The revision participates in the generated identity so retrying the same edit remains idempotent.
+            const auto current_revision = project_query->current_revision();
+            if (edit.override_identity.empty())
+                edit.override_identity = "instruction-override-" + std::to_string(current_revision.value) + "-" +
+                                         std::to_string(edited_address.offset) + "-" + edit.candidate_identity + "-" +
+                                         operation_name;
+            if (operation == core::events::InstructionOverrideOperation::alternative &&
+                (edit.candidate_identity.empty() || edit.candidate_identity == edit.base_candidate_identity))
+                edit.candidate_identity = edit.override_identity + "-candidate";
+            const auto affected_functions = project_query->function_candidates_containing(edited_address);
+            if (affected_functions) {
+                for (const auto& function : *affected_functions)
+                    affected_function_ids.push_back(function.key.entity.value());
+            } else if (affected_functions.error().code == core::DiagnosticCode::unsupported) {
+                // Custom non-SQLite providers can retain the prior compatibility scan until they add indexed lookup.
+                for (const auto& function : project_query->functions()) {
+                    if (function.key.entry.space != edited_address.space)
+                        continue;
+                    const bool affected = std::ranges::any_of(function.body.ranges(), [&](const auto& range) {
+                        return range.contains(edited_address);
+                    });
+                    if (affected)
+                        affected_function_ids.push_back(function.key.entity.value());
+                }
+            } else {
+                throw RpcError{-32001, "Could not identify functions affected by the instruction edit: " +
+                                            affected_functions.error().message};
+            }
+        }
+        if (edit.override_identity.empty())
+            edit.override_identity = "instruction-override-" +
+                                     std::to_string(project_query->current_revision().value) + "-" + operation_name +
+                                     "-" + edit.target_override_identity;
+
+        const auto revision = expected_revision.value_or(project_query->current_revision());
+        core::contracts::CommandRequest request{
+            core::CommandId{"rpc-" + edit.override_identity}, core::ProjectId{context_.project_id},
+            core::CorrelationId{"rpc-instruction-override-" + edit.override_identity}, std::nullopt, revision,
+            core::contracts::SetInstructionOverride{edit}};
+        const auto committed = context_.facade->execute(request);
+        if (!committed) {
+            const auto code = committed.error().code == core::DiagnosticCode::conflict ? -32009 : -32602;
+            throw RpcError{code, committed.error().message};
+        }
+        if (committed->status != core::contracts::CommandStatus::completed)
+            throw RpcError{-32001, "Instruction override did not complete"};
+
+        // History toggles can change candidate membership globally; ordinary overrides only invalidate one address.
+        if (toggles_history) {
+            context_.refresh_model();
+        } else {
+            context_.refresh_instruction_override(edited_address);
+            for (const auto& function_id : affected_function_ids)
+                context_.invalidate_function_source_artifacts(function_id);
+        }
+        ++context_.source_revision;
+        const auto committed_revision = committed->committed_revision.value_or(revision);
+        if (!legacy_delete) {
+            auto response = object({{"overrideId", edit.override_identity},
+                                    {"operation", operation_name},
+                                    {"candidateId", edit.candidate_identity},
+                                    {"revision", static_cast<std::int64_t>(committed_revision.value)}});
+            if (!toggles_history)
+                response.object().emplace("address", context_.address_string(edited_address));
+            return response;
+        }
+
+        const auto& function = context_.find_function(legacy_function_id);
+        const auto cfg = cfg_get(object({{"functionId", legacy_function_id}}));
+        return object({{"deletedAddress", context_.address_string(edited_address)},
+                       {"function", context_.function_metadata(function)},
+                       {"instructionVersion", static_cast<std::int64_t>(committed_revision.value)},
+                       {"cfg", cfg}});
+    }
+
     /// Holds the rendered document and bounded semantic counts returned beside its Markdown.
     struct RenderedFunctionReport final {
         /// Display name used in the report heading and RPC result.
@@ -2673,75 +1315,114 @@ private:
         std::size_t tail_branch_call_site_count{};
     };
 
+    /// Selects immutable instruction references from the current snapshot without copying instruction payloads.
+    /// Sorting compact snapshot indices preserves address order and the first duplicate boundary while avoiding a
+    /// per-row tree allocation and copying potentially large P-Code vectors into each temporary Listing result.
+    /// @param function Function whose body ranges bound the indexed instruction rows.
+    /// @param function_index Function's positional index in the immutable snapshot vector.
+    /// @return Address-ordered instructions with duplicate candidate boundaries collapsed to the first active row.
+    [[nodiscard]] std::vector<const core::Instruction*>
+    function_listing_instructions(const core::FunctionSnapshot& function, std::size_t function_index) const {
+        std::vector<std::pair<std::size_t, std::size_t>> ordered_indices;
+        const bool owner_index_available = function_index < context_.function_instruction_indices.size() &&
+                                           function_index < context_.functions.size() &&
+                                           context_.functions[function_index].key.entity == function.key.entity;
+        if (owner_index_available) {
+            const auto& owned_indices = context_.function_instruction_indices[function_index];
+            ordered_indices.reserve(owned_indices.size());
+            for (std::size_t ownership_order{}; ownership_order < owned_indices.size(); ++ownership_order) {
+                const auto instruction_index = owned_indices[ownership_order];
+                if (instruction_index >= context_.instructions.size())
+                    continue;
+                const auto& instruction = context_.instructions[instruction_index];
+                if (instruction.key.address.space == function.key.entry.space &&
+                    function.body.contains(instruction.key.address))
+                    ordered_indices.emplace_back(ownership_order, instruction_index);
+            }
+        }
+        // Keep older or intentionally narrow contexts usable when they do not carry the snapshot ownership index.
+        if (!owner_index_available) {
+            ordered_indices.reserve(context_.instructions.size());
+            for (std::size_t instruction_index{}; instruction_index < context_.instructions.size(); ++instruction_index) {
+                const auto& instruction = context_.instructions[instruction_index];
+                if (instruction.key.address.space == function.key.entry.space &&
+                    function.body.contains(instruction.key.address))
+                    ordered_indices.emplace_back(instruction_index, instruction_index);
+            }
+        }
+
+        std::ranges::sort(ordered_indices, [&](const auto& left, const auto& right) {
+            const auto& left_address = context_.instructions[left.second].key.address;
+            const auto& right_address = context_.instructions[right.second].key.address;
+            if (left_address != right_address)
+                return left_address < right_address;
+            return left.first < right.first;
+        });
+
+        std::vector<const core::Instruction*> result;
+        result.reserve(ordered_indices.size());
+        std::optional<core::Address> previous_address;
+        for (const auto& [ownership_order, instruction_index] : ordered_indices) {
+            static_cast<void>(ownership_order);
+            const auto* instruction = std::addressof(context_.instructions[instruction_index]);
+            if (previous_address && *previous_address == instruction->key.address)
+                continue;
+            previous_address = instruction->key.address;
+            result.push_back(instruction);
+        }
+        return result;
+    }
+
     /// Builds deterministic local call relationships from decoded calls and cross-function tail branches.
     /// @return Relationships indexed by stable function entity ID; unresolved and indirect targets are omitted.
     [[nodiscard]] std::map<std::string, FunctionCallRelationships> build_function_call_relationships() const {
-        std::map<core::Address, const core::FunctionSnapshot*> functions_by_entry;
-        std::map<core::Address, const core::FunctionSnapshot*> functions_by_instruction;
+        std::map<core::Address, std::vector<const core::FunctionSnapshot*>> functions_by_entry;
         std::map<std::string, const core::FunctionSnapshot*> functions_by_id;
         std::map<std::string, std::set<std::string>> callees_by_function;
         std::map<std::string, std::set<std::string>> callers_by_function;
         std::map<std::string, std::size_t> tail_branch_call_sites_by_function;
-        std::vector<const core::FunctionSnapshot*> body_fallback_functions;
 
         for (const auto& function : context_.functions) {
             if (function.external)
                 continue;
             const auto* function_pointer = std::addressof(function);
             const auto& function_id = function.key.entity.value();
-            functions_by_entry.emplace(function.key.entry, function_pointer);
+            functions_by_entry[function.key.entry].push_back(function_pointer);
             functions_by_id.emplace(function_id, function_pointer);
             callees_by_function.try_emplace(function_id);
             callers_by_function.try_emplace(function_id);
-            if (function.instruction_starts.empty()) {
-                // Old snapshots can lack instruction ownership indexes, so retain body-range lookup as a fallback.
-                body_fallback_functions.push_back(function_pointer);
-                continue;
-            }
-            for (const auto offset : function.instruction_starts)
-                functions_by_instruction.try_emplace(core::Address{function.key.entry.space, offset}, function_pointer);
         }
 
-        for (const auto& instruction : context_.instructions) {
-            const auto kind = instruction.flow.kind;
-            const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
-            const bool direct_branch_candidate = kind == core::FlowKind::branch;
-            if ((!direct_call_flow && !direct_branch_candidate) || !instruction.flow.target)
+        for (std::size_t caller_index{}; caller_index < context_.functions.size(); ++caller_index) {
+            const auto& caller = context_.functions[caller_index];
+            if (caller.external)
                 continue;
-
-            const core::FunctionSnapshot* caller{};
-            if (const auto owner = functions_by_instruction.find(instruction.key.address);
-                owner != functions_by_instruction.end()) {
-                caller = owner->second;
-            } else {
-                for (const auto* fallback : body_fallback_functions) {
-                    if (fallback->key.entry.space == instruction.key.address.space &&
-                        fallback->body.contains(instruction.key.address)) {
-                        caller = fallback;
-                        break;
-                    }
-                }
-            }
-            if (caller == nullptr)
-                continue;
-
-            const auto callee = functions_by_entry.find(*instruction.flow.target);
-            // Imported or unresolved targets have no local address-named function report to link from this export.
-            if (callee == functions_by_entry.end())
-                continue;
-
-            const auto& caller_id = caller->key.entity.value();
-            const auto& callee_id = callee->second->key.entity.value();
-            if (direct_branch_candidate) {
-                // A branch to a different function entry outside the caller's body transfers the original
-                // continuation, so report it as a tail call even when the instruction remains BRANCH in P-Code.
-                if (caller_id == callee_id || caller->body.contains(*instruction.flow.target))
+            const auto caller_id = caller.key.entity.value();
+            for (const auto* instruction : function_listing_instructions(caller, caller_index)) {
+                const auto kind = instruction->flow.kind;
+                const bool direct_call_flow = kind == core::FlowKind::call || kind == core::FlowKind::conditional_call;
+                const bool direct_branch_candidate = kind == core::FlowKind::branch;
+                if ((!direct_call_flow && !direct_branch_candidate) || !instruction->flow.target)
                     continue;
-                ++tail_branch_call_sites_by_function[caller_id];
+                const auto callees = functions_by_entry.find(*instruction->flow.target);
+                // Imported or unresolved targets have no local address-named function report to link from this export.
+                if (callees == functions_by_entry.end())
+                    continue;
+                bool is_tail_call_site{};
+                for (const auto* callee : callees->second) {
+                    const auto& callee_id = callee->key.entity.value();
+                    if (direct_branch_candidate) {
+                        // A branch outside the caller's body transfers its continuation to each target candidate.
+                        if (caller_id == callee_id || caller.body.contains(*instruction->flow.target))
+                            continue;
+                        is_tail_call_site = true;
+                    }
+                    callees_by_function[caller_id].insert(callee_id);
+                    callers_by_function[callee_id].insert(caller_id);
+                }
+                if (is_tail_call_site)
+                    ++tail_branch_call_sites_by_function[caller_id];
             }
-
-            callees_by_function[caller_id].insert(callee_id);
-            callers_by_function[callee_id].insert(caller_id);
         }
 
         std::map<std::string, FunctionCallRelationships> relationships;
@@ -2954,11 +1635,13 @@ private:
 
     /// Assembles one per-function report from canonical snapshots, decoded low P-Code, and generated C source.
     /// @param function Local function snapshot selected from the active project.
+    /// @param function_index Function's positional index in the immutable snapshot vector.
     /// @param call_relationships Unique local callers and callees detected for the selected function.
     /// @param exported_function_ids IDs whose Markdown files are included in this RPC response.
     /// @return Markdown and instruction counters used by the batch response and telemetry.
     [[nodiscard]] RenderedFunctionReport render_function_report(
-        const core::FunctionSnapshot& function, const FunctionCallRelationships& call_relationships,
+        const core::FunctionSnapshot& function, std::size_t function_index,
+        const FunctionCallRelationships& call_relationships,
         const std::set<std::string>& exported_function_ids) const {
         RenderedFunctionReport rendered;
         rendered.name = function.name.empty() ? std::format("FUN_{:X}", function.key.entry.offset) : function.name;
@@ -3002,38 +1685,27 @@ private:
         if (body_ranges_text.empty())
             body_ranges_text = "<empty body>";
 
-        std::vector<const core::Instruction*> owned_instructions;
-        std::set<std::uint64_t> instruction_starts(function.instruction_starts.begin(),
-                                                   function.instruction_starts.end());
-        for (const auto& instruction : context_.instructions) {
-            if (instruction.key.address.space != function.key.entry.space || !function.body.contains(instruction.key.address))
-                continue;
-            // Older snapshots may omit instruction starts, so the canonical body ranges remain the fallback owner.
-            if (!instruction_starts.empty() && !instruction_starts.contains(instruction.key.address.offset))
-                continue;
-            owned_instructions.push_back(std::addressof(instruction));
-        }
-        std::ranges::sort(owned_instructions, {}, [](const auto* instruction) { return instruction->key.address; });
-        owned_instructions.erase(
-            std::unique(owned_instructions.begin(), owned_instructions.end(), [](const auto* left, const auto* right) {
-                return left->key.address == right->key.address;
-            }),
-            owned_instructions.end());
+        const auto owned_instructions = function_listing_instructions(function, function_index);
 
         std::vector<std::pair<const core::Instruction*, std::vector<std::string>>> low_pcode_rows;
         low_pcode_rows.reserve(owned_instructions.size());
         for (const auto* instruction : owned_instructions) {
             std::vector<std::string> operations_text;
             try {
-                const auto operations = context_.low_pcode_operations
-                                            ? context_.low_pcode_operations(*instruction)
-                                            : instruction->pcode.operations;
-                if (operations.empty()) {
+                // Persisted snapshot P-Code is immutable, so format it in place and decode only legacy rows that lack
+                // operations; copying every instruction's operation vector here multiplies report CPU and heap use.
+                std::vector<core::PcodeOp> decoded_operations;
+                const auto* operations = std::addressof(instruction->pcode.operations);
+                if (operations->empty() && context_.low_pcode_operations) {
+                    decoded_operations = context_.low_pcode_operations(*instruction);
+                    operations = std::addressof(decoded_operations);
+                }
+                if (operations->empty()) {
                     operations_text.emplace_back("<instruction has no p-code operations>");
                 } else {
-                    rendered.pcode_operation_count += operations.size();
-                    operations_text.reserve(operations.size());
-                    for (const auto& operation : operations)
+                    rendered.pcode_operation_count += operations->size();
+                    operations_text.reserve(operations->size());
+                    for (const auto& operation : *operations)
                         operations_text.push_back(report_pcode_operation(operation));
                 }
             } catch (const std::exception& error) {
@@ -3198,671 +1870,6 @@ private:
     /// Encodes arbitrary UTF-8 filter bytes as lowercase hexadecimal for an unambiguous opaque cursor.
     /// @param value Subject, kind, or scope string carried by the query.
     /// @return Two lowercase hexadecimal digits for every input byte.
-    [[nodiscard]] static std::string cursor_hex_encode(std::string_view value) {
-        constexpr std::string_view digits = "0123456789abcdef";
-        std::string encoded;
-        encoded.reserve(value.size() * 2U);
-        for (const unsigned char byte : value) {
-            encoded.push_back(digits[byte >> 4U]);
-            encoded.push_back(digits[byte & 0x0fU]);
-        }
-        return encoded;
-    }
-
-    /// Decodes one lowercase or uppercase hexadecimal cursor component.
-    /// @param encoded Hexadecimal component from a candidate cursor.
-    /// @return Original bytes, or no value for odd-length/non-hex input.
-    [[nodiscard]] static std::optional<std::string> cursor_hex_decode(std::string_view encoded) {
-        if (encoded.size() % 2U != 0U)
-            return std::nullopt;
-        const auto nibble = [](char character) -> std::optional<unsigned char> {
-            if (character >= '0' && character <= '9')
-                return static_cast<unsigned char>(character - '0');
-            if (character >= 'a' && character <= 'f')
-                return static_cast<unsigned char>(character - 'a' + 10);
-            if (character >= 'A' && character <= 'F')
-                return static_cast<unsigned char>(character - 'A' + 10);
-            return std::nullopt;
-        };
-        std::string decoded;
-        decoded.reserve(encoded.size() / 2U);
-        for (std::size_t index = 0U; index < encoded.size(); index += 2U) {
-            const auto high = nibble(encoded[index]);
-            const auto low = nibble(encoded[index + 1U]);
-            if (!high || !low)
-                return std::nullopt;
-            decoded.push_back(static_cast<char>((*high << 4U) | *low));
-        }
-        return decoded;
-    }
-
-    /// Reads the snapshot envelope used by current cursors while keeping pre-lease cursor bodies parseable.
-    /// @param encoded Full cursor returned by a hypothesis endpoint.
-    /// @return Lease ID and inner cursor, or no value when the current envelope is malformed.
-    [[nodiscard]] static std::optional<HypothesisCursorEnvelope>
-    parse_hypothesis_cursor_envelope(std::string_view encoded) {
-        constexpr std::string_view prefix{"hys1."};
-        if (!encoded.starts_with(prefix))
-            return HypothesisCursorEnvelope{{}, std::string{encoded}};
-        const auto lease_end = encoded.find('.', prefix.size());
-        if (lease_end == std::string_view::npos || lease_end + 1U == encoded.size())
-            return std::nullopt;
-        const auto snapshot_id = cursor_hex_decode(encoded.substr(prefix.size(), lease_end - prefix.size()));
-        const auto inner_cursor = cursor_hex_decode(encoded.substr(lease_end + 1U));
-        if (!snapshot_id || snapshot_id->empty() || !inner_cursor || inner_cursor->empty())
-            return std::nullopt;
-        return HypothesisCursorEnvelope{*snapshot_id, *inner_cursor};
-    }
-
-    /// Wraps one endpoint cursor so continuation resolves the same retained immutable query epoch.
-    /// @param snapshot_id Snapshot lease token returned alongside the first response page.
-    /// @param inner_cursor Versioned endpoint cursor containing its own identity and continuation state.
-    /// @return Versioned opaque envelope that binds the cursor to the snapshot lease.
-    [[nodiscard]] static std::string make_hypothesis_cursor_envelope(std::string_view snapshot_id,
-                                                                     std::string_view inner_cursor) {
-        return "hys1." + cursor_hex_encode(snapshot_id) + "." + cursor_hex_encode(inner_cursor);
-    }
-
-    /// Resolves an explicit/cursor snapshot or captures and leases the current immutable hypothesis epoch.
-    /// @param params Request object that may contain a public `snapshot` token.
-    /// @param cursor_snapshot_id Lease identity embedded in a continuation cursor, when it is a current cursor.
-    /// @return Token and query object for exactly one revision; current requests create or reuse a bounded lease.
-    /// @throws RpcError when a token is malformed/expired, conflicts with its cursor, or the project is unavailable.
-    [[nodiscard]] ResolvedHypothesisSnapshot
-    resolve_hypothesis_snapshot(const JsonValue& params,
-                                std::optional<std::string_view> cursor_snapshot_id = std::nullopt) const {
-        if (!context_.facade)
-            throw RpcError{-32001, "No project is open"};
-        if (!context_.hypothesis_snapshot_leases)
-            throw RpcError{-32001, "Hypothesis snapshot lease service is unavailable"};
-
-        std::optional<std::string> requested_snapshot;
-        if (const auto* requested = params.find("snapshot"); requested != nullptr) {
-            if (!requested->is_string() || requested->string().empty())
-                throw RpcError{-32602, "snapshot must be a lease token returned by a hypothesis query"};
-            requested_snapshot = requested->string();
-        }
-        if (cursor_snapshot_id && !cursor_snapshot_id->empty() && requested_snapshot &&
-            *requested_snapshot != *cursor_snapshot_id)
-            throw RpcError{-32602, "cursor and snapshot refer to different query epochs"};
-
-        const auto snapshot_id =
-            requested_snapshot ? *requested_snapshot
-                               : (cursor_snapshot_id && !cursor_snapshot_id->empty() ? std::string{*cursor_snapshot_id}
-                                                                                     : std::string{});
-        if (!snapshot_id.empty()) {
-            auto query = context_.hypothesis_snapshot_leases->resolve(snapshot_id);
-            if (!query)
-                throw RpcError{-32009,
-                               "Snapshot lease is unknown or expired; refresh the query from the current project"};
-            return ResolvedHypothesisSnapshot{snapshot_id, std::move(query)};
-        }
-
-        auto query = context_.facade->query()->hypothesis_query();
-        auto lease_id = context_.hypothesis_snapshot_leases->retain(query);
-        return ResolvedHypothesisSnapshot{std::move(lease_id), std::move(query)};
-    }
-
-    /// Converts one public dependency relation spelling into the native relation enum.
-    /// @param mode JSON-RPC dependency selector.
-    /// @return Supported dependency mode, or no value for an unknown spelling.
-    [[nodiscard]] static std::optional<core::HypothesisDependencyMode>
-    parse_hypothesis_dependency_mode(std::string_view mode) {
-        if (mode == "ownership")
-            return core::HypothesisDependencyMode::ownership;
-        if (mode == "premises")
-            return core::HypothesisDependencyMode::premises;
-        if (mode == "dependents")
-            return core::HypothesisDependencyMode::dependents;
-        return std::nullopt;
-    }
-
-
-
-
-
-
-public:
-
-
-private:
-
-
-    /// Parses a revision-bound direct support cursor while preserving opaque hypothesis identities.
-    /// @param encoded Cursor returned by a previous `hypothesis/explain` page.
-    /// @return Snapshot revision, next recipe offset, and hypothesis identity when well formed.
-    [[nodiscard]] static std::optional<HypothesisExplainCursor>
-    parse_hypothesis_explain_cursor(std::string_view encoded) {
-        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
-        if (!envelope)
-            return std::nullopt;
-        encoded = envelope->inner_cursor;
-        constexpr std::string_view prefix{"hxe1."};
-        if (!encoded.starts_with(prefix))
-            return std::nullopt;
-        const auto revision_end = encoded.find('.', prefix.size());
-        if (revision_end == std::string_view::npos)
-            return std::nullopt;
-        const auto offset_end = encoded.find('.', revision_end + 1U);
-        if (offset_end == std::string_view::npos || offset_end + 1U == encoded.size())
-            return std::nullopt;
-
-        std::uint64_t revision = 0U;
-        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
-        const auto revision_parse =
-            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
-        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
-            revision_parse.ptr != revision_text.data() + revision_text.size())
-            return std::nullopt;
-
-        std::size_t offset = 0U;
-        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
-        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
-        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
-            offset_parse.ptr != offset_text.data() + offset_text.size())
-            return std::nullopt;
-        return HypothesisExplainCursor{revision, offset, std::string{encoded.substr(offset_end + 1U)},
-                                       envelope->snapshot_id};
-    }
-
-    /// Parses a bounded recursive explanation cursor and validates its compact depth-first frame stack.
-    /// @param encoded Continuation token returned by a recursive `hypothesis/explain` page.
-    /// @return Snapshot, depth cap, item offset, root, and resumable frames when every field is valid.
-    [[nodiscard]] static std::optional<HypothesisExpansionCursor>
-    parse_hypothesis_expansion_cursor(std::string_view encoded) {
-        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
-        if (!envelope)
-            return std::nullopt;
-        encoded = envelope->inner_cursor;
-        constexpr std::string_view prefix{"hxt1."};
-        if (!encoded.starts_with(prefix))
-            return std::nullopt;
-        const auto revision_end = encoded.find('.', prefix.size());
-        if (revision_end == std::string_view::npos)
-            return std::nullopt;
-        const auto depth_end = encoded.find('.', revision_end + 1U);
-        if (depth_end == std::string_view::npos)
-            return std::nullopt;
-        const auto offset_end = encoded.find('.', depth_end + 1U);
-        if (offset_end == std::string_view::npos)
-            return std::nullopt;
-        const auto truncated_end = encoded.find('.', offset_end + 1U);
-        if (truncated_end == std::string_view::npos)
-            return std::nullopt;
-        const auto root_end = encoded.find('.', truncated_end + 1U);
-        if (root_end == std::string_view::npos || root_end + 1U == encoded.size())
-            return std::nullopt;
-
-        /// Parses one complete unsigned cursor field without accepting signs or trailing characters.
-        /// @param text Encoded decimal field from the opaque cursor.
-        /// @param value Destination integer whose type supplies the field's permitted range.
-        /// @return Whether the whole field parsed without overflow or trailing data.
-        const auto parse_unsigned = [](std::string_view text, auto& value) {
-            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-            return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
-        };
-        std::uint64_t revision = 0U;
-        std::size_t max_depth = 0U;
-        std::size_t offset = 0U;
-        if (!parse_unsigned(encoded.substr(prefix.size(), revision_end - prefix.size()), revision) ||
-            !parse_unsigned(encoded.substr(revision_end + 1U, depth_end - revision_end - 1U), max_depth) ||
-            !parse_unsigned(encoded.substr(depth_end + 1U, offset_end - depth_end - 1U), offset) || max_depth > 16U ||
-            offset == 0U || offset > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
-            return std::nullopt;
-
-        const auto truncated_text = encoded.substr(offset_end + 1U, truncated_end - offset_end - 1U);
-        if (truncated_text != "0" && truncated_text != "1")
-            return std::nullopt;
-        const auto root = cursor_hex_decode(encoded.substr(truncated_end + 1U, root_end - truncated_end - 1U));
-        const auto frame_text = encoded.substr(root_end + 1U);
-        if (!root || root->empty() || frame_text.empty())
-            return std::nullopt;
-
-        std::vector<HypothesisExpansionFrame> frames;
-        std::size_t frame_start = 0U;
-        while (frame_start < frame_text.size()) {
-            const auto frame_end = frame_text.find(';', frame_start);
-            const auto frame =
-                frame_text.substr(frame_start, frame_end == std::string_view::npos ? frame_text.size() - frame_start
-                                                                                   : frame_end - frame_start);
-            if (frame.empty() || frames.size() >= max_depth + 1U)
-                return std::nullopt;
-            std::array<std::string_view, 5U> fields{};
-            std::size_t field_start = 0U;
-            for (std::size_t index = 0U; index < fields.size(); ++index) {
-                const auto field_end = frame.find(',', field_start);
-                if (index + 1U == fields.size()) {
-                    if (field_end != std::string_view::npos)
-                        return std::nullopt;
-                    fields[index] = frame.substr(field_start);
-                } else {
-                    if (field_end == std::string_view::npos)
-                        return std::nullopt;
-                    fields[index] = frame.substr(field_start, field_end - field_start);
-                    field_start = field_end + 1U;
-                }
-            }
-            const auto id = cursor_hex_decode(fields[0]);
-            std::size_t depth = 0U;
-            std::size_t next_recipe = 0U;
-            std::size_t next_premise = 0U;
-            if (!id || id->empty() || !parse_unsigned(fields[1], depth) || !parse_unsigned(fields[3], next_recipe) ||
-                !parse_unsigned(fields[4], next_premise) || depth != frames.size() || depth > max_depth)
-                return std::nullopt;
-            HypothesisExpansionPhase phase{};
-            if (fields[2] == "h")
-                phase = HypothesisExpansionPhase::hypothesis;
-            else if (fields[2] == "r")
-                phase = HypothesisExpansionPhase::recipe;
-            else if (fields[2] == "p")
-                phase = HypothesisExpansionPhase::premise;
-            else
-                return std::nullopt;
-            if ((phase == HypothesisExpansionPhase::hypothesis && (next_recipe != 0U || next_premise != 0U)) ||
-                (phase == HypothesisExpansionPhase::recipe && next_premise != 0U) ||
-                (phase == HypothesisExpansionPhase::premise && next_recipe == 0U))
-                return std::nullopt;
-            frames.push_back(HypothesisExpansionFrame{*id, depth, next_recipe, next_premise, phase});
-            if (frame_end == std::string_view::npos)
-                break;
-            frame_start = frame_end + 1U;
-            if (frame_start == frame_text.size())
-                return std::nullopt;
-        }
-        if (frames.empty() || frames.front().hypothesis_id != *root || frames.front().depth != 0U)
-            return std::nullopt;
-        return HypothesisExpansionCursor{
-            revision, max_depth, offset, truncated_text == "1", *root, std::move(frames), envelope->snapshot_id};
-    }
-
-    /// Parses a revision-bound dependency cursor while preserving relation mode and opaque identity.
-    /// @param encoded Cursor returned by a previous `hypothesis/dependencies` page.
-    /// @return Snapshot revision, next row offset, mode, and identity when all cursor fields are valid.
-    [[nodiscard]] static std::optional<HypothesisDependencyCursor>
-    parse_hypothesis_dependency_cursor(std::string_view encoded) {
-        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
-        if (!envelope)
-            return std::nullopt;
-        encoded = envelope->inner_cursor;
-        constexpr std::string_view prefix{"hxd1."};
-        if (!encoded.starts_with(prefix))
-            return std::nullopt;
-        const auto revision_end = encoded.find('.', prefix.size());
-        if (revision_end == std::string_view::npos)
-            return std::nullopt;
-        const auto offset_end = encoded.find('.', revision_end + 1U);
-        if (offset_end == std::string_view::npos)
-            return std::nullopt;
-        const auto mode_end = encoded.find('.', offset_end + 1U);
-        if (mode_end == std::string_view::npos || mode_end + 1U == encoded.size())
-            return std::nullopt;
-
-        std::uint64_t revision = 0U;
-        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
-        const auto revision_parse =
-            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
-        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
-            revision_parse.ptr != revision_text.data() + revision_text.size())
-            return std::nullopt;
-
-        std::size_t offset = 0U;
-        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
-        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
-        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
-            offset_parse.ptr != offset_text.data() + offset_text.size())
-            return std::nullopt;
-
-        const auto mode_text = encoded.substr(offset_end + 1U, mode_end - offset_end - 1U);
-        if (!parse_hypothesis_dependency_mode(mode_text))
-            return std::nullopt;
-        return HypothesisDependencyCursor{revision, offset, std::string{mode_text},
-                                          std::string{encoded.substr(mode_end + 1U)}, envelope->snapshot_id};
-    }
-
-    /// Parses a revision-bound candidate cursor whose filter strings are independently hex-framed.
-    /// @param encoded Cursor returned by an earlier `hypothesis/candidates` page.
-    /// @return Snapshot, next filtered offset, subject, and optional exact filters when well formed.
-    [[nodiscard]] static std::optional<HypothesisCandidatesCursor>
-    parse_hypothesis_candidates_cursor(std::string_view encoded) {
-        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
-        if (!envelope)
-            return std::nullopt;
-        encoded = envelope->inner_cursor;
-        constexpr std::string_view prefix{"hxc1."};
-        if (!encoded.starts_with(prefix))
-            return std::nullopt;
-        const auto revision_end = encoded.find('.', prefix.size());
-        if (revision_end == std::string_view::npos)
-            return std::nullopt;
-        const auto offset_end = encoded.find('.', revision_end + 1U);
-        if (offset_end == std::string_view::npos)
-            return std::nullopt;
-        const auto kind_end = encoded.find('.', offset_end + 1U);
-        if (kind_end == std::string_view::npos)
-            return std::nullopt;
-        const auto scope_end = encoded.find('.', kind_end + 1U);
-        if (scope_end == std::string_view::npos || scope_end + 1U == encoded.size())
-            return std::nullopt;
-
-        std::uint64_t revision = 0U;
-        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
-        const auto revision_parse =
-            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
-        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
-            revision_parse.ptr != revision_text.data() + revision_text.size())
-            return std::nullopt;
-
-        std::size_t offset = 0U;
-        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
-        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
-        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
-            offset_parse.ptr != offset_text.data() + offset_text.size())
-            return std::nullopt;
-
-        const auto kind_hex = encoded.substr(offset_end + 1U, kind_end - offset_end - 1U);
-        const auto scope_hex = encoded.substr(kind_end + 1U, scope_end - kind_end - 1U);
-        const auto kind = cursor_hex_decode(kind_hex);
-        const auto scope = cursor_hex_decode(scope_hex);
-        const auto subject = cursor_hex_decode(encoded.substr(scope_end + 1U));
-        if (!kind || !scope || !subject || subject->empty())
-            return std::nullopt;
-        return HypothesisCandidatesCursor{revision,
-                                          offset,
-                                          *subject,
-                                          kind_hex.empty() ? std::nullopt : std::optional<std::string>{*kind},
-                                          scope_hex.empty() ? std::nullopt : std::optional<std::string>{*scope},
-                                          envelope->snapshot_id};
-    }
-
-    /// Parses one function/subject-list cursor without exposing raw scope values in delimiter positions.
-    /// @param encoded Cursor returned by an earlier `hypothesis/list` page.
-    /// @return Exact scope, pinned revision, next row offset, and snapshot lease when well formed.
-    [[nodiscard]] static std::optional<HypothesisListCursor> parse_hypothesis_list_cursor(std::string_view encoded) {
-        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
-        if (!envelope)
-            return std::nullopt;
-        encoded = envelope->inner_cursor;
-        constexpr std::string_view prefix{"hxl1."};
-        if (!encoded.starts_with(prefix))
-            return std::nullopt;
-        const auto revision_end = encoded.find('.', prefix.size());
-        if (revision_end == std::string_view::npos)
-            return std::nullopt;
-        const auto offset_end = encoded.find('.', revision_end + 1U);
-        if (offset_end == std::string_view::npos)
-            return std::nullopt;
-        const auto type_end = encoded.find('.', offset_end + 1U);
-        if (type_end == std::string_view::npos || type_end + 1U == encoded.size())
-            return std::nullopt;
-        const auto type = cursor_hex_decode(encoded.substr(offset_end + 1U, type_end - offset_end - 1U));
-        const auto value = cursor_hex_decode(encoded.substr(type_end + 1U));
-        if (!type || (*type != "function" && *type != "subject") || !value || value->empty())
-            return std::nullopt;
-
-        std::uint64_t revision = 0U;
-        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
-        const auto revision_parse =
-            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
-        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
-            revision_parse.ptr != revision_text.data() + revision_text.size())
-            return std::nullopt;
-
-        std::size_t offset = 0U;
-        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
-        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
-        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
-            offset_parse.ptr != offset_text.data() + offset_text.size())
-            return std::nullopt;
-        return HypothesisListCursor{revision, offset, *type, *value, envelope->snapshot_id};
-    }
-
-    /// Encodes the next semantic list page without exposing scope values in cursor delimiters.
-    /// @param scope_type Function-owner or exact-subject scope discriminator.
-    /// @param scope_value Exact root hypothesis ID or semantic subject string.
-    /// @param revision Immutable project revision represented by the cursor.
-    /// @param offset Next row offset in stable hypothesis-ID order.
-    /// @return Versioned cursor body to wrap with the active snapshot lease.
-    [[nodiscard]] static std::string make_hypothesis_list_cursor(std::string_view scope_type,
-                                                                 std::string_view scope_value, std::uint64_t revision,
-                                                                 std::size_t offset) {
-        return "hxl1." + std::to_string(revision) + "." + std::to_string(offset) + "." + cursor_hex_encode(scope_type) +
-               "." + cursor_hex_encode(scope_value);
-    }
-
-    /// Creates an opaque explanation cursor bound to one immutable hypothesis and project revision.
-    /// @param hypothesis_id Proposition whose direct support alternatives are being paged.
-    /// @param revision Snapshot revision represented by the first explanation page.
-    /// @param offset Next stable recipe position to return.
-    /// @return Cursor that a client must echo unchanged to continue the explanation.
-    [[nodiscard]] static std::string make_hypothesis_explain_cursor(std::string_view hypothesis_id,
-                                                                    std::uint64_t revision, std::size_t offset) {
-        return "hxe1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{hypothesis_id};
-    }
-
-    /// Serializes a bounded depth-first continuation without embedding payloads or the traversed proof graph.
-    /// @param root_id Exact requested root hypothesis, which binds the cursor to one explanation.
-    /// @param revision Project snapshot represented by the current and earlier item pages.
-    /// @param max_depth Premise depth cap selected for the explanation.
-    /// @param offset Number of explanation items already emitted before the next page.
-    /// @param truncated_by_depth Whether an earlier branch reached the configured depth boundary.
-    /// @param frames Pending hypothesis/recipe/premise positions from the root to the next item.
-    /// @return A versioned opaque continuation with hex-framed identities and bounded stack depth.
-    [[nodiscard]] static std::string
-    make_hypothesis_expansion_cursor(std::string_view root_id, std::uint64_t revision, std::size_t max_depth,
-                                     std::size_t offset, bool truncated_by_depth,
-                                     const std::vector<HypothesisExpansionFrame>& frames) {
-        std::string encoded = "hxt1." + std::to_string(revision) + "." + std::to_string(max_depth) + "." +
-                              std::to_string(offset) + "." + (truncated_by_depth ? "1" : "0") + "." +
-                              cursor_hex_encode(root_id) + ".";
-        for (std::size_t index = 0U; index < frames.size(); ++index) {
-            if (index != 0U)
-                encoded.push_back(';');
-            const auto& frame = frames[index];
-            const auto phase = frame.phase == HypothesisExpansionPhase::hypothesis
-                                   ? "h"
-                                   : (frame.phase == HypothesisExpansionPhase::recipe ? "r" : "p");
-            encoded += cursor_hex_encode(frame.hypothesis_id) + "," + std::to_string(frame.depth) + "," + phase + "," +
-                       std::to_string(frame.next_recipe_offset) + "," + std::to_string(frame.next_premise_offset);
-        }
-        return encoded;
-    }
-
-    /// Creates an opaque dependency cursor bound to one relation, identity, offset, and project revision.
-    /// @param hypothesis_id Owner, conclusion, or premise whose direct references are being paged.
-    /// @param mode Relation selector returned with the first page.
-    /// @param revision Snapshot revision represented by the first dependency page.
-    /// @param offset Next stable dependency position to return.
-    /// @return Cursor that a client must echo unchanged to continue the same relation query.
-    [[nodiscard]] static std::string make_hypothesis_dependency_cursor(std::string_view hypothesis_id,
-                                                                       std::string_view mode, std::uint64_t revision,
-                                                                       std::size_t offset) {
-        return "hxd1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{mode} + "." +
-               std::string{hypothesis_id};
-    }
-
-    /// Encodes an opaque continuation for one focus, relation, and retained graph snapshot.
-    /// @param focus_type Stable node kind used to validate the next request.
-    /// @param relation Direct relation stream being paged.
-    /// @param focus_id Stable public hypothesis or derivation identity.
-    /// @param revision Immutable project revision represented by the page sequence.
-    /// @param offset Next item position in the selected relation.
-    /// @return Versioned cursor body wrapped separately with its process-local snapshot lease.
-    [[nodiscard]] static std::string
-    make_hypothesis_graph_neighborhood_cursor(std::string_view focus_type, std::string_view relation,
-                                              std::string_view focus_id, std::uint64_t revision, std::size_t offset) {
-        return "hgn1." + std::to_string(revision) + "." + std::to_string(offset) + "." + std::string{focus_type} + "." +
-               std::string{relation} + "." + cursor_hex_encode(focus_id);
-    }
-
-    /// Parses a neighborhood cursor while preserving opaque public identities and its snapshot envelope.
-    /// @param encoded Cursor returned by an earlier `hypothesis/graph/neighborhood` page.
-    /// @return Snapshot revision, offset, focus kind, relation, and ID when every field is valid.
-    [[nodiscard]] static std::optional<HypothesisGraphNeighborhoodCursor>
-    parse_hypothesis_graph_neighborhood_cursor(std::string_view encoded) {
-        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
-        if (!envelope)
-            return std::nullopt;
-        encoded = envelope->inner_cursor;
-        constexpr std::string_view prefix{"hgn1."};
-        if (!encoded.starts_with(prefix))
-            return std::nullopt;
-        const auto revision_end = encoded.find('.', prefix.size());
-        if (revision_end == std::string_view::npos)
-            return std::nullopt;
-        const auto offset_end = encoded.find('.', revision_end + 1U);
-        if (offset_end == std::string_view::npos)
-            return std::nullopt;
-        const auto focus_type_end = encoded.find('.', offset_end + 1U);
-        if (focus_type_end == std::string_view::npos)
-            return std::nullopt;
-        const auto relation_end = encoded.find('.', focus_type_end + 1U);
-        if (relation_end == std::string_view::npos || relation_end + 1U == encoded.size())
-            return std::nullopt;
-
-        std::uint64_t revision = 0U;
-        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
-        const auto revision_parse =
-            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
-        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
-            revision_parse.ptr != revision_text.data() + revision_text.size())
-            return std::nullopt;
-        std::size_t offset = 0U;
-        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
-        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
-        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
-            offset_parse.ptr != offset_text.data() + offset_text.size())
-            return std::nullopt;
-        const auto focus_type = encoded.substr(offset_end + 1U, focus_type_end - offset_end - 1U);
-        const auto relation = encoded.substr(focus_type_end + 1U, relation_end - focus_type_end - 1U);
-        if ((focus_type != "hypothesis" && focus_type != "derivation") || relation.empty())
-            return std::nullopt;
-        const auto focus_id = cursor_hex_decode(encoded.substr(relation_end + 1U));
-        if (!focus_id || focus_id->empty())
-            return std::nullopt;
-        return HypothesisGraphNeighborhoodCursor{
-            revision, offset, std::string{focus_type}, std::string{relation}, *focus_id, envelope->snapshot_id};
-    }
-
-    /// Creates an opaque candidate continuation bound to subject, optional filters, offset, and project revision.
-    /// @param subject Semantic subject whose alternatives are being paged.
-    /// @param kind Optional exact proposition-kind filter.
-    /// @param scope Optional exact applicability-scope filter.
-    /// @param revision Snapshot revision represented by the first candidate page.
-    /// @param offset Next stable filtered candidate position to return.
-    /// @return Cursor whose hex-framed filters cannot collide with delimiter characters in user identities.
-    [[nodiscard]] static std::string make_hypothesis_candidates_cursor(std::string_view subject,
-                                                                       const std::optional<std::string>& kind,
-                                                                       const std::optional<std::string>& scope,
-                                                                       std::uint64_t revision, std::size_t offset) {
-        return "hxc1." + std::to_string(revision) + "." + std::to_string(offset) + "." +
-               cursor_hex_encode(kind ? std::string_view{*kind} : std::string_view{}) + "." +
-               cursor_hex_encode(scope ? std::string_view{*scope} : std::string_view{}) + "." +
-               cursor_hex_encode(subject);
-    }
-
-
-
-    /// Parses a cursor whose delimiters keep arbitrary opaque hypothesis IDs intact.
-    /// @param encoded Cursor returned by a previous `hypothesis/get` page.
-    /// @return Snapshot, byte offset, and identity when all cursor fields are valid.
-    [[nodiscard]] static std::optional<HypothesisPayloadCursor>
-    parse_hypothesis_payload_cursor(std::string_view encoded) {
-        const auto envelope = parse_hypothesis_cursor_envelope(encoded);
-        if (!envelope)
-            return std::nullopt;
-        encoded = envelope->inner_cursor;
-        constexpr std::string_view prefix{"hyp1."};
-        if (!encoded.starts_with(prefix))
-            return std::nullopt;
-        const auto revision_end = encoded.find('.', prefix.size());
-        if (revision_end == std::string_view::npos)
-            return std::nullopt;
-        const auto offset_end = encoded.find('.', revision_end + 1U);
-        if (offset_end == std::string_view::npos || offset_end + 1U == encoded.size())
-            return std::nullopt;
-
-        std::uint64_t revision = 0U;
-        const auto revision_text = encoded.substr(prefix.size(), revision_end - prefix.size());
-        const auto revision_parse =
-            std::from_chars(revision_text.data(), revision_text.data() + revision_text.size(), revision);
-        if (revision_text.empty() || revision_parse.ec != std::errc{} ||
-            revision_parse.ptr != revision_text.data() + revision_text.size())
-            return std::nullopt;
-
-        std::size_t offset = 0U;
-        const auto offset_text = encoded.substr(revision_end + 1U, offset_end - revision_end - 1U);
-        const auto offset_parse = std::from_chars(offset_text.data(), offset_text.data() + offset_text.size(), offset);
-        if (offset_text.empty() || offset_parse.ec != std::errc{} ||
-            offset_parse.ptr != offset_text.data() + offset_text.size())
-            return std::nullopt;
-        return HypothesisPayloadCursor{revision, offset, std::string{encoded.substr(offset_end + 1U)},
-                                       envelope->snapshot_id};
-    }
-
-    /// Encodes a cursor without exposing dense handles or changing the identity it resumes.
-    /// @param id Immutable hypothesis whose payload is being retrieved.
-    /// @param revision Snapshot revision that must remain current for the continuation.
-    /// @param offset Next byte offset in the exact stored payload.
-    /// @return Opaque revision- and identity-bound continuation token.
-    [[nodiscard]] static std::string make_hypothesis_payload_cursor(const core::HypothesisId& id,
-                                                                    core::Revision revision, std::size_t offset) {
-        return "hyp1." + std::to_string(revision.value) + "." + std::to_string(offset) + "." + id.value();
-    }
-
-    /// Encodes one already bounded payload byte range so JSON-RPC never assumes its bytes are UTF-8 text.
-    /// @param bytes Exact payload byte range copied from the immutable hypothesis store.
-    /// @return Standard padded Base64 using the RFC 4648 alphabet.
-    [[nodiscard]] static std::string base64_encode(std::string_view bytes) {
-        constexpr std::string_view alphabet{"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"};
-        std::string encoded;
-        encoded.reserve(((bytes.size() + 2U) / 3U) * 4U);
-        for (std::size_t index = 0U; index < bytes.size(); index += 3U) {
-            const auto first = static_cast<unsigned char>(bytes[index]);
-            const auto has_second = index + 1U < bytes.size();
-            const auto has_third = index + 2U < bytes.size();
-            const auto second = has_second ? static_cast<unsigned char>(bytes[index + 1U]) : 0U;
-            const auto third = has_third ? static_cast<unsigned char>(bytes[index + 2U]) : 0U;
-            const auto packed = (static_cast<std::uint32_t>(first) << 16U) |
-                                (static_cast<std::uint32_t>(second) << 8U) | static_cast<std::uint32_t>(third);
-            encoded.push_back(alphabet[(packed >> 18U) & 0x3fU]);
-            encoded.push_back(alphabet[(packed >> 12U) & 0x3fU]);
-            // Padding marks missing input bytes so concatenated pages decode to their exact source ranges.
-            encoded.push_back(has_second ? alphabet[(packed >> 6U) & 0x3fU] : '=');
-            encoded.push_back(has_third ? alphabet[packed & 0x3fU] : '=');
-        }
-        return encoded;
-    }
-
-    /// Maps domain errors into the stable RPC classifications used by typed project edits.
-    /// @param error Domain error returned by the project command or candidate decompiler.
-    [[noreturn]] static void throw_project_error(const core::Error& error) {
-        std::int64_t code = -32000;
-        if (error.code == core::DiagnosticCode::invalid_argument)
-            code = -32602;
-        else if (error.code == core::DiagnosticCode::conflict)
-            code = -32009;
-        else if (error.code == core::DiagnosticCode::unsupported ||
-                 error.code == core::DiagnosticCode::resource_unavailable)
-            code = -32002;
-        throw RpcError{code, error.message};
-    }
-
-    /// Reads an optional non-negative optimistic revision from a candidate-selection request.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    /// @return The requested project revision, or no value when callers accept the current revision.
-    /// @throws RpcError when a supplied value is not a non-negative integer.
-    [[nodiscard]] static std::optional<core::Revision> expected_revision(const JsonValue& params) {
-        const auto* value = params.find("expectedRevision");
-        if (value == nullptr)
-            return std::nullopt;
-        if (!value->is_number() || value->integer() < 0)
-            throw RpcError{-32602, "expectedRevision must be a non-negative integer"};
-        return core::Revision{static_cast<std::uint64_t>(value->integer())};
-    }
-
-    /// Encodes the bounded lifecycle value for one native decompilation result.
-    /// @param status Lifecycle status produced by the native decompiler pipeline.
-    /// @return Stable lowercase status spelling consumed by frontend RPC DTOs.
     [[nodiscard]] static std::string_view decompilation_status(core::DecompilationStatus status) noexcept {
         switch (status) {
             case core::DecompilationStatus::complete:

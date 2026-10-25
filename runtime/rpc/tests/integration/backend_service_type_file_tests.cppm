@@ -1,0 +1,307 @@
+// Module purpose: Covers type-file ownership, ordering, path validation, and canonical source mutations.
+// Each case exercises the real BackendService dispatcher with the shared fixture and checked-in test inputs.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+export module recode.runtime.rpc.backend_service.type_file_integration_tests;
+
+import recode.runtime.rpc.backend_service.integration_tests;
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
+import recode.core.debugger;
+import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
+import recode.test_report_snapshots;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace {
+/// Verifies type-file creation, ordering, reassignment on deletion, and strict path/member validation.
+TEST_F(BackendServiceIntegrationTest, TypeFileBindingsAreOrderedAndSafe) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto first_file = service().handle(
+        "type/file/create",
+        object({{"file", object({{"fileId", "type-file.rpc.group"},
+                                 {"relativePath", "types/rpc-group.h"},
+                                 {"typeIds", JsonValue{strings({"type.player_kind", "type.player_id"})}}})}}));
+    EXPECT_EQ(first_file.at("fileBinding").at("fileId").string(), "type-file.rpc.group");
+    const auto filtered = service().handle("type/file/list", object({{"fileId", "type-file.rpc.group"}}));
+    ASSERT_EQ(filtered.array().size(), 1U);
+    ASSERT_EQ(filtered.array().front().at("typeIds").array().size(), 2U);
+    EXPECT_EQ(filtered.array().front().at("typeIds").array()[0].string(), "type.player_kind");
+    const auto all_files_after_move = service().handle("type/file/list", object({}));
+    for (const auto moved_id : {std::string_view{"type.player_kind"}, std::string_view{"type.player_id"}}) {
+        std::size_t ownership_count = 0;
+        for (const auto& file : all_files_after_move.array())
+            ownership_count += static_cast<std::size_t>(std::ranges::count(
+                file.at("typeIds").array(), moved_id, [](const auto& value) { return value.string(); }));
+        EXPECT_EQ(ownership_count, 1U);
+    }
+
+    const auto file_revision = filtered.array().front().at("revision").integer();
+    const auto reordered = service().handle(
+        "type/file/update", object({{"fileId", "type-file.rpc.group"},
+                                    {"expectedRevision", file_revision},
+                                    {"relativePath", "types/rpc-group-renamed.h"},
+                                    {"typeIds", JsonValue{strings({"type.player_id", "type.player_kind"})}}}));
+    EXPECT_EQ(reordered.at("fileBinding").at("relativePath").string(), "types/rpc-group-renamed.h");
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/file/update",
+                                    object({{"fileId", "type-file.rpc.group"}, {"expectedRevision", file_revision}}));
+        },
+        -32602, "Stale type file revision");
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/file/create",
+                                    object({{"fileId", "type-file.bad"}, {"relativePath", "../escape.h"}}));
+        },
+        -32602, "normalized .h path");
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/file/create", object({{"fileId", "type-file.bad"},
+                                                                {"relativePath", "types/bad.h"},
+                                                                {"typeIds", JsonValue{strings({"missing"})}}}));
+        },
+        -32602, "unknown type");
+
+    const auto empty = service().handle(
+        "type/file/create", object({{"fileId", "type-file.rpc.empty"}, {"relativePath", "types/rpc-empty.h"}}));
+    ASSERT_EQ(empty.at("fileBinding").at("fileId").string(), "type-file.rpc.empty");
+    const auto non_empty_delete = service().handle(
+        "type/file/delete", object({{"fileId", "type-file.rpc.group"}, {"reassignFileId", "type-file.rpc.empty"}}));
+    EXPECT_EQ(non_empty_delete.at("entityId").string(), "type-file.rpc.group");
+    EXPECT_FALSE(non_empty_delete.at("removedFiles").array().empty());
+    EXPECT_TRUE(non_empty_delete.at("invalidatedFiles").is_array());
+    EXPECT_TRUE(service().handle("type/file/list", object({{"fileId", "type-file.rpc.group"}})).array().empty());
+    EXPECT_EQ(service()
+                  .handle("type/file/delete",
+                          object({{"fileId", "type-file.rpc.empty"}, {"reassignFileId", "type-file.primitives"}}))
+                  .at("entityId")
+                  .string(),
+              "type-file.rpc.empty");
+    expect_rpc_error([&] { return service().handle("type/file/delete", object({{"fileId", "missing"}})); }, -32602,
+                     "Unknown type file");
+}
+
+/// Verifies path-based type moves reuse existing headers and remove each emptied generated header.
+TEST_F(BackendServiceIntegrationTest, TypeUpdateCreatesOrReusesHeaderAndRemovesEmptyOldHeader) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto created = service().handle(
+        "type/create",
+        object({{"type", structure_descriptor("type.rpc.header.move", "RpcHeaderMove", "type-file.rpc.header.move")},
+                {"relativePath", "types/rpc-header-move-old.h"}}));
+    const auto initial_revision = created.at("type").at("revision").integer();
+
+    // A custom path creates the destination binding in the same type update, without a separate file-create
+    // request.
+    const auto custom_move =
+        service().handle("type/update", object({{"typeId", "type.rpc.header.move"},
+                                                {"expectedRevision", initial_revision},
+                                                {"relativePath", "types/rpc-header-move-custom.h"}}));
+    EXPECT_EQ(custom_move.at("type").at("fileBinding").at("relativePath").string(), "types/rpc-header-move-custom.h");
+    EXPECT_NE(std::ranges::find(custom_move.at("removedFiles").array(), "types/rpc-header-move-old.h",
+                                [](const auto& value) { return value.string(); }),
+              custom_move.at("removedFiles").array().end());
+    EXPECT_TRUE(service().handle("type/file/list", object({{"fileId", "type-file.rpc.header.move"}})).array().empty());
+
+    // Matching an existing path joins its binding and removes the newly empty custom header.
+    static_cast<void>(service().handle("type/file/create", object({{"fileId", "type-file.rpc.header.target"},
+                                                                   {"relativePath", "types/rpc-header-target.h"}})));
+    const auto target_revision = custom_move.at("type").at("revision").integer();
+    const auto existing_move = service().handle("type/update", object({{"typeId", "type.rpc.header.move"},
+                                                                       {"expectedRevision", target_revision},
+                                                                       {"relativePath", "types/rpc-header-target.h"}}));
+    EXPECT_EQ(existing_move.at("type").at("fileBinding").at("fileId").string(), "type-file.rpc.header.target");
+    EXPECT_NE(std::ranges::find(existing_move.at("removedFiles").array(), "types/rpc-header-move-custom.h",
+                                [](const auto& value) { return value.string(); }),
+              existing_move.at("removedFiles").array().end());
+    const auto target_files = service().handle("type/file/list", object({{"fileId", "type-file.rpc.header.target"}}));
+    ASSERT_EQ(target_files.array().size(), 1U);
+    EXPECT_NE(std::ranges::find(target_files.array().front().at("typeIds").array(), "type.rpc.header.move",
+                                [](const auto& value) { return value.string(); }),
+              target_files.array().front().at("typeIds").array().end());
+}
+
+/// Verifies rename, type assignment, enum-value, comment, refresh, and optimistic source mutations.
+TEST_F(BackendServiceIntegrationTest, GeneratedSourceMutationsUpdateCanonicalTypes) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto has_type = [](std::string_view id) {
+        const auto types = service().handle("types/get", object({}));
+        return std::ranges::any_of(types.array(), [&](const auto& type) { return type.at("id").string() == id; });
+    };
+    if (!has_type("type.rpc.mutation.struct")) {
+        auto mutation_struct =
+            structure_descriptor("type.rpc.mutation.struct", "RpcMutationStruct", "type-file.rpc.mutation.struct");
+        mutation_struct.object()["fields"].array()[0].object()["id"] = "field.rpc.mutation.first";
+        mutation_struct.object()["fields"].array()[1].object()["id"] = "field.rpc.mutation.second";
+        static_cast<void>(service().handle(
+            "type/create", object({{"type", mutation_struct}, {"relativePath", "types/rpc-mutation.h"}})));
+        auto mutation_enum =
+            enum_descriptor("type.rpc.mutation.enum", "RpcMutationMode", "type-file.rpc.mutation.enum");
+        mutation_enum.object()["enumValues"].array()[0].object()["id"] = "enum.rpc.mutation.zero";
+        mutation_enum.object()["enumValues"].array()[1].object()["id"] = "enum.rpc.mutation.one";
+        static_cast<void>(service().handle(
+            "type/create", object({{"type", mutation_enum}, {"relativePath", "types/rpc-mutation-enum.h"}})));
+        auto mutation_signature = signature_descriptor("type.rpc.mutation.signature", "RpcMutationCallback",
+                                                       "type-file.rpc.mutation.signature");
+        mutation_signature.object()["functionSignature"].object()["parameters"].array()[0].object()["id"] =
+            "parameter.rpc.mutation.value";
+        static_cast<void>(service().handle(
+            "type/create", object({{"type", mutation_signature}, {"relativePath", "types/rpc-mutation-signature.h"}})));
+        static_cast<void>(service().handle("type/create",
+                                           object({{"type", object({{"id", "type.rpc.mutation.typedef"},
+                                                                    {"name", "RpcMutationAlias"},
+                                                                    {"kind", "typedef"},
+                                                                    {"size", std::int64_t{4}},
+                                                                    {"alignment", std::int64_t{4}},
+                                                                    {"targetTypeId", "type.uint32"},
+                                                                    {"fileId", "type-file.rpc.mutation.typedef"}})}})));
+        static_cast<void>(service().handle("type/create",
+                                           object({{"type", object({{"id", "type.rpc.mutation.pointer"},
+                                                                    {"name", "RpcMutationStructPtr"},
+                                                                    {"kind", "pointer"},
+                                                                    {"size", std::int64_t{8}},
+                                                                    {"alignment", std::int64_t{8}},
+                                                                    {"targetTypeId", "type.rpc.mutation.struct"},
+                                                                    {"fileId", "type-file.rpc.mutation.pointer"}})}})));
+        static_cast<void>(
+            service().handle("type/create", object({{"type", object({{"id", "type.rpc.mutation.array"},
+                                                                     {"name", "RpcMutationArray"},
+                                                                     {"kind", "array"},
+                                                                     {"size", std::int64_t{16}},
+                                                                     {"alignment", std::int64_t{4}},
+                                                                     {"elementTypeId", "type.uint32"},
+                                                                     {"elementCount", std::int64_t{4}},
+                                                                     {"fileId", "type-file.rpc.mutation.array"}})}})));
+    }
+    const auto rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "RpcMutationStruct"}}));
+    EXPECT_EQ(rename.at("entityId").string(), "type.rpc.mutation.struct");
+    EXPECT_FALSE(rename.at("changedFiles").array().empty());
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/renameSymbol",
+                                    object({{"symbolId", "type.rpc.mutation.struct"}, {"newName", "not-valid!"}}));
+        },
+        -32602, "valid C++ identifier");
+
+    const auto type_comment = service().handle(
+        "source/setComment", object({{"symbolId", "type.rpc.mutation.struct"}, {"comment", "Mutation test comment"}}));
+    EXPECT_EQ(type_comment.at("entityId").string(), "type.rpc.mutation.struct");
+    const auto field_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(field_type.at("entityId").string(), "field.rpc.mutation.first");
+    const auto field_comment = service().handle(
+        "source/setComment", object({{"symbolId", "field.rpc.mutation.first"}, {"comment", "Updated field comment"}}));
+    EXPECT_EQ(field_comment.at("entityId").string(), "field.rpc.mutation.first");
+    const auto field_rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "field.rpc.mutation.first"}, {"newName", "primary"}}));
+    EXPECT_EQ(field_rename.at("entityId").string(), "field.rpc.mutation.first");
+    const auto pointer_field = service().handle(
+        "source/setSymbolType",
+        object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.rpc.mutation.pointer"}}));
+    EXPECT_EQ(pointer_field.at("entityId").string(), "field.rpc.mutation.first");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}))
+                  .at("fields")
+                  .array()
+                  .front()
+                  .at("typeId")
+                  .string(),
+              "type.rpc.mutation.pointer");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}))
+                  .at("fields")
+                  .array()
+                  .front()
+                  .at("typeName")
+                  .string(),
+              "RpcMutationStruct*");
+    const auto array_field =
+        service().handle("source/setSymbolType",
+                         object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.rpc.mutation.array"}}));
+    EXPECT_EQ(array_field.at("entityId").string(), "field.rpc.mutation.first");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}))
+                  .at("fields")
+                  .array()
+                  .front()
+                  .at("typeId")
+                  .string(),
+              "type.rpc.mutation.array");
+    const auto final_field_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", "field.rpc.mutation.first"}, {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(final_field_type.at("entityId").string(), "field.rpc.mutation.first");
+
+    const auto typedef_type =
+        service().handle("source/setSymbolType", object({{"symbolId", "type.rpc.mutation.typedef"},
+                                                         {"targetKind", "typedef"},
+                                                         {"ownerTypeId", "type.rpc.mutation.typedef"},
+                                                         {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(typedef_type.at("entityId").string(), "type.rpc.mutation.typedef");
+    EXPECT_EQ(
+        service().handle("type/get", object({{"typeId", "type.rpc.mutation.typedef"}})).at("targetTypeId").string(),
+        "type.uint64");
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setEnumValue",
+                                    object({{"symbolId", "enum.rpc.mutation.zero"}, {"value", "7"}}));
+        },
+        -32602, "already exists");
+    const auto enum_value =
+        service().handle("source/setEnumValue", object({{"symbolId", "enum.rpc.mutation.zero"}, {"value", "9"}}));
+    EXPECT_EQ(enum_value.at("entityId").string(), "enum.rpc.mutation.zero");
+    const auto enum_comment = service().handle(
+        "source/setComment", object({{"symbolId", "enum.rpc.mutation.zero"}, {"comment", "Updated enum comment"}}));
+    EXPECT_EQ(enum_comment.at("entityId").string(), "enum.rpc.mutation.zero");
+    const auto enum_rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "enum.rpc.mutation.zero"}, {"newName", "ZeroValue"}}));
+    EXPECT_EQ(enum_rename.at("entityId").string(), "enum.rpc.mutation.zero");
+
+    const auto parameter_type = service().handle(
+        "source/setSymbolType", object({{"symbolId", "parameter.rpc.mutation.value"}, {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(parameter_type.at("entityId").string(), "parameter.rpc.mutation.value");
+    const auto parameter_comment = service().handle(
+        "source/setComment", object({{"symbolId", "parameter.rpc.mutation.value"}, {"comment", "Updated parameter"}}));
+    EXPECT_EQ(parameter_comment.at("entityId").string(), "parameter.rpc.mutation.value");
+    const auto parameter_rename = service().handle(
+        "source/renameSymbol", object({{"symbolId", "parameter.rpc.mutation.value"}, {"newName", "inputValue"}}));
+    EXPECT_EQ(parameter_rename.at("entityId").string(), "parameter.rpc.mutation.value");
+    const auto return_type =
+        service().handle("source/setSymbolType", object({{"symbolId", "type.rpc.mutation.signature"},
+                                                         {"targetKind", "return-type"},
+                                                         {"ownerTypeId", "type.rpc.mutation.signature"},
+                                                         {"newTypeId", "type.uint64"}}));
+    EXPECT_EQ(return_type.at("entityId").string(), "type.rpc.mutation.signature");
+
+    const auto refreshed = service().handle("source/refreshEntity", object({{"entityId", "type.rpc.mutation.struct"}}));
+    EXPECT_EQ(refreshed.at("entityId").string(), "type.rpc.mutation.struct");
+    const auto detail = service().handle("type/get", object({{"typeId", "type.rpc.mutation.struct"}}));
+    EXPECT_EQ(detail.at("name").string(), "RpcMutationStruct");
+    EXPECT_EQ(detail.at("comment").string(), "Mutation test comment");
+    EXPECT_EQ(detail.at("fields").array().front().at("typeId").string(), "type.uint64");
+    EXPECT_EQ(detail.at("fields").array().front().at("name").string(), "primary");
+    EXPECT_EQ(service()
+                  .handle("type/get", object({{"typeId", "type.rpc.mutation.signature"}}))
+                  .at("functionSignature")
+                  .at("returnTypeId")
+                  .string(),
+              "type.uint64");
+}
+} // namespace
+} // namespace recode::runtime::rpc::tests

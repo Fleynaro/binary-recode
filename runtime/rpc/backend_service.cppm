@@ -1,7 +1,7 @@
-// Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services, and
-// prepares bounded snapshot ABI candidates from analyzed metadata or identity-matched PDB procedure/member records.
-// Snapshot target facts stay private here because only RPC orchestration combines project facts into recorder schemas.
-// It owns transport-to-domain validation and serialization while coordinators and providers own runtime behavior.
+// Module Purpose: Composes project lifecycle, analysis, debugger, and endpoint collaborators behind JSON-RPC.
+// It owns process state, query projection, request serialization, and lifecycle callbacks while focused service modules
+// own source-RPC adaptation, trace DTO mapping, and trace-test snapshot orchestration.
+// Transport validation remains at the boundary; coordinators and providers own runtime behavior.
 export module recode.runtime.rpc.backend_service;
 
 import recode.core;
@@ -12,36 +12,31 @@ import recode.observability.telemetry;
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.protocol.methods;
+import recode.runtime.storage.cache_budget;
+import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.rpc.service.listing_row;
 import recode.runtime.rpc.service.listing;
 import recode.runtime.rpc.service.functions;
-import recode.runtime.rpc.service.types;
 import recode.runtime.rpc.service.analysis;
+import recode.runtime.rpc.service.backend_state;
+import recode.runtime.rpc.service.backend_source_rpc;
 import recode.runtime.rpc.service.events;
 import recode.runtime.rpc.service.project;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.search;
-import recode.runtime.rpc.service.source.type_rendering;
-import recode.runtime.rpc.service.source.artifact_change_set;
-import recode.runtime.rpc.service.source.generated_global_symbol;
-import recode.runtime.rpc.service.source.generated_function_artifact;
-import recode.runtime.rpc.service.source.function_artifact_builder;
-import recode.runtime.rpc.service.source.text_builder;
-import recode.runtime.rpc.service.source.mutations;
+import recode.runtime.rpc.service.task_queue;
+import recode.runtime.rpc.service.decompilation_index;
+import recode.runtime.rpc.service.trace_recording_rpc;
+import recode.runtime.rpc.service.trace_test_snapshot_rpc;
+import recode.runtime.rpc.service.pcode_snapshot_rpc;
 import recode.runtime.rpc.service.source.generated_source_repository;
-import recode.runtime.rpc.service.source.mapping;
-import recode.runtime.rpc.service.source.resolution;
 import recode.runtime.rpc.service.source.tree;
+import recode.services.migrators.ghidra.gzf.project_migrator;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
-import recode.runtime.rpc.snapshot_abi;
 import recode.runtime.rpc.trace_recording;
 import recode.runtime.rpc.analyzer_test_fixture;
 import recode.service.debugger.win_ttd.recorder;
-import recode.service.debugger.win_ttd;
-import recode.service.test_snapshots.high_pcode_schema;
-import recode.service.test_snapshots.snapshot_json;
-import analyzer_pdb_universal;
 import pe_loader;
 import analyzer;
 import std;
@@ -52,24 +47,21 @@ namespace core = recode::core;
 namespace legacy = recode::analyzer;
 namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
+namespace storage = recode::runtime::storage;
 namespace telemetry = recode::observability::telemetry;
-namespace trace_model = recode::core::trace_recording;
 namespace ttd_recorder = recode::services::debugger::win_ttd::recorder;
-namespace win_ttd = recode::services::debugger::win_ttd;
-namespace test_snapshots = recode::services::test_snapshots;
-namespace runtime_snapshot_abi = recode::runtime::rpc::snapshot_abi;
-namespace pdb_universal = recode::pdb::universal;
 // The PE loader intentionally exports the portable namespace `pe` at module scope.
 namespace pe = ::pe;
 namespace source = recode::runtime::rpc::service::source;
+namespace ghidra_gzf = recode::services::migrators::ghidra::gzf;
 using recode::runtime::rpc::TraceRecordingCoordinator;
 using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::EventsRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
 using recode::runtime::rpc::service::FunctionRpcService;
-using recode::runtime::rpc::service::HypothesisSnapshotLeaseRegistry;
 using recode::runtime::rpc::service::listing_row_address;
 using recode::runtime::rpc::service::ListingRow;
+using recode::runtime::rpc::service::ListingUnknownSpan;
 using recode::runtime::rpc::service::ListingRpcContext;
 using recode::runtime::rpc::service::ListingRpcService;
 using recode::runtime::rpc::service::ProjectRpcContext;
@@ -80,585 +72,70 @@ using recode::runtime::rpc::service::RuntimePatchFunctionSource;
 using recode::runtime::rpc::service::RuntimePatchImplementation;
 using recode::runtime::rpc::service::SearchRpcContext;
 using recode::runtime::rpc::service::SearchRpcService;
-using recode::runtime::rpc::service::TypeRpcContext;
-using recode::runtime::rpc::service::TypeRpcService;
+using recode::runtime::rpc::service::TaskQueueRpcService;
+using recode::runtime::rpc::service::DecompilationIndexRpcService;
 using recode::runtime::rpc::service::WorkspaceSnapshot;
-using recode::runtime::rpc::service::source::ArtifactChangeSet;
-using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
-using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
-using recode::runtime::rpc::service::source::SourceResolutionContext;
-using recode::runtime::rpc::service::source::SourceResolutionService;
-using recode::runtime::rpc::service::source::TypeRendering;
 
 } // namespace recode::runtime::rpc
 
-namespace recode::runtime::rpc {
-namespace {
-
-namespace snapshot_facts {
-
-/// Describes canonical analyzed type details needed while the RPC layer builds a snapshot schema.
-/// This is kept private to backend orchestration because no service or provider consumes the unresolved ABI facts.
-struct SnapshotAbiTypeFacts {
-    /// Resolved primitive, aggregate, or pointer kind from the analyzed type graph.
-    core::DataTypeKind kind{core::DataTypeKind::unknown};
-    /// Exact argument or return width from the analyzed type catalog, in bytes.
-    std::uint32_t size{};
-    /// Signedness used when interpreting scalar bytes described by this type.
-    bool signed_value{};
-    /// Resolved immediate pointee kind used to size pointer-reachable objects.
-    core::DataTypeKind pointee_kind{core::DataTypeKind::unknown};
-    /// Immediate pointee width in bytes; schema preparation separately bounds discovered objects.
-    std::uint32_t pointee_size{};
-    /// Required alignment of the immediate pointee type when the analyzed descriptor provides it.
-    std::uint32_t pointee_alignment{};
-    /// Signedness used when interpreting scalar bytes reached through this pointer.
-    bool pointee_signed{};
-    /// Stable analyzed identity of the immediate pointee type.
-    std::string pointee_fingerprint;
-};
-
-/// Supplies one same-image or imported function ABI candidate for a discovered call boundary.
-struct SnapshotCallTargetFacts {
-    /// Stable module-relative identity; imported targets use the caller image's import-slot RVA.
-    core::SnapshotFunctionIdentity identity;
-    /// Canonical callee signature whose storage locations describe supported arguments and returns.
-    core::FunctionSignature signature;
-    /// Resolved parameter facts in the callee signature's ordinal order.
-    std::vector<SnapshotAbiTypeFacts> parameter_types;
-    /// Resolved callee return facts, including void when the target has no return value.
-    SnapshotAbiTypeFacts return_type;
-    /// Original PE import module for imported targets; empty for same-image candidates.
-    std::string external_module;
-    /// Exact PE import symbol for imported targets; empty for same-image candidates.
-    std::string external_symbol;
-};
-
-/// Bundles the analyzed function and candidate callee facts used only to prepare its snapshot schema.
-struct SnapshotTargetFacts {
-    /// Canonical analyzed function, including its stable project identity and signature.
-    core::FunctionSnapshot function;
-    /// Stable module-relative identity used to construct schema address selectors.
-    core::SnapshotFunctionIdentity identity;
-    /// Target architecture identifier required by the snapshot ABI schema.
-    std::string architecture;
-    /// Target pointer width in bits.
-    std::uint8_t pointer_width{};
-    /// Calling convention identifier from the analyzed function signature.
-    std::string calling_convention;
-    /// Resolved parameter facts in function signature ordinal order.
-    std::vector<SnapshotAbiTypeFacts> parameter_types;
-    /// Resolved function return facts, including void.
-    SnapshotAbiTypeFacts return_type;
-    /// Same-image and imported ABI candidates used to resolve callee schema boundaries.
-    std::vector<SnapshotCallTargetFacts> call_targets;
-    /// Backend-resolved directory where generated test snapshot artifacts are stored.
-    std::filesystem::path snapshot_directory;
-};
-
-} // namespace snapshot_facts
-
-/// Binds a supported PDB source spelling to the bounded ABI descriptor consumed by the TTD validator.
-struct SnapshotPdbType {
-    /// Synthetic stable identifier used only in the generated snapshot signature, never persisted as a project type.
-    core::DataTypeId type_id;
-    /// Width, signedness, and immediate pointee facts proven by the PDB spelling and type table.
-    snapshot_facts::SnapshotAbiTypeFacts abi_type;
-};
-
-/// Removes source qualifiers and aggregate keywords that do not change a value's Windows x64 storage shape.
-/// @param spelling Type spelling decoded from a bounded CodeView record.
-/// @return A trimmed spelling with leading or trailing const/volatile and class/struct/enum keywords removed.
-[[nodiscard]] std::string normalize_pdb_type_spelling(std::string_view spelling) {
-    std::string result{spelling};
-    const auto trim = [&] {
-        const auto first = result.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos) {
-            result.clear();
-            return;
-        }
-        result.erase(0U, first);
-        const auto last = result.find_last_not_of(" \t\r\n");
-        result.erase(last + 1U);
-    };
-    trim();
-    bool changed = true;
-    // Remove only complete leading or trailing qualifiers and aggregate keywords; keep pointer punctuation intact.
-    while (changed && !result.empty()) {
-        changed = false;
-        for (const auto prefix : {std::string_view{"const "}, std::string_view{"volatile "},
-                                  std::string_view{"class "}, std::string_view{"struct "},
-                                  std::string_view{"enum "}}) {
-            if (result.starts_with(prefix)) {
-                result.erase(0U, prefix.size());
-                trim();
-                changed = true;
-                break;
-            }
-        }
-        for (const auto suffix : {std::string_view{" const"}, std::string_view{" volatile"}}) {
-            if (result.ends_with(suffix)) {
-                result.erase(result.size() - suffix.size());
-                trim();
-                changed = true;
-                break;
-            }
-        }
-    }
-    return result;
-}
-
-/// Resolves one PDB scalar or one-level pointer to a bounded ABI shape without guessing aggregate-by-value layout.
-/// @param spelling Return or parameter type spelling from a CodeView member signature.
-/// @param pdb Parsed PDB type table used only to size pointers to named aggregates.
-/// @return A synthetic type identity and ABI facts, or no value for unknown, nested, function, or aggregate values.
-[[nodiscard]] std::optional<SnapshotPdbType> snapshot_pdb_type(std::string_view spelling,
-                                                               const pdb_universal::PdbFile& pdb) {
-    auto normalized = normalize_pdb_type_spelling(spelling);
-    const bool pointer = normalized.ends_with('*');
-    std::string base = pointer ? normalize_pdb_type_spelling(
-                                     std::string_view{normalized}.substr(0U, normalized.size() - 1U))
-                               : normalized;
-    if (base.empty() || base.find('*') != std::string::npos)
-        return std::nullopt;
-
-    // Windows x64 uses LLP64 widths, so `long` remains four bytes even though the target process is 64-bit.
-    const auto scalar = [](std::string_view name) -> std::optional<snapshot_facts::SnapshotAbiTypeFacts> {
-        using Kind = core::DataTypeKind;
-        if (name == "void")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::void_type};
-        if (name == "bool")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::boolean, .size = 1U};
-        if (name == "char" || name == "signed char")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
-                                                              .size = 1U,
-                                                              .signed_value = true};
-        if (name == "unsigned char" || name == "byte")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 1U};
-        if (name == "short" || name == "short int" || name == "signed short" || name == "signed short int")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
-                                                              .size = 2U,
-                                                              .signed_value = true};
-        if (name == "unsigned short" || name == "unsigned short int" || name == "wchar_t" ||
-            name == "char16_t")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 2U};
-        if (name == "int" || name == "signed" || name == "signed int" || name == "long" ||
-            name == "long int" || name == "__int32")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
-                                                              .size = 4U,
-                                                              .signed_value = true};
-        if (name == "unsigned" || name == "unsigned int" || name == "unsigned long" ||
-            name == "unsigned long int" || name == "unsigned __int32" || name == "char32_t")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 4U};
-        if (name == "long long" || name == "long long int" || name == "__int64" || name == "int64_t")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
-                                                              .size = 8U,
-                                                              .signed_value = true};
-        if (name == "unsigned long long" || name == "unsigned __int64" || name == "uint64_t")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 8U};
-        if (name == "float")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::floating_point, .size = 4U};
-        if (name == "double")
-            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::floating_point, .size = 8U};
-        return std::nullopt;
-    };
-
-    if (pointer) {
-        auto pointee = scalar(base);
-        if (!pointee || pointee->kind == core::DataTypeKind::void_type) {
-            // PDBs may list a zero-sized forward declaration before the complete type; choose only bounded layout
-            // evidence so that pointer capture never silently falls back to an unknown-sized aggregate.
-            const auto aggregate = std::ranges::find_if(pdb.types, [&](const pdb_universal::PdbType& candidate) {
-                return candidate.name == base && candidate.size > 0U && candidate.size <= 64U * 1024U &&
-                       (candidate.kind == "struct" || candidate.kind == "union" || candidate.kind == "enum");
-            });
-            if (aggregate == pdb.types.end())
-                return std::nullopt;
-            const auto kind = aggregate->kind == "struct" ? core::DataTypeKind::structure
-                              : aggregate->kind == "union" ? core::DataTypeKind::union_type
-                              : aggregate->kind == "enum"  ? core::DataTypeKind::enumeration
-                                                             : core::DataTypeKind::unknown;
-            if (kind == core::DataTypeKind::unknown)
-                return std::nullopt;
-            pointee = snapshot_facts::SnapshotAbiTypeFacts{.kind = kind, .size = aggregate->size};
-        }
-        if (pointee->size == 0U || pointee->size > 64U * 1024U)
-            return std::nullopt;
-        return SnapshotPdbType{
-            .type_id = core::DataTypeId{"undefined8"},
-            .abi_type = snapshot_facts::SnapshotAbiTypeFacts{
-                .kind = core::DataTypeKind::pointer,
-                .size = 8U,
-                .pointee_kind = pointee->kind,
-                .pointee_size = pointee->size,
-                .pointee_alignment = std::has_single_bit(pointee->size) ? pointee->size : 1U,
-                .pointee_signed = pointee->signed_value,
-                .pointee_fingerprint = "pdb." + base,
-            },
-        };
-    }
-
-    if (auto value = scalar(base)) {
-        if (value->kind != core::DataTypeKind::void_type && value->size == 0U)
-            return std::nullopt;
-        // Keep exact CodeView integer signedness in the snapshot fingerprint instead of reducing it to a width-only
-        // `undefinedN` placeholder; these primitive identities are registered for every supported integer width.
-        auto type_id = "undefined" + std::to_string(value->size);
-        if (value->kind == core::DataTypeKind::signed_integer ||
-            value->kind == core::DataTypeKind::unsigned_integer) {
-            const auto prefix = value->kind == core::DataTypeKind::signed_integer ? "type.int" : "type.uint";
-            type_id = std::string{prefix} + std::to_string(value->size);
-        }
-        return SnapshotPdbType{.type_id = core::DataTypeId{std::move(type_id)}, .abi_type = *value};
-    }
-    const auto named_type = std::ranges::find_if(pdb.types, [&](const pdb_universal::PdbType& candidate) {
-        return candidate.name == base && candidate.kind == "enum" && candidate.size > 0U && candidate.size <= 8U;
-    });
-    if (named_type != pdb.types.end())
-        return SnapshotPdbType{
-            .type_id = core::DataTypeId{"undefined" + std::to_string(named_type->size)},
-            .abi_type = snapshot_facts::SnapshotAbiTypeFacts{
-                .kind = core::DataTypeKind::enumeration,
-                .size = named_type->size,
-            },
-        };
-    return std::nullopt;
-}
-
-/// Recovers bounded identity-matched same-image function ABIs from a sibling RSDS PDB.
-/// @param binary PE image whose CodeView identity is authoritative for the selected PDB.
-/// @param module Stable filename stored in snapshot function identities.
-/// @param expected_image_base Preferred image base used by the canonical project view.
-/// @param selected_entry Optional exact RVA to recover when only one root signature is needed.
-/// @param selected_code_extent Optional output for the selected root's bounded code extent from PDB or PE metadata.
-/// @param include_member_receiver Whether to materialize a PDB-sized receiver for a root or resolved direct call.
-/// @return Bounded scalar/pointer direct and member call targets; malformed, missing, mismatched, or unsupported
-/// records are omitted without changing the project model.
-[[nodiscard]] std::vector<snapshot_facts::SnapshotCallTargetFacts>
-snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string& module,
-                          std::uint64_t expected_image_base,
-                          std::optional<std::uint64_t> selected_entry = std::nullopt,
-                          std::uint32_t* selected_code_extent = nullptr,
-                          bool include_member_receiver = false) {
-    auto image = pe::PeLoader::load_file(binary);
-    if (!image || image->optional_header().image_base != expected_image_base)
-        return {};
-    if (selected_entry && selected_code_extent != nullptr) {
-        // Exported/public PDB symbols can identify a root RVA without carrying a procedure type record or code size.
-        // Prefer an exact PE exception-directory range when the function has unwind metadata.
-        const auto runtime_function = std::ranges::find_if(image->exception_functions(), [&](const auto& candidate) {
-            return candidate.begin_rva == *selected_entry && candidate.end_rva > candidate.begin_rva;
-        });
-        if (runtime_function != image->exception_functions().end())
-            *selected_code_extent = runtime_function->end_rva - runtime_function->begin_rva;
-    }
-    const auto code_view_entry = std::ranges::find_if(image->debug_entries(), [](const auto& entry) {
-        return entry.type == pe::DebugType::code_view && entry.code_view && entry.code_view->valid &&
-               entry.code_view->signature == "RSDS" && entry.code_view->identifier.size() == 16U;
-    });
-    if (code_view_entry == image->debug_entries().end())
-        return {};
-
-    // Use only a sibling PDB selected by the embedded basename; opening an arbitrary path from the PE would turn
-    // untrusted debug metadata into an unrestricted local-file read.
-    const auto embedded_name = std::filesystem::path{code_view_entry->code_view->path}.filename();
-    const auto pdb_path = binary.parent_path() /
-                          (embedded_name.empty() ? binary.filename().replace_extension(".pdb") : embedded_name);
-    std::error_code path_error;
-    if (!std::filesystem::is_regular_file(pdb_path, path_error) || path_error)
-        return {};
-    const auto parsed = pdb_universal::PdbReader::parse(pdb_path);
-    if (!parsed || parsed->identity.age != code_view_entry->code_view->age ||
-        !std::ranges::equal(code_view_entry->code_view->identifier, parsed->identity.guid))
-        return {};
-
-    if (selected_entry && selected_code_extent != nullptr && *selected_code_extent == 0U) {
-        // A leaf export may have only an S_PUB32 record and no unwind row. Bound its decode window by the next
-        // executable PDB entry in the same PE section; exact procedure extents below replace this fallback when
-        // available, while the decoder can still stop early on an undecodable padding byte.
-        const auto& image_sections = image->sections();
-        std::optional<std::uint16_t> root_section_number;
-        for (std::size_t index = 0U; index < image_sections.size(); ++index) {
-            const auto& section = image_sections[index];
-            if ((section.characteristics & pe::section_characteristics::memory_execute) != 0U &&
-                *selected_entry >= section.virtual_address &&
-                *selected_entry - section.virtual_address < section.loaded_size) {
-                root_section_number = static_cast<std::uint16_t>(index + 1U);
-                break;
-            }
-        }
-        if (root_section_number) {
-            auto next_code_entry = std::numeric_limits<std::uint64_t>::max();
-            for (const auto& symbol : parsed->symbols) {
-                if (symbol.section != *root_section_number || (!symbol.function && symbol.kind != "public"))
-                    continue;
-                const auto& section = image_sections[symbol.section - 1U];
-                if ((section.characteristics & pe::section_characteristics::memory_execute) == 0U ||
-                    symbol.offset >= section.loaded_size)
-                    continue;
-                const auto candidate_rva = static_cast<std::uint64_t>(section.virtual_address) + symbol.offset;
-                if (candidate_rva > *selected_entry)
-                    next_code_entry = std::min(next_code_entry, candidate_rva);
-            }
-            if (next_code_entry != std::numeric_limits<std::uint64_t>::max() &&
-                next_code_entry - *selected_entry <= 1024U * 1024U)
-                *selected_code_extent = static_cast<std::uint32_t>(next_code_entry - *selected_entry);
-        }
-    }
-
-    std::vector<snapshot_facts::SnapshotCallTargetFacts> call_targets;
-    std::set<std::uint64_t> included_rvas;
-    const auto& sections = image->sections();
-    // Builds one bounded callable ABI row from `symbol`, `return_spelling`, and `parameter_spellings`;
-    // `member_function` selects member ABI behavior, and `receiver_spelling` supplies the hidden receiver only when
-    // `include_member_receiver` is true. Unsupported records or types leave the target list unchanged.
-    auto append_target = [&](const pdb_universal::PdbSymbol& symbol, const std::string& return_spelling,
-                             const std::vector<std::string>& parameter_spellings, bool member_function,
-                             std::string_view receiver_spelling = {}) {
-        // Exclude linker metadata and non-executable ranges before translating PDB section offsets into snapshot RVAs.
-        if (!symbol.function || symbol.section == 0U || symbol.section > sections.size())
-            return;
-        const auto& section = sections[symbol.section - 1U];
-        if ((section.characteristics & pe::section_characteristics::memory_execute) == 0U ||
-            symbol.offset >= section.loaded_size ||
-            (symbol.size != 0U && symbol.size > section.loaded_size - symbol.offset))
-            return;
-        const auto rva = static_cast<std::uint64_t>(section.virtual_address) + symbol.offset;
-        if (selected_entry && rva != *selected_entry)
-            return;
-        if (selected_entry && selected_code_extent != nullptr && rva < image->optional_header().size_of_image &&
-            symbol.size > 0U &&
-            symbol.size <= image->optional_header().size_of_image - rva)
-            *selected_code_extent = symbol.size;
-        if (rva >= image->optional_header().size_of_image || included_rvas.contains(rva))
-            return;
-
-        auto return_type = snapshot_pdb_type(return_spelling, *parsed);
-        if (!return_type)
-            return;
-        core::FunctionSignature signature;
-        // LF_MFUNCTION proves the hidden receiver, while LF_PROCEDURE describes only explicit arguments.
-        // Windows x64 uses one register convention for both source-level calling conventions.
-        signature.calling_convention = core::CallingConvention{"windows-x64", {}};
-        signature.this_call = member_function;
-        signature.return_type = return_type->type_id;
-        std::vector<snapshot_facts::SnapshotAbiTypeFacts> parameter_types;
-        const bool explicit_member_receiver = member_function && include_member_receiver;
-        parameter_types.reserve(parameter_spellings.size() + static_cast<std::size_t>(explicit_member_receiver));
-        if (explicit_member_receiver) {
-            const auto receiver_type = snapshot_pdb_type(receiver_spelling, *parsed);
-            if (!receiver_type || receiver_type->abi_type.kind != core::DataTypeKind::pointer)
-                return;
-            signature.parameters.push_back(core::FunctionParameter{
-                .name = "this",
-                .type = receiver_type->type_id,
-                .ordinal = 0U,
-            });
-            parameter_types.push_back(receiver_type->abi_type);
-        }
-        bool supported = true;
-        for (std::size_t ordinal = 0U; ordinal < parameter_spellings.size(); ++ordinal) {
-            const auto parameter_type = snapshot_pdb_type(parameter_spellings[ordinal], *parsed);
-            if (!parameter_type || parameter_type->abi_type.kind == core::DataTypeKind::void_type) {
-                supported = false;
-                break;
-            }
-            signature.parameters.push_back(core::FunctionParameter{
-                .name = std::format("arg{}", ordinal),
-                .type = parameter_type->type_id,
-                .ordinal = static_cast<std::uint32_t>(ordinal + static_cast<std::size_t>(explicit_member_receiver)),
-            });
-            parameter_types.push_back(parameter_type->abi_type);
-        }
-        if (!supported)
-            return;
-        // Prefer member evidence when aliases share an RVA; it is the only record that proves the implicit receiver.
-        included_rvas.insert(rva);
-        call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
-            .identity = {module, rva},
-            .signature = std::move(signature),
-            .parameter_types = std::move(parameter_types),
-            .return_type = return_type->abi_type,
-        });
-    };
-
-    // Resolve members first because an ordinary alias at the same RVA cannot express its hidden receiver.
-    for (const auto& symbol : parsed->symbols) {
-        if (call_targets.size() == 16384U)
-            break;
-        const auto member = parsed->member_function_signature(symbol.type_index);
-        if (!member || member->class_type.empty() || member->variadic || member->has_this_adjustment)
-            continue;
-        append_target(symbol, member->return_type, member->parameter_types, true, member->this_type);
-        if (selected_entry && !call_targets.empty())
-            return call_targets;
-    }
-    for (const auto& symbol : parsed->symbols) {
-        if (call_targets.size() == 16384U)
-            break;
-        // Do not reinterpret an unsupported member record as a normal procedure and lose its receiver contract.
-        if (parsed->member_function_signature(symbol.type_index))
-            continue;
-        const auto procedure = parsed->procedure_abi_signature(symbol.type_index);
-        if (!procedure || procedure->variadic)
-            continue;
-        append_target(symbol, procedure->return_type, procedure->parameter_types, false);
-        if (selected_entry && !call_targets.empty())
-            return call_targets;
-    }
-    return call_targets;
-}
-
-/// Describes allowlisted Kernel32 imports at their image-local IAT slots so replay can verify each API boundary.
-/// @param binary PE image whose parsed import directory supplies the IAT slot and requested DLL/export names.
-/// @param expected_image_base Preferred image base used by the canonical analysis view.
-/// @return Bounded ABI candidates for supported Kernel32 APIs, or an empty vector when the PE identity is stale.
-/// @post Imported identities retain the IAT RVA but no loaded-module name; replay resolves the forwarded export.
-[[nodiscard]] std::vector<snapshot_facts::SnapshotCallTargetFacts>
-snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std::uint64_t expected_image_base) {
-    auto image = pe::PeLoader::load_file(binary);
-    if (!image || image->optional_header().image_base != expected_image_base)
-        return {};
-
-    const auto normalize_name = [](std::string value) {
-        value = std::filesystem::path{std::move(value)}.filename().string();
-        for (char& character : value)
-            if (character >= 'A' && character <= 'Z')
-                character = static_cast<char>(character - 'A' + 'a');
-        return value;
-    };
-    std::vector<snapshot_facts::SnapshotCallTargetFacts> call_targets;
-    std::set<std::uint64_t> included_iat_rvas;
-    for (const auto& descriptor : image->imports()) {
-        const auto imported_module = normalize_name(descriptor.dll_name);
-        if (imported_module != "kernel32.dll" && imported_module != "kernelbase.dll")
-            continue;
-        for (const auto& symbol : descriptor.symbols) {
-            if (symbol.name.empty() || symbol.iat_slot_rva >= image->optional_header().size_of_image ||
-                !included_iat_rvas.insert(symbol.iat_slot_rva).second)
-                continue;
-
-            core::FunctionSignature signature;
-            signature.calling_convention = core::CallingConvention{"windows-x64", {}};
-            std::vector<snapshot_facts::SnapshotAbiTypeFacts> parameter_types;
-            snapshot_facts::SnapshotAbiTypeFacts return_type{.kind = core::DataTypeKind::void_type};
-            const auto add_parameter = [&](std::string name, std::string type_id,
-                                           snapshot_facts::SnapshotAbiTypeFacts abi_type,
-                                           std::uint64_t register_offset) {
-                const auto ordinal = static_cast<std::uint32_t>(parameter_types.size());
-                signature.parameters.push_back(core::FunctionParameter{
-                    .name = std::move(name),
-                    .type = core::DataTypeId{std::move(type_id)},
-                    .storage = {core::StorageLocation{"register", register_offset, abi_type.size}},
-                    .ordinal = ordinal,
-                });
-                parameter_types.push_back(std::move(abi_type));
-            };
-            const auto unsigned_4 = snapshot_facts::SnapshotAbiTypeFacts{
-                .kind = core::DataTypeKind::unsigned_integer, .size = 4U};
-            const auto unsigned_8 = snapshot_facts::SnapshotAbiTypeFacts{
-                .kind = core::DataTypeKind::unsigned_integer, .size = 8U};
-            const auto signed_4 = snapshot_facts::SnapshotAbiTypeFacts{
-                .kind = core::DataTypeKind::signed_integer, .size = 4U, .signed_value = true};
-            const auto normalized_symbol = normalize_name(symbol.name);
-            if (normalized_symbol == "gettickcount" || normalized_symbol == "getcurrentprocessid" ||
-                normalized_symbol == "getcurrentthreadid") {
-                signature.return_type = core::DataTypeId{"undefined4"};
-                signature.return_storage = {core::StorageLocation{"register", 0U, 4U}};
-                return_type = unsigned_4;
-            } else if (normalized_symbol == "gettickcount64") {
-                signature.return_type = core::DataTypeId{"undefined8"};
-                signature.return_storage = {core::StorageLocation{"register", 0U, 8U}};
-                return_type = unsigned_8;
-            } else if (normalized_symbol == "muldiv") {
-                add_parameter("nNumber", "undefined4", signed_4, 8U);
-                add_parameter("nNumerator", "undefined4", signed_4, 16U);
-                add_parameter("nDenominator", "undefined4", signed_4, 32U);
-                signature.return_type = core::DataTypeId{"undefined4"};
-                signature.return_storage = {core::StorageLocation{"register", 0U, 4U}};
-                return_type = signed_4;
-            } else if (normalized_symbol == "getsystemtimeasfiletime") {
-                // FILETIME has two DWORD fields, so its output extent remains exactly eight bytes.
-                add_parameter("lpSystemTimeAsFileTime", "undefined8",
-                              snapshot_facts::SnapshotAbiTypeFacts{
-                                  .kind = core::DataTypeKind::pointer,
-                                  .size = 8U,
-                                  .pointee_kind = core::DataTypeKind::structure,
-                                  .pointee_size = 8U,
-                                  .pointee_alignment = 4U,
-                                  .pointee_fingerprint = "type.FILETIME",
-                              },
-                              8U);
-                signature.return_type = core::DataTypeId{"type.void"};
-            } else if (normalized_symbol == "localalloc") {
-                add_parameter("uFlags", "undefined4", unsigned_4, 8U);
-                add_parameter("uBytes", "undefined8", unsigned_8, 16U);
-                signature.return_type = core::DataTypeId{"undefined8"};
-                signature.return_storage = {core::StorageLocation{"register", 0U, 8U}};
-                return_type = snapshot_facts::SnapshotAbiTypeFacts{
-                    .kind = core::DataTypeKind::pointer,
-                    .size = 8U,
-                    // Replay replaces this minimum byte view with the size proven by LocalAlloc's second argument.
-                    .pointee_kind = core::DataTypeKind::unsigned_integer,
-                    .pointee_size = 1U,
-                    .pointee_alignment = 1U,
-                    .pointee_fingerprint = "type.uint1",
-                };
-            } else {
-                continue;
-            }
-            call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
-                .identity = {"", symbol.iat_slot_rva},
-                .signature = std::move(signature),
-                .parameter_types = std::move(parameter_types),
-                .return_type = std::move(return_type),
-                .external_module = descriptor.dll_name,
-                .external_symbol = symbol.name,
-            });
-        }
-    }
-    return call_targets;
-}
-
-/// Resolves an analyzed image-relative entry against the module's actual TTD load base.
-/// @param session Open replay session whose module list describes the trace's current process address space.
-/// @param module_name Stable executable module basename stored with the analyzed function.
-/// @param relative_entry PE image-relative entry from project analysis.
-/// @return Runtime instruction address used for trace breakpoints and invocation discovery.
-/// @errors Returns provider errors, resource_mismatch when the image is absent, or invalid_argument for an out-of-image
-/// entry or address overflow.
-[[nodiscard]] core::Result<core::Address>
-resolve_snapshot_runtime_entry(core::contracts::IBaseDebugSession& session, std::string_view module_name,
-                               std::uint64_t relative_entry) {
-    const auto modules = session.modules();
-    if (!modules)
-        return std::unexpected(modules.error());
-    const auto normalize = [](std::string value) {
-        value = std::filesystem::path{std::move(value)}.filename().string();
-        std::ranges::transform(value, value.begin(), [](unsigned char character) {
-            return static_cast<char>(std::tolower(character));
-        });
-        return value;
-    };
-    const auto normalized_name = normalize(std::string{module_name});
-    const auto module = std::ranges::find_if(*modules, [&](const auto& candidate) {
-        return normalize(candidate.name) == normalized_name;
-    });
-    if (module == modules->end())
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                 "The selected executable module is not loaded in the TTD trace."));
-    if (relative_entry >= module->size ||
-        relative_entry > std::numeric_limits<std::uint64_t>::max() - module->base.offset)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                 "The analyzed function entry falls outside the loaded TTD module."));
-    return core::Address{module->base.space, module->base.offset + relative_entry};
-}
-
-} // namespace
-} // namespace recode::runtime::rpc
 
 export namespace recode::runtime::rpc {
+
+/// Owns the normalized NDJSON interchange file until its bytes have been copied into project storage.
+class MigrationSnapshotFile final {
+public:
+    /// Creates a unique temporary snapshot filename without reusing caller-owned data.
+    /// @return Owned temporary path, or a filesystem diagnostic when no safe name can be reserved.
+    [[nodiscard]] static core::Result<MigrationSnapshotFile> create() {
+        std::error_code error;
+        const auto directory = std::filesystem::temp_directory_path(error);
+        if (error)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to locate a temporary directory for migration output"));
+        std::random_device entropy;
+        const auto token = (static_cast<std::uint64_t>(entropy()) << 32U) ^ entropy() ^
+                           static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        auto path = directory / ("recode-migration-" + std::to_string(token) + ".ndjson");
+        if (std::filesystem::exists(path, error) || error)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to reserve a unique temporary migration snapshot"));
+        return MigrationSnapshotFile{std::move(path)};
+    }
+
+    /// Removes only the unique normalized snapshot owned by this migration request.
+    ~MigrationSnapshotFile() {
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+    }
+
+    /// Prevents two owners from deleting the same migration output.
+    MigrationSnapshotFile(const MigrationSnapshotFile&) = delete;
+    /// Prevents assignment from replacing another request's temporary output.
+    MigrationSnapshotFile& operator=(const MigrationSnapshotFile&) = delete;
+    /// Transfers sole cleanup ownership of the generated snapshot path.
+    MigrationSnapshotFile(MigrationSnapshotFile&& other) noexcept : path_(std::move(other.path_)) {
+        other.path_.clear();
+    }
+    /// Prevents moving a second cleanup owner over this snapshot.
+    MigrationSnapshotFile& operator=(MigrationSnapshotFile&&) = delete;
+
+    /// Returns the private path used by the extractor sink and object-store writer.
+    /// @return Unique normalized snapshot path owned by this value.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    /// Retains the request-specific snapshot path until its immutable object is published.
+    /// @param path Unique temporary file path returned by the operating system temp directory.
+    explicit MigrationSnapshotFile(std::filesystem::path path) : path_(std::move(path)) {}
+
+    /// Unique normalized snapshot file removed when this guard leaves scope.
+    std::filesystem::path path_;
+};
+
 /// Adapts the native project facade and canonical projection to the frontend
 /// RPC DTOs. Presentation indexes and marker state stay process-local, while
 /// analytical rows always originate from the native query view. Separate
@@ -668,21 +145,48 @@ export namespace recode::runtime::rpc {
 /// source generation and can be released during a gated lifecycle drain.
 class BackendService final {
 public:
-    /// Starts one process-wide runtime core and selects debugger ownership and function-generation policy.
+    /// Starts one process-wide runtime core and selects debugger, source-generation, and SQLite policies.
     /// @param debugger_hosting Worker-hosting mode used to create debugger sessions.
     /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
+    /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
     explicit BackendService(
         DebuggerSessionHosting debugger_hosting = DebuggerSessionHosting::managed_workers,
-        source::FunctionGenerationConfiguration function_generation_configuration = {})
+        source::FunctionGenerationConfiguration function_generation_configuration = {},
+        storage::SqliteRuntimeConfiguration sqlite_configuration = {})
         : function_generation_configuration_(std::move(function_generation_configuration)),
-          runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
+          runtime_(std::make_shared<project::RuntimeCore>(
+              project::RuntimeConfig{.sqlite = std::move(sqlite_configuration)})),
+          debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
-          hypothesis_snapshot_leases_(std::make_shared<HypothesisSnapshotLeaseRegistry>()) {}
+          source_rpc_(service::BackendSourceRpcContext{
+              .project_state = project_state_,
+              .query_state = query_state_,
+              .listing_state = listing_state_,
+              .source_state = source_state_,
+              .generation_configuration = function_generation_configuration_,
+              .generation_worker = source_generation_worker_,
+              .state_mutex = mutex_,
+              .queued_task_waiters = queued_task_waiters_,
+              .source_publication_mutex = source_publication_mutex_,
+              .refresh_function_snapshot = [this](std::string_view function_id) {
+                  refresh_function_snapshot(function_id);
+              },
+              .entity_last_modified = [this](std::string_view id) { return entity_last_modified(id); },
+              .invalidate_function_source_artifacts =
+                  [this](std::string_view id) { invalidate_function_source_artifacts(id); },
+              .invalidate_function_source_artifacts_for_type =
+                  [this](std::string_view id) { invalidate_function_source_artifacts_for_type(id); },
+              .address_string = [](const core::Address& address) { return address_string(address); },
+              .parse_address = [](std::string_view address) { return parse_address(address); },
+          }) {}
 
-    /// Starts the standard backend with an explicitly resolved function-generation policy.
+    /// Starts the standard backend with explicitly resolved source-generation and SQLite policies.
     /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
-    explicit BackendService(source::FunctionGenerationConfiguration function_generation_configuration)
-        : BackendService(DebuggerSessionHosting::managed_workers, std::move(function_generation_configuration)) {}
+    /// @param sqlite_configuration Validated SQLite startup settings loaded from the backend environment.
+    explicit BackendService(source::FunctionGenerationConfiguration function_generation_configuration,
+                            storage::SqliteRuntimeConfiguration sqlite_configuration = {})
+        : BackendService(DebuggerSessionHosting::managed_workers, std::move(function_generation_configuration),
+                         std::move(sqlite_configuration)) {}
 
     /// Drains generated-source work and closes the active project before runtime services are destroyed.
     ~BackendService() {
@@ -703,6 +207,12 @@ public:
     /// @param publisher Callback that writes one progress notification through the active RPC server.
     void set_analysis_progress_publisher(std::function<void(JsonValue)> publisher) {
         analysis_progress_publisher_ = std::move(publisher);
+    }
+
+    /// Routes migration lifecycle snapshots to the JSON-RPC owner without coupling providers to transport writes.
+    /// @param publisher Callback that writes one migration-progress notification through the active server.
+    void set_migration_progress_publisher(std::function<void(JsonValue)> publisher) {
+        migration_progress_publisher_ = std::move(publisher);
     }
 
     /// Stops all core debugger threads while the RPC notification transport is still alive.
@@ -776,7 +286,15 @@ public:
         if (method.starts_with("traceRecorder/"))
             return trace_recording_rpc(method, params);
         if (method.starts_with("traceTestSnapshot/"))
-            return schema_trace_test_snapshot_rpc(method, params);
+            return trace_test_snapshot_rpc(method, params);
+        if (method == "pcodeSnapshot/test")
+            return pcode_snapshot_rpc(params);
+        if (method == "debug/pcodeSnapshot/launch") {
+            auto result = pcode_snapshot_rpc(params, true);
+            const auto session_id = result.at("session").at("sessionId").string();
+            sync_listing_breakpoints_for_session(session_id);
+            return result;
+        }
         if (method.starts_with("runtimePatch/"))
             return runtime_patch_rpc(method, params);
         if (method.starts_with("debug/")) {
@@ -793,6 +311,12 @@ public:
             return ProjectRpcService::workspace_initialize(params, project_rpc_context(lock));
         if (method == "project/status")
             return ProjectRpcService::status(project_rpc_context(lock).current_project());
+        if (method == "project/migrationFormats")
+            return migration_formats();
+        if (method == "project/migrate")
+            return migrate_project(params, lock);
+        if (method == "project/migrationEntities")
+            return migration_entities(params);
         if (method == "project/create")
             return ProjectRpcService::create(params, project_rpc_context(lock));
         if (method == "project/close")
@@ -811,10 +335,6 @@ public:
             return function_rpc_service().function_get(params);
         if (method == "function/reports/generate")
             return function_rpc_service().function_reports_generate(params);
-        if (method == "function/candidates")
-            return function_rpc_service().function_candidates(params);
-        if (method == "function/candidate/select")
-            return function_rpc_service().function_candidate_select(params);
         if (method == "function/prototype/search")
             return function_rpc_service().function_prototype_search(params);
         if (method == "function/prototype/set")
@@ -825,30 +345,28 @@ public:
             return function_rpc_service().cfg_get(params);
         if (method == "highPcode/get")
             return function_rpc_service().high_pcode_get(params);
-        if (method == "hypothesis/get")
-            return function_rpc_service().hypothesis_get(params);
-        if (method == "hypothesis/graph/neighborhood")
-            return function_rpc_service().hypothesis_graph_neighborhood(params);
-        if (method == "hypothesis/explain")
-            return function_rpc_service().hypothesis_explain(params);
-        if (method == "hypothesis/dependencies")
-            return function_rpc_service().hypothesis_dependencies(params);
-        if (method == "hypothesis/candidates")
-            return function_rpc_service().hypothesis_candidates(params);
-        if (method == "hypothesis/list")
-            return function_rpc_service().hypothesis_list(params);
         if (method == "instructions/get")
             return function_rpc_service().instructions_get(params);
         if (method == "decompiler/get")
             return function_rpc_service().decompiler_get(params);
-        if (method == "decompiler/candidateGet")
-            return function_rpc_service().candidate_decompiler_get(params);
         if (method == "instruction/delete")
             return function_rpc_service().instruction_delete(params);
+        if (method == "instruction/override")
+            return function_rpc_service().instruction_override(params);
         if (method == "listing/info")
             return listing_rpc_service().listing_info(params);
         if (method == "listing/range")
             return listing_range(params);
+        if (method == "listing/data/setType")
+            return listing_data_type_set(params);
+        if (method == "listing/candidatePage")
+            return listing_rpc_service().listing_candidate_page(params);
+        if (method == "listing/candidateRange")
+            return listing_rpc_service().listing_candidate_range(params);
+        if (method == "listing/candidateAddress")
+            return listing_rpc_service().listing_candidate_address(params);
+        if (method == "listing/xrefs")
+            return listing_rpc_service().listing_xrefs(params);
         if (method == "listing/resolvePosition")
             return listing_rpc_service().listing_resolve_position(params);
         if (method == "listing/edges")
@@ -883,54 +401,60 @@ public:
                     throw RpcError{-32602, "generateAll must be a boolean"};
                 generate_all = parameter->boolean();
             }
-            return source_tree(background_generation, generate_all);
+            return source_rpc_.source_tree(background_generation, generate_all);
         }
         if (method == "source/tree/status")
-            return source_tree_status();
+            return source_rpc_.source_tree_status();
         if (method == "source/map")
-            return source_map(params);
+            return source_rpc_.source_map(params);
         if (method == "source/resolveAddress")
-            return source_resolution_service().source_resolve_address(params);
+            return source_rpc_.source_resolution_service().source_resolve_address(params);
         if (method == "source/resolveSymbol")
-            return source_resolution_service().source_resolve_symbol(params);
+            return source_rpc_.source_resolution_service().source_resolve_symbol(params);
         if (method == "source/renameSymbol")
-            return source_mutation(params, "rename");
+            return source_rpc_.source_mutation(params, "rename");
         if (method == "source/setSymbolType")
-            return source_mutation(params, "type");
+            return source_rpc_.source_mutation(params, "type");
         if (method == "source/setEnumValue")
-            return source_mutation(params, "value");
+            return source_rpc_.source_mutation(params, "value");
         if (method == "source/setBitFieldSize")
-            return source_mutation(params, "bit-size");
+            return source_rpc_.source_mutation(params, "bit-size");
         if (method == "source/setComment")
-            return source_mutation(params, "comment");
+            return source_rpc_.source_mutation(params, "comment");
         if (method == "source/refreshEntity")
-            return refresh_source_entity(params);
+            return source_rpc_.refresh_source_entity(params);
         if (method == "types/get")
-            return type_rpc_service().types_get();
+            return source_rpc_.type_rpc_service().types_get();
         if (method == "type/get")
-            return type_rpc_service().type_get(params);
+            return source_rpc_.type_rpc_service().type_get(params);
         if (method == "type/create")
-            return type_rpc_service().type_create(params);
+            return source_rpc_.type_rpc_service().type_create(params);
         if (method == "type/update")
-            return type_rpc_service().type_update(params);
+            return source_rpc_.type_rpc_service().type_update(params);
         if (method == "type/delete")
-            return type_rpc_service().type_delete(params);
+            return source_rpc_.type_rpc_service().type_delete(params);
         if (method == "type/file/list")
-            return type_rpc_service().type_file_list(params);
+            return source_rpc_.type_rpc_service().type_file_list(params);
         if (method == "type/file/create")
-            return type_rpc_service().type_file_create(params);
+            return source_rpc_.type_rpc_service().type_file_create(params);
         if (method == "type/file/update")
-            return type_rpc_service().type_file_update(params);
+            return source_rpc_.type_rpc_service().type_file_update(params);
         if (method == "type/file/delete")
-            return type_rpc_service().type_file_delete(params);
+            return source_rpc_.type_rpc_service().type_file_delete(params);
         if (method == "type/impact")
-            return type_rpc_service().type_impact(params);
+            return source_rpc_.type_rpc_service().type_impact(params);
         if (method == "search/global")
             return search_rpc_service().search_global(params);
         if (method == "search/delete")
             return search_rpc_service().search_delete(params);
         if (method == "function/dependencies")
             return search_rpc_service().function_dependencies(params);
+        if (method == "function/dependents")
+            return DecompilationIndexRpcService{project_state_.facade}.dependents(params);
+        if (method == "taskQueue/status")
+            return TaskQueueRpcService{project_state_.facade}.status(params);
+        if (method == "taskQueue/list")
+            return TaskQueueRpcService{project_state_.facade}.list(params);
         if (method == "symbol/references")
             return search_rpc_service().symbol_references(params);
         throw RpcError{-32601, "Unknown method: " + std::string(method)};
@@ -939,6 +463,76 @@ public:
 private:
     /// Maximum number of instruction p-code responses retained in the backend cache.
     static constexpr std::size_t instruction_pcode_cache_limit = 4096U;
+
+    /// Adds cache-estimate components without allowing oversized JSON to wrap its byte charge.
+    /// @param current Partial resident-byte estimate.
+    /// @param additional Newly measured allocation capacity or object overhead.
+    /// @return Saturated total suitable for budget rejection when the estimate overflows.
+    [[nodiscard]] static std::uint64_t saturating_cache_bytes(std::uint64_t current,
+                                                              std::uint64_t additional) noexcept {
+        return additional > std::numeric_limits<std::uint64_t>::max() - current
+                   ? std::numeric_limits<std::uint64_t>::max()
+                   : current + additional;
+    }
+
+    /// Estimates nested JSON storage without serializing or copying the cached p-code response.
+    /// @param value Existing immutable JSON value retained by one p-code operation.
+    /// @param depth Current nesting level; values deeper than the protocol-supported estimate are inadmissible.
+    /// @return Estimated resident bytes for JSON nodes, container capacity, keys, and strings.
+    [[nodiscard]] static std::uint64_t estimate_cache_json_bytes(const JsonValue& value, std::size_t depth = 0U) {
+        // A deeply nested response is not safely measurable within this bounded recursive estimate.
+        if (depth > 64U)
+            return std::numeric_limits<std::uint64_t>::max();
+        auto bytes = static_cast<std::uint64_t>(sizeof(JsonValue));
+        return std::visit(
+            [&](const auto& stored) {
+                using Stored = std::decay_t<decltype(stored)>;
+                if constexpr (std::is_same_v<Stored, std::string>) {
+                    return saturating_cache_bytes(bytes, static_cast<std::uint64_t>(stored.capacity()));
+                } else if constexpr (std::is_same_v<Stored, JsonValue::Array>) {
+                    bytes = saturating_cache_bytes(
+                        bytes, static_cast<std::uint64_t>(stored.capacity()) * sizeof(JsonValue));
+                    for (const auto& child : stored)
+                        bytes = saturating_cache_bytes(bytes, estimate_cache_json_bytes(child, depth + 1U));
+                    return bytes;
+                } else if constexpr (std::is_same_v<Stored, JsonValue::Object>) {
+                    using Entry = JsonValue::Object::value_type;
+                    bytes = saturating_cache_bytes(
+                        bytes, static_cast<std::uint64_t>(stored.size()) * (sizeof(Entry) + 48U));
+                    for (const auto& [key, child] : stored) {
+                        bytes = saturating_cache_bytes(bytes, static_cast<std::uint64_t>(key.capacity()));
+                        bytes = saturating_cache_bytes(bytes, estimate_cache_json_bytes(child, depth + 1U));
+                    }
+                    return bytes;
+                } else {
+                    return bytes;
+                }
+            },
+            value.storage());
+    }
+
+    /// Estimates the retained operation array and nested JSON owned by one p-code cache entry.
+    /// @param operations P-code response that may be copied into the bounded local LRU.
+    /// @return Conservative resident-byte charge including array capacity and entry overhead.
+    [[nodiscard]] static std::uint64_t estimate_instruction_pcode_cache_bytes(const JsonValue::Array& operations) {
+        auto bytes = static_cast<std::uint64_t>(sizeof(operations) + 128U);
+        bytes = saturating_cache_bytes(bytes,
+                                       static_cast<std::uint64_t>(operations.capacity()) * sizeof(JsonValue));
+        for (const auto& operation : operations)
+            bytes = saturating_cache_bytes(bytes, estimate_cache_json_bytes(operation));
+        return bytes;
+    }
+
+    /// Evicts the coldest local p-code response so its RAII lease releases shared resident capacity.
+    /// @return True when one key was removed, otherwise false when the local cache was already empty.
+    bool evict_one_instruction_pcode() const {
+        auto& order = query_state_.instruction_pcode_cache_order;
+        if (order.empty())
+            return false;
+        query_state_.instruction_pcode_cache.erase(order.front());
+        order.pop_front();
+        return true;
+    }
 
     /// Creates the Windows TTD adapter while keeping the backend service dependent on the generic recorder contract.
     [[nodiscard]] static std::shared_ptr<core::contracts::ITraceRecorder> create_trace_recorder() {
@@ -1040,1131 +634,74 @@ private:
         return canonical_candidate;
     }
 
-    /// Resolves schema-preparation facts from current backend analysis and an editable generated test folder.
-    /// @param function Canonical analyzed function selected by stable backend identity.
-    /// @param query Read-only canonical project view used to resolve parameter and return types.
-    /// @param create_test_folder Whether the backend may create the implied generated `build/tests` directory.
-    /// @return Validated snapshot target facts, or no value when bulk selection should skip a function without tests.
-    /// @post Creates missing generated test directories only when `create_test_folder` is true.
-    /// @throws RpcError When metadata is stale, a path escapes the function's generated tree, or filesystem access
-    /// fails.
-    [[nodiscard]] std::optional<snapshot_facts::SnapshotTargetFacts>
-    trace_test_snapshot_target(const core::FunctionSnapshot& function,
-                               const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                               bool create_test_folder) const {
-        const auto generated_root = std::filesystem::path{project_state_.descriptor.rootPath} / "recode";
-        const auto function_root =
-            generated_root / "functions" / source::GeneratedSourceRepository::function_source_name(function);
-        const auto build_root = function_root / "build";
-        const auto test_root = build_root / "tests";
-        std::error_code error;
-        for (const auto& path : {function_root, build_root, test_root}) {
-            const auto status = std::filesystem::symlink_status(path, error);
-            if (!error && std::filesystem::is_symlink(status))
-                throw RpcError{-32602, "Generated function test paths cannot contain symbolic links."};
-            if (error == std::errc::no_such_file_or_directory) {
-                error.clear();
-                if (!create_test_folder)
-                    return std::nullopt;
-                continue;
-            }
-            if (error)
-                throw RpcError{-32001, "Unable to inspect the generated function test folder."};
-        }
-        if (create_test_folder)
-            std::filesystem::create_directories(test_root, error);
-        if (error)
-            throw RpcError{-32001, "Unable to create the generated function test folder."};
-        const auto test_status = std::filesystem::symlink_status(test_root, error);
-        if (error || std::filesystem::is_symlink(test_status) || !std::filesystem::is_directory(test_status))
-            return std::nullopt;
-        const auto canonical_generated = std::filesystem::canonical(generated_root, error);
-        if (error)
-            throw RpcError{-32001, "The generated ReCode source root is unavailable."};
-        const auto canonical_tests = std::filesystem::canonical(test_root, error);
-        if (error || !path_is_within(canonical_generated, canonical_tests))
-            throw RpcError{-32602, "The generated function test folder resolves outside the ReCode source tree."};
-        const auto resolved_signature = effective_function_signature(function);
-        if (!resolved_signature)
-            throw RpcError{-32602,
-                           "The function has no analyzed prototype. Refresh its signature before creating tests."};
-        auto signature = *resolved_signature;
-        // The decompiler may retain a prototype while leaving its calling convention explicitly unknown. For this
-        // Windows PE backend, that missing ABI fact has the same verified x64 default as an absent signature and must
-        // not prevent schema preparation from deriving positional register storage.
-        if ((signature.calling_convention.name.empty() || signature.calling_convention.name == "unknown") &&
-            project_state_.descriptor.architecture == "x86-64")
-            signature.calling_convention = core::CallingConvention{"windows-x64", {}};
-        // Keep PDB-repaired ABI facts together so schema preparation does not reread mutable project metadata.
-        auto snapshot_function = function;
-        snapshot_function.signature = signature;
-        // Resolve one ABI type and its immediate pointee so schema preparation can accept only explicitly bounded
-        // pointer-to-scalar access; nested pointers and aggregates remain visible as unsupported types.
-        const auto type_for = [&](std::string type_id) {
-            snapshot_facts::SnapshotAbiTypeFacts result;
-            for (std::size_t depth = 0; depth < 16U; ++depth) {
-                const auto type = query->data_type(type_id);
-                if (!type)
-                    return result;
-                if (type->kind == core::DataTypeKind::typedef_type && !type->element_type.empty()) {
-                    type_id = type->element_type;
-                    continue;
-                }
-                result.kind = type->kind;
-                result.size = type->size;
-                result.signed_value = type->signed_value;
-                if (type->kind == core::DataTypeKind::pointer && !type->element_type.empty()) {
-                    auto pointee_id = type->element_type;
-                    for (std::size_t pointee_depth = 0; pointee_depth < 16U; ++pointee_depth) {
-                        const auto pointee = query->data_type(pointee_id);
-                        if (!pointee)
-                            break;
-                        if (pointee->kind == core::DataTypeKind::typedef_type && !pointee->element_type.empty()) {
-                            pointee_id = pointee->element_type;
-                            continue;
-                        }
-                        result.pointee_kind = pointee->kind;
-                        result.pointee_size = pointee->size;
-                        result.pointee_alignment = pointee->alignment;
-                        result.pointee_signed = pointee->signed_value;
-                        result.pointee_fingerprint = pointee_id;
-                        break;
-                    }
-                }
-                return result;
-            }
-            return result;
-        };
-        std::vector<snapshot_facts::SnapshotAbiTypeFacts> parameter_types;
-        parameter_types.reserve(signature.parameters.size());
-        for (const auto& parameter : signature.parameters)
-            parameter_types.push_back(type_for(parameter.type.value()));
-
-        const auto binary = std::filesystem::path{project_state_.descriptor.binaryPath};
-        const auto module = binary.filename().string();
-        if (function.key.entry.offset < query_state_.preferred_image_base)
-            throw RpcError{-32602, "The function entry cannot be normalized to the analyzed image RVA."};
-        const auto instruction_owner = query_state_.function_index_by_entry.find(function.key.entry);
-        if (instruction_owner == query_state_.function_index_by_entry.end())
-            throw RpcError{-32602, "The analyzed function instruction index is stale. Reload the project and retry."};
-        std::vector<core::Instruction> instructions;
-        for (const auto index : query_state_.function_instruction_indices[instruction_owner->second]) {
-            if (index >= query_state_.instructions.size())
-                throw RpcError{-32001, "The analyzed function instruction index is inconsistent."};
-            auto instruction = query_state_.instructions[index];
-            if (instruction.pcode.operations.empty() && project_state_.facade && !instruction.bytes.empty()) {
-                const core::contracts::DecodeRequest decode_request{instruction.key.address, instruction.bytes,
-                                                                    instruction_processor_context()};
-                const auto decoded = project_state_.facade->decode_instruction(decode_request);
-                if (decoded)
-                    instruction = core::materialize_decoded_instruction(*decoded, instruction.key.address);
-            }
-            instructions.push_back(std::move(instruction));
-        }
-
-        auto snapshot_directory = test_root / "snapshots";
-        std::filesystem::create_directories(snapshot_directory, error);
-        if (error)
-            throw RpcError{-32001, "Unable to create the generated snapshot output directory."};
-        const auto snapshot_status = std::filesystem::symlink_status(snapshot_directory, error);
-        if (error || std::filesystem::is_symlink(snapshot_status) || !std::filesystem::is_directory(snapshot_status))
-            throw RpcError{-32602, "The snapshot output directory must be a regular generated test directory."};
-        const auto canonical_snapshots = std::filesystem::canonical(snapshot_directory, error);
-        if (error || !path_is_within(canonical_tests, canonical_snapshots))
-            throw RpcError{-32602, "The snapshot output directory resolves outside its generated test folder."};
-        // Snapshot ABI validation consumes the PE loader stable Sleigh language ID, not its display label.
-        const auto snapshot_architecture = project_state_.descriptor.architecture == "x86-64"
-                                               ? std::string{"x86:LE:64:default"}
-                                               : project_state_.descriptor.architecture;
-        const auto pointer_width = static_cast<std::uint8_t>(
-            project_state_.descriptor.architecture.find("64") != std::string::npos ? 64U : 32U);
-        auto return_type = type_for(signature.return_type.value());
-        // A sibling PDB with matching PE identity can repair root argument types and omitted returns without
-        // changing project metadata; exact-RVA symbols also expose pointer/scalar disagreements hidden by analysis.
-        const auto same_snapshot_abi_type = [](const snapshot_facts::SnapshotAbiTypeFacts& left,
-                                               const snapshot_facts::SnapshotAbiTypeFacts& right) {
-            return left.kind == right.kind && left.size == right.size && left.signed_value == right.signed_value &&
-                   left.pointee_kind == right.pointee_kind && left.pointee_size == right.pointee_size &&
-                   left.pointee_alignment == right.pointee_alignment && left.pointee_signed == right.pointee_signed &&
-                   left.pointee_fingerprint == right.pointee_fingerprint;
-        };
-        std::uint64_t function_rva{};
-        std::uint32_t root_code_extent{};
-        if (pointer_width == 64U && project_state_.descriptor.architecture == "x86-64") {
-            telemetry::Span pdb_root_abi_span{"rpc.trace_test_snapshot.pdb_root_abi",
-                                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
-            function_rva = function.key.entry.offset - query_state_.preferred_image_base;
-            const auto pdb_root = snapshot_pdb_call_targets(binary, module, query_state_.preferred_image_base,
-                                                           function_rva, &root_code_extent, true);
-            // A complete prototype assigned through function/prototype/set is the user's source contract; PDB's
-            // width-only ABI must not downgrade a precise pointer or structure type back to undefinedN.
-            const bool preserve_user_signature = signature.source == "user";
-            bool recovered_root_return{};
-            bool recovered_root_convention{};
-            std::size_t recovered_root_parameter_count{};
-            if (!preserve_user_signature && !pdb_root.empty() && pdb_root.front().parameter_types.size() ==
-                                         pdb_root.front().signature.parameters.size()) {
-                const auto& recovered = pdb_root.front();
-                const bool can_recover_missing_root_parameters =
-                    signature.parameters.empty() && !recovered.signature.parameters.empty();
-                if (recovered.signature.parameters.size() == signature.parameters.size() ||
-                    can_recover_missing_root_parameters) {
-                    bool root_signature_changed{};
-                    if (can_recover_missing_root_parameters) {
-                        // An unanalyzed root may have an empty placeholder prototype; an exact-RVA PDB record is
-                        // authoritative for its supported positional ABI and prevents the replay from dropping args.
-                        signature.parameters = recovered.signature.parameters;
-                        parameter_types = recovered.parameter_types;
-                        recovered_root_parameter_count = parameter_types.size();
-                        root_signature_changed = true;
-                    }
-                    // Exact-RVA PDB evidence is tied to the selected PE's RSDS identity, so it also repairs a
-                    // resolved-but-wrong scalar classification such as a pointer-sized output parameter.
-                    for (std::size_t ordinal = 0U; ordinal < parameter_types.size(); ++ordinal) {
-                        if (same_snapshot_abi_type(parameter_types[ordinal], recovered.parameter_types[ordinal]))
-                            continue;
-                        parameter_types[ordinal] = recovered.parameter_types[ordinal];
-                        signature.parameters[ordinal].type = recovered.signature.parameters[ordinal].type;
-                        ++recovered_root_parameter_count;
-                        root_signature_changed = true;
-                    }
-                    if (signature.calling_convention.name != recovered.signature.calling_convention.name ||
-                        signature.this_call != recovered.signature.this_call) {
-                        signature.calling_convention = recovered.signature.calling_convention;
-                        signature.this_call = recovered.signature.this_call;
-                        recovered_root_convention = true;
-                        root_signature_changed = true;
-                    }
-                    if (signature.return_storage.empty() && !same_snapshot_abi_type(return_type, recovered.return_type)) {
-                        const auto canonical_type_id = [&]() -> std::optional<core::DataTypeId> {
-                            using Kind = core::DataTypeKind;
-                            std::string candidate;
-                            if (recovered.return_type.kind == Kind::signed_integer) {
-                                if (recovered.return_type.size == 1U)
-                                    candidate = "type.int1";
-                                else if (recovered.return_type.size == 2U)
-                                    candidate = "type.int2";
-                                else if (recovered.return_type.size == 4U)
-                                    candidate = "type.int4";
-                                else if (recovered.return_type.size == 8U)
-                                    candidate = "type.int8";
-                            } else if (recovered.return_type.kind == Kind::unsigned_integer) {
-                                if (recovered.return_type.size == 1U)
-                                    candidate = "type.uint1";
-                                else if (recovered.return_type.size == 2U)
-                                    candidate = "type.uint2";
-                                else if (recovered.return_type.size == 4U)
-                                    candidate = "type.uint4";
-                                else if (recovered.return_type.size == 8U)
-                                    candidate = "type.uint8";
-                            } else if (recovered.return_type.kind == Kind::floating_point) {
-                                if (recovered.return_type.size == sizeof(float))
-                                    candidate = "type.float4";
-                                else if (recovered.return_type.size == sizeof(double))
-                                    candidate = "type.float8";
-                            } else if (recovered.return_type.kind == Kind::boolean) {
-                                candidate = "type.bool";
-                            }
-                            if (candidate.empty())
-                                return std::nullopt;
-                            const auto resolved = query->data_type(candidate);
-                            if (!resolved || resolved->kind != recovered.return_type.kind ||
-                                resolved->size != recovered.return_type.size ||
-                                resolved->signed_value != recovered.return_type.signed_value)
-                                return std::nullopt;
-                            return core::DataTypeId{candidate};
-                        }();
-                        signature.return_type = canonical_type_id.value_or(recovered.signature.return_type);
-                        return_type = recovered.return_type;
-                        recovered_root_return = true;
-                        root_signature_changed = true;
-                    }
-                    if (root_signature_changed) {
-                        snapshot_function.signature = signature;
-                    }
-                }
-            }
-            pdb_root_abi_span.attribute("recode.trace_test_snapshot.pdb_root_candidate_count",
-                                        static_cast<std::int64_t>(pdb_root.size()));
-            pdb_root_abi_span.attribute("recode.trace_test_snapshot.pdb_root_parameter_count",
-                                        static_cast<std::int64_t>(recovered_root_parameter_count));
-            const bool recovered_root_abi =
-                recovered_root_return || recovered_root_convention || recovered_root_parameter_count != 0U;
-            pdb_root_abi_span.result(preserve_user_signature ? "preserved_user_signature"
-                                                              : recovered_root_abi ? "recovered"
-                                                                                   : "no_compatible_root_abi");
-        }
-        if (root_code_extent > 0U && root_code_extent <= 1024U * 1024U && project_state_.facade) {
-            telemetry::Span body_decode_span{"rpc.trace_test_snapshot.body_decode",
-                                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
-            body_decode_span.attribute("recode.trace_test_snapshot.code_extent_size",
-                                       static_cast<std::int64_t>(root_code_extent));
-            std::size_t decoded_instruction_count{};
-            bool decoded_complete_body{};
-            auto loaded_image = pe::PeLoader::load_file(binary);
-            if (loaded_image && loaded_image->optional_header().image_base == query_state_.preferred_image_base &&
-                function_rva < loaded_image->optional_header().size_of_image &&
-                root_code_extent <= loaded_image->optional_header().size_of_image - function_rva &&
-                function.key.entry.offset <= std::numeric_limits<std::uint64_t>::max() - root_code_extent) {
-                // PDB-only analysis can create an exact function symbol without decoding its body. Fill that gap from
-                // the PE's bounded PDB code extent so TTD call boundaries still have real Sleigh instructions.
-                std::map<std::uint64_t, core::Instruction> body_instructions;
-                for (const auto& instruction : instructions)
-                    body_instructions.try_emplace(instruction.key.address.offset, instruction);
-                const auto code_end_rva = function_rva + root_code_extent;
-                auto cursor_rva = function_rva;
-                while (cursor_rva < code_end_rva) {
-                    const auto address = core::Address{
-                        function.key.entry.space, query_state_.preferred_image_base + cursor_rva};
-                    auto existing = body_instructions.find(address.offset);
-                    if (existing != body_instructions.end() && existing->second.length > 0U &&
-                        !existing->second.pcode.operations.empty() &&
-                        existing->second.length <= code_end_rva - cursor_rva) {
-                        cursor_rva += existing->second.length;
-                        continue;
-                    }
-
-                    const auto available = std::min<std::uint64_t>(15U, code_end_rva - cursor_rva);
-                    auto raw_bytes = loaded_image->read_memory(address.offset, available);
-                    if (!raw_bytes)
-                        break;
-                    const core::contracts::DecodeRequest decode_request{
-                        address, core::Bytes{std::move(*raw_bytes)}, instruction_processor_context()};
-                    const auto decoded = project_state_.facade->decode_instruction(decode_request);
-                    if (!decoded || decoded->length == 0U || decoded->length > available ||
-                        decoded->length > code_end_rva - cursor_rva)
-                        break;
-
-                    auto materialized = core::materialize_decoded_instruction(*decoded, address);
-                    if (existing == body_instructions.end())
-                        body_instructions.emplace(address.offset, std::move(materialized));
-                    else
-                        existing->second = std::move(materialized);
-                    cursor_rva += decoded->length;
-                    ++decoded_instruction_count;
-                }
-                decoded_complete_body = cursor_rva == code_end_rva;
-                instructions.clear();
-                instructions.reserve(body_instructions.size());
-                for (auto& [address, instruction] : body_instructions) {
-                    static_cast<void>(address);
-                    instructions.push_back(std::move(instruction));
-                }
-            }
-            body_decode_span.attribute("recode.trace_test_snapshot.decoded_instruction_count",
-                                       static_cast<std::int64_t>(decoded_instruction_count));
-            body_decode_span.result(decoded_complete_body ? "complete" : "partial_or_unavailable");
-        }
-        // The SDK uses one positional Windows x64 name after any exact-RVA PDB repair establishes receiver metadata.
-        const auto snapshot_calling_convention = runtime_snapshot_abi::normalize_windows_x64_calling_convention(
-            pointer_width, signature.calling_convention.name, signature.this_call);
-        std::vector<snapshot_facts::SnapshotCallTargetFacts> call_targets;
-        std::set<std::uint64_t> included_callees;
-        std::optional<std::vector<snapshot_facts::SnapshotCallTargetFacts>> pdb_snapshot_call_targets;
-        // Direct and indirect call candidates need the same bounded receiver type as root functions. Parse the full
-        // PDB lazily once because many snapshots have no imported member callees to normalize.
-        const auto pdb_snapshot_target_for = [&](std::uint64_t relative_entry)
-            -> const snapshot_facts::SnapshotCallTargetFacts* {
-            // Resolves `relative_entry` to the cached, bounded TTD ABI projection. The returned pointer remains valid
-            // until schema preparation finishes; unsupported or absent targets return null.
-            telemetry::Span member_abi_span{"rpc.trace_test_snapshot.pdb_member_target",
-                                            telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
-            if (!pdb_snapshot_call_targets) {
-                pdb_snapshot_call_targets = snapshot_pdb_call_targets(binary, module, query_state_.preferred_image_base,
-                                                                      std::nullopt, nullptr, true);
-                member_abi_span.attribute("recode.trace_test_snapshot.pdb_candidate_count",
-                                          static_cast<std::int64_t>(pdb_snapshot_call_targets->size()));
-            }
-            const auto found = std::ranges::find_if(*pdb_snapshot_call_targets, [&](const auto& candidate) {
-                return candidate.identity.relative_entry == relative_entry;
-            });
-            if (found == pdb_snapshot_call_targets->end()) {
-                member_abi_span.result("no_supported_target");
-                return nullptr;
-            }
-            if (!found->parameter_types.empty() && found->parameter_types.front().kind == core::DataTypeKind::pointer)
-                member_abi_span.attribute("recode.trace_test_snapshot.pdb_receiver_extent",
-                                          static_cast<std::int64_t>(found->parameter_types.front().pointee_size));
-            member_abi_span.result("identity_matched");
-            return &*found;
-        };
-        for (const auto& instruction : instructions) {
-            const bool is_direct_call = instruction.flow.kind == core::FlowKind::call ||
-                                        instruction.flow.kind == core::FlowKind::conditional_call;
-            // Conditional exits can tail-delegate from multiple blocks; use body membership to distinguish those
-            // boundaries from ordinary intra-function branches instead of relying on the highest decoded address.
-            const bool is_direct_tail_jump = instruction.flow.kind == core::FlowKind::branch &&
-                                             instruction.flow.terminal && !instruction.flow.has_fallthrough &&
-                                             instruction.flow.target &&
-                                             instruction.flow.target->space == function.key.entry.space &&
-                                             !function.body.contains(*instruction.flow.target);
-            if ((!is_direct_call && !is_direct_tail_jump) || !instruction.flow.target)
-                continue;
-            const auto callee = query->function_at(*instruction.flow.target);
-            if (!callee || callee->key.entry.offset < query_state_.preferred_image_base)
-                continue;
-            const auto callee_rva = callee->key.entry.offset - query_state_.preferred_image_base;
-            if (included_callees.contains(callee_rva))
-                continue;
-            // A direct callee can have a rendered/recovered C prototype without an analyzer-persisted signature.
-            auto callee_signature = effective_function_signature(*callee).value_or(core::FunctionSignature{});
-            std::vector<snapshot_facts::SnapshotAbiTypeFacts> callee_parameter_types;
-            const auto* pdb_member_target = callee_signature.source == "pdb" && callee_signature.this_call
-                                                ? pdb_snapshot_target_for(callee_rva)
-                                                : nullptr;
-            if (callee_signature.source == "pdb" && callee_signature.this_call && !pdb_member_target)
-                continue;
-            if (pdb_member_target) {
-                // The canonical report signature describes `this` with an opaque named pointee. The identity-matched
-                // PDB target keeps that receiver's bounded object extent for TTD's pointer proof.
-                callee_signature = pdb_member_target->signature;
-                callee_parameter_types = pdb_member_target->parameter_types;
-            } else if (!callee_signature.parameters.empty()) {
-                callee_parameter_types.reserve(callee_signature.parameters.size());
-                for (const auto& parameter : callee_signature.parameters)
-                    callee_parameter_types.push_back(type_for(parameter.type.value()));
-            } else {
-                // A direct callee without a recovered prototype is inspected only after a concrete caller instruction
-                // identifies it; register reads before the first call can then recover the used Windows x64 slots.
-                std::vector<core::Instruction> callee_instructions;
-                if (const auto callee_owner = query_state_.function_index_by_entry.find(callee->key.entry);
-                    callee_owner != query_state_.function_index_by_entry.end()) {
-                    for (const auto index : query_state_.function_instruction_indices[callee_owner->second]) {
-                        if (index >= query_state_.instructions.size())
-                            continue;
-                        auto callee_instruction = query_state_.instructions[index];
-                        if (callee_instruction.pcode.operations.empty() && project_state_.facade &&
-                            !callee_instruction.bytes.empty()) {
-                            const core::contracts::DecodeRequest decode_request{
-                                callee_instruction.key.address, callee_instruction.bytes,
-                                instruction_processor_context()};
-                            if (const auto decoded = project_state_.facade->decode_instruction(decode_request))
-                                callee_instruction =
-                                    core::materialize_decoded_instruction(*decoded, callee_instruction.key.address);
-                        }
-                        callee_instructions.push_back(std::move(callee_instruction));
-                    }
-                }
-                const auto entry_parameters =
-                    runtime_snapshot_abi::infer_windows_x64_entry_register_parameters(callee_instructions);
-                for (std::size_t ordinal = 0U; ordinal < entry_parameters.size(); ++ordinal) {
-                    if (!entry_parameters[ordinal])
-                        break;
-                    const auto evidence = *entry_parameters[ordinal];
-                    if (evidence.value_size == 0U || evidence.value_size > sizeof(std::uint64_t))
-                        break;
-                    const auto location = runtime_snapshot_abi::locate_windows_x64_argument(
-                        ordinal, evidence.floating_point, evidence.value_size,
-                        runtime_snapshot_abi::WindowsX64ArgumentBoundary::pre_call);
-                    if (!location || (location->kind !=
-                                          runtime_snapshot_abi::WindowsX64ArgumentLocationKind::integer_register &&
-                                      location->kind !=
-                                          runtime_snapshot_abi::WindowsX64ArgumentLocationKind::floating_point_register))
-                        break;
-                    const auto type_id = "undefined" + std::to_string(evidence.value_size);
-                    callee_signature.parameters.push_back(core::FunctionParameter{
-                        .name = std::format("inferred_arg_{}", ordinal),
-                        .type = core::DataTypeId{type_id},
-                        .storage = {core::StorageLocation{"register", location->register_space_offset,
-                                                          evidence.value_size}},
-                        .ordinal = static_cast<std::uint32_t>(ordinal),
-                    });
-                    callee_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
-                        .kind = evidence.floating_point ? core::DataTypeKind::floating_point
-                                                        : core::DataTypeKind::unknown,
-                        .size = evidence.value_size,
-                    });
-                }
-                if (callee_signature.calling_convention.name.empty())
-                    callee_signature.calling_convention.name = snapshot_calling_convention;
-            }
-            if (callee_parameter_types.size() != callee_signature.parameters.size())
-                continue;
-            const auto callee_return_type = pdb_member_target != nullptr
-                                                ? pdb_member_target->return_type
-                                                : type_for(callee_signature.return_type.value());
-            included_callees.insert(callee_rva);
-            call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
-                .identity = {module, callee_rva},
-                .signature = std::move(callee_signature),
-                .parameter_types = std::move(callee_parameter_types),
-                .return_type = callee_return_type,
-            });
-        }
-        const auto accepts_function_pointer = [](const auto& parameter) {
-            return parameter.kind == core::DataTypeKind::pointer &&
-                   parameter.pointee_kind == core::DataTypeKind::function_definition;
-        };
-        const bool root_accepts_callback = std::ranges::any_of(parameter_types, accepts_function_pointer);
-        const bool direct_callee_accepts_callback = std::ranges::any_of(call_targets, [](const auto& candidate) {
-            return std::ranges::any_of(candidate.parameter_types, [](const auto& parameter) {
-                return parameter.kind == core::DataTypeKind::pointer &&
-                       parameter.pointee_kind == core::DataTypeKind::function_definition;
-            });
-        });
-        if (root_accepts_callback || direct_callee_accepts_callback) {
-            telemetry::Span callback_abi_span{"rpc.trace_test_snapshot.pdb_callback_targets",
-                                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
-            // A callback can enter the target through an indirect call, so retain bounded PDB ABI candidates even
-            // when no statically decoded direct destination identifies them.
-            if (!pdb_snapshot_call_targets) {
-                pdb_snapshot_call_targets = snapshot_pdb_call_targets(
-                    binary, module, query_state_.preferred_image_base, std::nullopt, nullptr, true);
-            }
-            std::size_t appended_callback_target_count{};
-            for (const auto& candidate : *pdb_snapshot_call_targets) {
-                if (included_callees.insert(candidate.identity.relative_entry).second) {
-                    call_targets.push_back(candidate);
-                    ++appended_callback_target_count;
-                }
-            }
-            callback_abi_span.attribute("recode.trace_test_snapshot.pdb_candidate_count",
-                                        static_cast<std::int64_t>(pdb_snapshot_call_targets->size()));
-            callback_abi_span.attribute("recode.trace_test_snapshot.callback_target_count",
-                                        static_cast<std::int64_t>(appended_callback_target_count));
-            callback_abi_span.result(pdb_snapshot_call_targets->empty() ? "no_candidates" : "loaded");
-        }
-        // PE imports have no analyzed function entry; include only APIs with an exact replay-side ABI adapter.
-        for (auto imported_target : snapshot_kernel_api_import_call_targets(binary, query_state_.preferred_image_base)) {
-            if (included_callees.insert(imported_target.identity.relative_entry).second)
-                call_targets.push_back(std::move(imported_target));
-        }
-        // The decoder can retain fallthrough for unresolved targets; every decoded terminal BRANCHIND may delegate
-        // from a conditional exit, with TTD supplying the concrete destination at the executed boundary.
-        const bool contains_indirect_tail_jump = std::ranges::any_of(
-            instructions, [](const core::Instruction& instruction) {
-                return instruction.flow.kind == core::FlowKind::indirect_branch && instruction.flow.terminal &&
-                       !instruction.flow.has_fallthrough &&
-                       std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
-                           return operation.opcode == core::PcodeOpcode::branch_ind;
-                       });
-            });
-        const bool contains_indirect_transfer =
-            contains_indirect_tail_jump ||
-            std::ranges::any_of(instructions, [](const core::Instruction& instruction) {
-                return instruction.flow.kind == core::FlowKind::indirect_call ||
-                       std::ranges::any_of(instruction.pcode.operations, [](const core::PcodeOp& operation) {
-                           return operation.opcode == core::PcodeOpcode::call_ind;
-                       });
-            });
-        const bool contains_unindexed_direct_target = std::ranges::any_of(
-            instructions, [&](const core::Instruction& instruction) {
-                const bool direct_call = instruction.flow.kind == core::FlowKind::call ||
-                                         instruction.flow.kind == core::FlowKind::conditional_call;
-                return direct_call && instruction.flow.target &&
-                       instruction.flow.target->space == function.key.entry.space &&
-                       !query->function_at(*instruction.flow.target);
-            });
-        if ((contains_indirect_transfer || contains_unindexed_direct_target) && pointer_width == 64U &&
-            project_state_.descriptor.architecture == "x86-64") {
-            telemetry::Span pdb_abi_span{"rpc.trace_test_snapshot.pdb_call_abi",
-                                         telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
-            const auto pdb_call_targets = snapshot_pdb_call_targets(binary, module, query_state_.preferred_image_base);
-            for (const auto& pdb_target : pdb_call_targets) {
-                if (included_callees.insert(pdb_target.identity.relative_entry).second)
-                    call_targets.push_back(pdb_target);
-            }
-            pdb_abi_span.attribute("recode.trace_test_snapshot.pdb_candidate_count",
-                                   static_cast<std::int64_t>(pdb_call_targets.size()));
-            pdb_abi_span.result(pdb_call_targets.empty() ? "no_supported_targets" : "identity_matched");
-        }
-        if (contains_indirect_transfer) {
-            // TTD supplies the actual destination of an indirect CALL or terminal indirect JMP. Include same-image
-            // function ABIs that are already analyzed plus identity-matched PDB members absent from the function
-            // index. Do not decompile unrelated functions: lazy recovery of every possible indirect destination
-            // delays a one-call snapshot and would turn uncertain metadata into guessed calling conventions.
-            for (const auto& candidate : query_state_.functions) {
-                if (candidate.key.entry.space != function.key.entry.space ||
-                    candidate.key.entry.offset < query_state_.preferred_image_base)
-                    continue;
-                const auto candidate_rva = candidate.key.entry.offset - query_state_.preferred_image_base;
-                if (included_callees.contains(candidate_rva))
-                    continue;
-                const auto qualified_name = candidate.namespace_name.empty()
-                                                 ? candidate.name
-                                                 : candidate.namespace_name + "::" + candidate.name;
-                const auto first_scope = qualified_name.find("::");
-                const auto second_scope = first_scope == std::string::npos
-                                              ? std::string::npos
-                                              : qualified_name.find("::", first_scope + 2U);
-                const bool nested_qualified_name = second_scope != std::string::npos;
-                if (candidate.signature && nested_qualified_name && !candidate.signature->this_call &&
-                    candidate.signature->calling_convention.name != "__thiscall") {
-                    const auto& source_signature = *candidate.signature;
-                    const bool receiver_already_explicit =
-                        !source_signature.parameters.empty() && source_signature.parameters.front().name == "this";
-                    if (!receiver_already_explicit) {
-                        // CodeView LF_MFUNCTIONs may use the unified x64 cdecl spelling while omitting their hidden
-                        // receiver. Model that RCX object slot explicitly before validating remaining positional args.
-                        auto member_signature = source_signature;
-                        member_signature.this_call = true;
-                        member_signature.calling_convention = core::CallingConvention{"__thiscall", {}};
-                        std::vector<snapshot_facts::SnapshotAbiTypeFacts> member_parameter_types;
-                        member_parameter_types.reserve(member_signature.parameters.size() + 1U);
-                        member_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
-                            .kind = core::DataTypeKind::pointer,
-                            .size = 8U,
-                            .pointee_kind = core::DataTypeKind::structure,
-                            .pointee_size = 1U,
-                            .pointee_alignment = 1U,
-                            .pointee_fingerprint = "type.implicit_this",
-                        });
-                        member_signature.parameters.insert(member_signature.parameters.begin(),
-                                                           core::FunctionParameter{
-                                                               .name = "this",
-                                                               .type = core::DataTypeId{"undefined8"},
-                                                               .storage = {core::StorageLocation{"register", 8U, 8U}},
-                                                               .ordinal = 0U,
-                                                           });
-                        for (std::size_t ordinal = 1U; ordinal < member_signature.parameters.size(); ++ordinal) {
-                            auto& parameter = member_signature.parameters[ordinal];
-                            parameter.ordinal = static_cast<std::uint32_t>(ordinal);
-                            // Source metadata often assigns explicit member arguments starting at RCX; the hidden
-                            // receiver shifts them to RDX, R8, and R9 under the unified Windows x64 ABI.
-                            parameter.storage.clear();
-                            member_parameter_types.push_back(type_for(parameter.type.value()));
-                        }
-                        included_callees.insert(candidate_rva);
-                        call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
-                            .identity = {module, candidate_rva},
-                            .signature = std::move(member_signature),
-                            .parameter_types = std::move(member_parameter_types),
-                            .return_type = type_for(source_signature.return_type.value()),
-                        });
-                        continue;
-                    }
-                }
-                if (!candidate.signature) {
-                    // Recover only register evidence from the already indexed body of a qualified C++ method. This
-                    // avoids decompiling unrelated candidates while giving virtual overrides a checked receiver ABI.
-                    const auto candidate_owner = query_state_.function_index_by_entry.find(candidate.key.entry);
-                    if (!nested_qualified_name || candidate_owner == query_state_.function_index_by_entry.end())
-                        continue;
-                    std::vector<core::Instruction> candidate_instructions;
-                    for (const auto index : query_state_.function_instruction_indices[candidate_owner->second]) {
-                        if (index < query_state_.instructions.size())
-                            candidate_instructions.push_back(query_state_.instructions[index]);
-                    }
-                    if (candidate_instructions.empty())
-                        continue;
-                    const auto entry_parameters =
-                        runtime_snapshot_abi::infer_windows_x64_entry_register_parameters(candidate_instructions);
-                    core::FunctionSignature inferred_signature;
-                    inferred_signature.calling_convention = core::CallingConvention{"__thiscall", {}};
-                    inferred_signature.this_call = true;
-                    inferred_signature.return_type = core::DataTypeId{"undefined8"};
-                    inferred_signature.return_storage = {core::StorageLocation{"register", 0U, 8U}};
-                    std::vector<snapshot_facts::SnapshotAbiTypeFacts> inferred_parameter_types;
-                    inferred_signature.parameters.push_back(core::FunctionParameter{
-                        .name = "this",
-                        .type = core::DataTypeId{"undefined8"},
-                        .storage = {core::StorageLocation{"register", 8U, 8U}},
-                        .ordinal = 0U,
-                    });
-                    inferred_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
-                        .kind = core::DataTypeKind::pointer,
-                        .size = 8U,
-                        .pointee_kind = core::DataTypeKind::structure,
-                        .pointee_size = 1U,
-                        .pointee_alignment = 1U,
-                        .pointee_fingerprint = "type.implicit_this",
-                    });
-                    for (std::size_t ordinal = 1U; ordinal < entry_parameters.size(); ++ordinal) {
-                        if (!entry_parameters[ordinal])
-                            break;
-                        const auto evidence = *entry_parameters[ordinal];
-                        if (evidence.value_size == 0U || evidence.value_size > sizeof(std::uint64_t))
-                            break;
-                        const auto location = runtime_snapshot_abi::locate_windows_x64_argument(
-                            ordinal, evidence.floating_point, evidence.value_size,
-                            runtime_snapshot_abi::WindowsX64ArgumentBoundary::pre_call);
-                        if (!location ||
-                            (location->kind != runtime_snapshot_abi::WindowsX64ArgumentLocationKind::integer_register &&
-                             location->kind != runtime_snapshot_abi::WindowsX64ArgumentLocationKind::floating_point_register))
-                            break;
-                        const auto type_id = "undefined" + std::to_string(evidence.value_size);
-                        inferred_signature.parameters.push_back(core::FunctionParameter{
-                            .name = std::format("inferred_arg_{}", ordinal),
-                            .type = core::DataTypeId{type_id},
-                            .storage = {core::StorageLocation{"register", location->register_space_offset,
-                                                              evidence.value_size}},
-                            .ordinal = static_cast<std::uint32_t>(inferred_signature.parameters.size()),
-                        });
-                        inferred_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
-                            .kind = evidence.floating_point ? core::DataTypeKind::floating_point
-                                                            : core::DataTypeKind::unknown,
-                            .size = evidence.value_size,
-                        });
-                    }
-                    included_callees.insert(candidate_rva);
-                    call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
-                        .identity = {module, candidate_rva},
-                        .signature = std::move(inferred_signature),
-                        .parameter_types = std::move(inferred_parameter_types),
-                        .return_type = snapshot_facts::SnapshotAbiTypeFacts{
-                            .kind = core::DataTypeKind::unknown,
-                            .size = 8U,
-                        },
-                    });
-                    continue;
-                }
-                const auto* pdb_member_target = candidate.signature->source == "pdb" &&
-                                                        candidate.signature->this_call
-                                                    ? pdb_snapshot_target_for(candidate_rva)
-                                                    : nullptr;
-                if (candidate.signature->source == "pdb" && candidate.signature->this_call &&
-                    !pdb_member_target)
-                    continue;
-                std::vector<snapshot_facts::SnapshotAbiTypeFacts> candidate_parameter_types;
-                auto candidate_signature = *candidate.signature;
-                if (pdb_member_target != nullptr) {
-                    // Use the bounded snapshot PDB projection for member receivers; canonical signatures remain
-                    // richer for reports, but their named forward declarations do not carry a proven object extent.
-                    candidate_signature = pdb_member_target->signature;
-                    candidate_parameter_types = pdb_member_target->parameter_types;
-                } else {
-                    candidate_parameter_types.reserve(candidate.signature->parameters.size());
-                    for (const auto& parameter : candidate.signature->parameters)
-                        candidate_parameter_types.push_back(type_for(parameter.type.value()));
-                }
-                included_callees.insert(candidate_rva);
-                call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
-                    .identity = {module, candidate_rva},
-                    .signature = std::move(candidate_signature),
-                    .parameter_types = std::move(candidate_parameter_types),
-                    .return_type = pdb_member_target != nullptr
-                                       ? pdb_member_target->return_type
-                                       : type_for(candidate.signature->return_type.value()),
-                });
-            }
-        }
-        return snapshot_facts::SnapshotTargetFacts{
-            .function = std::move(snapshot_function),
-            .identity =
-                core::SnapshotFunctionIdentity{module, function.key.entry.offset - query_state_.preferred_image_base},
-            .architecture = snapshot_architecture,
-            .pointer_width = pointer_width,
-            .calling_convention = snapshot_calling_convention,
-            .parameter_types = std::move(parameter_types),
-            .return_type = return_type,
-            .call_targets = std::move(call_targets),
-            .snapshot_directory = std::move(snapshot_directory)};
-    }
-
     /// Converts a filesystem path to UTF-8 for stable frontend transport.
+    /// @param value Filesystem path whose platform representation must not leak into the wire DTO.
+    /// @return Generic UTF-8 path spelling suitable for JSON transport.
     [[nodiscard]] static std::string path_utf8(const std::filesystem::path& value) {
         const auto encoded = value.generic_u8string();
         return {reinterpret_cast<const char*>(encoded.data()), encoded.size()};
     }
 
-    /// Parses provider-defined setting values as bounded opaque strings.
-    [[nodiscard]] static trace_model::ProviderConfiguration trace_provider_configuration(const JsonValue* value) {
-        trace_model::ProviderConfiguration configuration;
-        if (value == nullptr || value->is_null())
-            return configuration;
-        if (!value->is_object())
-            throw RpcError{-32602, "providerConfiguration must be an object."};
-        for (const auto& [key, setting] : value->object()) {
-            if (key.empty() || key.size() > 64U || !setting.is_string() || setting.string().size() > 32768U)
-                throw RpcError{-32602, "Provider settings must have short keys and string values."};
-            configuration.emplace(key, setting.string());
-        }
-        return configuration;
+    /// Delegates trace-test schema and TTD orchestration to a request-scoped snapshot service.
+    /// @param method Stable trace-test snapshot RPC method selected by the dispatcher.
+    /// @param params Trace path, target selection, and invocation limit supplied by the caller.
+    /// @return Snapshot outcomes and aggregate counts for the frontend.
+    [[nodiscard]] JsonValue trace_test_snapshot_rpc(std::string_view method, const JsonValue& params) {
+        return service::TraceTestSnapshotRpcService{
+            service::TraceTestSnapshotRpcContext{
+                .facade = project_state_.facade,
+                .project_root = project_state_.descriptor.rootPath,
+                .binary_path = project_state_.descriptor.binaryPath,
+                .architecture = project_state_.descriptor.architecture,
+                .preferred_image_base = query_state_.preferred_image_base,
+                .functions = query_state_.functions,
+                .instructions = query_state_.instructions,
+                .function_index_by_entry = query_state_.function_index_by_entry,
+                .function_instruction_indices = query_state_.function_instruction_indices,
+                .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& {
+                    return find_function(id);
+                },
+                .validated_snapshot_trace = [this](std::string_view value) {
+                    return validated_snapshot_trace(value);
+                },
+                .recoverable_function_signature = [this](const core::FunctionSnapshot& function) {
+                    return source_rpc_.recoverable_function_signature(function);
+                },
+                .instruction_processor_context = [this] { return instruction_processor_context(); },
+            }}
+            .handle(method, params);
     }
 
-    /// Parses a required array of bounded non-empty strings for arguments or module filters.
-    [[nodiscard]] static std::vector<std::string> trace_string_array(const JsonValue& object, std::string_view key,
-                                                                     bool allow_empty_values = true) {
-        const auto* value = object.find(key);
-        if (value == nullptr)
-            return {};
-        if (!value->is_array() || value->array().size() > 512U)
-            throw RpcError{-32602, std::string(key) + " must be an array with at most 512 entries."};
-        std::vector<std::string> result;
-        result.reserve(value->array().size());
-        for (const auto& item : value->array()) {
-            if (!item.is_string() || item.string().size() > 32768U || (!allow_empty_values && item.string().empty()))
-                throw RpcError{-32602, std::string(key) + " contains an invalid string entry."};
-            result.push_back(item.string());
-        }
-        return result;
+    /// Delegates P-Code snapshot verification and debugger launch to the isolated emulator service.
+    /// @param params Function identity and snapshot artifact selected from the active project's snapshot catalog.
+    /// @param launch_debugger Whether to adopt the prepared VM into the live debugger lifecycle.
+    /// @return Comparison outcome or the normal live debugger launch DTO.
+    [[nodiscard]] JsonValue pcode_snapshot_rpc(const JsonValue& params, bool launch_debugger = false) {
+        if (!project_state_.facade || !project_state_.analyzed)
+            throw RpcError{-32001, "Load and analyze a project before running a P-Code snapshot"};
+        service::PcodeSnapshotRpcContext context{
+            .facade = project_state_.facade,
+            .project_root = std::filesystem::path{project_state_.descriptor.rootPath},
+            .binary_path = std::filesystem::path{project_state_.descriptor.binaryPath},
+            .preferred_image_base = query_state_.preferred_image_base,
+            .functions = &query_state_.functions,
+            .instructions = &query_state_.instructions,
+            .function_instruction_indices = &query_state_.function_instruction_indices,
+            .debugger_registry = &debug_sessions_,
+        };
+        service::PcodeSnapshotRpcService runner{std::move(context)};
+        return launch_debugger ? runner.launch_debugger(params) : runner.test_snapshot(params);
     }
 
-    /// Parses an optional JSON integer without accepting fractional or string coercions.
-    [[nodiscard]] static std::optional<std::int64_t> trace_optional_integer(const JsonValue& object,
-                                                                            std::string_view key) {
-        const auto* value = object.find(key);
-        if (value == nullptr || value->is_null())
-            return std::nullopt;
-        if (!value->is_number())
-            throw RpcError{-32602, std::string(key) + " must be an integer."};
-        try {
-            const auto parsed = value->integer();
-            if (const auto* floating = std::get_if<double>(&value->storage());
-                floating != nullptr && std::trunc(*floating) != *floating)
-                throw RpcError{-32602, std::string(key) + " must be an integer."};
-            return parsed;
-        } catch (const RpcError&) {
-            throw;
-        } catch (...) {
-            throw RpcError{-32602, std::string(key) + " is outside the supported integer range."};
-        }
-    }
-
-    /// Parses an optional decimal uint64 field without losing precision in JSON numbers.
-    [[nodiscard]] static std::optional<std::uint64_t> trace_optional_uint64(const JsonValue& object,
-                                                                            std::string_view key) {
-        const auto* value = object.find(key);
-        if (value == nullptr || value->is_null())
-            return std::nullopt;
-        if (!value->is_string() || value->string().empty() || value->string().size() > 20U)
-            throw RpcError{-32602, std::string(key) + " must be a decimal uint64 string."};
-        std::uint64_t parsed{};
-        const auto& text = value->string();
-        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed, 10);
-        if (error != std::errc{} || end != text.data() + text.size())
-            throw RpcError{-32602, std::string(key) + " must be a decimal uint64 string."};
-        return parsed;
-    }
-
-    /// Converts a JSON recording request into the portable core model after enforcing DTO shape and range constraints.
-    /// @param value Request object decoded from the traceRecorder RPC payload.
-    /// @return A provider-neutral request with validated target, output, limits, and options.
-    /// @throws RpcError When any required field is malformed or outside its supported range.
-    [[nodiscard]] static trace_model::RecordingRequest parse_trace_recording_request(const JsonValue& value) {
-        trace_model::RecordingRequest request;
-        const auto& target = required_object(value, "target");
-        const auto kind = required_string(target, "kind");
-        if (kind == "launch") {
-            trace_model::LaunchTarget launch;
-            launch.executable = trace_path(required_string(target, "executable"));
-            launch.arguments = trace_string_array(target, "arguments");
-            if (const auto* directory = target.find("workingDirectory");
-                directory != nullptr && !directory->is_null()) {
-                if (!directory->is_string())
-                    throw RpcError{-32602, "workingDirectory must be a string."};
-                launch.working_directory = trace_path(directory->string());
-            }
-            if (const auto* inherit = target.find("inheritEnvironment"); inherit != nullptr) {
-                if (!inherit->is_boolean())
-                    throw RpcError{-32602, "inheritEnvironment must be a boolean."};
-                launch.inherit_environment = inherit->boolean();
-            }
-            if (const auto* environment = target.find("environment"); environment != nullptr) {
-                if (!environment->is_object() || environment->object().size() > 256U)
-                    throw RpcError{-32602, "environment must be an object with at most 256 entries."};
-                for (const auto& [key, entry] : environment->object()) {
-                    if (key.empty() || key.find_first_of("=\r\n") != std::string::npos || !entry.is_string() ||
-                        entry.string().size() > 32768U)
-                        throw RpcError{-32602, "environment contains an invalid name or value."};
-                    launch.environment.emplace(key, entry.string());
-                }
-            }
-            request.target = std::move(launch);
-        } else if (kind == "attach") {
-            const auto process_id = trace_optional_integer(target, "processId");
-            if (!process_id || *process_id <= 0 ||
-                static_cast<std::uint64_t>(*process_id) > std::numeric_limits<std::uint32_t>::max())
-                throw RpcError{-32602, "processId must be a positive 32-bit integer."};
-            request.target = trace_model::AttachTarget{static_cast<std::uint32_t>(*process_id)};
-        } else {
-            throw RpcError{-32602, "target.kind must be launch or attach."};
-        }
-
-        request.output_directory = trace_path(required_string(value, "outputDirectory"));
-        request.trace_name = required_string(value, "traceName");
-        const auto naming = required_string(value, "namingStrategy");
-        if (naming == "explicit")
-            request.naming_strategy = trace_model::OutputNamingStrategy::explicit_name;
-        else if (naming == "numeric")
-            request.naming_strategy = trace_model::OutputNamingStrategy::numeric_sequence;
-        else if (naming == "timestamp")
-            request.naming_strategy = trace_model::OutputNamingStrategy::timestamp;
-        else
-            throw RpcError{-32602, "namingStrategy must be explicit, numeric, or timestamp."};
-        // Older Webview clients omit this optional retention preference, so the domain default removes the log.
-        if (const auto* keep_log = value.find("keepDiagnosticLog"); keep_log != nullptr) {
-            if (!keep_log->is_boolean())
-                throw RpcError{-32602, "keepDiagnosticLog must be a boolean."};
-            request.keep_diagnostic_log = keep_log->boolean();
-        }
-        const auto retention = required_string(value, "retentionMode");
-        if (retention == "full")
-            request.retention_mode = trace_model::RetentionMode::full;
-        else if (retention == "rolling")
-            request.retention_mode = trace_model::RetentionMode::rolling;
-        else
-            throw RpcError{-32602, "retentionMode must be full or rolling."};
-        if (const auto duration = trace_optional_integer(value, "maximumDurationMs"); duration) {
-            if (*duration < 0)
-                throw RpcError{-32602, "maximumDurationMs cannot be negative."};
-            if (*duration > 0)
-                request.maximum_duration = std::chrono::milliseconds{*duration};
-        }
-        request.maximum_file_size_bytes = trace_optional_uint64(value, "maximumFileSizeBytes");
-        if (const auto* children = value.find("recordChildren"); children != nullptr) {
-            if (!children->is_boolean())
-                throw RpcError{-32602, "recordChildren must be a boolean."};
-            request.record_children = children->boolean();
-        }
-        request.module_filters = trace_string_array(value, "moduleFilters", false);
-        request.provider_configuration = trace_provider_configuration(value.find("providerConfiguration"));
-        return request;
-    }
-
-    /// Maps portable lifecycle states to stable camel-case JSON values.
-    [[nodiscard]] static std::string_view trace_state_name(trace_model::RecordingState state) noexcept {
-        switch (state) {
-            case trace_model::RecordingState::idle:
-                return "idle";
-            case trace_model::RecordingState::preparing:
-                return "preparing";
-            case trace_model::RecordingState::launching:
-                return "launching";
-            case trace_model::RecordingState::attaching:
-                return "attaching";
-            case trace_model::RecordingState::initializing:
-                return "initializing";
-            case trace_model::RecordingState::recording:
-                return "recording";
-            case trace_model::RecordingState::stopping:
-                return "stopping";
-            case trace_model::RecordingState::finalizing:
-                return "finalizing";
-            case trace_model::RecordingState::completed:
-                return "completed";
-            case trace_model::RecordingState::failed:
-                return "failed";
-            case trace_model::RecordingState::cancelled:
-                return "cancelled";
-        }
-        return "failed";
-    }
-
-    /// Maps portable completion reasons to stable JSON values.
-    [[nodiscard]] static std::string_view trace_completion_reason_name(trace_model::CompletionReason reason) noexcept {
-        switch (reason) {
-            case trace_model::CompletionReason::unspecified:
-                return "unspecified";
-            case trace_model::CompletionReason::manual_stop:
-                return "manualStop";
-            case trace_model::CompletionReason::duration_limit_reached:
-                return "durationLimitReached";
-            case trace_model::CompletionReason::trace_size_limit_reached:
-                return "traceSizeLimitReached";
-            case trace_model::CompletionReason::target_exited:
-                return "targetExited";
-            case trace_model::CompletionReason::recorder_failed:
-                return "recorderFailed";
-            case trace_model::CompletionReason::cancelled:
-                return "cancelled";
-            case trace_model::CompletionReason::backend_shutdown:
-                return "backendShutdown";
-        }
-        return "unspecified";
-    }
-
-    /// Maps provider health to stable, portable frontend status values.
-    [[nodiscard]] static std::string_view trace_health_name(trace_model::ProviderHealth health) noexcept {
-        switch (health) {
-            case trace_model::ProviderHealth::ready:
-                return "ready";
-            case trace_model::ProviderHealth::not_found:
-                return "notFound";
-            case trace_model::ProviderHealth::requires_elevation:
-                return "requiresElevation";
-            case trace_model::ProviderHealth::invalid_configuration:
-                return "invalidConfiguration";
-            case trace_model::ProviderHealth::unsupported:
-                return "unsupported";
-        }
-        return "unsupported";
-    }
-
-    /// Maps one capability support level to its stable frontend representation.
-    [[nodiscard]] static std::string_view
-    trace_capability_support_name(trace_model::CapabilitySupport support) noexcept {
-        switch (support) {
-            case trace_model::CapabilitySupport::native:
-                return "native";
-            case trace_model::CapabilitySupport::emulated:
-                return "emulated";
-            case trace_model::CapabilitySupport::unsupported:
-                return "unsupported";
-        }
-        return "unsupported";
-    }
-
-    /// Maps capability input metadata to a small renderer vocabulary.
-    [[nodiscard]] static std::string_view trace_capability_input_name(trace_model::CapabilityInputKind input) noexcept {
-        switch (input) {
-            case trace_model::CapabilityInputKind::none:
-                return "none";
-            case trace_model::CapabilityInputKind::toggle:
-                return "toggle";
-            case trace_model::CapabilityInputKind::number:
-                return "number";
-            case trace_model::CapabilityInputKind::choice:
-                return "choice";
-            case trace_model::CapabilityInputKind::path:
-                return "path";
-            case trace_model::CapabilityInputKind::token_list:
-                return "tokenList";
-        }
-        return "none";
-    }
-
-    /// Serializes provider identity, health, capabilities, and optional companion output metadata.
-    /// @param provider Provider description returned by the recorder implementation.
-    /// @return Stable camel-case metadata for the Trace Recorder Webview contract.
-    [[nodiscard]] static JsonValue trace_provider_json(const trace_model::ProviderMetadata& provider) {
-        JsonValue::Array capabilities;
-        for (const auto& capability : provider.capabilities) {
-            JsonValue::Array choices;
-            for (const auto& choice : capability.choices)
-                choices.push_back(
-                    object({{"value", choice.value}, {"label", choice.label}, {"description", choice.description}}));
-            auto encoded = object({{"id", capability.id},
-                                   {"group", capability.group},
-                                   {"label", capability.label},
-                                   {"description", capability.description},
-                                   {"support", std::string{trace_capability_support_name(capability.support)}},
-                                   {"inputKind", std::string{trace_capability_input_name(capability.input_kind)}},
-                                   {"advanced", capability.advanced},
-                                   {"choices", JsonValue{std::move(choices)}}});
-            if (capability.minimum)
-                encoded.object().emplace("minimum", *capability.minimum);
-            if (capability.maximum)
-                encoded.object().emplace("maximum", *capability.maximum);
-            capabilities.push_back(std::move(encoded));
-        }
-        auto result = object({{"id", provider.id},
-                              {"label", provider.label},
-                              {"description", provider.description},
-                              {"artifactExtension", provider.artifact_extension},
-                              {"health", std::string{trace_health_name(provider.health)}},
-                              {"healthMessage", provider.health_message},
-                              {"capabilities", JsonValue{std::move(capabilities)}}});
-        // Providers without a sidecar keep the older, smaller DTO and cannot expose a meaningless UI option.
-        if (!provider.diagnostic_log_extension.empty())
-            result.object().emplace("diagnosticLogExtension", provider.diagnostic_log_extension);
-        return result;
-    }
-
-    /// Serializes a generic target without leaking provider command-line details.
-    [[nodiscard]] static JsonValue trace_target_json(const trace_model::RecordingTarget& target) {
-        if (const auto* launch = std::get_if<trace_model::LaunchTarget>(&target)) {
-            JsonValue::Array arguments;
-            for (const auto& argument : launch->arguments)
-                arguments.emplace_back(argument);
-            return object({{"kind", "launch"},
-                           {"executable", path_utf8(launch->executable)},
-                           {"arguments", JsonValue{std::move(arguments)}},
-                           {"workingDirectory", path_utf8(launch->working_directory)}});
-        }
-        return object(
-            {{"kind", "attach"},
-             {"processId", static_cast<std::int64_t>(std::get<trace_model::AttachTarget>(target).process_id)}});
-    }
-
-    /// Serializes live progress and completed results for the recorder editor.
-    [[nodiscard]] static JsonValue trace_snapshot_json(const trace_model::RecordingSnapshot& snapshot) {
-        JsonValue::Array children;
-        for (const auto& child : snapshot.child_traces)
-            children.emplace_back(path_utf8(child));
-        const auto started_at =
-            snapshot.started_at.time_since_epoch().count() == 0
-                ? std::int64_t{}
-                : std::chrono::duration_cast<std::chrono::milliseconds>(snapshot.started_at.time_since_epoch()).count();
-        auto target = trace_target_json(snapshot.target);
-        if (snapshot.target_process_id)
-            target.object().emplace("processId", static_cast<std::int64_t>(*snapshot.target_process_id));
-        return object(
-            {{"sessionId", snapshot.session_id},
-             {"providerId", snapshot.provider_id},
-             {"target", std::move(target)},
-             {"state", std::string{trace_state_name(snapshot.state)}},
-             {"outputTrace", path_utf8(snapshot.output_trace)},
-             {"startedAtUnixMs", started_at},
-             {"elapsedMs", snapshot.elapsed.count()},
-             {"sizeBytes", std::to_string(snapshot.size_bytes)},
-             {"maximumDurationMs",
-              snapshot.maximum_duration ? JsonValue{snapshot.maximum_duration->count()} : JsonValue{}},
-             {"maximumFileSizeBytes", snapshot.maximum_file_size_bytes
-                                          ? JsonValue{std::to_string(*snapshot.maximum_file_size_bytes)}
-                                          : JsonValue{}},
-             {"retentionMode", snapshot.retention_mode == trace_model::RetentionMode::rolling ? "rolling" : "full"},
-             {"completionReason", std::string{trace_completion_reason_name(snapshot.completion_reason)}},
-             {"childTraces", JsonValue{std::move(children)}},
-             {"diagnostic", snapshot.diagnostic}});
-    }
-
-    /// Returns provider RPC results while keeping the backend session coordinator as the lifecycle owner.
+    /// Delegates provider-neutral trace-recorder DTO handling to the request-scoped service adapter.
+    /// @param method Stable trace-recorder RPC method name.
+    /// @param params JSON-RPC parameter object supplied by the transport.
+    /// @return The trace-recorder service response DTO.
     [[nodiscard]] JsonValue trace_recording_rpc(std::string_view method, const JsonValue& params) {
-        if (method == "traceRecorder/providers") {
-            const auto configuration = trace_provider_configuration(params.find("providerConfiguration"));
-            return object({{"provider", trace_provider_json(trace_recording_.metadata(configuration))}});
-        }
-        if (method == "traceRecorder/targets") {
-            JsonValue::Array targets;
-            if (!project_state_.descriptor.binaryPath.empty())
-                targets.push_back(
-                    object({{"path", project_state_.descriptor.binaryPath},
-                            {"name", std::filesystem::path(project_state_.descriptor.binaryPath).filename().string()},
-                            {"architecture", project_state_.descriptor.architecture},
-                            {"source", "project"}}));
-            const auto output_directory =
-                project_state_.descriptor.rootPath.empty()
-                    ? std::string{}
-                    : path_utf8(trace_path(project_state_.descriptor.rootPath) / "recode" / "traces");
-            return object({{"targets", JsonValue{std::move(targets)}}, {"defaultOutputDirectory", output_directory}});
-        }
-        if (method == "traceRecorder/processes") {
-            const auto processes = trace_recording_.processes();
-            if (!processes)
-                throw RpcError{-32002, processes.error().message};
-            JsonValue::Array values;
-            values.reserve(processes->size());
-            for (const auto& process : *processes)
-                values.push_back(object({{"processId", static_cast<std::int64_t>(process.process_id)},
-                                         {"name", process.name},
-                                         {"executable", path_utf8(process.executable)},
-                                         {"architecture", process.architecture},
-                                         {"elevated", process.elevated ? JsonValue{*process.elevated} : JsonValue{}}}));
-            return object({{"processes", JsonValue{std::move(values)}}});
-        }
-        if (method == "traceRecorder/validate" || method == "traceRecorder/start") {
-            const auto& request_value = required_object(params, "request");
-            auto request = parse_trace_recording_request(request_value);
-            if (method == "traceRecorder/validate") {
-                const auto prepared = trace_recording_.validate(std::move(request));
-                if (!prepared)
-                    throw_trace_recording_error(prepared.error());
-                return object({{"valid", true}, {"outputTrace", path_utf8(prepared->output_trace)}});
-            }
-            core::contracts::OperationContext context;
-            context.operation_id = telemetry::current_operation_id();
-            const auto started = trace_recording_.start(std::move(request), std::move(context));
-            if (!started)
-                throw_trace_recording_error(started.error());
-            return trace_snapshot_json(*started);
-        }
-        if (method == "traceRecorder/stop") {
-            const auto session_id = required_string(params, "sessionId");
-            const auto stopped = trace_recording_.stop(session_id);
-            if (!stopped)
-                throw_trace_recording_error(stopped.error());
-            return trace_snapshot_json(*stopped);
-        }
-        if (method == "traceRecorder/status") {
-            const auto snapshot = trace_recording_.snapshot();
-            if (const auto* session_id = params.find("sessionId");
-                session_id != nullptr && (!session_id->is_string() || (!session_id->string().empty() &&
-                                                                       session_id->string() != snapshot.session_id)))
-                throw RpcError{-32002, "The trace recording session is no longer available."};
-            return trace_snapshot_json(snapshot);
-        }
-        throw RpcError{-32601, "Unknown trace recorder method: " + std::string(method)};
+        return recode::runtime::rpc::service::TraceRecordingRpcService{
+            trace_recording_, project_state_.descriptor.binaryPath, project_state_.descriptor.architecture,
+            project_state_.descriptor.rootPath}
+            .handle(method, params);
     }
 
     /// Creates an editable runtime-patch source or its isolated snapshot-test adapter through backend-owned paths.
@@ -2185,10 +722,12 @@ private:
 
             failure_stage = "request_validation";
             const auto function_id = required_string(params, "functionId");
-            failure_stage = "source_tree_publish";
-            static_cast<void>(source_tree());
             failure_stage = "function_lookup";
             const auto& function = find_function(function_id);
+            // Editing one function needs only that function's canonical source and header. Publishing the complete
+            // tree here scanned unrelated types and functions before the targeted materialization below.
+            failure_stage = "function_source_materialization";
+            static_cast<void>(source_rpc_.refresh_source_entity(object({{"entityId", function_id}})));
             failure_stage = "function_metadata";
             const auto metadata = function_metadata(function);
             failure_stage = "function_source_identity";
@@ -2199,10 +738,6 @@ private:
                 std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / canonical_relative;
             const auto header_path =
                 std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / header_relative;
-            // Large projects intentionally defer whole-tree generation, but this RPC needs the selected function's
-            // canonical source immediately; materialize only that function through the existing interactive path.
-            if (!std::filesystem::is_regular_file(source_path) || !std::filesystem::is_regular_file(header_path))
-                static_cast<void>(refresh_source_entity(object({{"entityId", function_id}})));
             failure_stage = "canonical_source_open";
             std::ifstream source_file{source_path, std::ios::binary};
             if (!source_file)
@@ -2320,770 +855,6 @@ private:
         }
     }
 
-    /// Converts one typed ABI row into the width and pointer facts required by High-Pcode schema inference.
-    /// @param type Stable project type identity attached to the function signature.
-    /// @param abi Width, signedness, and immediate pointee facts recovered from project or PDB metadata.
-    /// @param pointer_bytes Target pointer width used only when legacy ABI metadata omits a pointer width.
-    /// @return Snapshot facts used for positional ABI bindings and pointer-reachable capture windows.
-    [[nodiscard]] static test_snapshots::SnapshotSchemaValueFacts
-    snapshot_schema_facts(std::string type, const snapshot_facts::SnapshotAbiTypeFacts& abi,
-                          std::uint8_t pointer_bytes) {
-        const bool pointer = abi.kind == core::DataTypeKind::pointer;
-        const bool code_pointer = pointer && abi.pointee_kind == core::DataTypeKind::function_definition;
-        const auto width = pointer && abi.size == 0U ? pointer_bytes : abi.size;
-        return test_snapshots::SnapshotSchemaValueFacts{
-            .type_id = type.empty() ? "unknown." + std::to_string(abi.size) : std::move(type),
-            .width = width,
-            .pointer = pointer && !code_pointer,
-            .floating_point = abi.kind == core::DataTypeKind::floating_point,
-            .pointee_is_array = abi.pointee_kind == core::DataTypeKind::array,
-            .pointee_element_width = pointer && !code_pointer ? std::max(1U, abi.pointee_size) : 0U,
-            .pointee_read = true,
-            .pointee_write = true,
-            .address_or_bytes = abi.kind == core::DataTypeKind::unknown && width == pointer_bytes,
-            .code_pointer = code_pointer};
-    }
-
-    /// Builds the target and callee schema context from analyzed ABI facts plus one completed decompiler graph.
-    /// @param target Existing generated-test target that supplies stable identity, ABI, and known callees.
-    /// @param query Immutable project view used to validate data and image facts.
-    /// @param operation_id Current RPC operation identity propagated into snapshot telemetry.
-    /// @return Complete context required by `HighPcodeSnapshotService::prepare`.
-    /// @errors Returns invalid_argument for incomplete ABI metadata and unsupported for non-x64 target images.
-    [[nodiscard]] core::Result<test_snapshots::HighPcodeSnapshotContext>
-    high_pcode_snapshot_context(const snapshot_facts::SnapshotTargetFacts& target,
-                                const std::shared_ptr<const core::contracts::IProjectQuery>& query,
-                                core::OperationId operation_id) const {
-        const auto signature = target.function.signature;
-        if (!signature)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Snapshot target has no resolved function signature."));
-        if (target.pointer_width != 64U || target.architecture != "x86:LE:64:default")
-            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                     "High-Pcode snapshots currently require Windows x64 functions."));
-        if (signature->parameters.size() != target.parameter_types.size())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                     "Snapshot ABI parameter metadata no longer matches the function prototype."));
-
-        test_snapshots::HighPcodeSnapshotContext context;
-        context.module = target.identity.module;
-        context.image_base = query_state_.preferred_image_base;
-        context.image_size = 0U;
-        context.recording.operation_id = std::move(operation_id);
-        context.recording.target_key = target.function.key.entity.value();
-        context.recording.target = core::SnapshotAddressSelector{target.identity.module, {},
-                                                                  target.identity.relative_entry};
-        context.recording.abi = core::SnapshotAbiSchema{
-            target.architecture,
-            static_cast<std::uint8_t>(target.pointer_width / 8U),
-            core::debugger::ByteOrder::little,
-            signature->calling_convention.name.empty() || signature->calling_convention.name == "unknown"
-                ? "windows-x64"
-                : signature->calling_convention.name,
-            "rsp"};
-        context.recording.concurrency = core::SnapshotConcurrency::unchecked_shared;
-        context.recording.limits.default_array_elements = 20U;
-        context.recording.limits.maximum_memory_bytes = 1024U * 1024U;
-        context.recording.limits.maximum_objects = 256U;
-        context.recording.limits.maximum_calls = 4096U;
-        context.recording.limits.maximum_path_steps = 64U;
-        context.parameters.reserve(signature->parameters.size());
-        for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
-            const auto facts = snapshot_schema_facts(signature->parameters[index].type.value(),
-                                                     target.parameter_types[index], context.recording.abi.pointer_bytes);
-            if (facts.width == 0U || facts.width > 64U || facts.type_id.empty())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                         "Snapshot target parameter has an unsupported ABI width or type."));
-            context.parameters.push_back(facts);
-        }
-        const auto return_facts = snapshot_schema_facts(signature->return_type.value(), target.return_type,
-                                                        context.recording.abi.pointer_bytes);
-        if (target.return_type.kind != core::DataTypeKind::void_type && target.return_type.size != 0U) {
-            if (return_facts.width > 64U || return_facts.type_id.empty())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                         "Snapshot target return value has an unsupported ABI width or type."));
-            context.result = return_facts;
-        }
-
-        const auto binary = std::filesystem::path{project_state_.descriptor.binaryPath};
-        const auto image = pe::PeLoader::load_file(binary);
-        if (image && image->optional_header().image_base == context.image_base)
-            context.image_size = image->optional_header().size_of_image;
-        if (context.image_size == 0U) {
-            // The PE image size is preferred, but a valid analyzed memory map still bounds same-image global routes
-            // when the binary file is no longer available beside the project.
-            std::uint64_t image_end = context.image_base;
-            for (const auto& region : query->memory_regions())
-                if (region.range.start.space == target.function.key.entry.space &&
-                    region.range.start.offset >= context.image_base)
-                    image_end = std::max(image_end, region.range.end.offset);
-            if (image_end > context.image_base)
-                context.image_size = image_end - context.image_base;
-        }
-
-        std::set<std::uint64_t> seen_callee_addresses;
-        for (const auto& candidate : target.call_targets) {
-            if (candidate.identity.relative_entry > std::numeric_limits<std::uint64_t>::max() - context.image_base ||
-                candidate.parameter_types.size() != candidate.signature.parameters.size())
-                continue;
-            const auto target_address = context.image_base + candidate.identity.relative_entry;
-            if (!seen_callee_addresses.insert(target_address).second)
-                continue;
-            const bool imported = !candidate.external_module.empty() && !candidate.external_symbol.empty();
-            const std::string identity_module = imported ? candidate.external_module : candidate.identity.module;
-            if (identity_module.empty())
-                continue;
-            core::SnapshotAddressSelector identity;
-            if (imported) {
-                identity.module = identity_module;
-                identity.symbol = identity_module + "!" + candidate.external_symbol;
-            } else {
-                identity.module = identity_module;
-                identity.relative_address = candidate.identity.relative_entry;
-            }
-            std::vector<test_snapshots::SnapshotSchemaValueFacts> parameters;
-            parameters.reserve(candidate.signature.parameters.size());
-            bool supported = true;
-            for (std::size_t index = 0U; index < candidate.signature.parameters.size(); ++index) {
-                auto facts = snapshot_schema_facts(candidate.signature.parameters[index].type.value(),
-                                                   candidate.parameter_types[index],
-                                                   context.recording.abi.pointer_bytes);
-                if (facts.width == 0U || facts.width > 64U || facts.type_id.empty()) {
-                    supported = false;
-                    break;
-                }
-                parameters.push_back(std::move(facts));
-            }
-            if (!supported)
-                continue;
-            std::optional<test_snapshots::SnapshotSchemaValueFacts> result;
-            if (candidate.return_type.kind != core::DataTypeKind::void_type && candidate.return_type.size != 0U) {
-                auto facts = snapshot_schema_facts(candidate.signature.return_type.value(), candidate.return_type,
-                                                   context.recording.abi.pointer_bytes);
-                if (facts.width == 0U || facts.width > 64U)
-                    continue;
-                result = std::move(facts);
-            }
-            context.callees.push_back(test_snapshots::HighPcodeSnapshotCallee{
-                target_address,
-                "callee." + std::to_string(candidate.identity.relative_entry),
-                std::move(identity),
-                std::move(parameters),
-                std::move(result)});
-        }
-        return context;
-    }
-
-    /// Attaches completed High-Pcode graphs for known same-image callees that occur in the selected function body.
-    /// @param context Mutable target schema context whose known callees will receive graph provenance when available.
-    /// @param target Selected function metadata used to resolve the analyzed address space.
-    /// @param decompilation Selected function graph used to restrict work to actual direct CALL targets.
-    /// @param query Immutable project view used to resolve a callee entry to its current function identity.
-    /// @return Number of callees whose complete graphs were attached; unresolved callees retain ABI-only schemas.
-    /// @sideeffects Queues interactive decompilation work and records bounded telemetry for fallback cases.
-    [[nodiscard]] std::size_t attach_snapshot_callee_decompilations(
-        test_snapshots::HighPcodeSnapshotContext& context, const snapshot_facts::SnapshotTargetFacts& target,
-        const core::Decompilation& decompilation,
-        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
-        telemetry::Span span{"rpc.trace_test_snapshot.callee_decompilation", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "rpc"};
-        std::unordered_set<std::uint64_t> direct_targets;
-        for (const auto& operation : decompilation.pcode_provenance) {
-            if (operation.opcode_value != std::to_underlying(core::PcodeOpcode::call) &&
-                operation.opcode_value != std::to_underlying(core::PcodeOpcode::call_ind))
-                continue;
-            if (operation.call_target_address) {
-                direct_targets.insert(*operation.call_target_address);
-            } else if (!operation.input_varnodes.empty()) {
-                const auto target_value = std::ranges::find(decompilation.varnode_provenance,
-                                                            operation.input_varnodes.front(),
-                                                            &core::DecompilationVarnodeProvenance::create_index);
-                if (target_value != decompilation.varnode_provenance.end() && target_value->space == "const")
-                    direct_targets.insert(target_value->offset);
-            }
-        }
-        std::size_t attached{};
-        for (auto& callee : context.callees) {
-            if (!direct_targets.contains(callee.pcode_target_address) ||
-                callee.identity.module != context.module || callee.pcode_target_address == target.function.key.entry.offset)
-                continue;
-            const core::Address entry{target.function.key.entry.space, callee.pcode_target_address};
-            const auto function = query->function_at(entry);
-            if (!function || function->key == target.function.key)
-                continue;
-            auto task = project_state_.facade->decompile(function->key, core::contracts::WorkPriority::interactive,
-                                                         false);
-            if (!task.valid()) {
-                telemetry::log(telemetry::Severity::warning, "rpc",
-                               "Snapshot callee graph could not be queued; retaining its ABI-only schema",
-                               std::array{telemetry::Field{"recode.snapshot.callee_rva",
-                                                           static_cast<std::int64_t>(callee.identity.relative_address.value_or(0U))},
-                                          telemetry::Field{"recode.snapshot.failure_stage",
-                                                           std::string{"decompile_queue"}}});
-                continue;
-            }
-            auto graph = task.get();
-            if (!graph || graph->status != core::DecompilationStatus::complete || graph->pcode_provenance.empty()) {
-                telemetry::log(telemetry::Severity::warning, "rpc",
-                               "Snapshot callee graph is unavailable; retaining its ABI-only schema",
-                               std::array{telemetry::Field{"recode.snapshot.callee_rva",
-                                                           static_cast<std::int64_t>(callee.identity.relative_address.value_or(0U))},
-                                          telemetry::Field{"recode.snapshot.failure_stage",
-                                                           std::string{"decompile_incomplete"}}});
-                continue;
-            }
-            callee.decompilation = std::make_shared<const core::Decompilation>(std::move(*graph));
-            ++attached;
-        }
-        span.attribute("recode.test_snapshot.callee_decompiled_count", static_cast<std::int64_t>(attached));
-        span.result(attached == 0U ? "abi_only" : "graphs_attached");
-        return attached;
-    }
-
-    /// Prepares automatic capture routes from the function's completed High-Pcode graph.
-    /// @param target Generated-test target supplying function, ABI, and known callee identities.
-    /// @param query Immutable project view used while preparing data and callee schemas.
-    /// @return Fully typed recording request ready for the debugger-independent snapshot service.
-    /// @errors Returns queue, decompilation, schema-generation, or unsupported-target diagnostics.
-    [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
-    prepare_high_pcode_snapshot_request(const snapshot_facts::SnapshotTargetFacts& target,
-                                        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
-        auto decompile_task = project_state_.facade->decompile(
-            target.function.key, core::contracts::WorkPriority::interactive, false);
-        if (!decompile_task.valid())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::queue_full,
-                "Decompiler could not queue the selected snapshot target."));
-        auto decompiled = decompile_task.get();
-        if (!decompiled)
-            return std::unexpected(decompiled.error());
-
-        test_snapshots::HighPcodeSnapshotService snapshot_service;
-        auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id());
-        if (!context)
-            return std::unexpected(context.error());
-        static_cast<void>(attach_snapshot_callee_decompilations(*context, target, *decompiled, query));
-        return snapshot_service.prepare(*decompiled, std::move(*context));
-    }
-
-    /// Reads and validates one user-selected schema file inside the target's own schema directory.
-    /// @param target Generated-test target whose identity and ABI constrain the custom schema.
-    /// @param filename Direct-child `.json` filename selected through the VS Code schema menu.
-    /// @return Parsed request with the current RPC operation ID attached.
-    /// @errors Returns invalid_argument for unsafe paths, malformed schemas, or target/ABI mismatches; I/O errors are
-    /// returned when the selected file cannot be read safely.
-    [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
-    read_custom_snapshot_schema(const snapshot_facts::SnapshotTargetFacts& target,
-                                std::string_view filename) const {
-        if (filename.empty() || filename.size() > 255U || filename == "." || filename == ".." ||
-            filename.find_first_of("/\\:") != std::string_view::npos || !filename.ends_with(".json"))
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "Custom snapshot schema must be a direct-child JSON filename.",
-                "Choose a schema from this function's build/tests/snapshots/schemas folder."));
-
-        const auto schema_directory = target.snapshot_directory / "schemas";
-        const auto schema_path = schema_directory / std::filesystem::path{filename};
-        std::error_code error;
-        const auto directory_status = std::filesystem::symlink_status(schema_directory, error);
-        if (error || std::filesystem::is_symlink(directory_status) ||
-            !std::filesystem::is_directory(directory_status))
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "The selected function's snapshot schema directory is unavailable or unsafe.",
-                "Create a regular build/tests/snapshots/schemas directory and retry."));
-        const auto file_status = std::filesystem::symlink_status(schema_path, error);
-        if (error || std::filesystem::is_symlink(file_status) || !std::filesystem::is_regular_file(file_status))
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "The selected custom snapshot schema is not a regular file.",
-                "Select an existing JSON schema directly inside build/tests/snapshots/schemas."));
-        const auto canonical_directory = std::filesystem::canonical(schema_directory, error);
-        if (error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to resolve the custom snapshot schema directory."));
-        const auto canonical_file = std::filesystem::canonical(schema_path, error);
-        if (error || canonical_file.parent_path() != canonical_directory)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "The selected custom snapshot schema resolves outside its schema directory."));
-        const auto size = std::filesystem::file_size(canonical_file, error);
-        if (error || size > 4U * 1024U * 1024U)
-            return std::unexpected(core::Error::make(
-                error ? core::DiagnosticCode::io_failure : core::DiagnosticCode::invalid_argument,
-                "The selected custom snapshot schema is unreadable or exceeds the 4 MiB limit."));
-        std::ifstream input{canonical_file, std::ios::binary};
-        if (!input.is_open())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to open the selected custom snapshot schema."));
-        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-        if (input.bad())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to read the complete custom snapshot schema."));
-
-        auto parsed = test_snapshots::parse_snapshot_recording_schema(contents);
-        if (!parsed)
-            return std::unexpected(parsed.error());
-        const auto same_module = std::ranges::equal(
-            parsed->target.module, target.identity.module, [](char left, char right) {
-                return std::tolower(static_cast<unsigned char>(left)) ==
-                       std::tolower(static_cast<unsigned char>(right));
-            });
-        if (parsed->target_key != target.function.key.entity.value() || !same_module ||
-            !parsed->target.symbol.empty() || parsed->target.relative_address != target.identity.relative_entry ||
-            parsed->abi.architecture != target.architecture ||
-            parsed->abi.pointer_bytes != target.pointer_width / 8U ||
-            parsed->abi.byte_order != core::debugger::ByteOrder::little ||
-            parsed->abi.calling_convention != target.calling_convention ||
-            parsed->abi.stack_pointer_register != "rsp")
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_mismatch,
-                "The selected snapshot schema targets a different function or ABI.",
-                "Use a schema generated for this function, or update its target identity and Windows x64 ABI fields."));
-        parsed->operation_id = telemetry::current_operation_id();
-        return std::move(*parsed);
-    }
-
-    /// Writes a snapshot and a relative link to its generated or user-selected schema. Generated schemas use a stable
-    /// content address beneath `schemas/`, so repeat recordings reuse the same exact document.
-    /// @param directory Canonical generated function snapshot directory validated by the target builder.
-    /// @param operation_id Current operation identity used to avoid clobbering prior snapshots.
-    /// @param ordinal One-based invocation order within this target and trace operation.
-    /// @param request Prepared request whose routes explain the snapshot's memory/global identities.
-    /// @param snapshot Validated portable invocation timeline returned by the recorder.
-    /// @param custom_schema_filename Existing user schema selected from the target's `schemas` directory, if any.
-    /// @return Relative snapshot filename suitable for the frontend response.
-    /// @errors Returns serialization or I/O failure; a failed second commit removes the first artifact.
-    [[nodiscard]] static core::Result<std::filesystem::path>
-    write_schema_snapshot(const std::filesystem::path& directory, std::string_view operation_id,
-                          std::uint64_t ordinal, const core::SnapshotRecordingRequest& request,
-                          const core::SchemaFunctionSnapshot& snapshot,
-                          std::optional<std::string_view> custom_schema_filename = std::nullopt) {
-        std::string safe_operation;
-        safe_operation.reserve(std::min<std::size_t>(operation_id.size(), 64U));
-        for (const unsigned char character : operation_id) {
-            if (safe_operation.size() == 64U)
-                break;
-            safe_operation.push_back(std::isalnum(character) || character == '_' || character == '-'
-                                         ? static_cast<char>(character)
-                                         : '_');
-        }
-        if (safe_operation.empty())
-            safe_operation = "snapshot";
-        auto filename = std::filesystem::path{
-            std::format("snapshot-{}-{:06}.json", safe_operation, ordinal)};
-        auto destination = directory / filename;
-        const auto schema_directory = directory / "schemas";
-        std::error_code error;
-        std::filesystem::create_directories(schema_directory, error);
-        if (error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to create the snapshot schema directory."));
-        const auto schema_directory_status = std::filesystem::symlink_status(schema_directory, error);
-        if (error || std::filesystem::is_symlink(schema_directory_status) ||
-            !std::filesystem::is_directory(schema_directory_status))
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "The snapshot schema directory must be a regular directory."));
-
-        std::optional<std::string> serialized_schema;
-        std::filesystem::path schema_filename;
-        if (custom_schema_filename) {
-            if (custom_schema_filename->empty() || custom_schema_filename->size() > 255U ||
-                custom_schema_filename->find_first_of("/\\:") != std::string_view::npos ||
-                !custom_schema_filename->ends_with(".json"))
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Custom snapshot schema reference is not a safe JSON filename."));
-            schema_filename = std::filesystem::path{*custom_schema_filename};
-        } else {
-            const auto encoded_schema = test_snapshots::serialize_snapshot_recording_schema(request);
-            if (!encoded_schema)
-                return std::unexpected(encoded_schema.error());
-            serialized_schema = *encoded_schema;
-            // Addressing by canonical content makes identical automatic analyses reuse one immutable file.
-            std::uint64_t schema_hash = 14695981039346656037ULL;
-            for (const unsigned char byte : *serialized_schema) {
-                schema_hash ^= byte;
-                schema_hash *= 1099511628211ULL;
-            }
-            schema_filename = std::filesystem::path{
-                std::format("recording-schema-{:016x}.schema.json", schema_hash)};
-        }
-        const auto schema_destination = schema_directory / schema_filename;
-        auto schema_temporary = schema_destination;
-        schema_temporary += ".tmp";
-        const auto schema_reference = (std::filesystem::path{"schemas"} / schema_filename).generic_string();
-        const auto serialized_snapshot = test_snapshots::serialize_schema_function_snapshot(
-            snapshot, schema_reference);
-        if (!serialized_snapshot)
-            return std::unexpected(serialized_snapshot.error());
-
-        bool snapshot_exists = std::filesystem::exists(destination, error);
-        if (error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to check whether the snapshot artifact already exists."));
-        if (snapshot_exists) {
-            // Some direct in-process callers reuse the surrounding operation ID across tests. Keep the natural
-            // operation/ordinal name when unique, then add a process-unique suffix without deleting prior records.
-            static std::atomic_uint64_t collision_sequence{};
-            for (std::uint32_t attempt = 0U; snapshot_exists && attempt < 1024U; ++attempt) {
-                const auto suffix = collision_sequence.fetch_add(1U, std::memory_order_relaxed) + 1U;
-                filename = std::filesystem::path{
-                    std::format("snapshot-{}-{:06}-{:08}.json", safe_operation, ordinal, suffix)};
-                destination = directory / filename;
-                error.clear();
-                snapshot_exists = std::filesystem::exists(destination, error);
-                if (error)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::io_failure,
-                        "Unable to check a collision-safe snapshot artifact name."));
-            }
-            if (snapshot_exists)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::resource_unavailable,
-                    "Could not allocate a unique snapshot filename after repeated operation ID collisions."));
-        }
-        const bool schema_exists = std::filesystem::exists(schema_destination, error);
-        if (error)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to check whether the schema artifact already exists."));
-        if (custom_schema_filename && !schema_exists)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "The selected custom snapshot schema disappeared before commit."));
-        if (schema_exists) {
-            const auto schema_status = std::filesystem::symlink_status(schema_destination, error);
-            if (error || std::filesystem::is_symlink(schema_status) ||
-                !std::filesystem::is_regular_file(schema_status))
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "The snapshot schema artifact must be a regular file."));
-        }
-        if (schema_exists && serialized_schema) {
-            std::ifstream existing_schema{schema_destination, std::ios::binary};
-            const std::string existing_contents{std::istreambuf_iterator<char>{existing_schema},
-                                                std::istreambuf_iterator<char>{}};
-            if (!existing_schema.good() && !existing_schema.eof())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to read the existing snapshot schema artifact."));
-            if (existing_contents != *serialized_schema)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
-                                                         "A snapshot schema artifact with a different body already exists."));
-        }
-
-        // Build both complete temporary files before publishing either name so readers never discover partial JSON.
-        auto temporary = destination;
-        temporary += ".tmp";
-        const auto write_temporary = [](const std::filesystem::path& path,
-                                        std::string_view contents) -> core::Result<void> {
-            std::ofstream output{path, std::ios::binary | std::ios::trunc};
-            if (!output.is_open())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to create a temporary snapshot artifact file."));
-            output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-            output.flush();
-            if (!output.good()) {
-                output.close();
-                std::error_code cleanup_error;
-                std::filesystem::remove(path, cleanup_error);
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to write a complete snapshot artifact file."));
-            }
-            return {};
-        };
-        if (!schema_exists && serialized_schema) {
-            const auto schema_written = write_temporary(schema_temporary, *serialized_schema);
-            if (!schema_written)
-                return std::unexpected(schema_written.error());
-        }
-        const auto snapshot_written = write_temporary(temporary, *serialized_snapshot);
-        if (!snapshot_written) {
-            if (!schema_exists)
-                std::filesystem::remove(schema_temporary, error);
-            return std::unexpected(snapshot_written.error());
-        }
-
-        if (!schema_exists && serialized_schema) {
-            std::filesystem::rename(schema_temporary, schema_destination, error);
-            if (error) {
-                std::filesystem::remove(temporary, error);
-                std::filesystem::remove(schema_temporary, error);
-                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                         "Unable to commit the complete snapshot schema artifact."));
-            }
-        }
-        std::filesystem::rename(temporary, destination, error);
-        if (error) {
-            std::filesystem::remove(temporary, error);
-            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
-                                                     "Unable to commit the complete snapshot record artifact."));
-        }
-        return filename;
-    }
-
-    /// Creates snapshots by decompiling each selected function, preparing its High-Pcode schemas, and recording through
-    /// a Windows TTD replay session.
-    /// @param method RPC operation selecting one function or every function with an existing generated test project.
-    /// @param params Project-owned trace path, optional function identity, and bounded invocation limit.
-    /// @return Aggregate counts and stable per-function outcomes consumed by the existing frontend command.
-    /// @throws RpcError When the project, trace, test project, or request parameters are invalid.
-    [[nodiscard]] JsonValue schema_trace_test_snapshot_rpc(std::string_view method, const JsonValue& params) {
-        if (method != "traceTestSnapshot/create" && method != "traceTestSnapshot/createAll")
-            throw RpcError{-32601, "Unknown function snapshot method: " + std::string(method)};
-        if (!project_state_.facade)
-            throw RpcError{-32001, "No project is open."};
-        telemetry::Span span{"rpc.trace_test_snapshot", telemetry::current_operation_id(), telemetry::SpanKind::server,
-                             "rpc"};
-        const auto started = std::chrono::steady_clock::now();
-        const auto trace = validated_snapshot_trace(required_string(params, "tracePath"));
-        std::uint64_t invocation_limit{};
-        if (const auto* limit = params.find("limit"); limit != nullptr) {
-            if (!std::holds_alternative<std::int64_t>(limit->storage()) || limit->integer() < 0 ||
-                limit->integer() > 100000)
-                throw RpcError{-32602, "Snapshot invocation limit must be an integer from 0 through 100000."};
-            invocation_limit = static_cast<std::uint64_t>(limit->integer());
-        }
-        std::optional<std::string> custom_schema_file;
-        if (const auto* schema_file = params.find("schemaFile"); schema_file != nullptr) {
-            if (method != "traceTestSnapshot/create" || params.find("functionIds") != nullptr ||
-                !schema_file->is_string())
-                throw RpcError{-32602, "schemaFile requires one functionId on traceTestSnapshot/create."};
-            custom_schema_file = schema_file->string();
-            if (custom_schema_file->empty() || custom_schema_file->size() > 255U ||
-                custom_schema_file->find_first_of("/\\:") != std::string::npos ||
-                !custom_schema_file->ends_with(".json"))
-                throw RpcError{-32602,
-                               "schemaFile must be a direct-child JSON filename in the selected function's schemas folder."};
-        }
-        span.attribute("recode.trace_test_snapshot.schema_mode", custom_schema_file ? "custom" : "high_pcode");
-        const auto query = project_state_.facade->query();
-        std::vector<const core::FunctionSnapshot*> functions;
-        if (method == "traceTestSnapshot/create") {
-            if (const auto* function_ids = params.find("functionIds"); function_ids != nullptr) {
-                if (!function_ids->is_array() || function_ids->array().empty() || params.find("functionId") != nullptr)
-                    throw RpcError{-32602,
-                                   "Snapshot create requires either one functionId or a non-empty functionIds array."};
-                std::set<std::string, std::less<>> unique_ids;
-                functions.reserve(function_ids->array().size());
-                for (const auto& function_id : function_ids->array()) {
-                    if (!function_id.is_string() || function_id.string().empty() ||
-                        !unique_ids.insert(function_id.string()).second)
-                        throw RpcError{-32602, "Snapshot functionIds must contain unique non-empty strings."};
-                    functions.push_back(std::addressof(find_function(function_id.string())));
-                }
-            } else {
-                functions.push_back(std::addressof(find_function(required_string(params, "functionId"))));
-            }
-        } else {
-            functions.reserve(query_state_.functions.size());
-            for (const auto& function : query_state_.functions)
-                functions.push_back(std::addressof(function));
-        }
-
-        JsonValue::Array targets;
-        std::size_t targets_with_tests{};
-        std::size_t targets_created{};
-        std::size_t invocations_scanned{};
-        std::size_t snapshots_created{};
-        std::size_t invocations_unsupported{};
-        std::size_t target_failures{};
-        const auto maximum_invocations = invocation_limit == 0U ? 100000U : invocation_limit;
-        for (const auto* function : functions) {
-            // Single-target capture owns its output directory and does not require an SDK-generated test adapter; bulk
-            // creation stays scoped to functions whose test output tree was already selected by the caller.
-            auto target = trace_test_snapshot_target(*function, query, method == "traceTestSnapshot/create");
-            if (!target) {
-                if (method == "traceTestSnapshot/create")
-                    throw RpcError{-32602, "Create tests for this editable function before generating snapshots."};
-                continue;
-            }
-            ++targets_with_tests;
-            JsonValue::Array diagnostics;
-            std::vector<std::filesystem::path> snapshot_files;
-            std::size_t target_invocations{};
-            std::size_t target_snapshots{};
-            std::string status{"no_invocations"};
-            const auto append_error = [&](const core::Error& error) {
-                diagnostics.push_back(object({{"code", static_cast<std::int64_t>(error.code)},
-                                              {"message", error.message},
-                                              {"remediation", error.remediation}}));
-            };
-
-            test_snapshots::HighPcodeSnapshotService snapshot_service;
-            // Custom files already contain the complete prepared route graph, so only the automatic choice invokes
-            // decompilation and High-Pcode schema derivation on this recording request.
-            auto prepared = custom_schema_file ? read_custom_snapshot_schema(*target, *custom_schema_file)
-                                               : prepare_high_pcode_snapshot_request(*target, query);
-            if (!prepared) {
-                append_error(prepared.error());
-                status = prepared.error().code == core::DiagnosticCode::unsupported ? "unsupported" : "failed";
-            } else {
-                prepared->operation_id = telemetry::current_operation_id();
-                const auto debugger = win_ttd::create_win_ttd();
-                if (!debugger) {
-                    append_error(debugger.error());
-                    status = "failed";
-                } else {
-                    auto replay = (*debugger)->create_session();
-                    if (!replay) {
-                        append_error(replay.error());
-                        status = "failed";
-                    } else {
-                        auto opened = (*replay)->open_trace(trace);
-                        if (!opened) {
-                            append_error(opened.error());
-                            status = "failed";
-                        } else {
-                            // Resolve the selected analyzed function's RVA through the provider because trace-time
-                            // module bases can differ from the preferred addresses stored in the project model.
-                            const auto runtime_entry = resolve_snapshot_runtime_entry(
-                                **replay, target->identity.module, target->identity.relative_entry);
-                            if (!runtime_entry) {
-                                append_error(runtime_entry.error());
-                                status = "failed";
-                            } else {
-                                const auto& entry = *runtime_entry;
-                                for (std::uint64_t ordinal = 1U; ordinal <= maximum_invocations; ++ordinal) {
-                                    const auto current_ip = (*replay)->instruction_pointer();
-                                    if (!current_ip) {
-                                        append_error(current_ip.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    if (*current_ip != entry) {
-                                        const std::array breakpoint{entry};
-                                        const auto stop = (*replay)->continue_to_breakpoint(breakpoint, true);
-                                        if (!stop) {
-                                            append_error(stop.error());
-                                            status = "failed";
-                                            break;
-                                        }
-                                        if (stop->reason == core::replay::StopReason::boundary)
-                                            break;
-                                        if (stop->reason != core::replay::StopReason::watchpoint) {
-                                            append_error(core::Error::make(
-                                                core::DiagnosticCode::resource_mismatch,
-                                                "TTD stopped before the selected function entry."));
-                                            status = "failed";
-                                            break;
-                                        }
-                                    }
-                                    auto active_threads = (*replay)->threads();
-                                    if (!active_threads) {
-                                        append_error(active_threads.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    const auto target_thread = std::ranges::find_if(
-                                        *active_threads, [&](const auto& thread) {
-                                            return thread.instruction_pointer == entry;
-                                        });
-                                    if (target_thread == active_threads->end())
-                                        continue;
-                                    auto selected = (*replay)->select_thread(target_thread->id);
-                                    if (!selected) {
-                                        append_error(selected.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    ++target_invocations;
-                                    ++invocations_scanned;
-                                    auto captured = snapshot_service.record(**replay, *prepared);
-                                    if (!captured) {
-                                        append_error(captured.error());
-                                        status = captured.error().code == core::DiagnosticCode::unsupported
-                                                     ? "unsupported"
-                                                     : "failed";
-                                        break;
-                                    }
-                                    const auto file = write_schema_snapshot(
-                                        target->snapshot_directory,
-                                        telemetry::current_operation_id().value(), ordinal, *prepared, *captured,
-                                        custom_schema_file ? std::optional<std::string_view>{*custom_schema_file}
-                                                           : std::nullopt);
-                                    if (!file) {
-                                        append_error(file.error());
-                                        status = "failed";
-                                        break;
-                                    }
-                                    snapshot_files.push_back(*file);
-                                    ++target_snapshots;
-                                    ++snapshots_created;
-                                    status = "created";
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (target_snapshots > 0U)
-                ++targets_created;
-            if (status == "failed")
-                ++target_failures;
-            if (status == "unsupported")
-                ++invocations_unsupported;
-            JsonValue::Array snapshot_paths;
-            for (const auto& path : snapshot_files)
-                snapshot_paths.push_back(path_utf8(path));
-            targets.push_back(object({{"functionId", function->key.entity.value()},
-                                      {"name", function->name},
-                                      {"module", target->identity.module},
-                                      {"relativeEntry", std::to_string(target->identity.relative_entry)},
-                                      {"status", status},
-                                      {"invocationsScanned", static_cast<std::int64_t>(target_invocations)},
-                                      {"snapshotsCreated", static_cast<std::int64_t>(target_snapshots)},
-                                      {"snapshotFiles", std::move(snapshot_paths)},
-                                      {"diagnostics", std::move(diagnostics)}}));
-        }
-
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - started);
-        span.attribute("recode.trace_test_snapshot.target_count", static_cast<std::int64_t>(targets.size()));
-        span.attribute("recode.trace_test_snapshot.invocation_count", static_cast<std::int64_t>(invocations_scanned));
-        span.attribute("recode.trace_test_snapshot.created_count", static_cast<std::int64_t>(snapshots_created));
-        span.attribute("recode.trace_test_snapshot.unsupported_count",
-                       static_cast<std::int64_t>(invocations_unsupported));
-        span.attribute("recode.trace_test_snapshot.failed_target_count", static_cast<std::int64_t>(target_failures));
-        const auto result_category = target_failures > 0U ? "partial_failure"
-                                  : invocations_unsupported > 0U ? "unsupported"
-                                  : invocations_scanned == 0U ? "no_invocations"
-                                  : snapshots_created == 0U ? "no_snapshots"
-                                                            : "ok";
-        span.result(result_category);
-        telemetry::log(target_failures > 0U || invocations_unsupported > 0U ? telemetry::Severity::warning
-                                                                           : telemetry::Severity::info,
-                       "trace_test_snapshot", "High-Pcode TTD snapshot recording completed",
-                       std::array{telemetry::Field{"recode.trace_test_snapshot.result_category",
-                                                   std::string{result_category}},
-                                  telemetry::Field{"recode.trace_test_snapshot.created_count",
-                                                   static_cast<std::int64_t>(snapshots_created)},
-                                  telemetry::Field{"recode.trace_test_snapshot.failed_target_count",
-                                                   static_cast<std::int64_t>(target_failures)}});
-        return object({{"traceFile", path_utf8(trace.filename())},
-                       {"targetsScanned", static_cast<std::int64_t>(functions.size())},
-                       {"targetsWithTests", static_cast<std::int64_t>(targets_with_tests)},
-                       {"targetsProcessed", static_cast<std::int64_t>(targets.size())},
-                       {"targetsCreated", static_cast<std::int64_t>(targets_created)},
-                       {"invocationsScanned", static_cast<std::int64_t>(invocations_scanned)},
-                       {"snapshotsCreated", static_cast<std::int64_t>(snapshots_created)},
-                       {"invocationsUnsupported", static_cast<std::int64_t>(invocations_unsupported)},
-                       {"targetFailures", static_cast<std::int64_t>(target_failures)},
-                       {"elapsedMs", elapsed.count()},
-                       {"targets", JsonValue{std::move(targets)}}});
-    }
-
-    /// Maps a portable validation or provider error into a stable JSON-RPC failure response.
-    [[noreturn]] static void throw_trace_recording_error(const core::Error& error) {
-        std::int64_t code = -32000;
-        if (error.code == core::DiagnosticCode::invalid_argument)
-            code = -32602;
-        else if (error.code == core::DiagnosticCode::conflict)
-            code = -32009;
-        else if (error.code == core::DiagnosticCode::unsupported ||
-                 error.code == core::DiagnosticCode::resource_unavailable)
-            code = -32002;
-        throw RpcError{
-            code, error.message,
-            object({{"diagnosticCode", static_cast<std::int64_t>(error.code)}, {"remediation", error.remediation}})};
-    }
-
     /// Converts a required JSON string member to a validated value.
     /// @param object JSON object from which the required field is read.
     /// @param key Key identifying the attribute, header, or map entry to access.
@@ -3092,6 +863,14 @@ private:
         if (value == nullptr || !value->is_string() || value->string().empty())
             throw RpcError{-32602, "Missing or invalid parameter: " + std::string(key)};
         return value->string();
+    }
+
+    /// Converts a nonnegative project count to JsonValue's signed integer range without wrapping.
+    /// @param value Unsigned byte or entity count generated by project storage or a migration provider.
+    /// @return Exact signed value when representable, otherwise the maximum JSON integer.
+    [[nodiscard]] static JsonValue bounded_json_integer(std::uint64_t value) {
+        return JsonValue{static_cast<std::int64_t>(
+            std::min<std::uint64_t>(value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))};
     }
 
     /// Returns a required object member and rejects non-object parameter bags.
@@ -3198,6 +977,37 @@ private:
         return core::Address{core::AddressSpaceId{"ram"}, result};
     }
 
+    /// Decodes a compact hexadecimal migration byte field with a hard allocation bound.
+    /// @param encoded Even-length hexadecimal text from one normalized migration entity.
+    /// @return Owned bytes, or a malformed/oversized source diagnostic.
+    [[nodiscard]] static core::Result<std::vector<core::Byte>> decode_migration_hex(std::string_view encoded) {
+        constexpr std::size_t maximum_migration_image_bytes{512U * 1024U * 1024U};
+        if (encoded.size() % 2U != 0U || encoded.size() / 2U > maximum_migration_image_bytes)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
+                                                     "A migrated byte field is malformed or exceeds the image limit"));
+        // ASCII-only decoding keeps imported payloads independent of the machine locale.
+        const auto digit_value = [](char value) -> int {
+            if (value >= '0' && value <= '9')
+                return value - '0';
+            if (value >= 'a' && value <= 'f')
+                return value - 'a' + 10;
+            if (value >= 'A' && value <= 'F')
+                return value - 'A' + 10;
+            return -1;
+        };
+        std::vector<core::Byte> bytes;
+        bytes.reserve(encoded.size() / 2U);
+        for (std::size_t offset{}; offset < encoded.size(); offset += 2U) {
+            const int high = digit_value(encoded[offset]);
+            const int low = digit_value(encoded[offset + 1U]);
+            if (high < 0 || low < 0)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,
+                                                         "A migrated byte field contains non-hexadecimal text"));
+            bytes.push_back(static_cast<core::Byte>((high << 4) | low));
+        }
+        return bytes;
+    }
+
     /// Serializes raw bytes as lowercase hexadecimal for instruction DTOs.
     /// @param bytes Instruction bytes to serialize as hexadecimal text.
     [[nodiscard]] static std::string bytes_string(std::span<const std::uint8_t> bytes) {
@@ -3267,15 +1077,42 @@ private:
             {"parameterCount",
              static_cast<std::int64_t>(function.signature ? function.signature->parameters.size() : 0U)},
             {"blockCount", static_cast<std::int64_t>(function.blocks.size())},
+            {"listingStateStale", function.listing_state_stale},
         });
     }
 
-    /// Converts one native function into metadata used by source, listing, and prototype editing views.
+    /// Converts one native function into fast metadata for source, listing, and prototype editing views.
     /// @param function Canonical function snapshot to describe.
-    /// @return JSON metadata whose parameter names include active process-local rename overlays.
-    [[nodiscard]] JsonValue function_metadata(const core::FunctionSnapshot& function) const {
+    /// @param project_query Optional caller query reused during native prototype recovery and type lookup.
+    /// @return JSON metadata whose parameter names include active process-local rename overlays and whose recoverable
+    /// native ABI is available for prototype editing.
+    [[nodiscard]] JsonValue function_metadata(
+        const core::FunctionSnapshot& function,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        telemetry::Span span{"rpc.function.metadata", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "rpc"};
         auto result = function_summary(function).object();
-        auto signature = effective_function_signature(function);
+        auto signature = function.signature;
+        bool recovery_failed = false;
+        if (!signature) {
+            try {
+                signature = source_rpc_.recoverable_function_signature(function, project_query);
+            } catch (const std::exception&) {
+                // Keep metadata usable when native decompilation fails without fabricating an editable ABI.
+                recovery_failed = true;
+                telemetry::log(telemetry::Severity::warning, "rpc",
+                               "Function metadata could not recover its native prototype",
+                               std::array{telemetry::Field{"recode.error.code",
+                                                           std::string{"function_prototype_recovery_failed"}}});
+            }
+        }
+        span.attribute("recode.function.signature_status",
+                       signature ? (function.signature ? "known" : "recovered")
+                                 : recovery_failed ? "recovery_failed" : "unknown");
+        // Prototype recovery can wait for native decompilation, so pin metadata reads only after that wait completes.
+        const auto live_query = project_query ? project_query
+                                              : project_state_.facade ? project_state_.facade->query() : nullptr;
+        const auto type_query = live_query ? live_query->pinned_snapshot() : nullptr;
         // Keep metadata reads consistent with source and source-map views for process-local parameter renames.
         if (signature)
             for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
@@ -3284,8 +1121,12 @@ private:
                     rename != source_state_.variable_renames.end())
                     signature->parameters[index].name = rename->second.second;
             }
-        result.emplace("signature", signature ? function_signature_text(function.name, *signature) : function.name);
-        result.emplace("returnType", signature ? type_name_for_id(signature->return_type.value()) : "unknown");
+        const std::string function_name = function.name.empty() ? function.key.entity.value() : function.name;
+        result.emplace("signature", signature ? function_signature_text(function_name, *signature, type_query)
+                                              : function.name);
+        result.emplace("returnType",
+                       signature ? source_rpc_.type_name_for_id(signature->return_type.value(), type_query)
+                                 : std::string{"unknown"});
         result.emplace("namespace", function.namespace_name);
         if (signature) {
             result.emplace("prototypeFingerprint", prototype_fingerprint(*signature));
@@ -3308,9 +1149,9 @@ private:
                     object({{"id", function.key.entity.value() + ".parameter." + std::to_string(index)},
                             {"name", parameter.name},
                             {"typeId", parameter.type.value()},
-                            {"displayType", type_name_for_id(parameter.type.value())}}));
+                            {"displayType", source_rpc_.type_name_for_id(parameter.type.value(), type_query)}}));
             }
-            result.emplace("prototype", function_prototype_value(*signature));
+            result.emplace("prototype", function_prototype_value(*signature, type_query));
         }
         result.emplace("parameters", std::move(parameters));
         JsonValue::Array locals;
@@ -3318,14 +1159,20 @@ private:
             locals.push_back(object({{"id", variable.id.value()},
                                      {"name", variable.name},
                                      {"typeId", variable.type.value()},
-                                     {"displayType", type_name_for_id(variable.type.value())}}));
+                                     {"displayType", source_rpc_.type_name_for_id(variable.type.value(), type_query)}}));
         result.emplace("locals", std::move(locals));
+        span.attribute("recode.function.metadata.parameter_count",
+                       static_cast<std::int64_t>(signature ? signature->parameters.size() : 0U));
+        span.result(signature ? "resolved_signature" : recovery_failed ? "recovery_failed" : "unknown_signature");
         return JsonValue{std::move(result)};
     }
 
     /// Converts the canonical core signature into the shared type/function editor payload.
     /// @param signature Function signature to assign or inspect.
-    [[nodiscard]] JsonValue function_prototype_value(const core::FunctionSignature& signature) const {
+    /// @param project_query Optional caller query reused during type-name resolution.
+    [[nodiscard]] JsonValue function_prototype_value(
+        const core::FunctionSignature& signature,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
         JsonValue::Array parameters;
         for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
             const auto& parameter = signature.parameters[index];
@@ -3333,7 +1180,7 @@ private:
             auto value = object({{"id", parameter_id},
                                  {"name", parameter.name},
                                  {"typeId", parameter.type.value()},
-                                 {"displayType", type_name_for_id(parameter.type.value())},
+                                 {"displayType", source_rpc_.type_name_for_id(parameter.type.value(), project_query)},
                                  {"ordinal", static_cast<std::int64_t>(parameter.ordinal)},
                                  {"comment", parameter.comment}});
             if (parameter.storage.size() == 1) {
@@ -3352,7 +1199,7 @@ private:
         }
         return object(
             {{"returnTypeId", signature.return_type.value()},
-             {"returnTypeName", type_name_for_id(signature.return_type.value())},
+             {"returnTypeName", source_rpc_.type_name_for_id(signature.return_type.value(), project_query)},
              {"parameters", std::move(parameters)},
              {"comment", signature.comment},
              {"callingConvention",
@@ -3367,14 +1214,18 @@ private:
     /// Produces a stable declaration string for listing metadata from the canonical signature.
     /// @param name Name to resolve, look up, or assign.
     /// @param signature Function signature to assign or inspect.
+    /// @param project_query Optional caller query reused while resolving type spellings.
     [[nodiscard]] std::string function_signature_text(std::string_view name,
-                                                      const core::FunctionSignature& signature) const {
-        std::string text = source_type_spelling_for_id(signature.return_type.value()) + " " + std::string{name} + "(";
+                                                      const core::FunctionSignature& signature,
+                                                      std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        std::string text = source_rpc_.source_type_spelling_for_id(signature.return_type.value(), project_query) +
+                           " " + std::string{name} + "(";
         for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
             if (index != 0)
                 text += ", ";
             const auto& parameter = signature.parameters[index];
-            text += source_type_spelling_for_id(parameter.type.value()) + " " + parameter.name;
+            text += source_rpc_.source_type_spelling_for_id(parameter.type.value(), project_query) + " " +
+                    parameter.name;
         }
         if (signature.variadic) {
             if (!signature.parameters.empty())
@@ -3508,8 +1359,12 @@ private:
         const auto key = address_string(instruction.key.address);
         if (!bypass_cache) {
             if (const auto cached = query_state_.instruction_pcode_cache.find(key);
-                cached != query_state_.instruction_pcode_cache.end())
-                return cached->second;
+                cached != query_state_.instruction_pcode_cache.end()) {
+                auto& order = query_state_.instruction_pcode_cache_order;
+                order.splice(order.end(), order, cached->second.recent_position);
+                cached->second.recent_position = std::prev(order.end());
+                return cached->second.operations;
+            }
         }
 
         JsonValue::Array result;
@@ -3533,12 +1388,42 @@ private:
         }
 
         if (!bypass_cache) {
-            if (query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit) {
-                query_state_.instruction_pcode_cache.erase(query_state_.instruction_pcode_cache_order.front());
-                query_state_.instruction_pcode_cache_order.pop_front();
+            const auto cache_budget = recode::runtime::storage::shared_runtime_cache_budget();
+            constexpr auto decoded_category = static_cast<std::size_t>(
+                recode::runtime::storage::CacheCategory::decoded_instructions);
+            const auto resident_bytes = estimate_instruction_pcode_cache_bytes(result);
+            const auto limits = cache_budget->limits();
+            // Oversized p-code remains available to this response but is never copied into the optional cache.
+            if (resident_bytes <= limits.category_limits[decoded_category].resident_bytes) {
+                auto budget = cache_budget->try_reserve(
+                    recode::runtime::storage::CacheCategory::decoded_instructions,
+                    recode::runtime::storage::CacheFootprint{resident_bytes, 0U, 0U},
+                    recode::runtime::storage::CacheAccessPattern::interactive);
+                // Reclaim only this optional response cache; canonical listing and generated artifacts keep priority.
+                while (!budget && evict_one_instruction_pcode())
+                    budget = cache_budget->try_reserve(
+                        recode::runtime::storage::CacheCategory::decoded_instructions,
+                        recode::runtime::storage::CacheFootprint{resident_bytes, 0U, 0U},
+                        recode::runtime::storage::CacheAccessPattern::interactive);
+                while (budget && query_state_.instruction_pcode_cache.size() >= instruction_pcode_cache_limit)
+                    static_cast<void>(evict_one_instruction_pcode());
+                if (budget) {
+                    auto& order = query_state_.instruction_pcode_cache_order;
+                    order.push_back(key);
+                    auto recent_position = std::prev(order.end());
+                    auto [entry, inserted] = query_state_.instruction_pcode_cache.emplace(
+                        key, service::BackendQueryState::CachedInstructionPcode{
+                                 .operations = result,
+                                 .budget = std::move(*budget),
+                                 .recent_position = recent_position});
+                    if (!inserted) {
+                        order.erase(recent_position);
+                        auto& current_order = query_state_.instruction_pcode_cache_order;
+                        current_order.splice(current_order.end(), current_order, entry->second.recent_position);
+                        entry->second.recent_position = std::prev(current_order.end());
+                    }
+                }
             }
-            query_state_.instruction_pcode_cache_order.push_back(key);
-            query_state_.instruction_pcode_cache.emplace(key, result);
         }
         return result;
     }
@@ -3582,69 +1467,302 @@ private:
 
     /// Converts one native function into a listing function metadata object.
     /// @param function Function identity or snapshot to process.
-    [[nodiscard]] JsonValue listing_function(const core::FunctionSnapshot& function) const {
+    /// @param type_name_cache Request-scoped names shared by the function headers in one bounded Listing page.
+    /// @param project_query Optional caller query reused while resolving signature type spellings.
+    [[nodiscard]] JsonValue listing_function(
+        const core::FunctionSnapshot& function,
+        std::unordered_map<std::string, std::string>& type_name_cache,
+        std::shared_ptr<const core::contracts::IProjectQuery> project_query = {}) const {
+        std::string return_type{"unknown"};
+        if (function.signature) {
+            const auto& type_id = function.signature->return_type.value();
+            const auto [cached, inserted] = type_name_cache.try_emplace(type_id);
+            // Listing pages commonly repeat a small set of return types; hydrate each stable type identity once.
+            if (inserted)
+                cached->second = source_rpc_.type_name_for_id(type_id, project_query);
+            return_type = cached->second;
+        }
         return object({
             {"functionId", function.key.entity.value()},
             {"name", function.name},
             {"signature",
-             function.signature ? function_signature_text(function.name, *function.signature) : function.name},
+             function.signature ? function_signature_text(function.name, *function.signature, project_query)
+                                : function.name},
             {"callingConvention", function.signature ? function.signature->calling_convention.name : "unknown"},
-            {"returnType", function.signature ? type_name_for_id(function.signature->return_type.value()) : "unknown"},
+            {"returnType", std::move(return_type)},
             {"xrefs", JsonValue::Array{}},
             {"parameters", JsonValue::Array{}},
             {"locals", JsonValue::Array{}},
         });
     }
 
-    /// Refreshes indexed views from the canonical projection and optionally preserves unaffected source artifacts.
-    /// @param preserve_source_artifacts Keeps cached generated source for unaffected functions after a scoped mutation.
-    void refresh_model(bool preserve_source_artifacts = false) {
+    /// Applies process-local function and variable spellings to one canonical snapshot before it enters RPC state.
+    /// @param function Function snapshot read from the pinned canonical projection.
+    /// @post The stable function, parameter, and variable identities retain their current editor-visible names.
+    void apply_function_source_overlays(core::FunctionSnapshot& function) const {
+        if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
+            rename != source_state_.function_renames.end())
+            function.name = rename->second.second;
+        if (function.signature)
+            for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
+                const auto id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                if (const auto rename = source_state_.variable_renames.find(id);
+                    rename != source_state_.variable_renames.end())
+                    function.signature->parameters[index].name = rename->second.second;
+            }
+        for (auto& variable : function.variables)
+            if (const auto rename = source_state_.variable_renames.find(variable.id.value());
+                rename != source_state_.variable_renames.end())
+                variable.name = rename->second.second;
+    }
+
+    /// Replaces one canonical function snapshot while preserving every unrelated indexed view and artifact.
+    /// @param function_id Stable identity of the function whose signature, variables, comments, or name changed.
+    /// @throws RpcError when the projection cannot resolve the function or a structural change requires full reindexing.
+    void refresh_function_snapshot(std::string_view function_id) {
+        telemetry::Span span{"rpc.model.function_snapshot.refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.rpc.model.updated_function_count", std::int64_t{1});
+        if (!project_state_.facade)
+            throw RpcError{-32001, "Cannot refresh a function snapshot because no project is open."};
+        const auto live_query = project_state_.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Cannot refresh a function snapshot because the project query is unavailable."};
+        auto projected = query->function_by_identity(function_id);
+        if (!projected)
+            throw RpcError{-32000, "Unable to read the updated function snapshot: " + projected.error().message};
+        if (!projected->has_value())
+            throw RpcError{-32001, "The updated function is absent from the current project projection."};
+        auto function = std::move(projected->value());
+        apply_function_source_overlays(function);
+
+        // Function mutations handled here must preserve entry and body membership; changing either would invalidate
+        // Listing indices and needs the lifecycle rebuild path instead of silently leaving stale ownership indexes.
+        const auto order = [](const core::FunctionSnapshot& left, const core::FunctionSnapshot& right) {
+            if (left.key.entry != right.key.entry)
+                return left.key.entry < right.key.entry;
+            return left.key.entity.value() < right.key.entity.value();
+        };
+        const auto existing = std::lower_bound(query_state_.functions.begin(), query_state_.functions.end(), function,
+                                               order);
+        const bool same_identity = existing != query_state_.functions.end() &&
+                                   existing->key.entity.value() == function.key.entity.value();
+        bool same_body = same_identity;
+        if (same_identity) {
+            const auto& old_ranges = existing->body.ranges();
+            const auto& new_ranges = function.body.ranges();
+            same_body = old_ranges.size() == new_ranges.size() &&
+                        std::ranges::equal(old_ranges, new_ranges, [](const auto& left, const auto& right) {
+                            return left.start == right.start && left.end == right.end;
+                        });
+        }
+        if (!same_body) {
+            telemetry::log(telemetry::Severity::warning, "rpc",
+                           "A scoped function mutation changed model membership; rebuilding canonical indexes",
+                           std::array{telemetry::Field{"recode.rpc.model.refresh_reason",
+                                                       std::string{"function_body_or_identity_changed"}}});
+            refresh_model();
+            span.attribute("recode.rpc.model.full_refresh_fallback", true);
+            span.result("full_refresh_fallback");
+            return;
+        }
+
+        // Metadata-only edits leave body membership unchanged. Reuse its already-derived CFG and instruction starts;
+        // rebuilding blocks here would scan the complete instruction snapshot for one edited function.
+        if (!function.listing_state_stale && !existing->listing_state_stale) {
+            function.instruction_starts = std::move(existing->instruction_starts);
+            function.blocks = std::move(existing->blocks);
+            span.attribute("recode.rpc.model.reused_basic_block_count",
+                           static_cast<std::int64_t>(function.blocks.size()));
+        } else {
+            span.attribute("recode.rpc.model.reused_basic_block_count", std::int64_t{0});
+        }
+        *existing = std::move(function);
+        query_state_.project_query = live_query;
+        listing_state_.listing_version = query->current_revision().value;
+        span.attribute("recode.rpc.model.full_refresh_fallback", false);
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(query->current_revision().value));
+        span.result("updated_one_function");
+    }
+
+    /// Updates the Listing revision and evicts one address's low-P-Code DTO after a routine instruction override.
+    /// @param address Program address whose candidate P-Code changed.
+    /// @throws RpcError when the active project query cannot provide a current revision.
+    void refresh_instruction_override(const core::Address& address) {
+        telemetry::Span span{"rpc.model.instruction_override.refresh", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        span.attribute("recode.rpc.model.updated_instruction_count", std::int64_t{1});
+        if (!project_state_.facade)
+            throw RpcError{-32001, "Cannot refresh an instruction override because no project is open."};
+        const auto live_query = project_state_.facade->query();
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Cannot refresh an instruction override because the project query is unavailable."};
+        const auto cache_key = address_string(address);
+        if (const auto cached = query_state_.instruction_pcode_cache.find(cache_key);
+            cached != query_state_.instruction_pcode_cache.end()) {
+            query_state_.instruction_pcode_cache_order.erase(cached->second.recent_position);
+            query_state_.instruction_pcode_cache.erase(cached);
+        }
+        query_state_.project_query = live_query;
+        listing_state_.listing_version = query->current_revision().value;
+        span.attribute("recode.project.revision", static_cast<std::int64_t>(query->current_revision().value));
+        span.result("updated_one_instruction");
+    }
+
+    /// Rebuilds all indexed views after a lifecycle or candidate-membership change, then releases derived source caches.
+    void refresh_model() {
+        query_state_.project_query.reset();
         query_state_.instructions.clear();
+        query_state_.memory_regions.clear();
         query_state_.function_index_by_entry.clear();
-        query_state_.instruction_index_by_address.clear();
         query_state_.function_instruction_indices.clear();
         query_state_.instruction_pcode_cache.clear();
         query_state_.instruction_pcode_cache_order.clear();
         query_state_.functions.clear();
         query_state_.symbols.clear();
+        query_state_.addressable_symbol_count = 0U;
         query_state_.listing_rows.clear();
+        query_state_.listing_unknown_spans.clear();
         query_state_.instruction_positions.clear();
         if (!project_state_.facade)
             return;
-        const auto query = project_state_.facade->query();
-        if (!query)
+        const auto live_query = project_state_.facade->query();
+        if (!live_query)
             return;
+        // A background event can commit while the RPC model copies rows; pin the local copy to one matching SQLite
+        // checkpoint, then retain only the live facade so RAM-mode writers are not blocked between RPC requests.
+        const auto query = live_query->pinned_snapshot();
+        query_state_.project_query = live_query;
         query_state_.functions = query->functions();
-        for (auto& function : query_state_.functions) {
-            if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
-                rename != source_state_.function_renames.end())
-                function.name = rename->second.second;
-            if (function.signature)
-                for (std::size_t index = 0; index < function.signature->parameters.size(); ++index) {
-                    const auto id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                    if (const auto rename = source_state_.variable_renames.find(id);
-                        rename != source_state_.variable_renames.end())
-                        function.signature->parameters[index].name = rename->second.second;
-                }
-            for (auto& variable : function.variables)
-                if (const auto rename = source_state_.variable_renames.find(variable.id.value());
-                    rename != source_state_.variable_renames.end())
-                    variable.name = rename->second.second;
+        // The compact migration event projects source entities separately so source-only fields remain lossless.
+        // Materialize the shared function view from that projection when this project has no native function events.
+        if (query_state_.functions.empty() && !project_state_.descriptor.migrationFormat.empty()) {
+            telemetry::Span migrated_functions_span{"rpc.backend.refresh_model.migrated_functions",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "project"};
+            query_state_.functions = migrated_function_snapshots(*query);
+            migrated_functions_span.attribute("recode.migration.function_count",
+                                               static_cast<std::int64_t>(query_state_.functions.size()));
+            migrated_functions_span.result("loaded");
         }
-        query_state_.instructions = query->instructions();
-        query_state_.symbols = query->symbols();
-        std::ranges::sort(query_state_.functions,
-                          [](const auto& left, const auto& right) { return left.key.entry < right.key.entry; });
-        std::ranges::sort(query_state_.instructions,
-                          [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
-        // Older persisted function events did not contain CFG fields, so recover their views from canonical flow facts.
         for (auto& function : query_state_.functions)
-            if (function.blocks.empty())
-                function.blocks = core::build_basic_blocks(function, query_state_.instructions);
+            apply_function_source_overlays(function);
+        query_state_.instructions = query->instructions();
+        query_state_.memory_regions = query->memory_regions();
+        // Only loader-owned PE image regions are section boundaries; debugger/trace ranges are a separate feature.
+        std::erase_if(query_state_.memory_regions,
+                      [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
+        if (query_state_.memory_regions.empty() && !project_state_.descriptor.migrationFormat.empty())
+            query_state_.memory_regions = migrated_memory_region_snapshots(*query);
+        std::ranges::sort(query_state_.memory_regions,
+                          [](const auto& left, const auto& right) { return left.range.start < right.range.start; });
+        if (query_state_.instructions.empty() && !project_state_.descriptor.migrationFormat.empty()) {
+            telemetry::Span migrated_instructions_span{"rpc.backend.refresh_model.migrated_instructions",
+                                                       telemetry::current_operation_id(),
+                                                       telemetry::SpanKind::internal, "project"};
+            query_state_.instructions = migrated_instruction_snapshots(*query);
+            migrated_instructions_span.attribute("recode.migration.instruction_count",
+                                                  static_cast<std::int64_t>(query_state_.instructions.size()));
+            migrated_instructions_span.result("loaded");
+        }
+        query_state_.symbols = query->symbols();
+        if (query_state_.symbols.empty() && !project_state_.descriptor.migrationFormat.empty())
+            query_state_.symbols = migrated_symbol_snapshots(*query);
+        // Large native images commonly keep every listing address in one space. Discover that invariant with one
+        // linear pass so the following million-row sorts can compare numeric offsets instead of repeatedly comparing
+        // copied address-space strings. Multi-space projects retain the canonical full-address ordering.
+        std::optional<core::AddressSpaceId> function_address_space;
+        std::optional<core::AddressSpaceId> instruction_address_space;
+        bool single_function_address_space = true;
+        bool single_instruction_address_space = true;
+        const auto observe_address_space = [](std::optional<core::AddressSpaceId>& common_space, bool& single_space,
+                                              const core::Address& address) {
+            if (!single_space)
+                return;
+            if (!common_space)
+                common_space = address.space;
+            else if (*common_space != address.space)
+                single_space = false;
+        };
+        for (const auto& function : query_state_.functions)
+            observe_address_space(function_address_space, single_function_address_space, function.key.entry);
+        for (const auto& instruction : query_state_.instructions)
+            observe_address_space(instruction_address_space, single_instruction_address_space,
+                                  instruction.key.address);
+        const auto function_address_less = [single_function_address_space](const core::Address& left,
+                                                                           const core::Address& right) {
+            return single_function_address_space ? left.offset < right.offset : left < right;
+        };
+        const auto instruction_address_less = [single_instruction_address_space](const core::Address& left,
+                                                                                 const core::Address& right) {
+            return single_instruction_address_space ? left.offset < right.offset : left < right;
+        };
+        const auto single_listing_address_space = [&] {
+            std::optional<core::AddressSpaceId> common_space;
+            bool single_space = true;
+            const auto observe = [&](const core::Address& address) {
+                if (!single_space)
+                    return;
+                if (!common_space)
+                    common_space = address.space;
+                else if (*common_space != address.space)
+                    single_space = false;
+            };
+            for (const auto& function : query_state_.functions)
+                observe(function.key.entry);
+            for (const auto& instruction : query_state_.instructions)
+                observe(instruction.key.address);
+            for (const auto& symbol : query_state_.symbols)
+                if (symbol.address)
+                    observe(*symbol.address);
+            for (const auto& region : query_state_.memory_regions) {
+                observe(region.range.start);
+                observe(region.range.end);
+            }
+            return single_space;
+        }();
+        const auto address_less = [single_listing_address_space](const core::Address& left,
+                                                                 const core::Address& right) {
+            return single_listing_address_space ? left.offset < right.offset : left < right;
+        };
+        telemetry::Span snapshot_sort_span{"rpc.backend.refresh_model.sort_snapshot_addresses",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal, "project"};
+        snapshot_sort_span.attribute("recode.project.function_count",
+                                     static_cast<std::int64_t>(query_state_.functions.size()));
+        snapshot_sort_span.attribute("recode.project.instruction_count",
+                                     static_cast<std::int64_t>(query_state_.instructions.size()));
+        snapshot_sort_span.attribute("recode.project.single_function_address_space", single_function_address_space);
+        snapshot_sort_span.attribute("recode.project.single_instruction_address_space",
+                                     single_instruction_address_space);
+        // Entry ties use entity identity as a stable display choice while candidate APIs retain every function.
+        std::ranges::sort(query_state_.functions, [&](const auto& left, const auto& right) {
+            if (function_address_less(left.key.entry, right.key.entry))
+                return true;
+            if (function_address_less(right.key.entry, left.key.entry))
+                return false;
+            return left.key.entity.value() < right.key.entity.value();
+        });
+        std::ranges::sort(query_state_.instructions, [&](const auto& left, const auto& right) {
+            return instruction_address_less(left.key.address, right.key.address);
+        });
+        snapshot_sort_span.result("sorted");
+        snapshot_sort_span.end();
         query_state_.function_instruction_indices.resize(query_state_.functions.size());
+        telemetry::Span instruction_index_span{"rpc.backend.refresh_model.function_instruction_index",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "project"};
+        instruction_index_span.attribute("recode.project.function_count",
+                                         static_cast<std::int64_t>(query_state_.functions.size()));
+        instruction_index_span.attribute("recode.project.instruction_count",
+                                         static_cast<std::int64_t>(query_state_.instructions.size()));
         for (std::size_t function_index = 0; function_index < query_state_.functions.size(); ++function_index) {
-            const auto& function = query_state_.functions[function_index];
-            query_state_.function_index_by_entry.emplace(function.key.entry, function_index);
+            auto& function = query_state_.functions[function_index];
+            // Functions are entry-sorted above, so the end hint keeps this large map build linear while preserving
+            // the first stable candidate at duplicate entries.
+            query_state_.function_index_by_entry.emplace_hint(query_state_.function_index_by_entry.end(),
+                                                             function.key.entry, function_index);
             auto& owned_instructions = query_state_.function_instruction_indices[function_index];
             for (const auto& range : function.body.ranges()) {
                 auto instruction = std::ranges::lower_bound(query_state_.instructions, range.start, {},
@@ -3658,72 +1776,1119 @@ private:
                 }
             }
         }
-        for (std::size_t index = 0; index < query_state_.instructions.size(); ++index)
-            query_state_.instruction_index_by_address.try_emplace(query_state_.instructions[index].key.address, index);
-        if (!preserve_source_artifacts) {
-            source_state_.repository.clear_artifacts();
-            source_state_.materialized_function_ids.clear();
-        }
+        instruction_index_span.result("indexed");
+        source_state_.repository.clear_artifacts();
+        source_state_.recovered_function_signatures.clear();
+        source_state_.materialized_function_ids.clear();
         source_state_.repository.clear_generated_global_symbols();
-        std::size_t next_function = 0;
-        for (std::size_t instruction_index = 0; instruction_index < query_state_.instructions.size();
-             ++instruction_index) {
+        rebuild_listing_rows(single_listing_address_space);
+        // Keep the document identity and revision current even while a newly opened project has no decoded rows yet.
+        // Listing callers use these values to request the first page and to detect stale background snapshots.
+        query_state_.image_id = "image." + project_state_.descriptor.id;
+        listing_state_.listing_version = query->current_revision().value;
+    }
+
+    /// Rebuilds the stable logical Listing order from PE regions, functions, canonical instructions, and symbols.
+    /// @param single_address_space True when every row address belongs to one space, allowing numeric-only ordering.
+    /// Instruction snapshots can originate from the legacy project model or the chunk-backed candidate index.
+    /// @post Every row is address-sorted, with segment and function headers preceding same-address entries.
+    void rebuild_listing_rows(bool single_address_space) {
+        query_state_.listing_rows.clear();
+        query_state_.listing_unknown_spans.clear();
+        // Each instruction, function entry, addressable symbol, and memory region contributes at most one physical
+        // row. Reserving that bounded upper estimate prevents vector growth from repeatedly copying millions of rows.
+        auto maximum_physical_rows = query_state_.instructions.size();
+        const auto add_row_capacity = [&maximum_physical_rows](std::size_t additional_rows) {
+            if (additional_rows > (std::numeric_limits<std::size_t>::max)() - maximum_physical_rows)
+                throw std::length_error("Listing row capacity exceeds the supported project size");
+            maximum_physical_rows += additional_rows;
+        };
+        add_row_capacity(query_state_.functions.size());
+        add_row_capacity(query_state_.symbols.size());
+        add_row_capacity(query_state_.memory_regions.size());
+        if (maximum_physical_rows > query_state_.listing_rows.max_size())
+            throw std::length_error("Listing row capacity exceeds the supported container size");
+        query_state_.listing_rows.reserve(maximum_physical_rows);
+        const auto is_imported_external = [](const core::Symbol& symbol) {
+            return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
+        };
+        const auto address_less = [single_address_space](const core::Address& left, const core::Address& right) {
+            return single_address_space ? left.offset < right.offset : left < right;
+        };
+        std::ranges::sort(query_state_.symbols, [&](const auto& left_symbol, const auto& right_symbol) {
+            if (left_symbol.address.has_value() != right_symbol.address.has_value())
+                return left_symbol.address.has_value();
+            if (left_symbol.address && right_symbol.address) {
+                if (address_less(*left_symbol.address, *right_symbol.address))
+                    return true;
+                if (address_less(*right_symbol.address, *left_symbol.address))
+                    return false;
+            }
+            if (is_imported_external(left_symbol) != is_imported_external(right_symbol))
+                return is_imported_external(left_symbol);
+            if (left_symbol.data_type.has_value() != right_symbol.data_type.has_value())
+                return left_symbol.data_type.has_value();
+            if ((left_symbol.kind == core::SymbolKind::data) != (right_symbol.kind == core::SymbolKind::data))
+                return left_symbol.kind == core::SymbolKind::data;
+            if (left_symbol.primary != right_symbol.primary)
+                return left_symbol.primary;
+            if (left_symbol.source_priority != right_symbol.source_priority)
+                return left_symbol.source_priority > right_symbol.source_priority;
+            return left_symbol.id.value() < right_symbol.id.value();
+        });
+        query_state_.addressable_symbol_count = static_cast<std::size_t>(
+            std::ranges::find_if(query_state_.symbols, [](const auto& symbol) { return !symbol.address; }) -
+            query_state_.symbols.begin());
+        const auto addressable_symbol_end =
+            query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
+        const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
+            const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
+                return candidate.range.contains(address);
+            });
+            return region == query_state_.memory_regions.end() ? nullptr : &*region;
+        };
+        const auto executable_address = [&](const core::Address& address) {
+            const auto* region = region_for_address(address);
+            return region != nullptr && region->permissions.executable;
+        };
+        std::size_t next_function{};
+        for (std::size_t instruction_index{}; instruction_index < query_state_.instructions.size(); ++instruction_index) {
             const auto& instruction = query_state_.instructions[instruction_index];
+            if (!executable_address(instruction.key.address))
+                continue;
             while (next_function < query_state_.functions.size() &&
                    query_state_.functions[next_function].key.entry.offset <= instruction.key.address.offset) {
-                query_state_.listing_rows.push_back(ListingRow{true, instruction_index, next_function});
+                if (executable_address(query_state_.functions[next_function].key.entry))
+                    query_state_.listing_rows.push_back(ListingRow{.instruction_index = instruction_index,
+                                                                   .function_index = next_function,
+                                                                   .function_header = true});
                 ++next_function;
             }
-            query_state_.listing_rows.push_back(ListingRow{false, instruction_index, 0});
+            query_state_.listing_rows.push_back(ListingRow{.instruction_index = instruction_index});
         }
         while (next_function < query_state_.functions.size()) {
-            query_state_.listing_rows.push_back(ListingRow{true, query_state_.instructions.size(), next_function});
+            if (executable_address(query_state_.functions[next_function].key.entry))
+                query_state_.listing_rows.push_back(ListingRow{.instruction_index = query_state_.instructions.size(),
+                                                               .function_index = next_function,
+                                                               .function_header = true});
             ++next_function;
         }
-        for (std::size_t symbol_index = 0; symbol_index < query_state_.symbols.size(); ++symbol_index) {
+        std::size_t next_function_entry{};
+        for (std::size_t symbol_index{}; symbol_index < query_state_.addressable_symbol_count;) {
             const auto& symbol = query_state_.symbols[symbol_index];
-            if (!symbol.address)
+            const auto address = *symbol.address;
+            auto group_end = symbol_index + 1U;
+            while (group_end < query_state_.addressable_symbol_count &&
+                   query_state_.symbols[group_end].address == symbol.address)
+                ++group_end;
+
+            // A canonical function header owns its entry address; only a real imported symbol may coexist there.
+            const bool has_imported_external = std::ranges::any_of(
+                query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(symbol_index),
+                query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(group_end), is_imported_external);
+            while (next_function_entry < query_state_.functions.size() &&
+                   query_state_.functions[next_function_entry].key.entry < address)
+                ++next_function_entry;
+            const bool is_function_entry = next_function_entry < query_state_.functions.size() &&
+                                           query_state_.functions[next_function_entry].key.entry == address;
+            if (is_function_entry && !has_imported_external) {
+                symbol_index = group_end;
                 continue;
-            const auto covered = std::ranges::any_of(query_state_.instructions, [&](const auto& instruction) {
-                const auto start = instruction.key.address.offset;
-                const auto end = start + std::max<std::uint64_t>(instruction.length, 1U);
-                return instruction.key.address.space == symbol.address->space && symbol.address->offset >= start &&
-                       symbol.address->offset < end;
-            });
+            }
+
+            auto previous_instruction = std::ranges::upper_bound(
+                query_state_.instructions, *symbol.address, std::ranges::less{},
+                [](const core::Instruction& instruction) -> const core::Address& {
+                    return instruction.key.address;
+                });
+            bool covered{};
+            if (previous_instruction != query_state_.instructions.begin()) {
+                --previous_instruction;
+                // The old unique map retained the first candidate at duplicate addresses.
+                const auto previous_address = previous_instruction->key.address;
+                previous_instruction = std::ranges::lower_bound(
+                    query_state_.instructions, previous_address, std::ranges::less{},
+                    [](const core::Instruction& instruction) -> const core::Address& {
+                        return instruction.key.address;
+                    });
+                const auto& instruction = *previous_instruction;
+                const auto length = std::max<std::uint64_t>(instruction.length, 1U);
+                covered = executable_address(instruction.key.address) &&
+                          instruction.key.address.space == address.space &&
+                          address.offset >= instruction.key.address.offset &&
+                          address.offset - instruction.key.address.offset < length;
+            }
             if (!covered)
                 query_state_.listing_rows.push_back(
-                    ListingRow{false, query_state_.instructions.size(), 0, true, symbol_index});
+                    ListingRow{.instruction_index = query_state_.instructions.size(),
+                               .symbol_index = symbol_index,
+                               .data_row = true});
+            // Multiple projected names can alias one location; Listing chooses one typed, canonical row per address.
+            symbol_index = group_end;
         }
+        if (query_state_.memory_regions.size() >= ListingRow::no_memory_region_index)
+            throw std::length_error("PE memory region count exceeds listing row index capacity");
+        for (std::size_t region_index{}; region_index < query_state_.memory_regions.size(); ++region_index)
+            query_state_.listing_rows.push_back(ListingRow{
+                .memory_region_index = static_cast<std::uint32_t>(region_index)});
         // The frontend scrolls by this logical stream, so every row must share one address order.
-        // Headers remain immediately before their entry instruction at equal addresses.
-        std::ranges::stable_sort(query_state_.listing_rows, [&](const auto& left, const auto& right) {
-            const auto left_address =
-                listing_row_address(left, query_state_.functions, query_state_.instructions, query_state_.symbols);
-            const auto right_address =
-                listing_row_address(right, query_state_.functions, query_state_.instructions, query_state_.symbols);
-            if (left_address != right_address)
-                return left_address < right_address;
+        // Explicit identity tie-breakers preserve the prior stable order without stable_sort's full-size scratch copy.
+        telemetry::Span listing_sort_span{"rpc.backend.refresh_model.sort_listing_rows",
+                                          telemetry::current_operation_id(), telemetry::SpanKind::internal, "project"};
+        listing_sort_span.attribute("recode.listing.row_count",
+                                    static_cast<std::int64_t>(query_state_.listing_rows.size()));
+        listing_sort_span.attribute("recode.project.single_address_space", single_address_space);
+        const auto listing_sort_started = std::chrono::steady_clock::now();
+        telemetry::log(telemetry::Severity::info, "project", "Project Listing row sort started",
+                       std::array{telemetry::Field{"recode.listing.row_count",
+                                                    static_cast<std::int64_t>(query_state_.listing_rows.size())},
+                                  telemetry::Field{"recode.project.single_address_space", single_address_space}});
+        std::ranges::sort(query_state_.listing_rows, [&](const auto& left, const auto& right) {
+            const auto& left_address = recode::runtime::rpc::service::listing_row_address_ref(
+                left, query_state_.functions, query_state_.instructions, query_state_.symbols,
+                query_state_.memory_regions);
+            const auto& right_address = recode::runtime::rpc::service::listing_row_address_ref(
+                right, query_state_.functions, query_state_.instructions, query_state_.symbols,
+                query_state_.memory_regions);
+            if (address_less(left_address, right_address))
+                return true;
+            if (address_less(right_address, left_address))
+                return false;
+            const auto left_segment = left.memory_region_index != ListingRow::no_memory_region_index;
+            const auto right_segment = right.memory_region_index != ListingRow::no_memory_region_index;
+            if (left_segment != right_segment)
+                return left_segment;
             if (left.function_header != right.function_header)
                 return left.function_header;
-            return left.data_row < right.data_row;
+            if (left.data_row != right.data_row)
+                return left.data_row < right.data_row;
+            // These fields follow the row-generation order within each category: code position, function, symbol,
+            // then segment. They make the comparator total for equal-address rows, so unstable sort stays deterministic.
+            return std::tuple{left.instruction_index, left.function_index, left.symbol_index,
+                              left.memory_region_index} <
+                   std::tuple{right.instruction_index, right.function_index, right.symbol_index,
+                              right.memory_region_index};
         });
-        query_state_.instruction_positions.assign(query_state_.instructions.size(), query_state_.listing_rows.size());
-        for (std::size_t position = 0; position < query_state_.listing_rows.size(); ++position) {
-            const auto& row = query_state_.listing_rows[position];
-            if (!row.function_header && !row.data_row &&
-                row.instruction_index < query_state_.instruction_positions.size())
+        const auto listing_sort_ms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - listing_sort_started)
+                                         .count();
+        listing_sort_span.attribute("recode.listing.elapsed_ms", listing_sort_ms);
+        listing_sort_span.result("sorted");
+        listing_sort_span.end();
+        telemetry::log(telemetry::Severity::info, "project", "Project Listing row sort completed",
+                       std::array{telemetry::Field{"recode.listing.row_count",
+                                                    static_cast<std::int64_t>(query_state_.listing_rows.size())},
+                                  telemetry::Field{"recode.listing.elapsed_ms", listing_sort_ms}});
+
+        // Section permissions decide whether bytes may be rendered as code. All uncovered initialized image bytes
+        // become lazy one-byte rows; non-executable regions are therefore presented as data, never decoded code.
+        for (std::size_t region_index{}; region_index < query_state_.memory_regions.size(); ++region_index) {
+            const auto& region = query_state_.memory_regions[region_index];
+            if (region.range.start.space != region.range.end.space ||
+                region.range.end.offset < region.range.start.offset)
+                continue;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+            auto instruction_it = std::ranges::lower_bound(
+                query_state_.instructions, region.range.start, std::ranges::less{},
+                [](const core::Instruction& instruction) -> const core::Address& {
+                    return instruction.key.address;
+                });
+            while (region.permissions.executable && instruction_it != query_state_.instructions.end() &&
+                   instruction_it->key.address.space == region.range.start.space &&
+                   instruction_it->key.address.offset <= region.range.end.offset) {
+                const auto& instruction = *instruction_it;
+                const auto length = std::max<std::uint64_t>(instruction.length, 1U);
+                const auto last = instruction.key.address.offset >
+                                          (std::numeric_limits<std::uint64_t>::max)() - (length - 1U)
+                                      ? (std::numeric_limits<std::uint64_t>::max)()
+                                      : instruction.key.address.offset + length - 1U;
+                covered.emplace_back(instruction.key.address.offset, std::min(last, region.range.end.offset));
+                const auto& instruction_address = instruction_it->key.address;
+                instruction_it = std::ranges::upper_bound(
+                    query_state_.instructions, instruction_address, std::ranges::less{},
+                    [](const core::Instruction& candidate) -> const core::Address& {
+                        return candidate.key.address;
+                    });
+            }
+            auto symbol_it = std::ranges::lower_bound(
+                query_state_.symbols.begin(), addressable_symbol_end, region.range.start, std::ranges::less{},
+                [](const auto& symbol) -> const core::Address& { return *symbol.address; });
+            for (; symbol_it != addressable_symbol_end; ++symbol_it) {
+                const auto& symbol = *symbol_it;
+                if (symbol.address->space != region.range.start.space ||
+                    symbol.address->offset > region.range.end.offset)
+                    break;
+                if (symbol.address && symbol.address->space == region.range.start.space &&
+                    region.range.contains(*symbol.address))
+                    covered.emplace_back(symbol.address->offset, symbol.address->offset);
+            }
+            std::ranges::sort(covered);
+            std::uint64_t cursor = region.range.start.offset;
+            const auto append_unknown = [&](std::uint64_t first, std::uint64_t last) {
+                while (first <= last) {
+                    const auto remaining = last - first + 1U;
+                    const auto length = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        remaining, (std::numeric_limits<std::uint32_t>::max)()));
+                    const auto physical = std::ranges::upper_bound(
+                        query_state_.listing_rows, core::Address{region.range.start.space, first},
+                        std::ranges::less{}, [&](const ListingRow& row) {
+                            return listing_row_address(row, query_state_.functions, query_state_.instructions,
+                                                       query_state_.symbols, query_state_.memory_regions);
+                        });
+                    const auto physical_index = static_cast<std::uint32_t>(physical - query_state_.listing_rows.begin());
+                    const auto expanded_prefix = query_state_.listing_unknown_spans.empty()
+                                                     ? 0U
+                                                     : query_state_.listing_unknown_spans.back().expanded_prefix_count +
+                                                           query_state_.listing_unknown_spans.back().byte_count;
+                    query_state_.listing_unknown_spans.push_back(ListingUnknownSpan{
+                        .start_delta = static_cast<std::uint32_t>(first - region.range.start.offset),
+                        .byte_count = length,
+                        .memory_region_index = static_cast<std::uint32_t>(region_index),
+                        .physical_index = physical_index,
+                        .expanded_prefix_count = expanded_prefix});
+                    if (length == remaining)
+                        break;
+                    first += length;
+                }
+            };
+            for (const auto& [covered_start, covered_end] : covered) {
+                if (covered_end < cursor)
+                    continue;
+                if (covered_start > cursor)
+                    append_unknown(cursor, covered_start - 1U);
+                if (covered_end == (std::numeric_limits<std::uint64_t>::max)()) {
+                    cursor = covered_end;
+                    break;
+                }
+                cursor = std::max(cursor, covered_end + 1U);
+                if (cursor > region.range.end.offset)
+                    break;
+            }
+            if (cursor <= region.range.end.offset)
+                append_unknown(cursor, region.range.end.offset);
+        }
+
+        // Add lazy byte counts to each physical row's canonical position without allocating a row per image byte.
+        query_state_.instruction_positions.assign(query_state_.instructions.size(),
+                                                  (std::numeric_limits<std::size_t>::max)());
+        std::size_t span_index{};
+        std::uint64_t expanded_rows_before{};
+        for (std::size_t row_index{}; row_index < query_state_.listing_rows.size(); ++row_index) {
+            while (span_index < query_state_.listing_unknown_spans.size() &&
+                   query_state_.listing_unknown_spans[span_index].physical_index <= row_index) {
+                expanded_rows_before += query_state_.listing_unknown_spans[span_index].byte_count;
+                ++span_index;
+            }
+            const auto position = row_index + expanded_rows_before;
+            const auto& row = query_state_.listing_rows[row_index];
+            if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header &&
+                !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
                 query_state_.instruction_positions[row.instruction_index] = position;
         }
-        if (!query_state_.instructions.empty()) {
-            query_state_.image_id = "image." + project_state_.descriptor.id;
-            listing_state_.listing_version = query->current_revision().value;
+    }
+
+    /// Loads initialized memory entities as validated immutable overlays for native decompilation.
+    /// @param query Revision-pinned project query that owns the compact migration entity snapshot.
+    /// @return Saved memory ranges, or a page, address, byte-content, or resource diagnostic.
+    [[nodiscard]] core::Result<std::vector<project::ProjectMemoryOverlaySegment>>
+    migrated_memory_overlay_segments(const core::contracts::IProjectQuery& query) const {
+        constexpr std::size_t maximum_total_overlay_bytes{512U * 1024U * 1024U};
+        std::vector<project::ProjectMemoryOverlaySegment> result;
+        std::size_t total_bytes{};
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            // Pin the declared family size so an interrupted projection page cannot be mistaken for a complete image.
+            const auto page = query.migration_entity_page(
+                "memory_bytes", offset, core::contracts::maximum_project_model_enumeration_page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (page->kind != "memory_bytes" || page->format_id != project_state_.descriptor.migrationFormat ||
+                page->offset != offset || (expected_total && page->total_count != *expected_total))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure,
+                    "The migrated memory page disagrees with the pinned source entity manifest"));
+            expected_total = page->total_count;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity contains invalid JSON"));
+                }
+                const auto* address = payload.find("address");
+                const auto* length = payload.find("length");
+                const auto* bytes_hex = payload.find("bytes_hex");
+                if (!payload.is_object() || address == nullptr || !address->is_string() || length == nullptr ||
+                    !length->is_integer() || length->integer() <= 0 || bytes_hex == nullptr || !bytes_hex->is_string())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity is missing its byte range"));
+                auto bytes = decode_migration_hex(bytes_hex->string());
+                if (!bytes)
+                    return std::unexpected(bytes.error());
+                if (static_cast<std::uint64_t>(length->integer()) != bytes->size() ||
+                    bytes->size() > maximum_total_overlay_bytes - total_bytes)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Migrated initialized memory exceeds its supported decompilation limit"));
+                total_bytes += bytes->size();
+                try {
+                    result.push_back(project::ProjectMemoryOverlaySegment{parse_address(address->string()),
+                                                                          std::move(*bytes)});
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migrated memory entity has an invalid address"));
+                }
+            }
+            if (page->entities.empty()) {
+                if (offset == *expected_total)
+                    break;
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure, "The migrated memory page ended before its declared total"));
+            }
+            if (page->entities.size() > *expected_total - offset)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::parse_failure, "The migrated memory page exceeds its declared total"));
+            offset += page->entities.size();
         }
+        return result;
+    }
+
+    /// Reconstructs a durable PE input and native decompiler context from common migration entities.
+    /// Projects without one embedded PE File Bytes record remain open and usable, but cannot decompile natively.
+    /// @return Image base when native x86 PE decompilation is ready, or a source/storage/architecture diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migrated_decompiler() {
+        telemetry::Span span{"rpc.migration.decompiler_context", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "migration"};
+        span.attribute("recode.migration.format_id", project_state_.descriptor.migrationFormat);
+        if (!project_state_.facade) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "No migrated project is open");
+            span.fail(error, "project_closed");
+            return std::unexpected(error);
+        }
+        const auto pinned = project_state_.facade->query()->pinned_snapshot();
+        if (!pinned) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The migration projection could not be pinned");
+            span.fail(error, "pin_migration_projection");
+            return std::unexpected(error);
+        }
+        const auto file_page = pinned->migration_entity_page("memory_file_bytes", 0U, 1U);
+        if (!file_page) {
+            span.fail(file_page.error(), "read_migration_file_bytes");
+            return std::unexpected(file_page.error());
+        }
+        if (file_page->kind != "memory_file_bytes" ||
+            file_page->format_id != project_state_.descriptor.migrationFormat || file_page->offset != 0U ||
+            file_page->total_count != 1U || file_page->entities.size() != 1U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::unsupported,
+                "The migration source does not contain exactly one embedded executable image",
+                "Use a migration source that preserves its original executable File Bytes entity.");
+            span.fail(error, "validate_migration_file_bytes");
+            return std::unexpected(error);
+        }
+        JsonValue file_payload;
+        try {
+            file_payload = JsonValue::parse(file_page->entities.front().payload_json);
+        } catch (const std::exception&) {
+            const auto error = core::Error::make(core::DiagnosticCode::parse_failure,
+                                                 "The migrated executable entity contains invalid JSON");
+            span.fail(error, "parse_migration_file_bytes");
+            return std::unexpected(error);
+        }
+        const auto* original_hex = file_payload.find("original_bytes_hex");
+        if (original_hex == nullptr || !original_hex->is_string()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::parse_failure,
+                "The migrated executable entity has no original file contents",
+                "Use an archive that preserves the original Ghidra File Bytes record.");
+            span.fail(error, "validate_migration_file_contents");
+            return std::unexpected(error);
+        }
+        auto executable_bytes = decode_migration_hex(original_hex->string());
+        if (!executable_bytes || executable_bytes->empty()) {
+            const auto error = executable_bytes
+                                   ? core::Error::make(core::DiagnosticCode::parse_failure,
+                                                       "The migrated executable image is empty")
+                                   : executable_bytes.error();
+            span.fail(error, "decode_migration_file_contents");
+            return std::unexpected(error);
+        }
+        std::error_code filesystem_error;
+        const auto runtime_directory = std::filesystem::path{project_state_.descriptor.rootPath} / ".recode" / "runtime";
+        std::filesystem::create_directories(runtime_directory, filesystem_error);
+        if (filesystem_error) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to create storage for the migrated executable",
+                                                 "Choose a writable project folder with enough free disk space.");
+            span.fail(error, "create_migration_image_directory");
+            return std::unexpected(error);
+        }
+        const auto executable_path = runtime_directory / "migration-primary.exe";
+        if (executable_bytes->size() > static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "The migrated executable exceeds the supported file size");
+            span.fail(error, "validate_migration_file_size");
+            return std::unexpected(error);
+        }
+        std::ofstream executable_output(executable_path, std::ios::binary | std::ios::trunc);
+        if (!executable_output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to materialize the migrated executable",
+                                                 "Verify that the project folder is writable and has enough free space.");
+            span.fail(error, "write_migration_image");
+            return std::unexpected(error);
+        }
+        executable_output.write(reinterpret_cast<const char*>(executable_bytes->data()),
+                                 static_cast<std::streamsize>(executable_bytes->size()));
+        executable_output.flush();
+        if (!executable_output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "The migrated executable could not be written completely",
+                                                 "Check the project folder and available disk space, then reopen the project.");
+            span.fail(error, "write_migration_image");
+            return std::unexpected(error);
+        }
+        // Release the Windows CRT file handle before the PE loader opens a read-only mapping of this same path.
+        // Flushing makes bytes visible through the stream, but does not guarantee the writer's share mode allows
+        // CreateFileW(..., GENERIC_READ) until the ofstream is closed.
+        executable_output.close();
+        if (!executable_output) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "The migrated executable could not be closed after writing",
+                                                 "Check the project folder and available disk space, then reopen the project.");
+            span.fail(error, "close_migration_image");
+            return std::unexpected(error);
+        }
+        const auto materialized_size = std::filesystem::file_size(executable_path, filesystem_error);
+        if (filesystem_error || materialized_size != executable_bytes->size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "The migrated executable has an incomplete materialized size",
+                                                 "Check the project folder and available disk space, then reopen the project.");
+            span.fail(error, "validate_materialized_migration_image");
+            return std::unexpected(error);
+        }
+        auto overlays = migrated_memory_overlay_segments(*pinned);
+        if (!overlays) {
+            span.fail(overlays.error(), "read_migration_memory_overlays");
+            return std::unexpected(overlays.error());
+        }
+        const auto overlay_count = overlays->size();
+        auto initialized = project_state_.facade->initialize_migration_decompiler(executable_path, std::move(*overlays));
+        if (!initialized) {
+            span.fail(initialized.error(), "initialize_native_services");
+            return std::unexpected(initialized.error());
+        }
+        query_state_.preferred_image_base = *initialized;
+        span.attribute("recode.migration.memory_overlay_count", static_cast<std::int64_t>(overlay_count));
+        span.attribute("recode.migration.executable_bytes", static_cast<std::int64_t>(executable_bytes->size()));
+        span.result("ready");
+        return *initialized;
+    }
+
+    /// Converts normalized imported function records into the existing workspace function summary model.
+    /// @param query Revision-pinned query that owns the migration import projection.
+    /// @return Every imported function with its stable identity, name, entry, and body ranges.
+    /// @throws RpcError if the durable migration page or one common function record is malformed.
+    [[nodiscard]] std::vector<core::FunctionSnapshot>
+    migrated_function_snapshots(const core::contracts::IProjectQuery& query) const {
+        std::vector<core::FunctionSnapshot> result;
+        std::string after_source_id;
+        std::size_t consumed{};
+        std::optional<std::size_t> expected_total;
+        std::optional<std::string> expected_import_id;
+        std::optional<std::string> expected_format_id;
+        while (!expected_total || consumed < *expected_total) {
+            const auto page = query.migration_entity_page_after_source_id(
+                "function", after_source_id, core::contracts::maximum_migration_entity_page_size);
+            if (!page)
+                throw RpcError{-32001, "Unable to read imported function records: " + page.error().message};
+            if (page->kind != "function" || page->after_source_id != after_source_id ||
+                (page->total_count != 0U &&
+                 (page->format_id != project_state_.descriptor.migrationFormat || page->import_id.empty())) ||
+                (expected_total && page->total_count != *expected_total) ||
+                (expected_import_id && page->import_id != *expected_import_id) ||
+                (expected_format_id && page->format_id != *expected_format_id))
+                throw RpcError{-32001,
+                               "The imported function page disagrees with its pinned migration manifest (kind=" +
+                                   page->kind + ", format=" + page->format_id + ", expected_format=" +
+                                   project_state_.descriptor.migrationFormat + ", cursor=" +
+                                   page->after_source_id + ", expected_cursor=" + after_source_id +
+                                   ", total=" + std::to_string(page->total_count) + ")."};
+            expected_total = page->total_count;
+            expected_import_id = page->import_id;
+            expected_format_id = page->format_id;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                if (entity.kind != "function" || entity.source_id.empty() || entity.source_id <= after_source_id)
+                    throw RpcError{-32001, "The imported function keyset contains a duplicate or unordered identity."};
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "The imported function projection contains malformed JSON."};
+                }
+                const auto* name = payload.find("name");
+                const auto* entry = payload.find("entry");
+                const auto* name_space = payload.find("namespace");
+                const auto* body_ranges = payload.find("body_ranges");
+                if (!payload.is_object() || name == nullptr || !name->is_string() || name->string().empty() ||
+                    entry == nullptr || !entry->is_string() || entry->string().empty() ||
+                    name_space == nullptr || !name_space->is_string() || body_ranges == nullptr ||
+                    !body_ranges->is_array() || entity.source_id.empty())
+                    throw RpcError{-32001, "The imported function projection is missing common function fields."};
+
+                core::FunctionSnapshot function;
+                function.key = core::FunctionKey{core::EntityId{entity.source_id}, parse_address(entry->string())};
+                function.name = name->string();
+                function.namespace_name = name_space->string();
+                function.source = page->format_id;
+                function.analysis_status = "migrated";
+                if (const auto* external = payload.find("external"); external != nullptr && external->is_boolean()) {
+                    function.external = external->boolean();
+                    function.external_state = core::FactState::present;
+                }
+                if (const auto* no_return = payload.find("no_return"); no_return != nullptr && no_return->is_boolean())
+                    function.no_return = no_return->boolean();
+                if (const auto* return_type = payload.find("return_type_id");
+                    return_type != nullptr && return_type->is_string() && !return_type->string().empty()) {
+                    core::FunctionSignature signature;
+                    signature.return_type = core::DataTypeId{return_type->string()};
+                    signature.source = page->format_id;
+                    if (const auto* convention = payload.find("calling_convention");
+                        convention != nullptr && convention->is_string())
+                        signature.calling_convention.name = convention->string();
+                    if (const auto* no_return = payload.find("no_return");
+                        no_return != nullptr && no_return->is_boolean())
+                        signature.no_return = no_return->boolean();
+                    if (const auto* variadic = payload.find("variadic");
+                        variadic != nullptr && variadic->is_boolean())
+                        signature.variadic = variadic->boolean();
+                    if (const auto* inline_hint = payload.find("inline_hint");
+                        inline_hint != nullptr && inline_hint->is_boolean())
+                        signature.inline_hint = inline_hint->boolean();
+                    if (const auto* this_call = payload.find("this_call");
+                        this_call != nullptr && this_call->is_boolean())
+                        signature.this_call = this_call->boolean();
+                    // Rebuild the ordered common signature here because the workspace model, decompiler, and source
+                    // renderer all consume FunctionParameter objects rather than the lossless JSON payload.
+                    if (const auto* parameters = payload.find("parameters"); parameters != nullptr) {
+                        if (!parameters->is_array())
+                            throw RpcError{-32001, "An imported function signature has malformed parameters."};
+                        for (const auto& value : parameters->array()) {
+                            const auto* parameter_name = value.find("name");
+                            const auto* parameter_type = value.find("type_id");
+                            const auto* ordinal = value.find("ordinal");
+                            if (!value.is_object() || parameter_name == nullptr || !parameter_name->is_string() ||
+                                parameter_type == nullptr || !parameter_type->is_string() ||
+                                parameter_type->string().empty() || ordinal == nullptr || !ordinal->is_integer() ||
+                                ordinal->integer() < 0 ||
+                                static_cast<std::uint64_t>(ordinal->integer()) >
+                                    std::numeric_limits<std::uint32_t>::max())
+                                throw RpcError{-32001, "An imported function parameter is missing its name, type, or ordinal."};
+
+                            core::FunctionParameter parameter;
+                            parameter.name = parameter_name->string();
+                            parameter.type = core::DataTypeId{parameter_type->string()};
+                            parameter.ordinal = static_cast<std::uint32_t>(ordinal->integer());
+                            if (const auto* id = value.find("id"); id != nullptr && id->is_string())
+                                parameter.id = id->string();
+                            if (const auto* comment = value.find("comment"); comment != nullptr && comment->is_string())
+                                parameter.comment = comment->string();
+                            if (const auto* indirect = value.find("indirect"); indirect != nullptr && indirect->is_boolean())
+                                parameter.indirect = indirect->boolean();
+                            signature.parameters.push_back(std::move(parameter));
+                        }
+                        std::ranges::sort(signature.parameters, {}, &core::FunctionParameter::ordinal);
+                    }
+                    function.signature = std::move(signature);
+                    function.signature_state = core::FactState::present;
+                }
+
+                // Ghidra body ranges are inclusive, matching AddressRangeSet and the native function snapshot model.
+                for (const auto& range : body_ranges->array()) {
+                    const auto* start = range.find("start");
+                    const auto* end = range.find("end");
+                    if (!range.is_object() || start == nullptr || !start->is_string() ||
+                        end == nullptr || !end->is_string())
+                        throw RpcError{-32001, "An imported function body range has an invalid address pair."};
+                    function.body.add({parse_address(start->string()), parse_address(end->string())});
+                }
+                result.push_back(std::move(function));
+                after_source_id = entity.source_id;
+            }
+            if (page->entities.empty()) {
+                if (consumed == *expected_total)
+                    break;
+                throw RpcError{-32001, "The imported function keyset ended before its declared total."};
+            }
+            if (page->entities.size() > *expected_total - consumed)
+                throw RpcError{-32001, "The imported function keyset exceeded its declared total."};
+            consumed += page->entities.size();
+        }
+        if (expected_total && result.size() != *expected_total)
+            throw RpcError{-32001, "The imported function keyset did not return its declared family total."};
+        return result;
+    }
+
+    /// Converts normalized saved-instruction records into assembly rows for the established Listing view.
+    /// @param query Revision-pinned query that owns the migration import projection.
+    /// @return Every imported instruction with its saved address, exact bytes, mnemonic, and operands.
+    /// @throws RpcError if the durable migration page or an instruction payload is malformed.
+    [[nodiscard]] std::vector<core::Instruction>
+    migrated_instruction_snapshots(const core::contracts::IProjectQuery& query) const {
+        std::vector<core::Instruction> result;
+        std::string after_source_id;
+        std::size_t consumed{};
+        std::size_t last_reported_count{};
+        std::optional<std::size_t> expected_total;
+        std::optional<std::string> expected_import_id;
+        std::optional<std::string> expected_format_id;
+        const auto hydration_started = std::chrono::steady_clock::now();
+        while (!expected_total || consumed < *expected_total) {
+            const auto page = query.migration_entity_page_after_source_id(
+                "instruction", after_source_id, core::contracts::maximum_migration_entity_page_size);
+            if (!page)
+                throw RpcError{-32001, "Unable to read imported instruction records: " + page.error().message};
+            if (page->kind != "instruction" || page->after_source_id != after_source_id ||
+                (page->total_count != 0U &&
+                 (page->format_id != project_state_.descriptor.migrationFormat || page->import_id.empty())) ||
+                (expected_total && page->total_count != *expected_total) ||
+                (expected_import_id && page->import_id != *expected_import_id) ||
+                (expected_format_id && page->format_id != *expected_format_id))
+                throw RpcError{-32001, "The imported instruction page disagrees with its pinned migration manifest."};
+            expected_total = page->total_count;
+            expected_import_id = page->import_id;
+            expected_format_id = page->format_id;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                if (entity.kind != "instruction" || entity.source_id.empty() || entity.source_id <= after_source_id)
+                    throw RpcError{-32001, "The imported instruction keyset contains a duplicate or unordered identity."};
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "The imported instruction projection contains malformed JSON."};
+                }
+                const auto* address = payload.find("address");
+                const auto* length = payload.find("length");
+                const auto* mnemonic = payload.find("mnemonic");
+                const auto* operands = payload.find("operands");
+                const auto* bytes = payload.find("bytes_hex");
+                const auto* flow_type = payload.find("flow_type");
+                if (!payload.is_object() || address == nullptr || !address->is_string() ||
+                    length == nullptr || !length->is_integer() || length->integer() <= 0 ||
+                    mnemonic == nullptr || !mnemonic->is_string() || operands == nullptr || !operands->is_array() ||
+                    bytes == nullptr || !bytes->is_string() || flow_type == nullptr || !flow_type->is_string() ||
+                    entity.source_id.empty())
+                    throw RpcError{-32001, "The imported instruction projection is missing common listing fields."};
+                const auto& hex = bytes->string();
+                if (hex.size() % 2U != 0U || hex.size() / 2U != static_cast<std::size_t>(length->integer()))
+                    throw RpcError{-32001, "An imported instruction has inconsistent byte and length metadata."};
+
+                std::vector<std::uint8_t> byte_values;
+                byte_values.reserve(hex.size() / 2U);
+                for (std::size_t index{}; index < hex.size(); index += 2U) {
+                    unsigned int byte{};
+                    const auto [end, error] = std::from_chars(hex.data() + index, hex.data() + index + 2U, byte, 16);
+                    if (error != std::errc{} || end != hex.data() + index + 2U || byte > 0xffU)
+                        throw RpcError{-32001, "An imported instruction contains malformed byte text."};
+                    byte_values.push_back(static_cast<std::uint8_t>(byte));
+                }
+
+                core::Instruction instruction;
+                instruction.key = core::InstructionKey{core::EntityId{entity.source_id},
+                                                       parse_address(address->string())};
+                instruction.length = static_cast<std::size_t>(length->integer());
+                instruction.bytes = core::Bytes{std::move(byte_values)};
+                instruction.mnemonic = mnemonic->string();
+                instruction.architecture = project_state_.descriptor.architecture;
+                instruction.provenance = "migration:" + page->format_id;
+                for (const auto& operand : operands->array()) {
+                    if (!operand.is_string())
+                        throw RpcError{-32001, "An imported instruction contains a nontext operand."};
+                    if (!instruction.assembly.empty())
+                        instruction.assembly += ", ";
+                    instruction.assembly += operand.string();
+                }
+                if (!instruction.assembly.empty())
+                    instruction.assembly = instruction.mnemonic + " " + instruction.assembly;
+                else
+                    instruction.assembly = instruction.mnemonic;
+                const auto& flow = flow_type->string();
+                instruction.flow.kind = flow.find("CONDITIONAL_JUMP") != std::string::npos
+                                            ? core::FlowKind::conditional_branch
+                                        : flow.find("COMPUTED_JUMP") != std::string::npos
+                                            ? core::FlowKind::indirect_branch
+                                        : flow.find("UNCONDITIONAL_JUMP") != std::string::npos
+                                            ? core::FlowKind::branch
+                                        : flow.find("CALL") != std::string::npos
+                                            ? core::FlowKind::call
+                                        : flow.find("RETURN") != std::string::npos
+                                            ? core::FlowKind::return_op
+                                            : core::FlowKind::none;
+                instruction.flow.has_fallthrough = flow.find("JUMP") == std::string::npos &&
+                                                   flow.find("RETURN") == std::string::npos;
+                instruction.flow.terminal = !instruction.flow.has_fallthrough;
+                if (const auto* flow_target = payload.find("flow_target"); flow_target != nullptr) {
+                    // Direct RAM targets let function lookup resolve calls and tail jumps; indirect varnodes are
+                    // deliberately omitted by extraction and never become fabricated addresses here.
+                    if (!flow_target->is_string())
+                        throw RpcError{-32001, "An imported instruction has a malformed direct flow target."};
+                    instruction.flow.target = parse_address(flow_target->string());
+                }
+                result.push_back(std::move(instruction));
+                after_source_id = entity.source_id;
+            }
+            if (page->entities.empty()) {
+                if (consumed == *expected_total)
+                    break;
+                throw RpcError{-32001, "The imported instruction keyset ended before its declared total."};
+            }
+            if (page->entities.size() > *expected_total - consumed)
+                throw RpcError{-32001, "The imported instruction keyset exceeds its declared total."};
+            consumed += page->entities.size();
+            if (consumed - last_reported_count >= 262'144U || consumed == *expected_total) {
+                const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - hydration_started).count();
+                telemetry::log_required(
+                    telemetry::Severity::info, "project", "Migrated instruction model hydration progress",
+                    std::array{telemetry::Field{"recode.migration.phase", std::string{"project_model_hydration"}},
+                               telemetry::Field{"recode.migration.entity_kind", std::string{"instruction"}},
+                               telemetry::Field{"recode.migration.entity_count_completed",
+                                                static_cast<std::int64_t>(consumed)},
+                               telemetry::Field{"recode.migration.entity_count_total",
+                                                static_cast<std::int64_t>(*expected_total)},
+                               telemetry::Field{"recode.migration.page_size",
+                                                static_cast<std::int64_t>(
+                                                    core::contracts::maximum_migration_entity_page_size)},
+                               telemetry::Field{"recode.migration.elapsed_ms", elapsed_ms}});
+                last_reported_count = consumed;
+            }
+        }
+        if (expected_total && result.size() != *expected_total)
+            throw RpcError{-32001, "The imported instruction keyset did not return its declared family total."};
+        return result;
+    }
+
+    /// Restores the Ghidra memory map from its compact, durable block and sub-block records.
+    /// The Listing needs executable ranges before it can expose imported instructions; migration snapshots keep those
+    /// records separate from native PE-loader events so reopening a project must rebuild this bounded view.
+    /// @param query Revision-pinned query that owns the imported memory entity families.
+    /// @return Ordered mapped intervals with source permissions and initialization metadata.
+    /// @throws RpcError if an entity page, memory range, permission field, or parent relationship is malformed.
+    [[nodiscard]] std::vector<core::MemoryRegion>
+    migrated_memory_region_snapshots(const core::contracts::IProjectQuery& query) const {
+        constexpr std::size_t maximum_memory_blocks{65'536U};
+        constexpr std::size_t maximum_memory_sub_blocks{262'144U};
+        constexpr std::size_t maximum_memory_regions{262'144U};
+        telemetry::Span span{"rpc.migration.restore_memory_map", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "migration"};
+
+        struct MemoryBlockRecord {
+            /// Stable imported block identity used to join child records and Listing segment IDs.
+            std::string source_id;
+            /// Start address decoded from Ghidra's address map.
+            core::Address start;
+            /// Inclusive address count recorded by the source Program.
+            std::uint64_t length{};
+            /// Saved Ghidra block label shown as the Listing segment name.
+            std::string name;
+            /// Read, write, and execute flags from Ghidra's MemoryBlock API contract.
+            core::MemoryPermissions permissions;
+            /// Source sub-block intervals retained until they can be assembled in address order.
+            std::vector<std::tuple<std::string, std::uint64_t, std::uint64_t, std::uint64_t>> sub_blocks;
+        };
+
+        const auto field = [](const JsonValue& payload, std::string_view name) -> const JsonValue* {
+            const auto* fields = payload.find("fields");
+            if (fields == nullptr || !fields->is_array())
+                return nullptr;
+            for (const auto& item : fields->array()) {
+                const auto* field_name = item.find("name");
+                if (field_name == nullptr || !field_name->is_string() || field_name->string() != name)
+                    continue;
+                const auto* value = item.find("value");
+                if (value == nullptr)
+                    return nullptr;
+                if (value->is_array())
+                    return value->array().size() == 1U ? &value->array().front() : nullptr;
+                return value;
+            }
+            return nullptr;
+        };
+        const auto unsigned_field = [&](const JsonValue& payload, std::string_view name)
+            -> std::optional<std::uint64_t> {
+            const auto* value = field(payload, name);
+            if (value == nullptr || !value->is_integer() || value->integer() < 0)
+                return std::nullopt;
+            return static_cast<std::uint64_t>(value->integer());
+        };
+        const auto read_family = [&](std::string_view kind, std::size_t maximum_total,
+                                     const auto& accept) {
+            std::size_t offset{};
+            std::optional<std::size_t> expected_total;
+            while (!expected_total || offset < *expected_total) {
+                const auto page = query.migration_entity_page(
+                    kind, offset, core::contracts::maximum_project_model_enumeration_page_size);
+                if (!page)
+                    throw RpcError{-32001, "Unable to restore imported " + std::string{kind} +
+                                               " records: " + page.error().message};
+                if (page->kind != kind || page->format_id != project_state_.descriptor.migrationFormat ||
+                    page->offset != offset || (expected_total && page->total_count != *expected_total))
+                    throw RpcError{-32001, "The imported " + std::string{kind} +
+                                               " page disagrees with its pinned migration manifest."};
+                expected_total = page->total_count;
+                if (*expected_total > maximum_total)
+                    throw RpcError{-32001, "The imported " + std::string{kind} +
+                                               " family exceeds the bounded memory-map restore limit."};
+                for (const auto& entity : page->entities)
+                    accept(entity);
+                if (page->entities.empty()) {
+                    if (offset == *expected_total)
+                        break;
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " page ended before its total."};
+                }
+                if (page->entities.size() > *expected_total - offset)
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " page exceeds its total."};
+                offset += page->entities.size();
+            }
+            return expected_total.value_or(0U);
+        };
+
+        try {
+            std::map<std::string, MemoryBlockRecord, std::less<>> blocks;
+            const auto block_count = read_family("memory_block", maximum_memory_blocks,
+                                                 [&](const auto& entity) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "An imported Ghidra memory block contains malformed JSON."};
+                }
+                const auto* address = payload.find("address");
+                const auto* source_key = payload.find("source_key");
+                const auto name = field(payload, "Name");
+                const auto length = unsigned_field(payload, "Length");
+                const auto flags = unsigned_field(payload, "Flags");
+                if (!payload.is_object() || address == nullptr || !address->is_string() ||
+                    source_key == nullptr || !source_key->is_string() || entity.source_id.empty() ||
+                    name == nullptr || !name->is_string() || !length || *length == 0U || !flags ||
+                    *flags > std::numeric_limits<std::uint8_t>::max())
+                    throw RpcError{-32001, "An imported Ghidra memory block is missing its address, name, length, or flags."};
+                core::Address start;
+                try {
+                    start = parse_address(address->string());
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "An imported Ghidra memory block has an invalid start address."};
+                }
+                if (*length - 1U > std::numeric_limits<std::uint64_t>::max() - start.offset)
+                    throw RpcError{-32001, "An imported Ghidra memory block exceeds its address space."};
+                const auto flag_bits = static_cast<std::uint8_t>(*flags);
+                MemoryBlockRecord record{
+                    .source_id = entity.source_id,
+                    .start = std::move(start),
+                    .length = *length,
+                    .name = name->string(),
+                    .permissions = core::MemoryPermissions{.readable = (flag_bits & 0x04U) != 0U,
+                                                           .writable = (flag_bits & 0x02U) != 0U,
+                                                           .executable = (flag_bits & 0x01U) != 0U},
+                };
+                if (!blocks.emplace(source_key->string(), std::move(record)).second)
+                    throw RpcError{-32001, "The imported Ghidra memory map contains duplicate block identities."};
+            });
+            const auto sub_block_count = read_family("memory_sub_block", maximum_memory_sub_blocks,
+                                                     [&](const auto& entity) {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "An imported Ghidra memory sub-block contains malformed JSON."};
+                }
+                const auto parent_id = unsigned_field(payload, "Parent ID");
+                const auto offset = unsigned_field(payload, "Starting Offset");
+                const auto length = unsigned_field(payload, "Length");
+                const auto type = unsigned_field(payload, "Type");
+                if (!parent_id || !offset || !length || *length == 0U || !type || *type > 4U ||
+                    entity.source_id.empty())
+                    throw RpcError{-32001, "An imported Ghidra memory sub-block is missing its parent or range."};
+                const auto parent = blocks.find(std::to_string(*parent_id));
+                if (parent == blocks.end() || *offset > parent->second.length ||
+                    *length > parent->second.length - *offset)
+                    throw RpcError{-32001, "An imported Ghidra memory sub-block exceeds or lacks its parent block."};
+                parent->second.sub_blocks.emplace_back(entity.source_id, *offset, *length, *type);
+            });
+
+            std::vector<core::MemoryRegion> regions;
+            regions.reserve(std::min(maximum_memory_regions, sub_block_count + block_count));
+            const auto append_region = [&](const MemoryBlockRecord& block, std::string id, std::string name,
+                                           std::uint64_t start_delta, std::uint64_t length,
+                                           bool initialized, bool file_backed) {
+                if (regions.size() >= maximum_memory_regions)
+                    throw RpcError{-32001, "The imported Ghidra memory map exceeds the bounded region limit."};
+                if (length == 0U || start_delta > block.length || length > block.length - start_delta)
+                    throw RpcError{-32001, "An imported Ghidra memory interval exceeds its parent block."};
+                const auto offset = block.start.offset + start_delta;
+                const auto last_delta = length - 1U;
+                if (last_delta > std::numeric_limits<std::uint64_t>::max() - offset)
+                    throw RpcError{-32001, "An imported Ghidra memory interval exceeds its address space."};
+                core::MemoryRegion region;
+                region.id = core::EntityId{std::move(id)};
+                region.range = core::AddressRange{core::Address{block.start.space, offset},
+                                                  core::Address{block.start.space, offset + last_delta}};
+                region.name = std::move(name);
+                region.permissions = block.permissions;
+                region.initialized = initialized;
+                region.headers = block.name == "Headers";
+                region.file_backed = file_backed;
+                region.provenance = "migration:" + project_state_.descriptor.migrationFormat;
+                regions.push_back(std::move(region));
+            };
+
+            for (auto& [source_key, block] : blocks) {
+                static_cast<void>(source_key);
+                auto& sub_blocks = block.sub_blocks;
+                std::ranges::sort(sub_blocks, {}, [](const auto& sub_block) { return std::get<1>(sub_block); });
+                if (sub_blocks.empty()) {
+                    append_region(block, block.source_id, block.name, 0U, block.length, false, false);
+                    continue;
+                }
+                std::uint64_t cursor{};
+                for (const auto& [sub_block_id, offset, length, type] : sub_blocks) {
+                    if (offset < cursor)
+                        throw RpcError{-32001, "Imported Ghidra memory sub-blocks overlap within a memory block."};
+                    if (offset > cursor)
+                        append_region(block, block.source_id + ".gap." + std::to_string(cursor),
+                                      block.name + " (uninitialized)", cursor, offset - cursor, false, false);
+                    const bool initialized = type != 3U;
+                    append_region(block, sub_block_id, block.name, offset, length, initialized, type == 4U);
+                    cursor = offset + length;
+                }
+                if (cursor < block.length)
+                    append_region(block, block.source_id + ".gap." + std::to_string(cursor),
+                                  block.name + " (uninitialized)", cursor, block.length - cursor, false, false);
+            }
+            std::ranges::sort(regions, [](const auto& left, const auto& right) {
+                if (left.range.start != right.range.start)
+                    return left.range.start < right.range.start;
+                return left.id.value() < right.id.value();
+            });
+            span.attribute("recode.migration.memory_block_count", static_cast<std::int64_t>(block_count));
+            span.attribute("recode.migration.memory_sub_block_count", static_cast<std::int64_t>(sub_block_count));
+            span.attribute("recode.migration.memory_region_count", static_cast<std::int64_t>(regions.size()));
+            span.result("restored");
+            return regions;
+        } catch (const RpcError& error) {
+            span.attribute("recode.error.stage", "restore_memory_map");
+            span.fail(error.what());
+            throw;
+        }
+    }
+
+    /// Converts normalized symbols into the stable symbol view used by workspace labels and navigation.
+    /// @param query Revision-pinned query that owns the migration import projection.
+    /// @return Every imported symbol with its saved name, namespace, address, and origin metadata.
+    /// @throws RpcError if the durable migration page or a symbol payload is malformed.
+    [[nodiscard]] std::vector<core::Symbol>
+    migrated_symbol_snapshots(const core::contracts::IProjectQuery& query) const {
+        std::vector<core::Symbol> result;
+        std::string after_source_id;
+        std::size_t consumed{};
+        std::optional<std::size_t> expected_total;
+        std::optional<std::string> expected_import_id;
+        std::optional<std::string> expected_format_id;
+        while (!expected_total || consumed < *expected_total) {
+            const auto page = query.migration_entity_page_after_source_id(
+                "symbol", after_source_id, core::contracts::maximum_migration_entity_page_size);
+            if (!page)
+                throw RpcError{-32001, "Unable to read imported symbol records: " + page.error().message};
+            if (page->kind != "symbol" || page->after_source_id != after_source_id ||
+                (page->total_count != 0U &&
+                 (page->format_id != project_state_.descriptor.migrationFormat || page->import_id.empty())) ||
+                (expected_total && page->total_count != *expected_total) ||
+                (expected_import_id && page->import_id != *expected_import_id) ||
+                (expected_format_id && page->format_id != *expected_format_id))
+                throw RpcError{-32001, "The imported symbol page disagrees with its pinned migration manifest."};
+            expected_total = page->total_count;
+            expected_import_id = page->import_id;
+            expected_format_id = page->format_id;
+            result.reserve(*expected_total);
+            for (const auto& entity : page->entities) {
+                if (entity.kind != "symbol" || entity.source_id.empty() || entity.source_id <= after_source_id)
+                    throw RpcError{-32001, "The imported symbol keyset contains a duplicate or unordered identity."};
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    throw RpcError{-32001, "The imported symbol projection contains malformed JSON."};
+                }
+                const auto* name = payload.find("name");
+                const auto* name_space = payload.find("namespace");
+                const auto* address = payload.find("address");
+                const auto* symbol_type = payload.find("symbol_type");
+                const auto* source = payload.find("source");
+                if (!payload.is_object() || name == nullptr || !name->is_string() || name->string().empty() ||
+                    name_space == nullptr || !name_space->is_string() || symbol_type == nullptr ||
+                    !symbol_type->is_string() || source == nullptr || !source->is_string() || entity.source_id.empty()) {
+                    // Identify only the source row and failed field classes so diagnostics never echo stored names.
+                    throw RpcError{-32001,
+                                   "The imported symbol projection is missing common symbol fields for " +
+                                       entity.source_id + " (name=" + (name && name->is_string() ? "valid" : "invalid") +
+                                       ", namespace=" + (name_space && name_space->is_string() ? "valid" : "invalid") +
+                                       ", symbol_type=" + (symbol_type && symbol_type->is_string() ? "valid" : "invalid") +
+                                       ", source=" + (source && source->is_string() ? "valid" : "invalid") + ")."};
+                }
+                core::Symbol symbol;
+                symbol.id = core::EntityId{entity.source_id};
+                symbol.name = name->string();
+                symbol.namespace_name = name_space->string();
+                if (address != nullptr && address->is_string()) {
+                    symbol.address = parse_address(address->string());
+                    if (!symbol.address && address->string().starts_with("ghidra-key:"))
+                        // Preserve the opaque external key separately from addressable RAM or IAT locations.
+                        symbol.external_identity = address->string();
+                }
+                const auto& source_kind = source->string();
+                symbol.source = source_kind == "USER_DEFINED" ? core::SymbolSource::user
+                                : source_kind == "IMPORTED"   ? core::SymbolSource::import
+                                : source_kind == "DEFAULT"    ? core::SymbolSource::default_name
+                                                               : core::SymbolSource::analysis;
+                if (const auto* primary = payload.find("primary"); primary != nullptr && primary->is_boolean())
+                    symbol.primary = primary->boolean();
+                if (const auto* data_type = payload.find("data_type_id");
+                    data_type != nullptr && data_type->is_string() && !data_type->string().empty())
+                    symbol.data_type = core::DataTypeId{data_type->string()};
+                if (const auto* external = payload.find("external"); external != nullptr && external->is_boolean())
+                    symbol.kind = external->boolean() ? core::SymbolKind::external
+                                      : symbol_type->string() == "FUNCTION" ? core::SymbolKind::function
+                                      : symbol_type->string() == "LABEL" ? core::SymbolKind::label
+                                                                         : core::SymbolKind::data;
+                result.push_back(std::move(symbol));
+                after_source_id = entity.source_id;
+            }
+            if (page->entities.empty()) {
+                if (consumed == *expected_total)
+                    break;
+                throw RpcError{-32001, "The imported symbol keyset ended before its declared total."};
+            }
+            if (page->entities.size() > *expected_total - consumed)
+                throw RpcError{-32001, "The imported symbol keyset exceeds its declared total."};
+            consumed += page->entities.size();
+        }
+        if (expected_total && result.size() != *expected_total)
+            throw RpcError{-32001, "The imported symbol keyset did not return its declared family total."};
+        return result;
     }
 
     /// Evicts generated source for one function after a scoped edit changes its body or declaration.
     /// @param function_id Stable ID of the function whose source artifact must be regenerated.
     void invalidate_function_source_artifacts(std::string_view function_id) {
         source_state_.repository.invalidate_function(function_id);
+        source_state_.recovered_function_signatures.erase(std::string{function_id});
         source_state_.materialized_function_ids.erase(std::string{function_id});
     }
 
@@ -3810,6 +2975,10 @@ private:
         // Persist the validated opt-in so a later folder activation recreates the same fixture profile.
         if (!project_state_.descriptor.fixtureProfile.empty())
             descriptor_fields.emplace("fixtureProfile", project_state_.descriptor.fixtureProfile);
+        if (!project_state_.descriptor.migrationFormat.empty()) {
+            descriptor_fields.emplace("migrationFormat", project_state_.descriptor.migrationFormat);
+            descriptor_fields.emplace("migrationSourcePath", project_state_.descriptor.migrationSourcePath);
+        }
         output << JsonValue{std::move(descriptor_fields)}.stringify();
     }
 
@@ -3868,26 +3037,33 @@ private:
                                                          std::chrono::steady_clock::now() - drain_started)
                                                          .count()));
         }
-        hypothesis_snapshot_leases_->clear();
         clear_listing_breakpoints_from_debug_sessions();
-        if (project_state_.facade)
+        if (project_state_.facade) {
+            // Queue source publishers may need the backend mutex to finish. Releasing it while the dispatcher drains
+            // lets them complete or report a retry before the project facade destroys their runtime session.
+            state_lock.unlock();
             project_state_.facade->close();
+            state_lock.lock();
+        }
         remove_generated_root(previous_root);
         project_state_.facade.reset();
         query_state_.functions.clear();
         query_state_.instructions.clear();
         query_state_.function_index_by_entry.clear();
-        query_state_.instruction_index_by_address.clear();
         query_state_.function_instruction_indices.clear();
         query_state_.instruction_pcode_cache.clear();
         query_state_.instruction_pcode_cache_order.clear();
         query_state_.symbols.clear();
+        // Drop retained section strings and vector capacity so a closed PE project does not pin its image catalog.
+        std::vector<core::MemoryRegion>{}.swap(query_state_.memory_regions);
         query_state_.listing_rows.clear();
+        query_state_.listing_unknown_spans.clear();
         query_state_.instruction_positions.clear();
         listing_state_.bookmarks.clear();
         listing_state_.breakpoints.clear();
         listing_state_.marker_sequence = 0;
         source_state_.repository.clear_artifacts();
+        source_state_.recovered_function_signatures.clear();
         source_state_.materialized_function_ids.clear();
         source_state_.function_renames.clear();
         source_state_.variable_renames.clear();
@@ -3912,16 +3088,32 @@ private:
     /// Validates one project descriptor, opens its binary, and initializes ordinary or explicitly selected fixture types.
     /// @param descriptor Untrusted JSON descriptor from project/create or workspace/initialize.
     /// @param state_lock Backend-state lock that protects the active-project transition and worker drain.
+    /// @param defer_model_refresh True only while a new migration project is awaiting its first committed import event.
     /// @throws RpcError when a required field, optional fixture profile, binary, native open, load, or seed write fails.
     /// @post The descriptor and loaded image agree, and only an explicit profile may seed analyzer fixture types.
-    void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock) {
-        Descriptor next;
+    void open_descriptor(JsonValue descriptor, std::unique_lock<std::mutex>& state_lock,
+                         bool defer_model_refresh = false) {
+        service::BackendProjectDescriptor next;
         next.id = required_string(descriptor, "id");
         next.name = required_string(descriptor, "name");
         next.rootPath = absolute_path(required_string(descriptor, "rootPath"), "rootPath");
-        next.binaryPath = absolute_path(required_string(descriptor, "binaryPath"), "binaryPath");
-        next.architecture = required_string(descriptor, "architecture");
-        next.compiler = required_string(descriptor, "compiler");
+        if (const auto* migration_format = descriptor.find("migrationFormat"); migration_format != nullptr) {
+            if (!migration_format->is_string() || migration_format->string().empty())
+                throw RpcError{-32602, "migrationFormat must be a nonempty string when provided"};
+            next.migrationFormat = migration_format->string();
+            next.migrationSourcePath = absolute_path(required_string(descriptor, "migrationSourcePath"),
+                                                     "migrationSourcePath");
+            next.binaryPath = next.migrationSourcePath;
+            const auto* architecture = descriptor.find("architecture");
+            next.architecture = architecture != nullptr && architecture->is_string() ? architecture->string()
+                                                                                       : "unknown";
+            const auto* compiler = descriptor.find("compiler");
+            next.compiler = compiler != nullptr && compiler->is_string() ? compiler->string() : "unknown";
+        } else {
+            next.binaryPath = absolute_path(required_string(descriptor, "binaryPath"), "binaryPath");
+            next.architecture = required_string(descriptor, "architecture");
+            next.compiler = required_string(descriptor, "compiler");
+        }
         if (const auto* complete = descriptor.find("analysisComplete"); complete != nullptr) {
             if (!complete->is_boolean())
                 throw RpcError{-32602, "analysisComplete must be boolean"};
@@ -3933,8 +3125,6 @@ private:
                 throw RpcError{-32602, "fixtureProfile must be 'test-analyzers-integration' when provided."};
             next.fixtureProfile = fixture->string();
         }
-        if (!std::filesystem::is_regular_file(next.binaryPath))
-            throw RpcError{-32001, "Binary does not exist: " + next.binaryPath};
         close_project(state_lock);
         if (!project_state_.cleanup_error.empty()) {
             const auto failure = std::exchange(project_state_.cleanup_error, {});
@@ -3944,12 +3134,30 @@ private:
         core::BinaryArtifact artifact;
         artifact.id = core::ArtifactId{project_state_.descriptor.id + ".binary"};
         artifact.display_name = project_state_.descriptor.name;
-        artifact.format = "PE";
-        artifact.locator = project_state_.descriptor.binaryPath;
-        artifact.byte_size = std::filesystem::file_size(project_state_.descriptor.binaryPath);
+        const bool migrated_project = !project_state_.descriptor.migrationFormat.empty();
+        artifact.format = migrated_project ? project_state_.descriptor.migrationFormat : "PE";
+        artifact.locator = migrated_project ? project_state_.descriptor.migrationSourcePath
+                                            : project_state_.descriptor.binaryPath;
+        // A portable project may have no source at this locator; the manifest supplies identity while size stays advisory.
+        std::error_code input_path_error;
+        if (std::filesystem::is_regular_file(project_state_.descriptor.binaryPath, input_path_error) &&
+            !input_path_error)
+            artifact.byte_size = std::filesystem::file_size(project_state_.descriptor.binaryPath, input_path_error);
+        if (input_path_error)
+            artifact.byte_size = 0U;
         artifact.architecture_hint = project_state_.descriptor.architecture;
         artifact.primary = true;
         project::ProjectConfig config;
+        // A migration publishes one multi-gigabyte immutable snapshot; Zstd level 1 shortens its CPU-heavy write
+        // while the object store retains its fixed one-megabyte segment buffer and verifies the same content digest.
+        config.object_store_zstd_compression_level = migrated_project ? 1 : 3;
+        // Larger leaves reduce SQLite B-tree page churn for the address-ordered multi-million-row import; the
+        // projection is disposable, so this applies only before a newly migrated project's database is created.
+        if (migrated_project)
+            config.sqlite_page_size_bytes = 16U * 1024U;
+        // The durable event log can rebuild this disposable snapshot; DELETE keeps large imported state out of a
+        // multi-gigabyte WAL sidecar while FULL synchronous writes preserve rollback-journal durability.
+        config.sqlite_projection_uses_wal = !migrated_project;
         config.id = core::ProjectId{project_state_.descriptor.id};
         config.directory = std::filesystem::path(project_state_.descriptor.rootPath) / ".recode" / "runtime";
         config.primary_artifact = std::move(artifact);
@@ -3958,21 +3166,33 @@ private:
         config.promote_legacy_analysis = true;
         // Fresh user projects wait for Analyze; persisted ready projects and explicit test fixtures keep their
         // established load-triggered delta behavior for runtime integration coverage.
-        config.automatic_analysis_enabled = project_state_.descriptor.analysisComplete ||
-                                            !project_state_.descriptor.fixtureProfile.empty();
+        config.automatic_analysis_enabled = !migrated_project &&
+                                            (project_state_.descriptor.analysisComplete ||
+                                             !project_state_.descriptor.fixtureProfile.empty());
+        // Initial image/fixture writes and stable source publishers precede durable decompilation admission.
+        config.defer_task_dispatch_until_callbacks_registered = true;
+        config.publish_decompilation_source_files = true;
+        config.automatic_decompilation_function_limit =
+            function_generation_configuration_.automatic_full_generation_limit;
         auto opened = api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened)
             throw RpcError{-32001, "Unable to open native project: " + opened.error().message};
         project_state_.facade = std::move(*opened);
-        const auto loaded = project_state_.facade->load();
-        if (!loaded) {
-            project_state_.facade->close();
-            project_state_.facade.reset();
-            throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
+        if (!migrated_project) {
+            const auto loaded = project_state_.facade->load();
+            if (!loaded) {
+                project_state_.facade->close();
+                project_state_.facade.reset();
+                throw RpcError{-32001, "Unable to load PE image: " + loaded.error().message};
+            }
+            query_state_.preferred_image_base = loaded->preferred_image_base;
+            project_state_.analyzed = false;
+            ensure_builtin_type_projection();
+        } else {
+            query_state_.preferred_image_base = 0U;
+            query_state_.image_id = "migration:" + project_state_.descriptor.id;
+            project_state_.analyzed = project_state_.descriptor.analysisComplete;
         }
-        query_state_.preferred_image_base = loaded->preferred_image_base;
-        project_state_.analyzed = false;
-        ensure_builtin_type_projection();
         if (!project_state_.descriptor.fixtureProfile.empty()) {
             // Only the validated descriptor opt-in enables fixture data; executable names never select test behavior.
             telemetry::Span fixture_span{"rpc.project.fixture_seed", telemetry::current_operation_id(),
@@ -3996,10 +3216,41 @@ private:
                            std::array{telemetry::Field{"recode.project.fixture_profile",
                                                        project_state_.descriptor.fixtureProfile}});
         }
-        refresh_model();
+        // A first-time migration descriptor has no ProjectMigrationImported event until the next step commits it.
+        if (!defer_model_refresh)
+            refresh_model();
+        // Durable decompilation must publish both function files and shared headers before a task completes.
+        project_state_.facade->set_generated_source_task_publisher(
+            [this](const auto& function, const auto& artifact) {
+                return source_rpc_.publish_queued_function_source(function, artifact);
+            });
+        project_state_.facade->set_generated_source_function_invalidator(
+            [this](std::span<const std::string> function_ids) {
+                source_rpc_.invalidate_queued_function_sources(function_ids);
+            });
+        project_state_.facade->set_generated_project_headers_publisher(
+            [this] { return source_rpc_.publish_project_headers(); });
+        // Reopened migrated projects rebuild their native memory/decoder context before queue admission.
+        if (migrated_project && !defer_model_refresh) {
+            const auto initialized = initialize_migrated_decompiler();
+            if (!initialized)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
+                                          "Migrated project opened without native decompiler services",
+                                          initialized.error());
+        }
         write_descriptor();
-        if (project_state_.descriptor.analysisComplete)
+        if (project_state_.descriptor.analysisComplete && !migrated_project)
             run_native_analysis();
+        else if (!project_state_.descriptor.fixtureProfile.empty()) {
+            // Fixture commits were intentionally deferred; now analyze the complete initialized project once.
+            project_state_.facade->enable_automatic_analysis();
+        }
+        // Migration opens defer queue activation until the imported event and native context are both committed.
+        // Otherwise dependency backfill can observe an empty model and permanently mark its first scan complete.
+        if (!defer_model_refresh) {
+            if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled)
+                throw RpcError{-32001, "Unable to start project decompilation: " + enabled.error().message};
+        }
     }
 
     /// Seeds only native primitive aliases for ordinary projects and migrates their generated header membership.
@@ -4141,9 +3392,548 @@ private:
             },
             .close_project = [this, state_lock_ptr] { close_project(*state_lock_ptr); },
             .take_cleanup_error = [this] { return std::exchange(project_state_.cleanup_error, {}); },
-            .source_tree = [this] { return source_tree(); },
-            .source_tree_background = [this] { return source_tree(true); },
+            .source_tree = [this] { return source_rpc_.source_tree(); },
+            .source_tree_background = [this] { return source_rpc_.workspace_initial_source_tree(); },
         };
+    }
+
+    /// Returns the registered source formats that can be selected in the migration dialog.
+    /// @return Provider IDs, display labels, source kinds, and extension hints without machine-specific paths.
+    [[nodiscard]] static JsonValue migration_formats() {
+        ghidra_gzf::GzfProjectMigrator migrator;
+        const auto format = migrator.format();
+        JsonValue::Array source_kinds;
+        for (const auto kind : format.source_kinds)
+            source_kinds.emplace_back(kind == core::contracts::MigrationSourceKind::file ? "file" : "directory");
+        JsonValue::Array extensions;
+        for (const auto& extension : format.extension_hints)
+            extensions.emplace_back(extension);
+        return object({{"formats", JsonValue::Array{object({{"id", format.id},
+                                                             {"displayName", format.display_name},
+                                                             {"sourceKinds", JsonValue{std::move(source_kinds)}},
+                                                             {"extensions", JsonValue{std::move(extensions)}}})}}});
+    }
+
+    /// Reads one bounded page of provider-neutral entities from the active project's latest migration.
+    /// @param params RPC object containing kind, optional offset, and optional limit.
+    /// @return Import metadata and entity payload objects in stable source-identity order.
+    /// @throws RpcError when no project is open or any page field is invalid.
+    [[nodiscard]] JsonValue migration_entities(const JsonValue& params) const {
+        if (!project_state_.facade)
+            throw RpcError{-32001, "No project is open."};
+        const auto kind = required_string(params, "kind");
+        const auto read_count = [&](std::string_view key, std::uint64_t fallback) {
+            const auto* value = params.find(key);
+            if (value == nullptr)
+                return fallback;
+            if (!value->is_integer() || value->integer() < 0)
+                throw RpcError{-32602, "The migration entity page " + std::string{key} + " must be nonnegative."};
+            return static_cast<std::uint64_t>(value->integer());
+        };
+        const auto offset = read_count("offset", 0U);
+        const auto limit = read_count("limit", 64U);
+        if (offset > std::numeric_limits<std::size_t>::max() || limit == 0U || limit > 64U)
+            throw RpcError{-32602, "Migration entity pages require a valid offset and a limit from 1 through 64."};
+        const auto page = project_state_.facade->query()->migration_entity_page(
+            kind, static_cast<std::size_t>(offset), static_cast<std::size_t>(limit));
+        if (!page)
+            throw RpcError{page.error().code == core::DiagnosticCode::invalid_argument ? -32602 : -32001,
+                           page.error().message};
+        JsonValue::Array entities;
+        entities.reserve(page->entities.size());
+        for (const auto& entity : page->entities) {
+            try {
+                entities.push_back(object({{"sourceId", entity.source_id},
+                                           {"payload", JsonValue::parse(entity.payload_json)}}));
+            } catch (const std::exception&) {
+                throw RpcError{-32001, "The committed migration projection contains invalid entity JSON."};
+            }
+        }
+        return object({{"importId", page->import_id},
+                       {"formatId", page->format_id},
+                       {"kind", page->kind},
+                       {"offset", bounded_json_integer(page->offset)},
+                       {"totalCount", bounded_json_integer(page->total_count)},
+                       {"entities", JsonValue{std::move(entities)}}});
+    }
+
+    /// Publishes one bounded migration progress snapshot and isolates transport failures from project persistence.
+    /// @param snapshot Provider phase, overall work, and per-family counters to send to the active frontend.
+    /// @param sequence Monotonic notification sequence local to this migration RPC operation.
+    void publish_migration_progress(const core::contracts::MigrationProgressSnapshot& snapshot,
+                                    std::uint64_t sequence) noexcept {
+        if (!migration_progress_publisher_)
+            return;
+        JsonValue::Array entities;
+        entities.reserve(snapshot.entities.size());
+        for (const auto& entity : snapshot.entities) {
+            entities.push_back(object({{"kind", entity.kind},
+                                       {"displayName", entity.display_name},
+                                       {"completed", bounded_json_integer(entity.completed)},
+                                       {"total", bounded_json_integer(entity.total)},
+                                       {"complete", entity.complete}}));
+        }
+        const auto percent = snapshot.total_work == 0U
+                                 ? JsonValue{}
+                                 : JsonValue{static_cast<std::int64_t>(std::min<long double>(
+                                       100.0L, static_cast<long double>(snapshot.completed_work) * 100.0L /
+                                                   static_cast<long double>(snapshot.total_work)))};
+        try {
+            migration_progress_publisher_(object({{"operationId", telemetry::current_operation_id().value()},
+                                                  {"sequence", bounded_json_integer(sequence)},
+                                                  {"phase", snapshot.phase},
+                                                  {"message", snapshot.message},
+                                                  {"activeKind", snapshot.active_kind},
+                                                  {"completedWork", bounded_json_integer(snapshot.completed_work)},
+                                                  {"totalWork", bounded_json_integer(snapshot.total_work)},
+                                                  {"percent", percent},
+                                                  {"entities", JsonValue{std::move(entities)}}}));
+        } catch (...) {
+            telemetry::log(telemetry::Severity::warning, "migration",
+                           "Migration progress notification could not be delivered",
+                           std::array{telemetry::Field{"recode.migration.progress.publish_failed", true}});
+        }
+    }
+
+    /// Appends a UTF-8 JSON string to a compact record buffer without constructing a generic JSON DOM.
+    /// @param destination Reusable snapshot line that receives one quoted and escaped string value.
+    /// @param value UTF-8 entity kind or source identity supplied by the validated migration provider.
+    /// @return Nothing; bytes outside JSON's required quote, backslash, and control escaping remain unchanged.
+    static void append_migration_json_string(std::string& destination, std::string_view value) {
+        static constexpr std::string_view hexadecimal_digits{"0123456789abcdef"};
+        destination.push_back('"');
+        for (const unsigned char character : value) {
+            switch (character) {
+            case '"': destination.append("\\\""); break;
+            case '\\': destination.append("\\\\"); break;
+            case '\b': destination.append("\\b"); break;
+            case '\f': destination.append("\\f"); break;
+            case '\n': destination.append("\\n"); break;
+            case '\r': destination.append("\\r"); break;
+            case '\t': destination.append("\\t"); break;
+            default:
+                if (character < 0x20U) {
+                    destination.append("\\u00");
+                    destination.push_back(hexadecimal_digits[character >> 4U]);
+                    destination.push_back(hexadecimal_digits[character & 0x0fU]);
+                } else {
+                    destination.push_back(static_cast<char>(character));
+                }
+            }
+        }
+        destination.push_back('"');
+    }
+
+    /// Validates a source, extracts a common snapshot, and publishes one durable migrated project.
+    /// @param params RPC object with formatId, sourcePath, destinationPath, and optional projectName.
+    /// @param state_lock Backend-state lock protecting the current project transition and cleanup.
+    /// @return Project identity, exact entity counts, and event/projection/object-store sizes.
+    /// @throws RpcError when the source, destination, exporter, event commit, or project descriptor is invalid.
+    [[nodiscard]] JsonValue migrate_project(const JsonValue& params, std::unique_lock<std::mutex>& state_lock) {
+        telemetry::Span span{"rpc.project.migrate", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "migration"};
+        /// Logs an operation-level failure even when request or destination validation exits before extraction.
+        struct MigrationOutcomeGuard final {
+            /// Bounded registered format identifier associated with this request, when available.
+            std::string format_id;
+            /// Stable stage name updated at service boundaries without exposing local paths or payloads.
+            std::string stage{"validate_request"};
+            /// Bounded failure category retained for operational diagnosis without logging selected paths.
+            std::string failure_category{"unknown"};
+            /// Marks the operation complete after durable persistence and the final response are ready.
+            bool completed{};
+
+            /// Emits one best-effort structured failure record during stack unwinding or a rejected request.
+            ~MigrationOutcomeGuard() noexcept {
+                if (completed)
+                    return;
+                try {
+                    telemetry::log_required(
+                        telemetry::Severity::error, "migration", "Project migration failed",
+                        std::array{telemetry::Field{"recode.migration.format_id", format_id},
+                                   telemetry::Field{"recode.migration.stage", stage},
+                                   telemetry::Field{"recode.migration.failure_category", failure_category},
+                                   telemetry::Field{"recode.migration.result", std::string{"failed"}}});
+                } catch (...) {
+                    // A diagnostics failure must not replace the original RPC error during unwinding.
+                }
+            }
+        } outcome;
+        // Publish before validation so early source and destination failures still reach the new-window progress report.
+        std::uint64_t notification_sequence{};
+        core::contracts::MigrationProgressSnapshot last_progress{
+            .phase = "validation", .message = "Validating migration source and destination", .active_kind = {},
+            .completed_work = 0U, .total_work = 0U, .entities = {}};
+        const core::contracts::MigrationProgressHandler report = [&](const auto& progress) {
+            last_progress = progress;
+            publish_migration_progress(progress, ++notification_sequence);
+        };
+        publish_migration_progress(last_progress, ++notification_sequence);
+        bool terminal_progress_published{};
+        const auto publish_failure = [&](std::string message) {
+            // A final failure snapshot prevents the UI from mistaking the last in-flight phase for a diagnosis.
+            if (terminal_progress_published)
+                return;
+            auto failed_progress = last_progress;
+            failed_progress.phase = "failed";
+            failed_progress.message = message.empty()
+                                          ? "Migration stopped before completion. Check the source and destination, then try again."
+                                          : std::move(message);
+            publish_migration_progress(failed_progress, ++notification_sequence);
+            terminal_progress_published = true;
+        };
+        /// Emits a terminal fallback if any throw path escaped before a detailed failure snapshot was published.
+        struct MigrationProgressGuard final {
+            /// Operation success flag shared with the telemetry outcome guard.
+            bool& completed;
+            /// Prevents duplicate terminal notifications after a provider-specific failure report.
+            bool& terminal_published;
+            /// Best-effort callback that snapshots the most recently completed migration stage.
+            std::function<void()> publish_fallback;
+
+            /// Keeps every failed RPC from leaving the frontend on an in-flight progress message.
+            ~MigrationProgressGuard() noexcept {
+                if (completed || terminal_published)
+                    return;
+                try {
+                    publish_fallback();
+                } catch (...) {
+                    // Progress delivery must not replace the original RPC failure during stack unwinding.
+                }
+            }
+        } progress_guard{outcome.completed, terminal_progress_published, [&] {
+            if (outcome.failure_category == "unknown")
+                outcome.failure_category = "unexpected_failure";
+            publish_failure("Migration stopped before completion. Check the source archive and destination folder, then try again.");
+        }};
+        ghidra_gzf::GzfProjectMigrator migrator;
+        const auto format = migrator.format();
+        const auto format_id = required_string(params, "formatId");
+        if (format_id == format.id) {
+            outcome.format_id = format.id;
+            telemetry::log(
+                telemetry::Severity::info, "migration", "Project migration started",
+                std::array{telemetry::Field{"recode.migration.format_id", format.id},
+                           telemetry::Field{"recode.migration.source_kind", std::string{"file"}}});
+        }
+        if (format_id != format.id) {
+            outcome.failure_category = "unsupported_format";
+            publish_failure("The requested migration format is not registered by this backend.");
+            throw RpcError{-32602, "The requested migration format is not registered by this backend"};
+        }
+        const auto source_path = std::filesystem::path{absolute_path(required_string(params, "sourcePath"), "sourcePath")};
+        const auto destination_path = std::filesystem::path{
+            absolute_path(required_string(params, "destinationPath"), "destinationPath")};
+        outcome.stage = "validate_source";
+        const auto inspection = migrator.validate(core::contracts::MigrationSource{source_path});
+        if (!inspection) {
+            outcome.failure_category = "source_validation_failed";
+            publish_failure(inspection.error().message);
+            throw RpcError{-32602, inspection.error().message};
+        }
+        outcome.stage = "inspect_destination";
+        std::error_code filesystem_error;
+        if (std::filesystem::exists(destination_path, filesystem_error) &&
+            !std::filesystem::is_directory(destination_path, filesystem_error)) {
+            outcome.failure_category = "destination_not_directory";
+            publish_failure("The migration destination must be a folder. Choose an empty destination folder.");
+            throw RpcError{-32602, "The migration destination must be a folder"};
+        }
+        if (filesystem_error) {
+            outcome.failure_category = "destination_inspection_failed";
+            publish_failure("The migration destination could not be inspected. Choose a writable folder.");
+            throw RpcError{-32602, "The migration destination could not be inspected. Choose a writable folder."};
+        }
+        const auto recode_directory = destination_path / ".recode";
+        const auto generated_source_directory = destination_path / "recode";
+        // Refuse both metadata and generated-source collisions so rollback can safely remove a partial fresh import.
+        const bool has_project_metadata = std::filesystem::exists(recode_directory, filesystem_error);
+        const bool has_generated_sources = !filesystem_error &&
+                                           std::filesystem::exists(generated_source_directory, filesystem_error);
+        if (has_project_metadata || has_generated_sources || filesystem_error) {
+            outcome.failure_category = filesystem_error ? "destination_inspection_failed"
+                                                        : "destination_contains_project_data";
+            const std::string message = filesystem_error
+                                            ? "The migration destination could not be inspected. Choose a writable, empty folder."
+                                            : "The destination already contains ReCode project data. Choose an empty folder or open the existing project.";
+            publish_failure(message);
+            throw RpcError{-32602, message};
+        }
+
+        const auto temporary = MigrationSnapshotFile::create();
+        if (!temporary)
+            throw RpcError{-32001, temporary.error().message};
+        // One bounded reusable stream buffer and one line write per entity avoid formatted iostream/DOM work in the
+        // multi-million-record hot path. A previous unusually large payload cannot keep its capacity forever.
+        std::vector<char> snapshot_stream_buffer(1024U * 1024U);
+        std::ofstream snapshot_output;
+        static_cast<void>(snapshot_output.rdbuf()->pubsetbuf(
+            snapshot_stream_buffer.data(), static_cast<std::streamsize>(snapshot_stream_buffer.size())));
+        snapshot_output.open(temporary->path(), std::ios::binary | std::ios::trunc);
+        if (!snapshot_output)
+            throw RpcError{-32001, "Unable to create the normalized migration snapshot"};
+        outcome.stage = "extract_source";
+        JsonValue program_metadata{JsonValue::Object{}};
+        std::string source_program_name = inspection->source_name;
+        std::string architecture = "unknown";
+        std::string compiler = "unknown";
+        std::string snapshot_line;
+        snapshot_line.reserve(1024U);
+        const core::contracts::MigrationEntityHandler accept = [&](core::contracts::MigrationEntity entity)
+            -> core::Result<void> {
+            // Migration providers serialize typed entity values into JSON objects before invoking this handler.
+            // Keep the payload opaque here: parsing each of millions of records only to serialize it again would
+            // duplicate the provider's work and stall projection, while Projected references decode their fields.
+            if (entity.kind == "program") {
+                JsonValue payload;
+                try {
+                    payload = JsonValue::parse(entity.payload_json);
+                } catch (const std::exception&) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::parse_failure, "A migration provider emitted invalid Program JSON"));
+                }
+                program_metadata = payload;
+                if (const auto* name = payload.find("name"); name != nullptr && name->is_string())
+                    source_program_name = name->string();
+                if (const auto* language = payload.find("language_id"); language != nullptr && language->is_string())
+                    architecture = language->string();
+                if (const auto* compiler_id = payload.find("compiler_spec_id");
+                    compiler_id != nullptr && compiler_id->is_string())
+                    compiler = compiler_id->string();
+            }
+            if (entity.payload_json.size() >
+                static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()))
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_mismatch, "A migration entity exceeds the snapshot write limit"));
+            snapshot_line.clear();
+            snapshot_line.append("{\"record\":\"entity\",\"schema_version\":1,\"kind\":");
+            append_migration_json_string(snapshot_line, entity.kind);
+            snapshot_line.append(",\"source_id\":");
+            append_migration_json_string(snapshot_line, entity.source_id);
+            snapshot_line.append(",\"payload\":");
+            snapshot_line.append(entity.payload_json);
+            snapshot_line.append("}\n");
+            snapshot_output.write(snapshot_line.data(), static_cast<std::streamsize>(snapshot_line.size()));
+            if (!snapshot_output)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to write the normalized migration snapshot"));
+            if (snapshot_line.capacity() > 64U * 1024U * 1024U) {
+                std::string{}.swap(snapshot_line);
+                snapshot_line.reserve(1024U);
+            }
+            return {};
+        };
+        const auto manifest_result = [&]() -> core::Result<core::contracts::MigrationManifest> {
+            telemetry::Span snapshot_span{"rpc.project.migrate.extract_snapshot", telemetry::current_operation_id(),
+                                          telemetry::SpanKind::internal, "project"};
+            snapshot_span.attribute("recode.migration.format_id", format.id);
+            auto result = migrator.extract(*inspection, accept, report);
+            if (!result) {
+                snapshot_span.fail(result.error(), "extract_source");
+                outcome.failure_category = "source_extraction_failed";
+                publish_failure(result.error().message);
+                span.fail(result.error(), "extract_source");
+                return std::unexpected(result.error());
+            }
+            snapshot_span.result("completed");
+            return result;
+        }();
+        if (!manifest_result)
+            throw RpcError{-32001, manifest_result.error().message};
+        const auto& manifest = *manifest_result;
+        std::uint64_t entity_total{};
+        JsonValue::Object entity_counts;
+        JsonValue::Array entity_summaries;
+        for (const auto& entity : manifest.entities) {
+            if (entity.total > std::numeric_limits<std::uint64_t>::max() - entity_total)
+                throw RpcError{-32001, "The migration entity total exceeds the supported project range"};
+            entity_total += entity.total;
+            entity_counts.emplace(entity.kind, bounded_json_integer(entity.total));
+            entity_summaries.push_back(object({{"kind", entity.kind},
+                                               {"displayName", entity.display_name},
+                                               {"completed", bounded_json_integer(entity.completed)},
+                                               {"total", bounded_json_integer(entity.total)},
+                                               {"complete", true}}));
+        }
+        snapshot_output << object({{"record", "complete"},
+                                   {"schema_version", std::int64_t{1}},
+                                   {"entity_count", bounded_json_integer(entity_total)}}).stringify()
+                       << '\n';
+        snapshot_output.flush();
+        snapshot_output.close();
+        if (!snapshot_output)
+            throw RpcError{-32001, "Unable to finish the normalized migration snapshot"};
+        std::error_code snapshot_size_error;
+        const auto normalized_snapshot_bytes = std::filesystem::file_size(temporary->path(), snapshot_size_error);
+        if (snapshot_size_error)
+            throw RpcError{-32001, "Unable to measure the normalized migration snapshot"};
+        telemetry::log_required(
+            telemetry::Severity::info, "project", "Normalized migration snapshot extraction completed",
+            std::array{telemetry::Field{"recode.migration.format_id", format.id},
+                       telemetry::Field{"recode.migration.entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           entity_total, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.snapshot_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           normalized_snapshot_bytes,
+                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))}});
+        const auto entity_counts_json = JsonValue{entity_counts}.stringify();
+
+        auto projected_progress = last_progress;
+        projected_progress.phase = "projection";
+        projected_progress.message = "Building the ReCode event log and entity projection";
+        projected_progress.active_kind.clear();
+        projected_progress.completed_work = projected_progress.total_work == 0U
+                                                ? 0U
+                                                : projected_progress.total_work / 2U;
+        projected_progress.entities = manifest.entities;
+        last_progress = projected_progress;
+        publish_migration_progress(projected_progress, ++notification_sequence);
+
+        const auto ticks = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto project_id = core::make_identifier("migration-project", ticks);
+        std::string project_name = source_program_name;
+        if (const auto* requested_name = params.find("projectName"); requested_name != nullptr) {
+            if (!requested_name->is_string() || requested_name->string().empty())
+                throw RpcError{-32602, "projectName must be a nonempty string when provided"};
+            project_name = requested_name->string();
+        }
+        const auto descriptor = object({{"id", project_id},
+                                        {"name", project_name},
+                                        {"rootPath", destination_path.generic_string()},
+                                        {"migrationFormat", format.id},
+                                        {"migrationSourcePath", inspection->path.generic_string()},
+                                        {"architecture", architecture},
+                                        {"compiler", compiler},
+                                        {"analysisComplete", true}});
+        bool created_project_storage{};
+        try {
+            outcome.stage = "persist_project";
+            created_project_storage = true;
+            open_descriptor(descriptor, state_lock, true);
+            auto source_metadata = JsonValue::parse(inspection->metadata_json);
+            source_metadata.object().emplace("program", std::move(program_metadata));
+            const auto persisted = project_state_.facade->import_migration_snapshot(
+                temporary->path(), format.id, source_program_name, inspection->path.generic_string(),
+                manifest.source_snapshot_id, entity_counts_json, source_metadata.stringify());
+            if (!persisted) {
+                outcome.failure_category = "project_persistence_failed";
+                publish_failure(persisted.error().message);
+                span.fail(persisted.error(), "persist_project_snapshot");
+                throw RpcError{-32001, persisted.error().message};
+            }
+            project_state_.analyzed = true;
+            project_state_.descriptor.analysisComplete = true;
+            write_descriptor();
+            refresh_model();
+            // Native context is derived state; keep the imported snapshot open even if this PE cannot be decompiled.
+            const auto native_context = initialize_migrated_decompiler();
+            if (!native_context)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "migration",
+                                          "Migration completed without native decompiler services",
+                                          native_context.error());
+            // Admit work only after the compact migration projection and migrated instruction memory are queryable.
+            // This uses the same durable task queue as post-analysis decompilation and source materialization.
+            if (const auto enabled = project_state_.facade->enable_decompilation_processing(); !enabled) {
+                outcome.failure_category = "decompilation_queue_start_failed";
+                publish_failure(enabled.error().message);
+                throw RpcError{-32001, "Unable to start migrated project decompilation: " + enabled.error().message};
+            }
+            // Publish imported headers and globals immediately. Keep migrated function generation behind the same
+            // configured automatic limit as ordinary project opens; selected-function requests remain on demand.
+            outcome.stage = "materialize_generated_source_tree";
+            const auto generated_tree = source_rpc_.source_tree(true, false, true);
+            std::size_t generated_type_header_count{};
+            for (const auto& file : generated_tree.at("files").array())
+                if (file.at("kind").string() == "type-header")
+                    ++generated_type_header_count;
+            span.attribute("recode.migration.generated_type_header_count",
+                           static_cast<std::int64_t>(generated_type_header_count));
+            span.attribute("recode.migration.source_generation_state",
+                           generated_tree.at("generation").at("state").string());
+            outcome.stage = "initialize_project_patch_sdk";
+            const auto sdk_source_root = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch";
+            RuntimePatchArtifactService::initialize_project(
+                std::filesystem::path{project_state_.descriptor.rootPath}, sdk_source_root);
+            std::uint64_t native_image_bytes{};
+            if (native_context) {
+                // Include the project-local executable materialization in the user-visible project size.
+                std::error_code image_size_error;
+                native_image_bytes = std::filesystem::file_size(
+                    std::filesystem::path{project_state_.descriptor.rootPath} / ".recode" / "runtime" /
+                        "migration-primary.exe",
+                    image_size_error);
+                if (image_size_error)
+                    native_image_bytes = 0U;
+            }
+            auto completed_progress = last_progress;
+            completed_progress.phase = "complete";
+            completed_progress.message = "Project migration completed";
+            completed_progress.active_kind.clear();
+            completed_progress.completed_work = completed_progress.total_work;
+            completed_progress.entities = manifest.entities;
+            last_progress = completed_progress;
+            publish_migration_progress(completed_progress, ++notification_sequence);
+            span.attribute("recode.migration.entity_count", bounded_json_integer(entity_total).integer());
+            span.attribute("recode.migration.snapshot_bytes", bounded_json_integer(persisted->snapshot_bytes).integer());
+            span.attribute("recode.project.migration.events_log_bytes",
+                           bounded_json_integer(persisted->events_log_bytes).integer());
+            span.attribute("recode.project.migration.projection_bytes",
+                           bounded_json_integer(persisted->projection_bytes).integer());
+            const auto reported_project_bytes =
+                native_image_bytes > std::numeric_limits<std::uint64_t>::max() - persisted->project_bytes
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : persisted->project_bytes + native_image_bytes;
+            span.attribute("recode.project.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer());
+            span.result("completed");
+            telemetry::log(
+                telemetry::Severity::info, "migration", "Project migration completed",
+                std::array{telemetry::Field{"recode.migration.format_id", format.id},
+                           telemetry::Field{"recode.migration.entity_count", bounded_json_integer(entity_total).integer()},
+                           telemetry::Field{"recode.migration.snapshot_bytes", bounded_json_integer(persisted->snapshot_bytes).integer()},
+                           telemetry::Field{"recode.migration.events_log_bytes", bounded_json_integer(persisted->events_log_bytes).integer()},
+                           telemetry::Field{"recode.migration.projection_bytes", bounded_json_integer(persisted->projection_bytes).integer()},
+                           telemetry::Field{"recode.migration.project_bytes", bounded_json_integer(reported_project_bytes).integer()},
+                           telemetry::Field{"recode.migration.result", std::string{"completed"}}});
+            const auto status = ProjectRpcService::status(ProjectStatusSnapshot{
+                .open = true, .analyzed = true, .id = project_state_.descriptor.id,
+                .name = project_state_.descriptor.name, .root_path = project_state_.descriptor.rootPath,
+                .binary_path = project_state_.descriptor.binaryPath,
+                .architecture = project_state_.descriptor.architecture,
+                .compiler = project_state_.descriptor.compiler});
+            auto response = object({{"project", status.at("project")},
+                                    {"manifest", object({{"formatId", manifest.format_id},
+                                                         {"sourceName", source_program_name},
+                                                         {"sourceSnapshotId", manifest.source_snapshot_id},
+                                                         {"metadata", JsonValue::parse(source_metadata.stringify())},
+                                                         {"entityCounts", JsonValue{std::move(entity_counts)}},
+                                                         {"entities", JsonValue{std::move(entity_summaries)}}})},
+                                    {"storage", object({{"snapshotBytes", bounded_json_integer(persisted->snapshot_bytes)},
+                                                         {"snapshotStoredBytes", bounded_json_integer(persisted->snapshot_stored_bytes)},
+                                                         {"eventsLogBytes", bounded_json_integer(persisted->events_log_bytes)},
+                                                         {"projectionBytes", bounded_json_integer(persisted->projection_bytes)},
+                                                         {"objectStoreBytes", bounded_json_integer(persisted->object_store_bytes)},
+                                                         {"projectBytes", bounded_json_integer(reported_project_bytes)}})}});
+            outcome.stage = "complete";
+            outcome.completed = true;
+            return response;
+        } catch (...) {
+            if (created_project_storage) {
+                close_project(state_lock);
+                std::error_code cleanup_error;
+                const auto canonical_destination = std::filesystem::weakly_canonical(destination_path, cleanup_error);
+                const auto canonical_metadata = std::filesystem::weakly_canonical(recode_directory, cleanup_error);
+                if (!cleanup_error && canonical_metadata.parent_path() == canonical_destination &&
+                    canonical_metadata.filename() == ".recode")
+                    std::filesystem::remove_all(canonical_metadata, cleanup_error);
+                cleanup_error.clear();
+                const auto canonical_generated_sources =
+                    std::filesystem::weakly_canonical(generated_source_directory, cleanup_error);
+                if (!cleanup_error && canonical_generated_sources.parent_path() == canonical_destination &&
+                    canonical_generated_sources.filename() == "recode")
+                    std::filesystem::remove_all(canonical_generated_sources, cleanup_error);
+            }
+            throw;
+        }
     }
 
     /// Runs the established full profile for a project reopened as analyzed.
@@ -4188,7 +3978,7 @@ private:
             if (wait_for_automatic_delta && failure.find("Another project analysis run is still active") !=
                                                 std::string::npos) {
                 if (!automatic_delta_wait_logged) {
-                    // Loading can enqueue a native hypothesis delta before the persisted ready-mode profile starts.
+                    // Loading can enqueue a native analysis delta before the persisted ready-mode profile starts.
                     telemetry::log(telemetry::Severity::debug, "analysis",
                                    "Waiting for load-triggered native analysis before the ready-mode profile",
                                    std::array{telemetry::Field{"recode.analysis.retry_reason",
@@ -4234,7 +4024,7 @@ private:
                         .message = "Scheduling generated function source for the completed analysis",
                     });
                 // Analysis acceptance unlocks lifted function files; opening a project alone must leave them deferred.
-                static_cast<void>(source_tree(true));
+                static_cast<void>(source_rpc_.source_tree(true));
             },
             [this](JsonValue progress) {
                 if (analysis_progress_publisher_)
@@ -4253,16 +4043,22 @@ private:
 
     /// Builds the function endpoint collaborator with canonical snapshots and narrow mutation callbacks.
     [[nodiscard]] FunctionRpcService function_rpc_service() {
+        // Keep the live query here because metadata may wait for decompilation; each model read owns only a short pin.
+        const auto project_query = query_state_.project_query;
         return FunctionRpcService{FunctionRpcContext{
             .functions = query_state_.functions,
             .instructions = query_state_.instructions,
-            .instruction_index_by_address = query_state_.instruction_index_by_address,
+            .function_index_by_entry = query_state_.function_index_by_entry,
+            .function_instruction_indices = query_state_.function_instruction_indices,
             .image_id = query_state_.image_id,
             .listing_version = listing_state_.listing_version,
             .facade = project_state_.facade,
+            .project_query = project_query,
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .function_summary = [this](const core::FunctionSnapshot& function) { return function_summary(function); },
-            .function_metadata = [this](const core::FunctionSnapshot& function) { return function_metadata(function); },
+            .function_metadata = [this, project_query](const core::FunctionSnapshot& function) {
+                return function_metadata(function, project_query);
+            },
             .instruction_dto = [this](const core::Instruction& instruction) { return instruction_dto(instruction); },
             .low_pcode_operations = [this](const core::Instruction& instruction) {
                 // Stored low P-Code is authoritative; decoding only fills older snapshots that retained bytes alone.
@@ -4290,25 +4086,56 @@ private:
             .parameter_symbol_names = source_state_.parameter_symbol_names,
             .source_revision = source_state_.source_revision,
             .generated_source =
-                [this](const core::FunctionSnapshot& function, bool& cache_hit) {
-                    return generated_function_artifact(function, nullptr, &cache_hit).source;
+                [this, project_query](const core::FunctionSnapshot& function, bool& cache_hit) {
+                    const auto artifact =
+                        source_rpc_.generated_function_artifact(function, nullptr, &cache_hit, project_query);
+                    if (!artifact)
+                        throw RpcError{-32001, "Generated function artifact could not be pinned for source output"};
+                    return artifact->source;
                 },
-            .source_version = [this] { return source_version(); },
-            .high_pcode_artifact = [this](const core::FunctionSnapshot& function) -> const GeneratedFunctionArtifact& {
-                return generated_function_artifact(function);
+            .durable_source = [this](const core::FunctionSnapshot& function) -> std::optional<std::string> {
+                // Durable native C predates process-local editor overlays, so only a pristine source view may reuse it.
+                const bool has_process_local_overlays = !source_state_.function_renames.empty() ||
+                                                        !source_state_.variable_renames.empty() ||
+                                                        !source_state_.global_renames.empty() ||
+                                                        !source_state_.global_type_overrides.empty() ||
+                                                        !source_state_.local_type_overrides.empty() ||
+                                                        !source_state_.local_variable_type_bindings.empty() ||
+                                                        !source_state_.local_type_signature_overrides.empty();
+                if (has_process_local_overlays || !project_state_.facade)
+                    return std::nullopt;
+                const auto stored = project_state_.facade->durable_artifact(function.key.entity.value());
+                if (!stored)
+                    throw RpcError{-32000, stored.error().message};
+                if (!stored->has_value())
+                    return std::nullopt;
+                const auto document = JsonValue::parse(stored->value().artifact_json);
+                const auto* source = document.find("source");
+                if (source == nullptr || !source->is_string())
+                    throw RpcError{-32000, "Durable function artifact has no supported generated-source field"};
+                return source->string();
+            },
+            .source_version = [this] { return source_rpc_.source_version(); },
+            .high_pcode_artifact = [this, project_query](const core::FunctionSnapshot& function)
+                -> source::GeneratedArtifactHandle {
+                return source_rpc_.generated_function_artifact(function, nullptr, nullptr, project_query);
             },
             .recover_signature =
-                [this](const core::FunctionSnapshot& function, std::string_view source) {
-                    return function_signature_for_source(function, source);
+                [this, project_query](const core::FunctionSnapshot& function, std::string_view source) {
+                    return source_rpc_.function_signature_for_source(function, source, project_query);
                 },
-            .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
+            .refresh_model = [this] { refresh_model(); },
+            .refresh_function_snapshot =
+                [this](std::string_view function_id) { refresh_function_snapshot(function_id); },
+            .refresh_instruction_override =
+                [this](const core::Address& address) { refresh_instruction_override(address); },
             .invalidate_function_source_artifacts =
                 [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
             .type_mutation_result =
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
-                    return type_mutation_result(std::move(id), revision, std::move(affected_type_id));
+                    return source_rpc_.type_mutation_result(std::move(id), revision, std::move(affected_type_id));
                 },
-            .hypothesis_snapshot_leases = hypothesis_snapshot_leases_}};
+        }};
     }
 
     /// Converts a native instruction to an instruction DTO with an owner.
@@ -4334,28 +4161,38 @@ private:
             .breakpoints = listing_state_.breakpoints,
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .address_string = [](const core::Address& address) { return address_string(address); },
-            .type_name = [this](std::string_view id) { return type_name_for_id(id); },
-            .generated_global_symbols = [this]() -> const std::map<std::string, GeneratedGlobalSymbol>& {
-                // Rebuild the lightweight map from already-created artifacts so symbol lookup never triggers decompilation.
-                if (source_state_.repository.generated_global_symbols().empty())
-                    source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
+            .generated_global_symbols = [this]() -> GeneratedGlobalSymbolsHandle {
+                // Search may run against very large function inventories, so only pin globals already assembled by
+                // source generation; cache discovery must not scan every function on this request path.
                 return source_state_.repository.generated_global_symbols();
             },
             .source_map =
-                [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
+                [this](std::string_view path) { return source_rpc_.source_map(object({{"documentPath", std::string{path}}})); },
+            .source_map_with_query =
+                [this](std::string_view path, std::string_view type_file_path, std::string_view search_request_id,
+                       std::shared_ptr<const core::contracts::IProjectQuery> pinned_query) {
+                    return source_rpc_.source_map(object({{"documentPath", std::string{path}},
+                                                         {"typeFileRelativePath", std::string{type_file_path}}}),
+                                                  std::move(pinned_query), search_request_id);
+                },
+            .function_source_materialized = [this](std::string_view function_id) {
+                return source_state_.materialized_function_ids.contains(std::string{function_id});
+            },
             .generated_function_artifact = [this](const core::FunctionSnapshot& function)
-                -> const GeneratedFunctionArtifact& { return generated_function_artifact(function); },
+                -> source::GeneratedArtifactHandle {
+                return source_rpc_.generated_function_artifact(function, nullptr, nullptr, {}, nullptr, false);
+            },
             .generated_function_source_map =
-                [this](const core::FunctionSnapshot& function, std::string_view path) {
-                    return generated_function_source_map(function, path);
+                [this](const core::FunctionSnapshot& function, std::string_view path,
+                       const source::GeneratedArtifactHandle& artifact) {
+                    return source_rpc_.generated_function_source_map(function, path, artifact);
                 },
             .is_generated_global_symbol =
                 [this](std::string_view id) {
-                    if (source_state_.repository.generated_global_symbols().empty())
-                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
+                    auto generated_globals = source_state_.repository.generated_global_symbols();
                     const std::string symbol_id{id};
                     return source_state_.global_symbol_names.contains(symbol_id) ||
-                           source_state_.repository.generated_global_symbols().contains(symbol_id);
+                           (generated_globals && generated_globals->contains(symbol_id));
                 },
             .live_sessions = [this] { return debug_sessions_.handle("debug/sessions", object({})); },
             .live_watchpoints =
@@ -4374,23 +4211,87 @@ private:
                                                   bool enabled) { synchronize_listing_address(address, enabled); }}};
     }
 
-    /// Builds listing endpoints from canonical snapshots, process-local state, and bounded callbacks.
-    [[nodiscard]] ListingRpcService listing_rpc_service() {
+    /// Builds listing endpoints from canonical row snapshots, process-local state, and bounded query callbacks.
+    /// @return Request-local Listing service whose query callbacks share one pinned revision for this RPC only.
+    /// Builds a Listing RPC view bound to one immutable project-model query revision.
+    /// @param pinned_query Optional snapshot shared with row type resolution; absent callers pin a fresh query.
+    /// @return Request-local Listing service whose pages and metadata observe the same project revision.
+    [[nodiscard]] ListingRpcService listing_rpc_service(
+        std::shared_ptr<const core::contracts::IProjectQuery> pinned_query = {}) {
+        // One request needs mutually consistent listing rows, but retaining this pin in BackendService would block
+        // writes to a shared in-memory SQLite database after the request returns.
+        auto project_query = std::move(pinned_query);
+        if (!project_query && query_state_.project_query)
+            project_query = query_state_.project_query->pinned_snapshot();
+        std::unordered_map<std::string, std::string> type_name_cache;
         return ListingRpcService{ListingRpcContext{
-            query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
-            query_state_.instruction_positions, query_state_.instruction_index_by_address,
+            query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.memory_regions,
+            query_state_.listing_rows, query_state_.listing_unknown_spans,
+            query_state_.instruction_positions,
             query_state_.image_id, listing_state_.listing_version,
             listing_state_.bookmarks, listing_state_.breakpoints, listing_state_.settings,
             listing_state_.marker_sequence, listing_state_.service_timestamp,
-            [this](const JsonValue& params) { validate_image(params); },
+            [this](const JsonValue& params) { source_rpc_.validate_image(params); },
             [](std::string_view value) { return parse_address(value); },
             [](const core::Address& value) { return address_string(value); },
-            [this](const core::FunctionSnapshot& function) { return listing_function(function); },
+            [this, project_query, type_name_cache = std::move(type_name_cache)](
+                const core::FunctionSnapshot& function) mutable {
+                return listing_function(function, type_name_cache, project_query);
+            },
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner) {
                 return instruction_value(instruction, owner);
             },
+            [project_query](std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
+                   std::stop_token cancellation) {
+                if (!project_query)
+                    return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
+                return project_query->listing_page(offset, limit, direction, cancellation);
+            },
+            [project_query](const core::contracts::ListingQueryRange& range, std::stop_token cancellation) {
+                if (!project_query)
+                    return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
+                return project_query->listing_range_page(range, cancellation);
+            },
+            [project_query](core::Address address, std::stop_token cancellation) {
+                if (!project_query)
+                    return core::Result<core::contracts::ListingAddressLookup>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
+                return project_query->lookup_listing_address(address, cancellation);
+            },
+            [project_query](core::Address address, std::size_t offset, std::size_t limit) {
+                if (!project_query)
+                    return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return project_query->references_from_page_checked(address, offset, limit);
+            },
+            [project_query](core::Address address, std::size_t offset, std::size_t limit) {
+                if (!project_query)
+                    return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return project_query->references_to_page_checked(address, offset, limit);
+            },
+            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!project_query)
+                    return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return project_query->references_to_pages(addresses, offset, limit);
+            },
+            [project_query](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!project_query)
+                    return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return project_query->references_from_pages(addresses, offset, limit);
+            },
             [this](std::string_view address, bool enabled, std::optional<std::string_view> session, bool one_shot) {
                 synchronize_listing_address(address, enabled, session, one_shot);
+            },
+            [this](core::Address address, std::size_t size) {
+                if (!project_state_.facade)
+                    return core::Result<core::Bytes>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Project primary image is unavailable"))};
+                return project_state_.facade->read_primary_image(std::move(address), size);
             }}};
     }
 
@@ -4623,31 +4524,351 @@ private:
         return "primitive";
     }
 
-    /// Builds stable child rows for a typed aggregate without materializing generated source.
-    /// @param type_id Canonical type identity assigned to the global object.
-    /// @param depth Current aggregate nesting depth, capped to protect malformed cyclic type graphs.
-    /// @return Direct structure or union fields with recursively represented aggregate children.
-    [[nodiscard]] JsonValue::Array listing_data_fields(std::string_view type_id, std::size_t depth = 0U) const {
+    /// Builds a bounded field tree for aggregates and arrays without expanding the type catalog into source files.
+    /// @param type_id Canonical type identity assigned to the listing object or a nested field.
+    /// @param depth Current nesting depth, capped to protect malformed recursive type graphs.
+    /// @param remaining_nodes Shared response budget consumed by each emitted field or array element.
+    /// @return Ordered direct children with stable identities, comments, and recursively available child descriptors.
+    [[nodiscard]] JsonValue::Array listing_data_fields(std::string_view type_id, std::size_t depth,
+                                                       std::size_t& remaining_nodes) const {
         JsonValue::Array fields;
-        // A malformed or recursive descriptor must not let a viewport request expand an unbounded type graph.
-        if (depth >= 8U || !project_state_.facade)
+        // A malformed type graph or a huge array must not turn one virtualized page into an unbounded response.
+        if (depth >= 8U || remaining_nodes == 0U || !project_state_.facade)
             return fields;
         const auto type = project_state_.facade->query()->data_type(type_id);
-        if (!type || (type->kind != core::DataTypeKind::structure && type->kind != core::DataTypeKind::union_type))
+        if (!type)
             return fields;
-        fields.reserve(type->fields.size());
-        for (const auto& field : type->fields) {
-            auto children = listing_data_fields(field.type_id, depth + 1U);
-            fields.push_back(object({{"id", field.id},
-                                     {"name", field.name},
-                                     {"typeId", field.type_id},
-                                     {"typeName", type_name_for_id(field.type_id)},
-                                     {"offset", static_cast<std::int64_t>(field.offset)},
+        if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
+            fields.reserve(std::min(type->fields.size(), remaining_nodes));
+            for (const auto& field : type->fields) {
+                if (remaining_nodes == 0U)
+                    break;
+                --remaining_nodes;
+                auto children = listing_data_fields(field.type_id, depth + 1U, remaining_nodes);
+                const auto children_truncated = listing_data_children_truncated(field.type_id, children.size(), depth + 1U);
+                fields.push_back(object({{"id", field.id},
+                                         {"name", field.name},
+                                         {"typeId", field.type_id},
+                                         {"typeName", source_rpc_.type_name_for_id(field.type_id)},
+                                         {"offset", static_cast<std::int64_t>(field.offset)},
+                                         {"bytes", ""},
+                                         {"value", ""},
+                                         {"comment", field.comment},
+                                         {"childrenTruncated", children_truncated},
+                                         {"children", JsonValue{std::move(children)}}}));
+            }
+            return fields;
+        }
+
+        if (type->kind != core::DataTypeKind::array || type->element_type.empty() || type->element_count == 0U)
+            return fields;
+        const auto element = project_state_.facade->query()->data_type(type->element_type);
+        if (!element || element->size == 0U)
+            return fields;
+        const auto count = std::min<std::size_t>({type->element_count, remaining_nodes, 64U});
+        fields.reserve(count);
+        for (std::size_t index{}; index < count; ++index) {
+            --remaining_nodes;
+            auto children = listing_data_fields(type->element_type, depth + 1U, remaining_nodes);
+            const auto children_truncated = listing_data_children_truncated(type->element_type, children.size(), depth + 1U);
+            fields.push_back(object({{"id", std::string{type_id} + ".element." + std::to_string(index)},
+                                     {"name", "[" + std::to_string(index) + "]"},
+                                     {"typeId", type->element_type},
+                                     {"typeName", source_rpc_.type_name_for_id(type->element_type)},
+                                     {"offset", static_cast<std::int64_t>(index * element->size)},
                                      {"bytes", ""},
                                      {"value", ""},
+                                     {"childrenTruncated", children_truncated},
                                      {"children", JsonValue{std::move(children)}}}));
         }
         return fields;
+    }
+
+    /// Determines whether the current row's direct children exceed depth, array, or shared node limits.
+    /// @param type_id Canonical type identity whose children were materialized.
+    /// @param rendered_count Number of direct child rows retained in the response.
+    /// @param depth Nesting depth used by the tree builder.
+    /// @return True when a user expanding this row would otherwise mistake a bounded partial tree for a complete one.
+    [[nodiscard]] bool listing_data_children_truncated(std::string_view type_id, std::size_t rendered_count,
+                                                       std::size_t depth) const {
+        if (!project_state_.facade)
+            return false;
+        const auto type = project_state_.facade->query()->data_type(type_id);
+        if (!type)
+            return false;
+        const auto expected_count = type->kind == core::DataTypeKind::structure ||
+                                            type->kind == core::DataTypeKind::union_type
+                                        ? type->fields.size()
+                                        : type->kind == core::DataTypeKind::array
+                                              ? static_cast<std::size_t>(type->element_count)
+                                              : 0U;
+        return expected_count > rendered_count || (depth >= 8U && expected_count > 0U) ||
+               (type->kind == core::DataTypeKind::array && rendered_count > 64U);
+    }
+
+    /// Formats a static field value while recognizing character arrays and printable magic signatures.
+    /// @param type_id Canonical type identity that defines the field's storage and scalar interpretation.
+    /// @param field_name Optional field name used only for unambiguous magic/signature byte pairs.
+    /// @param bytes Available image bytes for the field, already bounded to the declared field width.
+    /// @param string_value Whether the persisted data object explicitly requests string display.
+    /// @return A quoted string, a typed scalar spelling, or a bounded hexadecimal value.
+    [[nodiscard]] std::string listing_data_value(std::string_view type_id, std::string_view field_name,
+                                                 std::span<const std::uint8_t> bytes,
+                                                 bool string_value = false) const {
+        if (bytes.empty())
+            return {};
+        const auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id)
+                                                : std::optional<core::DataTypeDescriptor>{};
+        const auto character_type = [&](std::string_view candidate_id) {
+            const auto candidate = project_state_.facade ? project_state_.facade->query()->data_type(candidate_id)
+                                                         : std::optional<core::DataTypeDescriptor>{};
+            if (!candidate || candidate->size != 1U ||
+                (candidate->kind != core::DataTypeKind::signed_integer &&
+                 candidate->kind != core::DataTypeKind::unsigned_integer))
+                return false;
+            auto name = candidate->name;
+            std::ranges::transform(name, name.begin(), [](unsigned char value) {
+                return static_cast<char>(std::tolower(value));
+            });
+            return name == "char" || name == "signed char" || name == "unsigned char" || name == "uchar";
+        };
+        bool is_character_array{};
+        if (type && type->kind == core::DataTypeKind::array)
+            is_character_array = character_type(type->element_type);
+        std::string normalized_field_name{field_name};
+        std::ranges::transform(normalized_field_name, normalized_field_name.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        const bool printable_signature =
+            (normalized_field_name.find("magic") != std::string::npos ||
+             normalized_field_name.find("signature") != std::string::npos) &&
+            std::ranges::all_of(bytes, [](std::uint8_t byte) { return byte >= 0x20U && byte <= 0x7eU; });
+        if (string_value || is_character_array || printable_signature)
+            return runtime_data_value({}, "string", bytes.first(std::min<std::size_t>(bytes.size(), 4096U)));
+        const auto value_kind = type ? listing_data_type_kind(type->kind) : std::string{};
+        const auto value_bytes = bytes.first(std::min<std::size_t>(bytes.size(), 16U));
+        return runtime_data_value(type_id, value_kind, value_bytes);
+    }
+
+    /// Fills static child bytes and values from one bounded parent image slice.
+    /// @param children Child rows whose offsets are relative to the supplied containing object.
+    /// @param parent_bytes Available immutable primary-image bytes for the containing object.
+    void update_listing_data_fields(JsonValue::Array& children, std::span<const std::uint8_t> parent_bytes) const {
+        for (auto& child : children) {
+            const auto offset_value = child.at("offset").integer();
+            if (offset_value < 0 || static_cast<std::uint64_t>(offset_value) >= parent_bytes.size())
+                continue;
+            const auto offset = static_cast<std::size_t>(offset_value);
+            const auto type_id = child.at("typeId").string();
+            const auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id)
+                                                    : std::optional<core::DataTypeDescriptor>{};
+            if (!type || type->size == 0U)
+                continue;
+            const auto field_size = std::min<std::size_t>(type->size, parent_bytes.size() - offset);
+            const auto field_bytes = parent_bytes.subspan(offset, field_size);
+            const auto display_size = std::min<std::size_t>(field_bytes.size(), 16U);
+            auto& fields = child.object();
+            fields["bytes"] = bytes_string(field_bytes.first(display_size)) +
+                              (display_size < field_bytes.size() ? " ..." : "");
+            const auto field_name = child.find("name");
+            fields["value"] = listing_data_value(type_id,
+                                                  field_name != nullptr && field_name->is_string()
+                                                      ? std::string_view{field_name->string()}
+                                                      : std::string_view{},
+                                                  field_bytes);
+            if (auto* nested = child.find("children"); nested != nullptr && nested->is_array())
+                update_listing_data_fields(nested->array(), field_bytes);
+        }
+    }
+
+    /// Adds canonical and user-assigned type facts to one bounded static Listing page.
+    /// @param response Static Listing range response whose data and padding entries may be decorated in place.
+    /// @param project_query Revision-pinned query used to resolve selected data objects consistently for this page.
+    /// @return Nothing; typed roots receive static values and covered continuation rows receive a hidden-row marker.
+    void decorate_listing_data_entries(JsonValue& response,
+                                       const std::shared_ptr<const core::contracts::IProjectQuery>& project_query) {
+        if (!project_query)
+            return;
+        auto& entries = response.at("entries").array();
+        std::vector<core::Address> requested_addresses;
+        requested_addresses.reserve(entries.size());
+        for (const auto& entry : entries) {
+            const auto* kind = entry.find("kind");
+            const auto* region = entry.find("region");
+            const auto* address = entry.find("address");
+            if (kind == nullptr || !kind->is_string() || (kind->string() != "data" && kind->string() != "padding") ||
+                region == nullptr || !region->is_string() || region->string() == "CODE" || address == nullptr ||
+                !address->is_string())
+                continue;
+            requested_addresses.push_back(parse_address(address->string()));
+        }
+        std::ranges::sort(requested_addresses);
+        requested_addresses.erase(std::unique(requested_addresses.begin(), requested_addresses.end()),
+                                   requested_addresses.end());
+        if (requested_addresses.empty())
+            return;
+
+        // The page cap is 512 rows; exact start keys resolve only roots visible on this page in one SQL batch.
+        const auto root_objects = project_query->data_objects_starting_at(requested_addresses);
+        if (!root_objects) {
+            telemetry::log(telemetry::Severity::warning, "listing",
+                           "Typed-data root lookup was unavailable for a Listing page",
+                           std::array{telemetry::Field{"recode.error.code",
+                                                       std::string{core::diagnostic_code_name(root_objects.error().code)}}});
+        }
+        std::map<core::Address, core::DataObject> objects_by_start;
+        std::vector<core::DataObject> page_root_data_objects;
+        if (root_objects) {
+            page_root_data_objects = *root_objects;
+            for (const auto& data : page_root_data_objects)
+                objects_by_start.insert_or_assign(data.range.start, data);
+        }
+        // Source generation retains a budgeted address-backed global catalog; pin it once so rows can reuse inferred
+        // decompiler types without scanning every generated symbol or re-reading function artifacts per page.
+        const auto generated_globals = source_state_.repository.generated_global_symbols();
+
+        /// Records one bounded typed interval used to collapse raw rows already represented by its parent object.
+        struct TypedRange final {
+            /// Inclusive address at which the typed object begins.
+            core::Address start;
+            /// Inclusive final byte covered by the declared type.
+            core::Address end;
+        };
+        std::vector<TypedRange> typed_ranges;
+        typed_ranges.reserve(page_root_data_objects.size() + entries.size());
+        for (const auto& data : page_root_data_objects)
+            typed_ranges.push_back(TypedRange{data.range.start, data.range.end});
+
+        std::size_t remaining_image_read_bytes = 256U * 1024U;
+        std::size_t remaining_field_nodes = 512U;
+        constexpr std::size_t maximum_single_typed_read = 64U * 1024U;
+        constexpr std::size_t maximum_displayed_bytes = 16U;
+        for (auto& entry : entries) {
+            const auto* kind_value = entry.find("kind");
+            const auto* region_value = entry.find("region");
+            const auto* address_value = entry.find("address");
+            if (kind_value == nullptr || !kind_value->is_string() ||
+                (kind_value->string() != "data" && kind_value->string() != "padding") ||
+                region_value == nullptr || !region_value->is_string() || region_value->string() == "CODE" ||
+                address_value == nullptr || !address_value->is_string())
+                continue;
+            const auto address = parse_address(address_value->string());
+            const auto persisted = objects_by_start.find(address);
+            const core::DataObject* data_object = persisted == objects_by_start.end() ? nullptr : &persisted->second;
+            const auto* initial_type_name = entry.find("dataTypeName");
+            if (data_object == nullptr && initial_type_name != nullptr && initial_type_name->is_string() &&
+                initial_type_name->string() == "external symbol")
+                continue;
+
+            std::string type_id;
+            std::string symbol_name;
+            const source::GeneratedGlobalSymbol* generated_global{};
+            if (data_object != nullptr) {
+                type_id = data_object->type.value();
+            } else {
+                const auto global_id = global_symbol_id(address.space.name(), address.offset);
+                if (generated_globals) {
+                    const auto generated = generated_globals->find(global_id);
+                    if (generated != generated_globals->end())
+                        generated_global = std::addressof(generated->second);
+                }
+                if (const auto override = source_state_.global_type_overrides.find(global_id);
+                    override != source_state_.global_type_overrides.end())
+                    type_id = override->second;
+
+                const auto symbol_end = query_state_.symbols.begin() +
+                                        static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
+                auto symbol = std::ranges::lower_bound(
+                    query_state_.symbols.begin(), symbol_end, address, std::ranges::less{},
+                    [](const auto& candidate) -> const core::Address& { return *candidate.address; });
+                for (; symbol != symbol_end; ++symbol) {
+                    const auto& candidate = *symbol;
+                    if (!candidate.address || *candidate.address != address)
+                        break;
+                    if ((candidate.kind == core::SymbolKind::external &&
+                         candidate.source == core::SymbolSource::import) ||
+                        candidate.kind == core::SymbolKind::function)
+                        continue;
+                    if (symbol_name.empty() && candidate.kind == core::SymbolKind::data)
+                        symbol_name = candidate.name;
+                    if (type_id.empty() && candidate.data_type)
+                        type_id = candidate.data_type->value();
+                }
+                // Decompiled globals may have a precise type even when the canonical symbol row has no type fact.
+                // Prefer project-symbol types above, then use the source artifact's stable address identity as fallback.
+                if (type_id.empty() && generated_global != nullptr)
+                    type_id = generated_global->type_id;
+                if (symbol_name.empty() && generated_global != nullptr)
+                    symbol_name = generated_global->name;
+            }
+            if (type_id.empty())
+                continue;
+            const auto type = project_query->data_type(type_id);
+            if (!type || type->size == 0U)
+                continue;
+            const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
+                return candidate.range.contains(address);
+            });
+            if (region == query_state_.memory_regions.end() || region->permissions.executable ||
+                type->size - 1U > region->range.end.offset - address.offset)
+                continue;
+
+            auto& fields = entry.object();
+            if (data_object != nullptr) {
+                fields["id"] = "data." + data_object->id.value();
+                fields["kind"] = "data";
+            }
+            fields["dataTypeId"] = type_id;
+            fields["dataTypeName"] = source_rpc_.type_name_for_id(type_id);
+            fields["dataTypeKind"] = data_object != nullptr && data_object->string_value
+                                          ? "string"
+                                          : listing_data_type_kind(type->kind);
+            fields["byteLength"] = static_cast<std::int64_t>(type->size);
+            if (!symbol_name.empty() && fields.find("eolComment") == fields.end())
+                fields["eolComment"] = symbol_name;
+
+            const auto read_size = std::min<std::size_t>({type->size, maximum_single_typed_read,
+                                                          remaining_image_read_bytes});
+            core::Bytes image_bytes;
+            if (read_size > 0U) {
+                remaining_image_read_bytes -= read_size;
+                const auto raw = project_state_.facade->read_primary_image(address, read_size);
+                if (raw)
+                    image_bytes = *raw;
+            }
+            const auto bytes = std::span<const std::uint8_t>{image_bytes.values()};
+            const auto displayed_size = std::min<std::size_t>(bytes.size(), maximum_displayed_bytes);
+            fields["bytes"] = bytes_string(bytes.first(displayed_size)) +
+                               (displayed_size < bytes.size() || bytes.size() < type->size ? " ..." : "");
+            fields["value"] = listing_data_value(type_id, {}, bytes,
+                                                  data_object != nullptr && data_object->string_value);
+            const auto initial_field_budget = std::min<std::size_t>(remaining_field_nodes, 128U);
+            std::size_t field_budget = initial_field_budget;
+            auto children = listing_data_fields(type_id, 0U, field_budget);
+            remaining_field_nodes -= initial_field_budget - field_budget;
+            const auto children_truncated = listing_data_children_truncated(type_id, children.size(), 0U);
+            update_listing_data_fields(children, bytes);
+            fields["expandable"] = !children.empty();
+            fields["childrenTruncated"] = children_truncated;
+            fields["children"] = JsonValue{std::move(children)};
+            typed_ranges.push_back(TypedRange{address, core::Address{address.space, address.offset + type->size - 1U}});
+        }
+
+        for (auto& entry : entries) {
+            const auto* kind_value = entry.find("kind");
+            const auto* address_value = entry.find("address");
+            if (kind_value == nullptr || !kind_value->is_string() || address_value == nullptr ||
+                !address_value->is_string() ||
+                (kind_value->string() != "data" && kind_value->string() != "padding"))
+                continue;
+            const auto address = parse_address(address_value->string());
+            const auto covered = std::ranges::any_of(typed_ranges, [&](const auto& range) {
+                return range.start.space == address.space && address.offset >= range.start.offset &&
+                       address.offset <= range.end.offset && address != range.start;
+            });
+            if (covered)
+                entry.object()["coveredByDataType"] = true;
+        }
     }
 
     /// Rebuilds child values from their parent runtime byte slice while retaining stable field identities.
@@ -4687,12 +4908,143 @@ private:
             const auto available_size = std::min(declared_size, parent_bytes.size() - offset);
             const auto field_bytes = parent_bytes.subspan(offset, available_size);
             auto& fields = child.object();
-            fields["bytes"] = bytes_string(field_bytes);
-            const auto runtime_value = runtime_data_value(child.at("typeId").string(), {}, field_bytes);
+            const auto display_size = std::min<std::size_t>(field_bytes.size(), 16U);
+            fields["bytes"] = bytes_string(field_bytes.first(display_size)) +
+                               (display_size < field_bytes.size() ? " ..." : "");
+            const auto* field_name = child.find("name");
+            const auto runtime_value = listing_data_value(
+                child.at("typeId").string(),
+                field_name != nullptr && field_name->is_string() ? std::string_view{field_name->string()}
+                                                                 : std::string_view{},
+                field_bytes);
             fields["runtimeValue"] = runtime_value;
             if (auto* nested = child.find("children"); nested != nullptr && nested->is_array())
                 update_runtime_data_fields(nested->array(), field_bytes);
         }
+    }
+
+    /// Persists an address-scoped typed-data definition through the project event log.
+    /// @param params JSON-RPC object containing imageId, address, and canonical typeId.
+    /// @return Mutation metadata and the stable data-object identity for write notification handling.
+    /// @throws RpcError When the image, data address, type layout, revision, or durable project command is invalid.
+    [[nodiscard]] JsonValue listing_data_type_set(const JsonValue& params) {
+        telemetry::Span span{"rpc.listing.data_type_set", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        source_rpc_.validate_image(params);
+        const auto address = parse_address(required_string(params, "address"));
+        const auto type_id = required_string(params, "typeId");
+        const auto facade = project_state_.facade;
+        if (!facade)
+            throw RpcError{-32001, "Typed Listing data requires an open project query."};
+
+        const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
+            return candidate.range.contains(address);
+        });
+        if (region == query_state_.memory_regions.end())
+            throw RpcError{-32602, "The selected address is outside the loaded PE image."};
+        if (region->permissions.executable)
+            throw RpcError{-32602, "Change Type from Listing is available only for mapped data addresses."};
+        const auto remaining_after_start = region->range.end.offset - address.offset;
+
+        const auto data_object_id = "listing.data." + address.space.name() + "." +
+                                    std::format("{:x}", address.offset);
+        constexpr std::size_t maximum_commit_attempts = 3U;
+        std::size_t revision_retry_count{};
+        for (std::size_t attempt{}; attempt < maximum_commit_attempts; ++attempt) {
+            // Background analysis may publish a newer projection revision between the picker and this write. Re-pin
+            // immediately before each command so transient revision conflicts do not reject an otherwise valid type.
+            const auto live_query = facade->query();
+            const auto project_query = live_query ? live_query->pinned_snapshot() : nullptr;
+            if (!project_query)
+                throw RpcError{-32001, "Typed Listing data requires an open project query."};
+            const auto type = project_query->data_type(type_id);
+            if (!type || type->size == 0U || type->kind == core::DataTypeKind::void_type ||
+                type->kind == core::DataTypeKind::unknown || type->kind == core::DataTypeKind::function_definition)
+                throw RpcError{-32602, "The selected Listing type must have a concrete object size."};
+            if (type->size - 1U > remaining_after_start)
+                throw RpcError{-32602, "The selected data type does not fit inside the mapped PE region."};
+            if (const auto layout_error = core::validate_data_type_layout(*type))
+                throw RpcError{-32602, "The selected data type has an invalid layout: " + *layout_error};
+
+            const auto mutation_key = address.space.name() + "-" + std::format("{:x}", address.offset) + "-" +
+                                      std::to_string(project_query->current_revision().value);
+            core::DataObject data;
+            data.id = core::EntityId{data_object_id};
+            data.range = core::AddressRange{address,
+                                            core::Address{address.space, address.offset + type->size - 1U}};
+            data.type_state = core::FactState::present;
+            data.type = core::DataTypeId{type_id};
+            data.display = source_rpc_.type_name_for_id(type_id, project_query);
+            data.selection = core::CandidateSelectionState::selected;
+            data.read_only = !region->permissions.writable;
+            data.aligned = type->alignment == 0U || address.offset % type->alignment == 0U;
+            data.provenance = "User-assigned from the Code/Data Listing";
+
+            telemetry::Span command_span{"project.data_object.define", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "project"};
+            command_span.attribute("recode.data_object.selection", std::string{"selected"});
+            command_span.attribute("recode.data_object.type_size", static_cast<std::int64_t>(type->size));
+            command_span.attribute("recode.data_object.attempt", static_cast<std::int64_t>(attempt + 1U));
+            const core::contracts::CommandRequest command{
+                core::CommandId{"rpc-listing-data-type-" + mutation_key},
+                core::ProjectId{project_state_.descriptor.id},
+                core::CorrelationId{"rpc-listing-data-type-correlation-" + mutation_key},
+                std::nullopt,
+                project_query->current_revision(),
+                core::contracts::DefineData{data}};
+            const auto committed = facade->execute(command);
+            if (!committed) {
+                const bool stale_revision_conflict =
+                    committed.error().code == core::DiagnosticCode::conflict &&
+                    committed.error().message.find("revision changed before commit") != std::string::npos;
+                if (stale_revision_conflict) {
+                    if (attempt + 1U < maximum_commit_attempts) {
+                        ++revision_retry_count;
+                        span.attribute("recode.listing.data_type.revision_retry_count",
+                                       static_cast<std::int64_t>(revision_retry_count));
+                        command_span.result("revision_conflict_retry");
+                        continue;
+                    }
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::conflict,
+                        "The project kept changing while assigning the Listing data type",
+                        "Retry the type change after project analysis settles.");
+                    command_span.fail(error, "revision_retry_limit");
+                    span.fail(error, "revision_retry_limit");
+                    throw RpcError{-32001, error.message};
+                }
+                command_span.fail(committed.error(), "commit_data_object");
+                span.fail(committed.error(), "commit_data_object");
+                throw RpcError{-32001, "Unable to assign the Listing data type: " + committed.error().message};
+            }
+            if (committed->status != core::contracts::CommandStatus::completed) {
+                const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Listing data type assignment did not complete");
+                command_span.fail(error, "validate_command_result");
+                span.fail(error, "validate_command_result");
+                throw RpcError{-32001, error.message};
+            }
+            command_span.result("committed");
+            span.attribute("recode.listing.data_type.revision_retry_count",
+                           static_cast<std::int64_t>(revision_retry_count));
+            span.attribute("recode.listing.data_type.kind", listing_data_type_kind(type->kind));
+            span.attribute("recode.listing.data_type.size", static_cast<std::int64_t>(type->size));
+            // The live SQLite query decorates typed rows on demand; this event does not change cached code or symbols.
+            if (committed->committed_revision)
+                listing_state_.listing_version = committed->committed_revision->value;
+            span.result("committed");
+            return object({{"entityId", data_object_id},
+                           {"changedFiles", JsonValue::Array{}},
+                           {"removedFiles", JsonValue::Array{}},
+                           {"invalidatedFiles", JsonValue::Array{}},
+                           {"sourceVersion", static_cast<std::int64_t>(source_rpc_.source_version())}});
+        }
+
+        const auto error = core::Error::make(core::DiagnosticCode::conflict,
+                                             "The project kept changing while assigning the Listing data type",
+                                             "Retry the type change after project analysis settles.");
+        span.fail(error, "revision_conflict_retry_limit");
+        throw RpcError{-32001, error.message};
     }
 
     /// Re-decodes one static listing page from the explicitly selected debugger session.
@@ -4700,7 +5052,9 @@ private:
     /// @return Static rows when no session is selected, otherwise the same rows overlaid with session memory facts.
     /// @throws RpcError When the session cannot be mapped to this image or a debugger memory request fails.
     [[nodiscard]] JsonValue listing_range(const JsonValue& params) {
-        auto response = listing_rpc_service().listing_range(params);
+        const auto project_query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
+        auto response = listing_rpc_service(project_query).listing_range(params);
+        decorate_listing_data_entries(response, project_query);
         const auto* session_parameter = params.find("debugSessionId");
         if (session_parameter == nullptr)
             return response;
@@ -4748,43 +5102,6 @@ private:
 
             auto& entries = response.at("entries").array();
             failure_stage = "listing_metadata";
-            const auto data_objects = project_state_.facade ? project_state_.facade->query()->data_objects()
-                                                            : std::vector<core::DataObject>{};
-            for (auto& entry : entries) {
-                const auto* kind = entry.find("kind");
-                const auto* address = entry.find("address");
-                if (kind == nullptr || !kind->is_string() || kind->string() != "data" || address == nullptr ||
-                    !address->is_string())
-                    continue;
-                const auto static_address = parse_address(address->string());
-                const auto data_object = std::ranges::find_if(data_objects, [&](const auto& candidate) {
-                    return candidate.range.start == static_address;
-                });
-                if (data_object == data_objects.end())
-                    continue;
-                auto type_id = data_object->type.value();
-                if (static_address.space.name() == "ram") {
-                    const auto global_id = global_symbol_id(static_address.space.name(), static_address.offset);
-                    if (const auto override = source_state_.global_type_overrides.find(global_id);
-                        override != source_state_.global_type_overrides.end())
-                        type_id = override->second;
-                }
-                const auto type = project_state_.facade->query()->data_type(type_id);
-                if (!type)
-                    continue;
-
-                // A PE data descriptor supplies the object's real storage width and type; symbol rows alone only name its address.
-                auto& fields = entry.object();
-                fields["dataTypeId"] = type_id;
-                fields["dataTypeName"] = type_name_for_id(type_id);
-                fields["dataTypeKind"] = data_object->string_value ? "string" : listing_data_type_kind(type->kind);
-                if (type->size > 0U)
-                    fields["byteLength"] = static_cast<std::int64_t>(type->size);
-                auto children = listing_data_fields(type_id);
-                fields["expandable"] = !children.empty();
-                fields["children"] = JsonValue{std::move(children)};
-            }
-
             failure_stage = "target_planning";
             std::vector<RuntimeListingTarget> targets;
             targets.reserve(entries.size());
@@ -4792,7 +5109,9 @@ private:
                 auto& entry = entries[entry_index];
                 const auto* kind = entry.find("kind");
                 const auto* address = entry.find("address");
-                if (kind == nullptr || !kind->is_string() || address == nullptr || !address->is_string())
+                const auto* covered_by_type = entry.find("coveredByDataType");
+                if (kind == nullptr || !kind->is_string() || address == nullptr || !address->is_string() ||
+                    (covered_by_type != nullptr && covered_by_type->is_boolean() && covered_by_type->boolean()))
                     continue;
                 const bool instruction = kind->string() == "instruction";
                 if (!instruction && kind->string() != "data")
@@ -4853,13 +5172,18 @@ private:
                            static_cast<std::int64_t>(spans.size()));
             std::size_t updated_rows{};
             std::size_t fallback_rows{};
+            std::size_t zero_memory_fallback_rows{};
             // A single decoder or type-formatting failure must not discard live bytes already read for the page.
             const auto show_runtime_data_bytes = [](JsonValue& entry,
                                                     std::span<const std::uint8_t> runtime_bytes) {
                 auto& fields = entry.object();
-                fields["bytes"] = bytes_string(runtime_bytes);
-                fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
-                fields["runtimeValue"] = std::string{"0x"} + bytes_string(runtime_bytes);
+                const auto display_size = std::min<std::size_t>(runtime_bytes.size(), 16U);
+                fields["bytes"] = bytes_string(runtime_bytes.first(display_size)) +
+                                   (display_size < runtime_bytes.size() ? " ..." : "");
+                if (fields.find("byteLength") == fields.end())
+                    fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
+                fields["runtimeValue"] = std::string{"0x"} + bytes_string(runtime_bytes.first(display_size)) +
+                                          (display_size < runtime_bytes.size() ? " ..." : "");
                 fields["runtimeOverlay"] = true;
             };
             // Raw instruction fallback keeps modified bytes visible without pairing them with PE assembly or P-code.
@@ -4906,11 +5230,14 @@ private:
                     if (!target.instruction) {
                         try {
                             auto& fields = entry.object();
-                            fields["bytes"] = bytes_string(runtime_bytes);
-                            fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
+                            const auto display_size = std::min<std::size_t>(runtime_bytes.size(), 16U);
+                            fields["bytes"] = bytes_string(runtime_bytes.first(display_size)) +
+                                               (display_size < runtime_bytes.size() ? " ..." : "");
+                            if (fields.find("byteLength") == fields.end())
+                                fields["byteLength"] = static_cast<std::int64_t>(runtime_bytes.size());
                             fields["runtimeValue"] =
-                                runtime_data_value(entry.at("dataTypeId").string(),
-                                                   entry.at("dataTypeKind").string(), runtime_bytes);
+                                listing_data_value(entry.at("dataTypeId").string(), {}, runtime_bytes,
+                                                   entry.at("dataTypeKind").string() == "string");
                             if (auto* children = entry.find("children"); children != nullptr && children->is_array())
                                 update_runtime_data_fields(children->array(), runtime_bytes);
                             fields["runtimeOverlay"] = true;
@@ -4920,6 +5247,15 @@ private:
                             ++fallback_rows;
                         }
                         ++updated_rows;
+                        continue;
+                    }
+
+                    if (std::ranges::all_of(runtime_bytes, [](std::uint8_t value) { return value == 0U; })) {
+                        // Undefined VM memory reads as zero, so keep the PE decode but mark it session-owned; the UI
+                        // only replaces static rows with runtimeOverlay entries and uses the fallback flag for tinting.
+                        entry.object()["zeroMemoryFallback"] = true;
+                        entry.object()["runtimeOverlay"] = true;
+                        ++zero_memory_fallback_rows;
                         continue;
                     }
 
@@ -4976,6 +5312,8 @@ private:
             span.attribute("recode.listing.runtime_overlay.row_count", static_cast<std::int64_t>(updated_rows));
             span.attribute("recode.listing.runtime_overlay.fallback_row_count",
                            static_cast<std::int64_t>(fallback_rows));
+            span.attribute("recode.listing.runtime_overlay.zero_memory_fallback_row_count",
+                           static_cast<std::int64_t>(zero_memory_fallback_rows));
             span.result(fallback_rows == 0U ? "ok" : "partial");
             telemetry::log(fallback_rows == 0U ? telemetry::Severity::debug : telemetry::Severity::warning,
                            "listing", fallback_rows == 0U ? "Runtime listing page overlaid"
@@ -4985,7 +5323,9 @@ private:
                                       telemetry::Field{"recode.listing.runtime_overlay.memory_read_count",
                                                        static_cast<std::int64_t>(spans.size())},
                                       telemetry::Field{"recode.listing.runtime_overlay.fallback_row_count",
-                                                       static_cast<std::int64_t>(fallback_rows)}});
+                                                       static_cast<std::int64_t>(fallback_rows)},
+                                      telemetry::Field{"recode.listing.runtime_overlay.zero_memory_fallback_row_count",
+                                                       static_cast<std::int64_t>(zero_memory_fallback_rows)}});
             return response;
         } catch (const RpcError& error) {
             span.attribute("recode.listing.runtime_overlay.failure_stage", failure_stage);
@@ -5141,1603 +5481,6 @@ private:
             synchronize_listing_address(breakpoint.at("address").string(), false);
     }
 
-    /// Adapts canonical query values and backend renderers to the generated source-tree publisher.
-    /// @param background_generation Starts/reuses nonblocking materialization instead of awaiting missing functions.
-    /// @param generate_all Explicitly bypasses the automatic project-size limit for full function generation.
-    /// @return Canonical generated file inventory and current function-generation progress.
-    [[nodiscard]] JsonValue source_tree(bool background_generation = false, bool generate_all = false) {
-        telemetry::Span span{"source.tree", telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
-        if (!project_state_.facade) {
-            span.result("no_project");
-            return object({{"rootRelativePath", "recode"},
-                           {"rootPath", ""},
-                           {"sourceVersion", std::int64_t{0}},
-                           {"generationPending", false},
-                           {"generation", object({{"state", "idle"},
-                                                  {"completedFunctions", std::int64_t{0}},
-                                                  {"totalFunctions", std::int64_t{0}},
-                                                  {"errors", JsonValue::Array{}}})},
-                           {"removedFiles", JsonValue::Array{}},
-                           {"files", JsonValue::Array{}}});
-        }
-
-        // Source generation follows accepted analysis; opening a binary alone must leave lifted function files absent.
-        const bool function_generation_allowed = project_state_.analyzed;
-        const auto source_generatable_function_count = static_cast<std::size_t>(std::ranges::count_if(
-            query_state_.functions, &source::GeneratedSourceRepository::is_source_generatable));
-        span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
-        span.attribute("recode.source.tree.source_generatable_function_count",
-                       static_cast<std::int64_t>(source_generatable_function_count));
-        const auto functions_to_publish = function_generation_allowed
-                                               ? std::span<const core::FunctionSnapshot>{query_state_.functions}
-                                               : std::span<const core::FunctionSnapshot>{};
-
-        const auto query = project_state_.facade->query();
-        const auto types = query->data_types();
-        const auto current_source_version = source_version();
-        const auto project_id = project_state_.descriptor.id;
-        const auto generated_root = std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
-        // Ordinary reads never launch a whole-project pass above the limit; the command opts in through generateAll.
-        const bool full_function_generation_allowed =
-            source::should_generate_all_functions(
-                source_generatable_function_count, generate_all,
-                function_generation_configuration_.automatic_full_generation_limit);
-        const bool background_generation_allowed = background_generation && full_function_generation_allowed;
-        span.attribute("recode.source.tree.generate_all_requested", generate_all);
-        span.attribute("recode.source.tree.full_generation_allowed", full_function_generation_allowed);
-        span.attribute("recode.source.tree.generation_limit_source",
-                       source::function_generation_limit_source_name(function_generation_configuration_.source));
-        span.attribute("recode.source.tree.generation_limit_invalid_override",
-                       function_generation_configuration_.invalid_override);
-        const bool manifest_current =
-            function_generation_allowed && source::GeneratedSourceRepository::has_current_function_manifest(
-                                              generated_root, current_source_version, query_state_.functions);
-        if (source_state_.generation_project_id != project_id) {
-            source_state_.materialized_function_ids.clear();
-            if (source_state_.generation_worker_running) {
-                ++source_state_.generation_epoch;
-                if (source_generation_worker_.joinable())
-                    source_generation_worker_.request_stop();
-                source_state_.generation_project_id = project_id;
-                source_state_.generation_pending = true;
-                source_state_.generation_complete = false;
-                source_state_.generation_source_version = current_source_version;
-                source_state_.generation_completed_functions = 0U;
-                source_state_.generation_total_functions = source_generatable_function_count;
-                source_state_.generation_errors.clear();
-                source_state_.generation_repair_attempts = 0U;
-            } else {
-                source_state_.generation_project_id = project_id;
-                source_state_.generation_pending = false;
-                source_state_.generation_complete = false;
-                source_state_.generation_source_version = 0U;
-                source_state_.generation_completed_functions = 0U;
-                source_state_.generation_total_functions = 0U;
-                source_state_.generation_errors.clear();
-                source_state_.generation_repair_attempts = 0U;
-            }
-        }
-        const auto bindings = query->data_type_files();
-        std::vector<source::SourceTreeTypeFile> type_files;
-        type_files.reserve(bindings.size());
-        for (const auto& binding : bindings) {
-            std::vector<core::DataTypeDescriptor> bound_types;
-            for (const auto& type_id : binding.type_ids) {
-                const auto iterator = std::ranges::find(types, type_id, [](const auto& type) { return type.id; });
-                if (iterator != types.end() && iterator->kind != core::DataTypeKind::pointer &&
-                    iterator->kind != core::DataTypeKind::array)
-                    bound_types.push_back(*iterator);
-            }
-            type_files.push_back(source::SourceTreeTypeFile{binding, std::move(bound_types)});
-        }
-
-        if (manifest_current && !source_state_.generation_worker_running) {
-            source_state_.generation_pending = false;
-            source_state_.generation_complete = true;
-            source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = source_generatable_function_count;
-            source_state_.generation_total_functions = source_generatable_function_count;
-            source_state_.generation_errors.clear();
-            source_state_.generation_repair_attempts = 0U;
-            for (const auto& function : query_state_.functions) {
-                if (source::GeneratedSourceRepository::is_source_generatable(function))
-                    source_state_.materialized_function_ids.insert(function.key.entity.value());
-            }
-        }
-
-        std::vector<core::FunctionSnapshot> pending_functions;
-        std::vector<core::FunctionKey> pending_keys;
-        std::size_t cached_function_artifact_count{};
-        std::size_t materialized_function_file_count{};
-        pending_functions.reserve(query_state_.functions.size());
-        pending_keys.reserve(query_state_.functions.size());
-        for (const auto& function : query_state_.functions) {
-            // Provider entries without an owned body remain visible to function queries but cannot be lifted to C++.
-            if (!source::GeneratedSourceRepository::is_source_generatable(function))
-                continue;
-            if (function_generation_allowed &&
-                (manifest_current || source_state_.materialized_function_ids.contains(function.key.entity.value()))) {
-                ++materialized_function_file_count;
-                continue;
-            }
-            if (function_generation_allowed &&
-                source_state_.repository.contains_artifact(source_artifact_cache_key(function))) {
-                ++cached_function_artifact_count;
-                continue;
-            }
-            pending_functions.push_back(function);
-            pending_keys.push_back(function.key);
-        }
-
-        if (function_generation_allowed && background_generation_allowed && !source_state_.generation_pending &&
-            !source_state_.generation_complete && pending_keys.empty()) {
-            source_state_.generation_complete = true;
-            source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = source_generatable_function_count;
-            source_state_.generation_total_functions = source_generatable_function_count;
-        }
-        const bool generation_revision_matches =
-            source_state_.generation_complete && source_state_.generation_source_version == current_source_version &&
-            (!generate_all || source_state_.generation_errors.empty());
-        if (function_generation_allowed && background_generation_allowed && !manifest_current &&
-            !source_state_.generation_worker_running && !generation_revision_matches && !pending_keys.empty()) {
-            if (source_generation_worker_.joinable() &&
-                source_generation_worker_.get_id() != std::this_thread::get_id())
-                source_generation_worker_.join();
-            if (!source_state_.generation_pending || source_state_.generation_source_version != current_source_version)
-                ++source_state_.generation_epoch;
-            source_state_.generation_project_id = project_state_.descriptor.id;
-            source_state_.generation_pending = true;
-            source_state_.generation_complete = false;
-            if (source_state_.generation_source_version != current_source_version)
-                source_state_.generation_repair_attempts = 0U;
-            source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = source_generatable_function_count - pending_keys.size();
-            source_state_.generation_total_functions = source_generatable_function_count;
-            source_state_.generation_errors.clear();
-            source_state_.generation_worker_running = true;
-            try {
-                start_function_source_generation(project_state_.facade, std::move(pending_functions),
-                                                 source_state_.generation_epoch,
-                                                 telemetry::capture_context(telemetry::current_operation_id()));
-            } catch (const std::exception& error) {
-                source_state_.generation_pending = false;
-                source_state_.generation_complete = true;
-                source_state_.generation_worker_running = false;
-                source_state_.generation_errors.push_back(
-                    source::SourceTreeGenerationError{"background-worker", error.what()});
-            }
-        }
-
-        const bool defer_function_materialization =
-            !function_generation_allowed || !full_function_generation_allowed || source_state_.generation_pending ||
-            (background_generation_allowed && !source_state_.generation_complete) ||
-            !source_state_.generation_errors.empty();
-        const bool synchronous_generation = function_generation_allowed && full_function_generation_allowed &&
-                                            !defer_function_materialization && !manifest_current;
-        const auto generation_state =
-            !function_generation_allowed ? std::string{"idle"}
-            : source_state_.generation_pending
-                ? source_state_.generation_worker_running ? std::string{"running"} : std::string{"queued"}
-            : !source_state_.generation_errors.empty()                                        ? std::string{"partial"}
-            : source_state_.generation_complete || manifest_current || synchronous_generation ? std::string{"complete"}
-                                                                                              : std::string{"idle"};
-        const source::SourceTreeGenerationStatus generation{
-            generation_state,
-            !function_generation_allowed ? 0U
-            : synchronous_generation     ? source_generatable_function_count
-                                          : source_state_.generation_completed_functions,
-            !function_generation_allowed ? 0U
-            : synchronous_generation     ? source_generatable_function_count
-                                          : source_state_.generation_total_functions,
-            source_state_.generation_errors};
-        // These bounded counts make cache misses visible without attaching function IDs or source contents to telemetry.
-        span.attribute("recode.source.tree.function_count",
-                       static_cast<std::int64_t>(query_state_.functions.size()));
-        span.attribute("recode.source.tree.source_generatable_function_count",
-                       static_cast<std::int64_t>(source_generatable_function_count));
-        span.attribute("recode.source.tree.pending_function_count", static_cast<std::int64_t>(pending_keys.size()));
-        span.attribute("recode.source.tree.reusable_function_count",
-                       static_cast<std::int64_t>(source_generatable_function_count - pending_keys.size()));
-        span.attribute("recode.source.tree.generation_mode",
-                       !function_generation_allowed      ? "deferred_until_analysis"
-                       : !full_function_generation_allowed ? "deferred_over_function_limit"
-                       : source_state_.generation_pending ? "background"
-                       : synchronous_generation         ? "synchronous"
-                                                        : "cached");
-        const source::SourceTreeContext context{
-            .project_root = std::filesystem::path(project_state_.descriptor.rootPath),
-            .source_version = current_source_version,
-            .type_files = std::span<const source::SourceTreeTypeFile>{type_files},
-            .functions = functions_to_publish,
-            .function_materialization_pending = defer_function_materialization,
-            .function_files_are_current = function_generation_allowed && manifest_current,
-            .cached_function_artifact_count = cached_function_artifact_count,
-            .materialized_function_file_count = materialized_function_file_count,
-            .generation_candidate_count = pending_keys.size(),
-            .allow_single_missing_artifact_repair = function_generation_allowed && background_generation_allowed &&
-                                                    source_state_.generation_complete &&
-                                                    source_state_.generation_errors.empty(),
-            .function_generation = generation,
-            .render_type_file =
-                [this](const auto& bound_types, std::string_view relative_path) {
-                    return generated_type_file(bound_types, relative_path);
-                },
-            .prepare_function_artifacts =
-                [this, &pending_functions, &pending_keys, defer_function_materialization, manifest_current] {
-                    if (defer_function_materialization || manifest_current || !source_state_.generation_errors.empty())
-                        return;
-                    if (pending_keys.empty())
-                        return;
-                    const auto completed = project_state_.facade->decompile_batch(
-                        pending_keys,
-                        [this, &pending_functions](std::size_t offset, std::span<const core::Decompilation> results) {
-                            if (offset > pending_functions.size() || results.size() > pending_functions.size() - offset)
-                                return core::Result<void>{
-                                    std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                                      "Decompiler returned a malformed batch range"))};
-                            for (std::size_t index = 0; index < results.size(); ++index)
-                                static_cast<void>(
-                                    generated_function_artifact(pending_functions[offset + index], &results[index]));
-                            return core::Result<void>{};
-                        });
-                    if (!completed)
-                        throw RpcError{-32001, "Batch decompilation failed: " + completed.error().message};
-                },
-            .function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
-                return generated_function_artifact(function);
-            },
-            .function_artifact_available =
-                [this, function_generation_allowed](const auto& function) {
-                    return function_generation_allowed &&
-                           source_state_.repository.contains_artifact(source_artifact_cache_key(function));
-                },
-            .function_files_materialized =
-                [this, function_generation_allowed](const auto& function) {
-                    return function_generation_allowed &&
-                           source_state_.materialized_function_ids.contains(function.key.entity.value());
-                },
-            .render_function_header =
-                [this](const auto& function, const auto& artifact) {
-                    return generated_function_header(function, artifact.source, artifact.signature);
-                },
-            .prepare_global_source =
-                [this, defer_function_materialization, manifest_current] {
-                    auto symbols = collect_generated_global_symbols(defer_function_materialization || manifest_current);
-                    source_state_.repository.set_generated_global_symbols(symbols);
-                    return generated_global_file(symbols);
-                }};
-        const auto tree = source::GeneratedSourceTreeService::publish(context);
-        if (function_generation_allowed && manifest_current) {
-            for (const auto& function : query_state_.functions) {
-                if (source::GeneratedSourceRepository::is_source_generatable(function))
-                    source_state_.materialized_function_ids.insert(function.key.entity.value());
-            }
-        } else if (function_generation_allowed) {
-            // The publisher writes every cached artifact it reports as materialized, including artifacts queried before
-            // startup generation; record that fact so later projection refreshes cannot lose file inventory state.
-            for (const auto& function : query_state_.functions)
-                if (source::GeneratedSourceRepository::is_source_generatable(function) &&
-                    source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
-                    source_state_.materialized_function_ids.insert(function.key.entity.value());
-        }
-        if (function_generation_allowed && !defer_function_materialization && !manifest_current &&
-            source_state_.generation_errors.empty()) {
-            source_state_.generation_pending = false;
-            source_state_.generation_complete = true;
-            source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = source_generatable_function_count;
-            source_state_.generation_total_functions = source_generatable_function_count;
-            for (const auto& function : query_state_.functions)
-                if (source::GeneratedSourceRepository::is_source_generatable(function))
-                    source_state_.materialized_function_ids.insert(function.key.entity.value());
-        }
-        span.result(generation_state);
-        return tree;
-    }
-
-    /// Returns lightweight asynchronous generated-source progress without rendering or scanning the source tree.
-    /// @return Current queue state, attempted function count, and bounded per-function failures.
-    [[nodiscard]] JsonValue source_tree_status() {
-        JsonValue::Array errors;
-        for (const auto& error : source_state_.generation_errors)
-            errors.push_back(object({{"functionId", error.function_id}, {"message", error.message}}));
-        const auto state = source_state_.generation_pending
-                               ? source_state_.generation_worker_running ? "running" : "queued"
-                           : !source_state_.generation_errors.empty() ? "partial"
-                           : source_state_.generation_complete        ? "complete"
-                                                                      : "idle";
-        return object({{"state", state},
-                       {"completedFunctions", static_cast<std::int64_t>(source_state_.generation_completed_functions)},
-                       {"totalFunctions", static_cast<std::int64_t>(source_state_.generation_total_functions)},
-                       {"errors", std::move(errors)}});
-    }
-
-    /// Runs a small batch of native decompilations outside the backend request lock and publishes each file under it.
-    /// @param facade Stable project facade retained for the lifetime of this generation pass.
-    /// @param functions Function snapshots whose missing source/header artifacts must be generated.
-    /// @param generation_epoch Token used to discard late work after a project replacement.
-    /// @param parent_context Captured RPC trace context propagated into the background worker.
-    void start_function_source_generation(std::shared_ptr<api::ProjectFacade> facade,
-                                          std::vector<core::FunctionSnapshot> functions, std::uint64_t generation_epoch,
-                                          telemetry::ContextSnapshot parent_context) {
-        source_generation_worker_ = std::jthread([this, facade = std::move(facade), functions = std::move(functions),
-                                                  generation_epoch, parent_context = std::move(parent_context)](
-                                                     std::stop_token stop) mutable {
-            telemetry::ContextScope context_scope{parent_context};
-            telemetry::Span span{"source.functions.background_generation", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "source", &parent_context};
-            constexpr std::size_t generation_batch_width{2U};
-            for (std::size_t offset = 0U; offset < functions.size() && !stop.stop_requested();
-                 offset += generation_batch_width) {
-                const auto count = std::min(generation_batch_width, functions.size() - offset);
-                using DecompileTask = core::contracts::Task<core::Result<core::Decompilation>>;
-                std::vector<std::pair<std::size_t, DecompileTask>> tasks;
-                tasks.reserve(count);
-                bool discard_completed_batch{};
-                for (std::size_t index = 0U; index < count; ++index) {
-                    const auto function_index = offset + index;
-                    try {
-                        tasks.emplace_back(function_index,
-                                           facade->decompile(functions[function_index].key,
-                                                             core::contracts::WorkPriority::background));
-                    } catch (const std::exception& error) {
-                        std::unique_lock lock{mutex_};
-                        if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
-                            discard_completed_batch = true;
-                            break;
-                        }
-                        if (source_state_.generation_errors.size() < 100U)
-                            source_state_.generation_errors.push_back(source::SourceTreeGenerationError{
-                                functions[function_index].key.entity.value(),
-                                std::string{"Unable to queue background function decompilation: "} + error.what()});
-                        ++source_state_.generation_completed_functions;
-                    } catch (...) {
-                        std::unique_lock lock{mutex_};
-                        if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
-                            discard_completed_batch = true;
-                            break;
-                        }
-                        if (source_state_.generation_errors.size() < 100U)
-                            source_state_.generation_errors.push_back(
-                                source::SourceTreeGenerationError{functions[function_index].key.entity.value(),
-                                                                  "Unable to queue background function decompilation"});
-                        ++source_state_.generation_completed_functions;
-                    }
-                }
-
-                for (auto& [function_index, task] : tasks) {
-                    std::optional<core::Result<core::Decompilation>> decompilation;
-                    std::string task_exception;
-                    try {
-                        decompilation.emplace(task.get());
-                    } catch (const std::exception& error) {
-                        task_exception = std::string{"Background function decompilation threw: "} + error.what();
-                    } catch (...) {
-                        task_exception = "Background function decompilation threw an unknown exception";
-                    }
-                    if (stop.stop_requested()) {
-                        discard_completed_batch = true;
-                        continue;
-                    }
-                    std::unique_lock lock{mutex_};
-                    if (source_state_.generation_epoch != generation_epoch) {
-                        discard_completed_batch = true;
-                        continue;
-                    }
-                    const auto& function = functions[function_index];
-                    if (!task_exception.empty() || !*decompilation) {
-                        if (source_state_.generation_errors.size() < 100U)
-                            source_state_.generation_errors.push_back(source::SourceTreeGenerationError{
-                                function.key.entity.value(),
-                                task_exception.empty() ? decompilation->error().message : task_exception});
-                        ++source_state_.generation_completed_functions;
-                        continue;
-                    }
-                    try {
-                        const auto& artifact = generated_function_artifact(function, &**decompilation);
-                        const auto generated_root =
-                            std::filesystem::path(project_state_.descriptor.rootPath) / "recode";
-                        const auto source_path =
-                            generated_root /
-                            source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
-                        const auto header_path =
-                            generated_root /
-                            source::GeneratedSourceRepository::function_source_relative_path(function, ".h");
-                        std::error_code error;
-                        source::GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
-                        source::GeneratedSourceRepository::write_generated(
-                            header_path, generated_function_header(function, artifact.source, artifact.signature),
-                            error);
-                        source_state_.materialized_function_ids.insert(function.key.entity.value());
-                        ++source_state_.generation_completed_functions;
-                    } catch (const std::exception& error) {
-                        if (source_state_.generation_errors.size() < 100U)
-                            source_state_.generation_errors.push_back(
-                                source::SourceTreeGenerationError{function.key.entity.value(), error.what()});
-                        ++source_state_.generation_completed_functions;
-                    }
-                }
-
-                // Drain every launched task before releasing the worker-running state; destroying outstanding
-                // task handles may join their decompilers and must never happen while a new RPC joins this worker.
-                if (discard_completed_batch || stop.stop_requested()) {
-                    std::unique_lock lock{mutex_};
-                    source_state_.generation_worker_running = false;
-                    if (source_state_.generation_epoch == generation_epoch) {
-                        source_state_.generation_pending = false;
-                        source_state_.generation_complete = false;
-                    }
-                    return;
-                }
-
-                // Update global declarations only at a batch boundary to avoid repeated full-cache scans.
-                if (!stop.stop_requested()) {
-                    std::unique_lock lock{mutex_};
-                    if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
-                        source_state_.generation_worker_running = false;
-                        return;
-                    }
-                    try {
-                        const auto symbols = collect_generated_global_symbols(true);
-                        source_state_.repository.set_generated_global_symbols(symbols);
-                        const auto global_path = std::filesystem::path(project_state_.descriptor.rootPath) / "recode" /
-                                                 source::GeneratedSourceRepository::global_header_relative_path();
-                        std::error_code error;
-                        source::GeneratedSourceRepository::write_generated(global_path, generated_global_file(symbols),
-                                                                           error);
-                    } catch (const std::exception& error) {
-                        if (source_state_.generation_errors.size() < 100U)
-                            source_state_.generation_errors.push_back(
-                                source::SourceTreeGenerationError{"global-file", error.what()});
-                    }
-                }
-            }
-
-            std::unique_lock lock{mutex_};
-            if (source_state_.generation_epoch != generation_epoch || stop.stop_requested()) {
-                source_state_.generation_worker_running = false;
-                return;
-            }
-            std::vector<core::FunctionSnapshot> missing_artifacts;
-            const auto source_generatable_function_count = static_cast<std::size_t>(std::ranges::count_if(
-                query_state_.functions, &source::GeneratedSourceRepository::is_source_generatable));
-            for (const auto& function : query_state_.functions) {
-                if (!source::GeneratedSourceRepository::is_source_generatable(function))
-                    continue;
-                const auto& function_id = function.key.entity.value();
-                const bool already_failed =
-                    std::ranges::any_of(source_state_.generation_errors,
-                                        [&](const auto& failure) { return failure.function_id == function_id; });
-                if (!already_failed && !source_state_.materialized_function_ids.contains(function_id) &&
-                    !source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
-                    missing_artifacts.push_back(function);
-            }
-            if (!missing_artifacts.empty() && source_state_.generation_repair_attempts == 0U) {
-                // Requeue only cache misses after an analysis/projection refresh raced the initial inventory.
-                source_state_.generation_repair_attempts = 1U;
-                source_state_.generation_pending = true;
-                source_state_.generation_complete = false;
-                source_state_.generation_worker_running = false;
-                source_state_.generation_source_version = source_version();
-                source_state_.generation_completed_functions = source_generatable_function_count - missing_artifacts.size();
-                source_state_.generation_total_functions = source_generatable_function_count;
-                span.attribute("recode.source.generation.repair_function_count",
-                               static_cast<std::int64_t>(missing_artifacts.size()));
-                span.result("repairing_missing_artifacts");
-                return;
-            }
-            if (!missing_artifacts.empty())
-                for (const auto& function : missing_artifacts)
-                    if (source_state_.generation_errors.size() < 100U)
-                        source_state_.generation_errors.push_back(source::SourceTreeGenerationError{
-                            function.key.entity.value(),
-                            "The decompilation batch completed without a cached or materialized source artifact"});
-            source_state_.generation_pending = false;
-            source_state_.generation_complete = true;
-            source_state_.generation_worker_running = false;
-            source_state_.generation_source_version = source_version();
-            const auto failures = source_state_.generation_errors.size();
-            span.attribute("recode.source.generation.function_count", static_cast<std::int64_t>(functions.size()));
-            span.attribute("recode.source.generation.failure_count", static_cast<std::int64_t>(failures));
-            const auto outcome = failures == 0U ? "complete" : "partial";
-            span.result(outcome);
-            // One aggregate lifecycle record shows whether background generation completed or degraded without
-            // turning per-function identities or failures into high-cardinality log fields.
-            telemetry::log(failures == 0U ? telemetry::Severity::info : telemetry::Severity::warning, "source",
-                           "Background generated-source pass finished",
-                           std::array{telemetry::Field{"recode.source.generation.outcome", outcome},
-                                      telemetry::Field{"recode.source.generation.function_count",
-                                                       static_cast<std::int64_t>(functions.size())},
-                                      telemetry::Field{"recode.source.generation.failure_count",
-                                                       static_cast<std::int64_t>(failures)}});
-            try {
-                static_cast<void>(source_tree(true));
-            } catch (const std::exception& error) {
-                source_state_.generation_errors.push_back(
-                    source::SourceTreeGenerationError{"source-tree-finalize", error.what()});
-                span.fail("Background source-tree finalization failed");
-            }
-        });
-    }
-    /// Builds synchronous type lookups for generated-source rendering from the current canonical query.
-    [[nodiscard]] source::GeneratedSourceTextContext generated_source_text_context() const {
-        const auto query = project_state_.facade ? project_state_.facade->query() : nullptr;
-        return source::GeneratedSourceTextContext{
-            .data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{},
-            .find_type =
-                [query](std::string_view id) {
-                    return query ? query->data_type(id) : std::optional<core::DataTypeDescriptor>{};
-                },
-            .source_type_spelling = [this](std::string_view id) { return source_type_spelling_for_id(id); },
-            .source_type_declaration =
-                [this](std::string_view id, std::string declarator) {
-                    return source_type_declaration_for_id(id, std::move(declarator));
-                }};
-    }
-
-    /// Renders all types bound to one readonly header in stable binding order.
-    /// @param types Data type descriptors to validate or render.
-    /// @param relative_path Project-relative path to use for the generated file.
-    [[nodiscard]] std::string generated_type_file(const std::vector<core::DataTypeDescriptor>& types,
-                                                  std::string_view relative_path) const {
-        return source::GeneratedSourceTextBuilder::render_type_file(types, relative_path,
-                                                                    generated_source_text_context());
-    }
-
-    /// Renders all discovered globals and imports the generated headers for their canonical types.
-    /// @param symbols Symbols to resolve, index, or include in the result.
-    [[nodiscard]] std::string generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
-        return source::GeneratedSourceTextBuilder::render_global_file(symbols, generated_source_text_context());
-    }
-
-    /// Maps the storage width of an untyped global to its generated unsigned primitive type.
-    /// @param size Width of the global value in bytes.
-    [[nodiscard]] static std::string primitive_global_type_id(std::uint32_t size) {
-        switch (size) {
-            case 1:
-                return "type.uint1";
-            case 2:
-                return "type.uint2";
-            case 4:
-                return "type.uint4";
-            case 8:
-                return "type.uint8";
-            default:
-                return {};
-        }
-    }
-
-    /// Maps each global name and declared type separately while preserving the global's editable type range.
-    /// @param symbols Symbols to resolve, index, or include in the result.
-    [[nodiscard]] JsonValue::Array
-    generated_global_source_entries(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
-        JsonValue::Array entries;
-        const auto source = generated_global_file(symbols);
-        std::vector<std::string> lines;
-        std::size_t line_start = 0;
-        while (line_start <= source.size()) {
-            const auto line_end = source.find('\n', line_start);
-            lines.push_back(
-                source.substr(line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start));
-            if (line_end == std::string::npos)
-                break;
-            line_start = line_end + 1U;
-        }
-        for (const auto& [id, symbol] : symbols) {
-            const auto marker = "// <recode-global id=\"" + id + "\">";
-            // The marker immediately precedes the editable declaration in generated_global_file.
-            const auto marker_line =
-                std::ranges::find_if(lines, [&](const auto& candidate) { return candidate == marker; });
-            if (marker_line == lines.end())
-                continue;
-            const auto declaration_index = static_cast<std::size_t>(std::distance(lines.begin(), marker_line)) + 1U;
-            if (declaration_index >= lines.size())
-                continue;
-            const auto declaration = std::string_view{lines[declaration_index]};
-            const auto name_position = find_identifier(declaration, symbol.name);
-            if (!name_position)
-                continue;
-            const auto line = static_cast<std::uint32_t>(declaration_index);
-            entries.push_back(
-                object({{"range", source_range(line, static_cast<std::uint32_t>(*name_position), line,
-                                               static_cast<std::uint32_t>(*name_position + symbol.name.size()))},
-                        {"entityType", "global"},
-                        {"entityId", id},
-                        {"name", symbol.name},
-                        {"editTarget", "name"}}));
-
-            auto type_id = symbol.type_id.empty() ? primitive_global_type_id(symbol.size) : symbol.type_id;
-            if (type_id.empty())
-                type_id = "type.uint1";
-            auto type = project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
-            if (!type)
-                continue;
-            const auto outer_type_kind = type->kind;
-            std::set<std::string> visited;
-            while ((type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
-                   visited.insert(type->id).second) {
-                type = project_state_.facade->query()->data_type(type->element_type);
-                if (!type)
-                    break;
-            }
-            if (!type)
-                continue;
-            const auto type_position = find_identifier(declaration.substr(0, *name_position), type->name);
-            if (!type_position)
-                continue;
-            entries.push_back(
-                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
-                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
-                        {"entityType", "global"},
-                        {"entityId", id},
-                        {"name", symbol.name},
-                        {"typeId", type_id},
-                        {"typeKind", type_wire_kind(outer_type_kind)},
-                        {"editTarget", "type"}}));
-            // Keep the referenced type identity separate from the global's editable type token for navigation.
-            entries.push_back(
-                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
-                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
-                        {"entityType", "type"},
-                        {"entityId", type->id},
-                        {"name", type->name},
-                        {"typeId", type_id}}));
-        }
-        return entries;
-    }
-
-    /// Collects stable global declarations from cached artifacts, or decompiles the full inventory for sync operations.
-    /// @param cached_only When true, skip functions without an artifact so startup lookup never schedules
-    /// decompilation.
-    [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
-    collect_generated_global_symbols(bool cached_only = false) const {
-        std::map<std::string, GeneratedGlobalSymbol> symbols;
-        for (const auto& function : query_state_.functions) {
-            // PE placeholders remain queryable but cannot contribute references to generated globals until a body exists.
-            if (!source::GeneratedSourceRepository::is_source_generatable(function))
-                continue;
-            const GeneratedFunctionArtifact* artifact{};
-            if (cached_only) {
-                artifact = source_state_.repository.find_artifact(source_artifact_cache_key(function));
-                if (artifact == nullptr)
-                    continue;
-            } else {
-                artifact = &generated_function_artifact(function);
-            }
-            for (const auto& source_symbol : artifact->globals) {
-                auto symbol = source_symbol;
-                if (const auto type = source_state_.global_type_overrides.find(symbol.id);
-                    type != source_state_.global_type_overrides.end())
-                    symbol.type_id = type->second;
-                else if (symbol.type_id.empty())
-                    symbol.type_id = primitive_global_type_id(symbol.size);
-                const auto [existing, inserted] = symbols.try_emplace(symbol.id, std::move(symbol));
-                if (!inserted) {
-                    if (const auto type = source_state_.global_type_overrides.find(source_symbol.id);
-                        type != source_state_.global_type_overrides.end())
-                        existing->second.type_id = type->second;
-                    else if (!source_symbol.type_id.empty())
-                        existing->second.type_id = source_symbol.type_id;
-                }
-            }
-        }
-        return symbols;
-    }
-
-    /// Converts a half-open source range into the wire representation shared by
-    /// the extension host and WebView.
-    /// @param start_line One-based starting line of the source range.
-    /// @param start_character Zero-based starting character within the source line.
-    /// @param end_line One-based ending line of the source range.
-    /// @param end_character Zero-based ending character within the source line.
-    [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
-                                                std::uint32_t end_line, std::uint32_t end_character) {
-        return object({{"startLine", static_cast<std::int64_t>(start_line)},
-                       {"startCharacter", static_cast<std::int64_t>(start_character)},
-                       {"endLine", static_cast<std::int64_t>(end_line)},
-                       {"endCharacter", static_cast<std::int64_t>(end_character)}});
-    }
-
-    /// Renders editable function and parameter documentation as stable single-line C++ comments.
-    /// @param signature Function signature to assign or inspect.
-    [[nodiscard]] static std::string function_comment_text(const core::FunctionSignature& signature) {
-        /// Replaces source line breaks so one model comment always occupies one generated line.
-        const auto single_line = [](std::string_view value) {
-            std::string result{value};
-            for (auto& character : result)
-                if (character == '\r' || character == '\n')
-                    character = ' ';
-            return result;
-        };
-        std::string result;
-        if (!signature.comment.empty())
-            result += "// Function comment: " + single_line(signature.comment) + "\n";
-        for (const auto& parameter : signature.parameters)
-            if (!parameter.comment.empty())
-                result += "// Parameter comment (" + parameter.name + "): " + single_line(parameter.comment) + "\n";
-        return result;
-    }
-
-    /// Adds exact comment-line source-map targets for function and parameter comment editing.
-    /// @param entries Entries to serialize, compare, or retrieve from the collection.
-    /// @param function Function identity or snapshot to process.
-    /// @param signature Function signature to assign or inspect.
-    /// @param source Source text to inspect or transform.
-    void append_function_comment_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
-                                         const core::FunctionSignature& signature, std::string_view source) const {
-        /// Adds one exact generated comment range with the identity used by source/setComment.
-        const auto append = [&](std::string line, std::string_view entity_type, std::string_view entity_id,
-                                std::string_view name, std::string_view comment, std::size_t& search_start) {
-            for (auto& character : line)
-                if (character == '\r' || character == '\n')
-                    character = ' ';
-            const auto offset = source.find(line, search_start);
-            if (offset == std::string_view::npos)
-                return;
-            search_start = offset + line.size();
-            const auto [start_line, start_character] = source_position(source, offset);
-            const auto [end_line, end_character] = source_position(source, offset + line.size());
-            entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
-                                      {"entityType", std::string{entity_type}},
-                                      {"entityId", std::string{entity_id}},
-                                      {"name", std::string{name}},
-                                      {"editTarget", "comment"},
-                                      {"comment", std::string{comment}}}));
-        };
-        std::size_t search_start = 0;
-        if (!signature.comment.empty())
-            append("// Function comment: " + signature.comment, "function", function.key.entity.value(), function.name,
-                   signature.comment, search_start);
-        for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
-            const auto& parameter = signature.parameters[index];
-            if (parameter.comment.empty())
-                continue;
-            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-            append("// Parameter comment (" + parameter.name + "): " + parameter.comment, "parameter", parameter_id,
-                   parameter.name, parameter.comment, search_start);
-        }
-    }
-
-    /// Replaces identifier tokens without changing strings or longer names.
-    /// @param source Source text to inspect or transform.
-    /// @param old_name Current name to replace.
-    /// @param new_name Replacement name to assign.
-    [[nodiscard]] static std::string replace_identifier(std::string source, std::string_view old_name,
-                                                        std::string_view new_name) {
-        if (old_name.empty() || old_name == new_name)
-            return source;
-        std::size_t cursor = 0;
-        while ((cursor = source.find(old_name, cursor)) != std::string::npos) {
-            const auto is_identifier = [](char character) {
-                return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
-            };
-            const bool left_boundary = cursor == 0 || !is_identifier(source[cursor - 1]);
-            const auto end = cursor + old_name.size();
-            const bool right_boundary = end == source.size() || !is_identifier(source[end]);
-            if (left_boundary && right_boundary) {
-                source.replace(cursor, old_name.size(), new_name);
-                cursor += new_name.size();
-            } else {
-                cursor = end;
-            }
-        }
-        return source;
-    }
-
-    /// Returns a stable per-function cache key; source mutations erase or invalidate the affected cached entries.
-    /// @param function Function identity or snapshot to process.
-    [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
-        return function.key.entity.value() + ":source";
-    }
-
-    /// Finds the closest earlier comparison instruction for a conditional branch at one address.
-    /// The lookup borrows query indexes protected by the backend request lock and returns a wire-formatted address.
-    /// @param function Function identity or snapshot to process.
-    /// @param address Address of the instruction whose preceding branch is inspected.
-    [[nodiscard]] std::optional<std::string> preceding_branch_condition_address(const core::FunctionSnapshot& function,
-                                                                                std::uint64_t address) const {
-        const auto current =
-            query_state_.instruction_index_by_address.find(core::Address{function.key.entry.space, address});
-        if (current == query_state_.instruction_index_by_address.end())
-            return std::nullopt;
-        const auto& branch = query_state_.instructions[current->second];
-        if (!branch.mnemonic.starts_with("J") && !branch.mnemonic.starts_with("B"))
-            return std::nullopt;
-        const auto function_index = query_state_.function_index_by_entry.find(function.key.entry);
-        if (function_index == query_state_.function_index_by_entry.end())
-            return std::nullopt;
-        std::optional<std::size_t> previous;
-        for (const auto instruction_index : query_state_.function_instruction_indices[function_index->second]) {
-            const auto& candidate = query_state_.instructions[instruction_index];
-            if (candidate.key.address.offset < address &&
-                (candidate.mnemonic == "CMP" || candidate.mnemonic == "TEST" || candidate.mnemonic == "TST") &&
-                (!previous || candidate.key.address.offset > query_state_.instructions[*previous].key.address.offset))
-                previous = instruction_index;
-        }
-        if (!previous)
-            return std::nullopt;
-        return address_string(query_state_.instructions[*previous].key.address);
-    }
-
-    /// Returns a cached function artifact, obtaining native decompilation only on a cache miss.
-    /// Artifact transformation is delegated to `GeneratedFunctionArtifactBuilder`; cache ownership stays here.
-    /// @param cache_hit Optionally receives whether this lookup returned an existing artifact.
-    /// @param function Function identity or snapshot to process.
-    /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
-    [[nodiscard]] const GeneratedFunctionArtifact&
-    generated_function_artifact(const core::FunctionSnapshot& function,
-                                const core::Decompilation* supplied_decompilation = nullptr,
-                                bool* cache_hit = nullptr) const {
-        if (cache_hit != nullptr)
-            *cache_hit = false;
-        const auto cache_key = source_artifact_cache_key(function);
-        if (const auto* cached = source_state_.repository.find_artifact(cache_key); cached != nullptr) {
-            if (cache_hit != nullptr)
-                *cache_hit = true;
-            return *cached;
-        }
-        if (!project_state_.facade)
-            throw RpcError{-32001, "No project is open"};
-        std::vector<core::VariableDescription> local_variable_overrides;
-        const std::string local_prefix = function.key.entity.value() + ".local.";
-        for (const auto& [symbol_id, variable] : source_state_.local_variable_type_bindings)
-            if (symbol_id.starts_with(local_prefix))
-                local_variable_overrides.push_back(variable);
-        const bool requires_native_local_type_overrides = !local_variable_overrides.empty();
-        std::optional<core::FunctionSignature> local_type_signature_override;
-        if (!function.signature) {
-            // A later explicit prototype is authoritative; only use the session snapshot while the model still lacks
-            // a canonical ABI so local type locks cannot replace a user's newer signature.
-            if (const auto preserved = source_state_.local_type_signature_overrides.find(function.key.entity.value());
-                preserved != source_state_.local_type_signature_overrides.end())
-                local_type_signature_override = preserved->second;
-        }
-        const core::Decompilation* result = supplied_decompilation;
-        std::optional<core::Decompilation> owned_decompilation;
-        if (!result || requires_native_local_type_overrides) {
-            // Batch callers do not yet carry per-function source overlays, so an edited local gets one request-local
-            // native pass instead of reusing output that predates its type lock.
-            auto task = project_state_.facade->decompile(function.key, core::contracts::WorkPriority::interactive, false,
-                                                          std::move(local_variable_overrides),
-                                                          std::move(local_type_signature_override));
-            if (!task.valid())
-                throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
-            auto decompiled = task.get();
-            if (!decompiled)
-                throw RpcError{-32001, "Decompiler failed for " + function.key.entity.value() + ": " +
-                                           decompiled.error().message};
-            owned_decompilation.emplace(std::move(*decompiled));
-            result = &*owned_decompilation;
-        }
-
-        const auto query = project_state_.facade->query();
-        const auto data_types = query->data_types();
-        const auto data_objects = query->data_objects();
-        const auto symbols = query->symbols();
-        const source::GeneratedFunctionArtifactBuildContext context{
-            .data_types = std::span<const core::DataTypeDescriptor>{data_types},
-            .data_objects = std::span<const core::DataObject>{data_objects},
-            .symbols = std::span<const core::Symbol>{symbols},
-            .variable_renames = source_state_.variable_renames,
-            .global_renames = source_state_.global_renames,
-            .function_renames = source_state_.function_renames,
-            .global_type_overrides = source_state_.global_type_overrides,
-            .local_type_overrides = source_state_.local_type_overrides,
-            .local_variable_type_bindings = source_state_.local_variable_type_bindings,
-            .global_symbol_names = source_state_.global_symbol_names,
-            .parameter_symbol_names = source_state_.parameter_symbol_names,
-            .local_symbol_names = source_state_.local_symbol_names,
-            .signature_for_source =
-                [this](const auto& target, std::string_view source_text) {
-                    return function_signature_for_source(target, source_text);
-                },
-            .render_function_declaration =
-                [this](const auto& target, std::string_view source_text, const auto& signature) {
-                    return source::GeneratedSourceTextBuilder::render_function_declaration(
-                        target, source_text, signature, generated_source_text_context());
-                },
-            .type_name = [this](std::string_view type_id) { return type_name_for_id(type_id); },
-            .called_functions = [this](const auto& target) { return called_functions(target); },
-            .function_source_relative_path =
-                [](const auto& target, std::string_view extension) {
-                    return GeneratedSourceRepository::function_source_relative_path(target, extension);
-                },
-            .function_source_name =
-                [](const auto& target) { return GeneratedSourceRepository::function_source_name(target); },
-            .preceding_branch_condition_address =
-                [this](const auto& target, std::uint64_t address) {
-                    return preceding_branch_condition_address(target, address);
-                },
-            .append_declaration_entries =
-                [this](auto& entries, const auto& target, const auto& signature, std::string_view source_text,
-                       std::size_t search_start) {
-                    if (signature)
-                        append_function_comment_entries(entries, target, *signature, source_text);
-                    append_function_prototype_name_entry(entries, target, source_text, search_start);
-                    append_function_signature_type_entries(entries, target, source_text, signature, search_start, true);
-                    append_function_prototype_range_entry(entries, target, source_text, search_start);
-                }};
-        auto artifact = source::GeneratedFunctionArtifactBuilder::build(function, *result, context);
-        return source_state_.repository.get_or_create_artifact(cache_key, [&] { return std::move(artifact); });
-    }
-
-    /// Adds exact declaration-token source-map entries so generated C++ parameter names resolve to stable IDs.
-    /// @param entries Source-map entries to extend; this method appends one entry for each mapped parameter name.
-    /// @param function Function that owns the parameter identities.
-    /// @param source Generated declaration text used to calculate the token ranges.
-    /// @param signature Signature whose parameter order and types define stable ordinal IDs.
-    void append_function_parameter_name_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
-                                                std::string_view source,
-                                                const std::optional<core::FunctionSignature>& signature) const {
-        if (!signature || signature->parameters.empty())
-            return;
-        const auto name_offset = source.find(function.name);
-        if (name_offset == std::string_view::npos)
-            return;
-        const auto open = source.find('(', name_offset + function.name.size());
-        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
-        if (open == std::string_view::npos || close == std::string_view::npos)
-            return;
-
-        auto segment_start = open + 1U;
-        for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
-            const auto comma = source.find(',', segment_start);
-            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
-            const auto segment = source.substr(segment_start, segment_end - segment_start);
-            const auto& parameter = signature->parameters[index];
-            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-            const auto rename = source_state_.variable_renames.find(parameter_id);
-            const auto& effective_name =
-                rename == source_state_.variable_renames.end() ? parameter.name : rename->second.second;
-            if (const auto name_position = find_identifier(segment, effective_name)) {
-                const auto [start_line, start_character] = source_position(source, segment_start + *name_position);
-                const auto [end_line, end_character] =
-                    source_position(source, segment_start + *name_position + effective_name.size());
-                entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
-                                          {"entityType", "parameter"},
-                                          {"entityId", parameter_id},
-                                          {"name", effective_name},
-                                          {"typeId", parameter.type.value()},
-                                          {"ownerTypeId", function.key.entity.value()}}));
-            }
-            segment_start = segment_end + 1U;
-        }
-    }
-
-    /// Produces the readonly declaration header corresponding to one generated function implementation.
-    /// @param function Function identity or snapshot to process.
-    /// @param source Source text to inspect or transform.
-    /// @param signature Function signature to assign or inspect.
-    [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function, std::string_view source,
-                                                        const std::optional<core::FunctionSignature>& signature) const {
-        return source::GeneratedSourceTextBuilder::render_function_header(function, source, signature,
-                                                                          generated_source_text_context());
-    }
-
-    /// Creates a source-map DTO for a known function document without searching every function path.
-    /// @param function Function identity or snapshot to process.
-    /// @param path Filesystem path of the selected artifact or resource.
-    /// @param include_high_pcode_source_nodes Whether the response includes source-node mappings for high P-code.
-    [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path,
-                                                          bool include_high_pcode_source_nodes = false) const {
-        JsonValue::Array entries;
-        JsonValue::Array mappings;
-        JsonValue::Array coverage_mappings;
-        const auto& artifact = generated_function_artifact(function);
-        if (std::filesystem::path(path).extension() == ".h") {
-            const auto header = generated_function_header(function, artifact.source, artifact.signature);
-            const auto comments = artifact.signature ? function_comment_text(*artifact.signature) : std::string{};
-            const auto comments_offset = comments.empty() ? std::string::npos : header.find(comments);
-            const auto declaration_search_start =
-                comments_offset == std::string::npos ? 0U : comments_offset + comments.size();
-            if (artifact.signature) {
-                append_function_comment_entries(entries, function, *artifact.signature, header);
-            }
-            append_function_prototype_name_entry(entries, function, header, declaration_search_start);
-            append_function_signature_type_entries(entries, function, header, artifact.signature,
-                                                   declaration_search_start, true);
-            append_function_prototype_range_entry(entries, function, header, declaration_search_start);
-        } else {
-            entries = artifact.entries;
-            // Refresh the declaration parameter ranges from the signature snapshot as a stable F2 fallback.
-            append_function_parameter_name_entries(entries, function, artifact.source,
-                                                   artifact.signature ? artifact.signature : function.signature);
-            mappings = artifact.instruction_mappings;
-            coverage_mappings = artifact.instruction_coverage_mappings;
-        }
-        JsonValue::Object response{{"documentPath", std::string{path}},
-                                   {"sourceVersion", static_cast<std::int64_t>(source_version())},
-                                   {"entries", std::move(entries)},
-                                   {"instructionMappings", std::move(mappings)},
-                                   {"instructionCoverageMappings", std::move(coverage_mappings)}};
-        if (include_high_pcode_source_nodes && std::filesystem::path(path).extension() == ".cpp")
-            response.emplace("highPcodeSourceNodes", artifact.high_pcode_source_nodes);
-        return JsonValue{std::move(response)};
-    }
-
-    /// Builds one source-map response through the source-mapping service while borrowing canonical project snapshots.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    [[nodiscard]] JsonValue source_map(const JsonValue& params) const {
-        const auto path = required_string(params, "documentPath");
-        const auto* include_high_pcode_source_nodes = params.find("includeHighPcodeSourceNodes");
-        if (include_high_pcode_source_nodes != nullptr && !include_high_pcode_source_nodes->is_boolean())
-            throw RpcError{-32602, "includeHighPcodeSourceNodes must be boolean"};
-
-        const auto query = project_state_.facade ? project_state_.facade->query() : nullptr;
-        const auto data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{};
-        const source::SourceMappingContext context{
-            .project_root = project_state_.descriptor.rootPath,
-            .source_version = source_version(),
-            .project_open = query != nullptr,
-            .data_type_files = std::span<const core::DataTypeFileBinding>{data_type_files},
-            .functions = std::span<const core::FunctionSnapshot>{query_state_.functions},
-            .find_type =
-                [query](std::string_view type_id) {
-                    return query ? query->data_type(type_id) : std::optional<core::DataTypeDescriptor>{};
-                },
-            .render_type_file =
-                [this](const auto& types, std::string_view relative_path) {
-                    return generated_type_file(types, relative_path);
-                },
-            .global_entries =
-                [this] {
-                    if (source_state_.repository.generated_global_symbols().empty())
-                        source_state_.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
-                    return generated_global_source_entries(source_state_.repository.generated_global_symbols());
-                },
-            .function_entries =
-                [this](const auto& function, std::string_view document_path, bool include_pcode) {
-                    return generated_function_source_map(function, document_path, include_pcode);
-                }};
-        return source::SourceMappingService::map(
-            path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
-    }
-    /// Builds source resolution from canonical snapshots and narrow generation/mapping callbacks.
-    [[nodiscard]] SourceResolutionService source_resolution_service() {
-        return SourceResolutionService{SourceResolutionContext{
-            .query = project_state_.facade ? project_state_.facade->query() : nullptr,
-            .functions = query_state_.functions,
-            .instruction_index_by_address = query_state_.instruction_index_by_address,
-            .function_instruction_indices = query_state_.function_instruction_indices,
-            .project_root = project_state_.descriptor.rootPath,
-            .parse_address = [](std::string_view address) { return parse_address(address); },
-            .address_string = [](const core::Address& address) { return address_string(address); },
-            .generated_function_artifact = [this](const core::FunctionSnapshot& function)
-                -> const GeneratedFunctionArtifact& { return generated_function_artifact(function); },
-            .source_map =
-                [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
-            .render_type_file = [this](const std::vector<core::DataTypeDescriptor>& types,
-                                       std::string_view path) { return generated_type_file(types, path); },
-            .type_wire_kind = [](core::DataTypeKind kind) { return type_wire_kind(kind); },
-            .source_type_spelling = [this](std::string_view id) { return source_type_spelling_for_id(id); }}};
-    }
-
-    /// Uses a signature preserved before a local type edit, or recovers one from generated C when analysis has not
-    /// projected it yet.
-    /// @param function Function identity or snapshot to process.
-    /// @param source Source text to inspect or transform.
-    /// @return The preserved or recovered function ABI, or no value when no usable prototype exists.
-    [[nodiscard]] std::optional<core::FunctionSignature>
-    function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source) const {
-        if (function.signature)
-            return function.signature;
-        if (const auto preserved = source_state_.local_type_signature_overrides.find(function.key.entity.value());
-            preserved != source_state_.local_type_signature_overrides.end()) {
-            auto signature = preserved->second;
-            for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
-                const auto symbol_id = function.key.entity.value() + ".parameter." + std::to_string(index);
-                if (const auto rename = source_state_.variable_renames.find(symbol_id);
-                    rename != source_state_.variable_renames.end())
-                    signature.parameters[index].name = rename->second.second;
-            }
-            return signature;
-        }
-        if (!project_state_.facade || source.empty())
-            return std::nullopt;
-
-        // The native decompiler can retain an address-derived token such as `FUN_...`
-        // after a user rename, so recover the declarator from its body boundary instead
-        // of assuming the current analysis name appears in generated C.
-        const auto body_open = source.find('{');
-        if (body_open == std::string_view::npos)
-            return std::nullopt;
-        const auto close = source.rfind(')', body_open);
-        if (close == std::string_view::npos)
-            return std::nullopt;
-        std::size_t open = std::string_view::npos;
-        std::size_t parenthesis_depth = 0;
-        for (auto cursor = close + 1U; cursor > 0U;) {
-            const auto character = source[--cursor];
-            if (character == ')')
-                ++parenthesis_depth;
-            else if (character == '(' && --parenthesis_depth == 0U) {
-                open = cursor;
-                break;
-            }
-        }
-        if (open == std::string_view::npos)
-            return std::nullopt;
-        auto name_end = open;
-        while (name_end > 0U && std::isspace(static_cast<unsigned char>(source[name_end - 1U])))
-            --name_end;
-        auto name_offset = name_end;
-        while (name_offset > 0U) {
-            const auto character = static_cast<unsigned char>(source[name_offset - 1U]);
-            if (!std::isalnum(character) && character != '_' && character != ':' && character != '~')
-                break;
-            --name_offset;
-        }
-        if (name_offset == name_end)
-            return std::nullopt;
-        const auto line_start = source.rfind('\n', name_offset);
-        auto return_type =
-            std::string(source.substr(line_start == std::string_view::npos ? 0U : line_start + 1U,
-                                      name_offset - (line_start == std::string_view::npos ? 0U : line_start + 1U)));
-        const auto trim = [](std::string& text) {
-            const auto first = text.find_first_not_of(" \t\r\n");
-            if (first == std::string::npos) {
-                text.clear();
-                return;
-            }
-            const auto last = text.find_last_not_of(" \t\r\n");
-            text = text.substr(first, last - first + 1U);
-        };
-        trim(return_type);
-        // Ghidra places convention markers such as `__thiscall` before the result type in some declarations.
-        // Remove ABI and storage modifiers before matching the remaining spelling to the project's type table.
-        /// Recognizes ABI/storage words that are not part of a return type's canonical spelling.
-        /// @param token One whitespace-delimited declaration token preceding the function name.
-        /// @return True when the token should be removed before type lookup.
-        const auto is_return_declaration_modifier = [](std::string_view token) {
-            constexpr std::array modifiers{
-                std::string_view{"__cdecl"},      std::string_view{"__stdcall"},   std::string_view{"__fastcall"},
-                std::string_view{"__thiscall"},  std::string_view{"__vectorcall"}, std::string_view{"__ptr64"},
-                std::string_view{"__unaligned"}, std::string_view{"__restrict"},  std::string_view{"static"},
-                std::string_view{"extern"},      std::string_view{"inline"},     std::string_view{"register"},
-            };
-            return std::ranges::find(modifiers, token) != modifiers.end();
-        };
-        std::string type_spelling;
-        for (std::size_t cursor = 0; cursor < return_type.size();) {
-            const auto token_start = return_type.find_first_not_of(" \t\r\n", cursor);
-            if (token_start == std::string::npos)
-                break;
-            const auto token_end = return_type.find_first_of(" \t\r\n", token_start);
-            const auto token = std::string_view{return_type}.substr(
-                token_start, token_end == std::string::npos ? return_type.size() - token_start : token_end - token_start);
-            if (!is_return_declaration_modifier(token)) {
-                if (!type_spelling.empty())
-                    type_spelling.push_back(' ');
-                type_spelling.append(token);
-            }
-            if (token_end == std::string::npos)
-                break;
-            cursor = token_end + 1U;
-        }
-        return_type = std::move(type_spelling);
-        const auto normalize = [](std::string_view spelling) {
-            std::string normalized;
-            for (const auto character : spelling)
-                if (!std::isspace(static_cast<unsigned char>(character)))
-                    normalized.push_back(character);
-            return normalized;
-        };
-        std::map<std::string, core::DataTypeId> type_ids_by_spelling;
-        for (const auto& candidate : project_state_.facade->query()->data_types())
-            type_ids_by_spelling.try_emplace(normalize(source_type_spelling_for_id(candidate.id)),
-                                             core::DataTypeId{candidate.id});
-        const auto resolve_type = [&](std::string_view spelling) -> std::optional<core::DataTypeId> {
-            const auto resolved = type_ids_by_spelling.find(normalize(spelling));
-            return resolved == type_ids_by_spelling.end() ? std::nullopt
-                                                          : std::optional<core::DataTypeId>{resolved->second};
-        };
-        const auto resolve_return_type = [&](std::string spelling) -> std::optional<core::DataTypeId> {
-            while (!spelling.empty()) {
-                if (const auto type_id = resolve_type(spelling))
-                    return *type_id;
-                if (spelling == "void")
-                    return core::DataTypeId{"type.void"};
-                const auto separator = spelling.find_last_of(" \t");
-                if (separator == std::string::npos)
-                    break;
-                spelling.resize(separator);
-                trim(spelling);
-            }
-            return std::nullopt;
-        };
-        const auto return_type_id = resolve_return_type(return_type);
-        if (!return_type_id)
-            return std::nullopt;
-        core::FunctionSignature signature;
-        signature.return_type = *return_type_id;
-        auto cursor = open + 1U;
-        std::uint32_t ordinal = 0;
-        while (cursor < close) {
-            const auto comma = source.find(',', cursor);
-            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
-            std::string parameter(source.substr(cursor, segment_end - cursor));
-            trim(parameter);
-            if (!parameter.empty() && parameter != "void") {
-                const auto separator = parameter.find_last_of(" \t");
-                const auto parameter_name = separator == std::string::npos ? "param_" + std::to_string(ordinal + 1U)
-                                                                           : parameter.substr(separator + 1U);
-                auto parameter_type = separator == std::string::npos ? parameter : parameter.substr(0, separator);
-                trim(parameter_type);
-                const auto parameter_type_id = resolve_type(parameter_type);
-                if (!parameter_type_id)
-                    return std::nullopt;
-                signature.parameters.push_back(
-                    core::FunctionParameter{parameter_name, *parameter_type_id, {}, ordinal, false});
-                ++ordinal;
-            }
-            if (segment_end == close)
-                break;
-            cursor = segment_end + 1U;
-        }
-        return signature;
-    }
-
-    /// Resolves the same analyzed-or-decompiled prototype for metadata and snapshot schema preparation.
-    /// @param function Canonical analyzed function whose ABI is required by a consumer.
-    /// @return Stored signature, recovered signature from decompiler C, or no value when neither is available.
-    /// @throws Exceptions propagated by the project's decompiler future when source recovery fails unexpectedly.
-    [[nodiscard]] std::optional<core::FunctionSignature>
-    effective_function_signature(const core::FunctionSnapshot& function) const {
-        if (function.signature || !project_state_.facade)
-            return function.signature;
-        const auto decompiled = project_state_.facade->decompile(function.key).get();
-        if (!decompiled || decompiled->c_source.empty())
-            return std::nullopt;
-        return function_signature_for_source(function, decompiled->c_source);
-    }
-
-    /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.
-    /// @param entries Entries to serialize, compare, or retrieve from the collection.
-    /// @param function Function identity or snapshot to process.
-    /// @param source Source text to inspect or transform.
-    /// @param search_start Initial replay position for the search.
-    void append_function_prototype_name_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
-                                              std::string_view source, std::size_t search_start = 0U) const {
-        const auto name_offset = source.find(function.name, search_start);
-        if (name_offset == std::string_view::npos)
-            return;
-        const auto [start_line, start_character] = source_position(source, name_offset);
-        const auto [end_line, end_character] = source_position(source, name_offset + function.name.size());
-        entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
-                                  {"entityType", "function"},
-                                  {"entityId", function.key.entity.value()},
-                                  {"name", function.name},
-                                  {"editTarget", "prototype"}}));
-    }
-
-    /// Adds a fallback prototype target over the declaration after exact parameter/type ranges are recorded.
-    /// @param entries Entries to serialize, compare, or retrieve from the collection.
-    /// @param function Function identity or snapshot to process.
-    /// @param source Source text to inspect or transform.
-    /// @param search_start Initial replay position for the search.
-    void append_function_prototype_range_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
-                                               std::string_view source, std::size_t search_start = 0U) const {
-        const auto name_offset = source.find(function.name, search_start);
-        if (name_offset == std::string_view::npos)
-            return;
-        const auto line_start = source.rfind('\n', name_offset);
-        const auto declaration_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
-        const auto open = source.find('(', name_offset + function.name.size());
-        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
-        const auto declaration_end =
-            close == std::string_view::npos ? std::string_view::npos : source.find_first_of(";{", close + 1U);
-        if (declaration_end == std::string_view::npos || declaration_start >= declaration_end)
-            return;
-        const auto [start_line, start_character] = source_position(source, declaration_start);
-        const auto [end_line, end_character] = source_position(source, declaration_end);
-        entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
-                                  {"entityType", "function"},
-                                  {"entityId", function.key.entity.value()},
-                                  {"name", function.name},
-                                  {"editTarget", "prototype"}}));
-    }
-
-    /// Converts a byte offset in generated ASCII source to a zero-based line/character pair.
-    /// @param source Source text to inspect or transform.
-    /// @param offset Offset from the start of the associated address space, buffer, or source text.
-    [[nodiscard]] static std::pair<std::uint32_t, std::uint32_t> source_position(std::string_view source,
-                                                                                 std::size_t offset) {
-        const auto bounded_offset = std::min(offset, source.size());
-        const auto line_start = source.rfind('\n', bounded_offset);
-        const auto line = static_cast<std::uint32_t>(std::count(source.begin(), source.begin() + bounded_offset, '\n'));
-        const auto character = bounded_offset - (line_start == std::string_view::npos ? 0U : line_start + 1U);
-        return {line, static_cast<std::uint32_t>(character)};
-    }
-
-    /// Maps generated function return and parameter types, optionally including declaration parameter names.
-    /// search_start skips leading implementation includes, while include_parameter_names is used for standalone
-    /// headers and function implementations.
-    /// @param entries Entries to serialize, compare, or retrieve from the collection.
-    /// @param function Function identity or snapshot to process.
-    /// @param source Source text to inspect or transform.
-    /// @param signature Function signature to assign or inspect.
-    /// @param search_start Initial replay position for the search.
-    /// @param include_parameter_names Whether parameter names are included in the generated signature type.
-    void append_function_signature_type_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
-                                                std::string_view source,
-                                                const std::optional<core::FunctionSignature>& signature,
-                                                std::size_t search_start = 0U,
-                                                bool include_parameter_names = false) const {
-        if (!project_state_.facade || !signature)
-            return;
-        const auto function_id = function.key.entity.value();
-        const auto name_offset = source.find(function.name, search_start);
-        if (name_offset == std::string_view::npos)
-            return;
-        const auto open = source.find('(', name_offset + function.name.size());
-        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
-        if (open == std::string_view::npos || close == std::string_view::npos)
-            return;
-
-        std::vector<std::size_t> line_starts{0U};
-        for (std::size_t offset = 0; offset < source.size(); ++offset)
-            if (source[offset] == '\n')
-                line_starts.push_back(offset + 1U);
-        const auto position = [&line_starts](std::size_t offset) {
-            const auto iterator = std::upper_bound(line_starts.begin(), line_starts.end(), offset);
-            const auto line = static_cast<std::uint32_t>(std::distance(line_starts.begin(), iterator) - 1);
-            return std::pair{line, static_cast<std::uint32_t>(offset - line_starts[line])};
-        };
-        const auto range_for = [&](std::size_t start, std::size_t end) {
-            const auto [start_line, start_character] = position(start);
-            const auto [end_line, end_character] = position(end);
-            return source_range(start_line, start_character, end_line, end_character);
-        };
-        const auto type_token = [&](std::string_view type_id) -> std::optional<std::string> {
-            if (type_id == "type.void")
-                return "void";
-            std::set<std::string> visited;
-            auto type = project_state_.facade->query()->data_type(type_id);
-            while (type && (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
-                   visited.insert(type->id).second)
-                type = project_state_.facade->query()->data_type(type->element_type);
-            if (!type)
-                return std::nullopt;
-            return type->name;
-        };
-        const auto make_entry = [&](std::size_t start, std::size_t end, std::string_view type_id,
-                                    std::string_view owner_id, std::string_view parameter_id = {},
-                                    std::string_view symbol_name = {}) {
-            const auto token = type_token(type_id);
-            if (!token)
-                return;
-            auto entry = object({{"range", range_for(start, end)},
-                                 {"entityType", "type"},
-                                 {"entityId", std::string{type_id}},
-                                 {"name", symbol_name.empty() ? *token : std::string{symbol_name}},
-                                 {"typeId", std::string{type_id}},
-                                 {"ownerTypeId", std::string{owner_id}},
-                                 {"editTarget", "type"}})
-                             .object();
-            if (!parameter_id.empty())
-                entry.emplace("fieldId", std::string{parameter_id});
-            entries.emplace_back(JsonValue{std::move(entry)});
-        };
-
-        const auto declaration_start = source.rfind('\n', name_offset);
-        const auto return_start = declaration_start == std::string_view::npos ? 0U : declaration_start + 1U;
-        const auto return_type = type_token(signature->return_type.value());
-        if (return_type) {
-            const auto declaration_prefix = source.substr(return_start, name_offset - return_start);
-            if (const auto token_start = find_identifier(declaration_prefix, *return_type))
-                make_entry(return_start + *token_start, return_start + *token_start + return_type->size(),
-                           signature->return_type.value(), function_id, {}, *return_type);
-        }
-
-        auto segment_start = open + 1U;
-        for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
-            const auto& parameter = signature->parameters[index];
-            const auto comma = source.find(',', segment_start);
-            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
-            const auto segment = source.substr(segment_start, segment_end - segment_start);
-            const auto name_position = find_identifier(segment, parameter.name);
-            const auto token = type_token(parameter.type.value());
-            const auto parameter_id = function_id + ".parameter." + std::to_string(index);
-            if (include_parameter_names && name_position) {
-                entries.push_back(object({{"range", range_for(segment_start + *name_position,
-                                                              segment_start + *name_position + parameter.name.size())},
-                                          {"entityType", "parameter"},
-                                          {"entityId", parameter_id},
-                                          {"name", parameter.name},
-                                          {"typeId", parameter.type.value()},
-                                          {"ownerTypeId", function_id}}));
-            }
-            if (name_position && token) {
-                if (const auto type_position = find_identifier(segment.substr(0, *name_position), *token)) {
-                    make_entry(segment_start + *type_position, segment_start + *type_position + token->size(),
-                               parameter.type.value(), function_id, parameter_id, parameter.name);
-                }
-            }
-            segment_start = segment_end + 1U;
-        }
-    }
-
-    /// Materializes only the requested analyzed function so a listing click does not wait for the full source tree.
-    /// @param params JSON-RPC request containing the stable function `entityId`.
-    /// @return Mutation-shaped paths for the generated function implementation and declaration header.
-    /// @throws RpcError when the project is unanalyzed, the function is unknown, or either file cannot be written.
-    [[nodiscard]] JsonValue refresh_source_entity(const JsonValue& params) {
-        const auto entity_id = required_string(params, "entityId");
-        const auto function = std::ranges::find(
-            query_state_.functions, entity_id,
-            [](const core::FunctionSnapshot& candidate) { return candidate.key.entity.value(); });
-        if (function == query_state_.functions.end())
-            return source_mutation(params, "refresh");
-        if (!project_state_.facade || !project_state_.analyzed)
-            throw RpcError{-32001, "Analyze the project before generating function source."};
-
-        telemetry::Span span{"source.function.materialize", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "source"};
-        span.attribute("recode.source.materialization.scope", "single_function");
-        try {
-            // A targeted editor request uses the interactive decompiler path and publishes this function immediately;
-            // the project-wide source worker may continue filling the rest of the tree at background priority.
-            const auto& artifact = generated_function_artifact(*function);
-            const auto generated_root = std::filesystem::path{project_state_.descriptor.rootPath} / "recode";
-            const auto source_relative =
-                source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp");
-            const auto header_relative =
-                source::GeneratedSourceRepository::function_source_relative_path(*function, ".h");
-            const auto source_path = generated_root / source_relative;
-            const auto header_path = generated_root / header_relative;
-            std::error_code source_error;
-            source::GeneratedSourceRepository::write_generated(source_path, artifact.source, source_error);
-            if (source_error)
-                throw RpcError{-32001, "Unable to materialize generated function source: " + source_error.message()};
-            std::error_code header_error;
-            source::GeneratedSourceRepository::write_generated(
-                header_path, generated_function_header(*function, artifact.source, artifact.signature), header_error);
-            if (header_error)
-                throw RpcError{-32001, "Unable to materialize generated function header: " + header_error.message()};
-
-            source_state_.materialized_function_ids.insert(entity_id);
-            span.attribute("recode.source.materialization.file_count", std::int64_t{2});
-            span.result("materialized");
-            telemetry::log(telemetry::Severity::info, "source",
-                           "Generated source for one selected function is ready",
-                           std::array{telemetry::Field{"recode.source.materialization.scope",
-                                                       std::string{"single_function"}},
-                                      telemetry::Field{"recode.source.materialization.file_count",
-                                                       std::int64_t{2}}});
-            return object({{"entityId", entity_id},
-                           {"changedFiles", JsonValue::Array{source_relative.generic_string(),
-                                                             header_relative.generic_string()}},
-                           {"removedFiles", JsonValue::Array{}},
-                           {"invalidatedFiles", JsonValue::Array{}},
-                           {"sourceVersion", static_cast<std::int64_t>(source_version())}});
-        } catch (const std::exception&) {
-            span.fail("Selected function source could not be materialized");
-            throw;
-        }
-    }
-
-    /// Builds a lock-scoped context and delegates generated-source edits to the mutation coordinator.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    /// @param operation P-code operation or JSON operation value to inspect.
-    [[nodiscard]] JsonValue source_mutation(const JsonValue& params, std::string_view operation) {
-        return source::SourceMutationCoordinator::apply(
-            params, operation,
-            source::SourceMutationContext{
-                .facade = project_state_.facade,
-                .project_id = project_state_.descriptor.id,
-                .functions = query_state_.functions,
-                .variable_renames = source_state_.variable_renames,
-                .global_renames = source_state_.global_renames,
-                .function_renames = source_state_.function_renames,
-                .global_symbol_names = source_state_.global_symbol_names,
-                .parameter_symbol_names = source_state_.parameter_symbol_names,
-                .local_symbol_names = source_state_.local_symbol_names,
-                .global_type_overrides = source_state_.global_type_overrides,
-                .local_type_overrides = source_state_.local_type_overrides,
-                .local_variable_type_bindings = source_state_.local_variable_type_bindings,
-                .local_type_signature_overrides = source_state_.local_type_signature_overrides,
-                .source_revision = source_state_.source_revision,
-                .repository = source_state_.repository,
-                .refresh_model = [this](bool preserve_source_artifacts) { refresh_model(preserve_source_artifacts); },
-                .invalidate_function_source_artifacts =
-                    [this](std::string_view function_id) { invalidate_function_source_artifacts(function_id); },
-                .materialize_function_source = [this](std::string_view function_id) {
-                    // Local type edits must publish their affected function without waiting for the project worker.
-                    return refresh_source_entity(object({{"entityId", std::string{function_id}}}));
-                },
-                .generated_function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
-                    return generated_function_artifact(function);
-                },
-                .function_signature_for_source =
-                    [this](const auto& function, std::string_view source_text) {
-                        return function_signature_for_source(function, source_text);
-                    },
-                .build_type_mutation_result =
-                    [this](std::string entity_id, std::uint64_t revision, std::string affected_type_id) {
-                        return type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
-                    },
-                .integer_bitfield_type_width =
-                    [this](std::string_view type_id, std::set<std::string>& active_types) {
-                        return type_rpc_service().integer_bitfield_type_width(type_id, active_types);
-                    },
-                .source_version = [this] { return source_version(); },
-                .source_tree = [this] { return source_tree(); },
-                .source_artifact_cache_key =
-                    [this](const auto& function) { return source_artifact_cache_key(function); },
-                .find_identifier = [](std::string_view text, std::string_view identifier,
-                                      std::size_t start) { return find_identifier(text, identifier, start); }});
-    }
-    /// Converts a canonical type kind to the frontend wire spelling.
-    /// @param kind Data-type category to serialize for the RPC response.
-    [[nodiscard]] static std::string type_wire_kind(core::DataTypeKind kind) {
-        return TypeRendering::wire_kind(kind);
-    }
-
-    /// Finds one complete identifier token without matching a substring inside another identifier.
-    /// @param line Source line or log line to process.
-    /// @param token Cancellation token or authentication token associated with the operation.
-    /// @param start The start input used to identify or retrieve the requested value.
-    [[nodiscard]] static std::optional<std::size_t> find_identifier(std::string_view line, std::string_view token,
-                                                                    std::size_t start = 0) {
-        return TypeRendering::find_identifier(line, token, start);
-    }
-
-    /// Resolves a stable data-type ID to the unparenthesized spelling emitted in generated source.
-    /// @param id Stable identity of the item to look up or change.
-    [[nodiscard]] std::string source_type_spelling_for_id(std::string_view id) const {
-        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
-        };
-        return TypeRendering::source_spelling(id, resolver);
-    }
-
-    /// Produces a valid C++ declarator for arrays and pointers while preserving the caller's stable source name.
-    /// @param id Stable ID of the data type being declared.
-    /// @param declarator Name or abstract declarator to place in the generated declaration.
-    /// @return A C++ declaration such as `uint32_t values[4]` or `uint32_t (*pointer)[4]`.
-    [[nodiscard]] std::string source_type_declaration_for_id(std::string_view id, std::string declarator) const {
-        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
-        };
-        return TypeRendering::source_declaration(id, std::move(declarator), resolver);
-    }
-
-    /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
-    /// @param id Stable identity of the item to look up or change.
-    [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
-        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
-            return project_state_.facade ? project_state_.facade->query()->data_type(type_id) : std::nullopt;
-        };
-        return TypeRendering::display_name(id, resolver);
-    }
-
-    /// Converts a canonical generated-file binding to its complete wire DTO.
-    /// Builds the type service with the current project and narrow rendering/source-tree callbacks.
-    [[nodiscard]] TypeRpcService type_rpc_service() {
-        return TypeRpcService{TypeRpcContext{
-            project_state_.facade, project_state_.descriptor.rootPath, listing_state_.marker_sequence,
-            [this](std::string_view id) { return type_name_for_id(id); },
-            [this](std::string_view id) { return entity_last_modified(id); }, [this] { return source_tree(); },
-            [this](std::string_view id) { invalidate_function_source_artifacts_for_type(id); }}};
-    }
-
-    /// Shapes source-mutation responses through the type service's shared impact and DTO mapping.
-    /// @param entity_id Stable identity of the project entity to inspect or update.
-    /// @param revision Project revision associated with the requested operation.
-    /// @param affected_type_id Stable identity of the data type affected by the mutation.
-    [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
-                                                 std::string affected_type_id = {}) {
-        return type_rpc_service().type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
-    }
-
-    /// Validates an image ID parameter against the loaded image.
-    /// @param params JSON-RPC parameter object supplied by the caller.
-    void validate_image(const JsonValue& params) const {
-        if (required_string(params, "imageId") != query_state_.image_id)
-            throw RpcError{-32602, "Unknown image ID"};
-    }
-
     /// Lowercases ASCII search text deterministically.
     /// @param value ASCII search text to normalize to lowercase.
     [[nodiscard]] static std::string lower(std::string value) {
@@ -6746,159 +5489,31 @@ private:
         return value;
     }
 
-    /// Returns the first projected instruction address or zero for an empty image.
+    /// Returns the first projected listing address, including the PE headers row, or zero for an empty image.
     [[nodiscard]] std::string first_address() const {
         return query_state_.listing_rows.empty()
                    ? "0x0"
                    : address_string(listing_row_address(query_state_.listing_rows.front(), query_state_.functions,
-                                                        query_state_.instructions, query_state_.symbols));
+                                                        query_state_.instructions, query_state_.symbols,
+                                                        query_state_.memory_regions));
     }
 
-    /// Returns the last projected instruction address or zero for an empty image.
+    /// Returns the last mapped PE address even when no decoded row reaches that region's final byte.
     [[nodiscard]] std::string last_address() const {
-        return query_state_.listing_rows.empty()
-                   ? "0x0"
-                   : address_string(listing_row_address(query_state_.listing_rows.back(), query_state_.functions,
-                                                        query_state_.instructions, query_state_.symbols));
+        // PE regions define the mapped image extent even when later rows belong to another address space.
+        if (!query_state_.memory_regions.empty()) {
+            const auto last_region = std::ranges::max_element(
+                query_state_.memory_regions, {}, [](const auto& region) { return region.range.end; });
+            return address_string(last_region->range.end);
+        }
+        if (query_state_.listing_rows.empty())
+            return "0x0";
+        return address_string(listing_row_address(query_state_.listing_rows.back(), query_state_.functions,
+                                                  query_state_.instructions, query_state_.symbols,
+                                                  query_state_.memory_regions));
     }
 
-    /// Returns a monotonic generated-source version that advances for canonical project revisions and process-local
-    /// source overlays. Adding the local counter ensures an overlay still invalidates the manifest when the project
-    /// already has a numerically larger persisted revision.
-    [[nodiscard]] std::uint64_t source_version() const {
-        const auto canonical =
-            project_state_.facade ? project_state_.facade->query()->current_revision().value : std::uint64_t{};
-        const auto maximum = std::numeric_limits<std::uint64_t>::max();
-        if (source_state_.source_revision > maximum - canonical)
-            return maximum;
-        return canonical + source_state_.source_revision;
-    }
-
-    /// Stores the frontend project identity while the runtime facade owns project resources.
-    struct Descriptor final {
-        /// Identity of the project described by this descriptor.
-        std::string id;
-        /// Project name shown to clients while this project is open.
-        std::string name;
-        /// Absolute or workspace-relative directory containing the project files.
-        std::string rootPath;
-        /// Configured path of the primary binary loaded for the project.
-        std::string binaryPath;
-        /// Processor architecture identifier reported for the primary binary.
-        std::string architecture;
-        /// Compiler specification used to interpret calling conventions and storage.
-        std::string compiler;
-        /// Explicit opt-in fixture profile; empty for ordinary user projects.
-        std::string fixtureProfile;
-        /// Whether initial analysis has completed for the current project revision.
-        bool analysisComplete{};
-    };
-
-    /// Groups project lifecycle values that are replaced or cleared together after open and close transitions.
-    struct ProjectLifecycleState final {
-        /// Public API facade through which project operations are invoked.
-        std::shared_ptr<api::ProjectFacade> facade;
-        /// Analyzer metadata used to select and schedule the implementation.
-        Descriptor descriptor;
-        /// Last cleanup diagnostic retained after a project close failure.
-        std::string cleanup_error;
-        /// Whether the current project has completed its initial analysis pass.
-        bool analyzed{};
-    };
-
-    /// Keeps canonical query snapshots and their address indexes coherent under the backend request lock.
-    struct QueryIndexState final {
-        /// Projected function records owned or indexed by this value.
-        std::vector<core::FunctionSnapshot> functions;
-        /// Decoded instructions that make up the represented function or range.
-        std::vector<core::Instruction> instructions;
-        /// Canonical symbol snapshots indexed by name and address for RPC queries.
-        std::vector<core::Symbol> symbols;
-        /// Projected listing rows returned for the requested range.
-        std::vector<ListingRow> listing_rows;
-        /// Instruction locations indexed for listing lookup.
-        std::vector<std::size_t> instruction_positions;
-        /// Map from function entry addresses to their positions in the function vector.
-        std::map<core::Address, std::size_t> function_index_by_entry;
-        /// Map from instruction addresses to their positions in the instruction vector.
-        std::map<core::Address, std::size_t> instruction_index_by_address;
-        /// Mapping from function identities to their listing instruction positions.
-        std::vector<std::vector<std::size_t>> function_instruction_indices;
-        /// Identity of the binary image loaded into the project.
-        std::string image_id{"no-image"};
-        /// Preferred image base recorded for this query index state.
-        std::uint64_t preferred_image_base{};
-        /// Cached instruction p-code responses indexed by address text.
-        mutable std::map<std::string, JsonValue::Array> instruction_pcode_cache;
-        /// Cache-key insertion order used to evict the oldest instruction p-code response.
-        mutable std::deque<std::string> instruction_pcode_cache_order;
-    };
-
-    /// Owns UI-facing listing markers, settings, and stable service timestamps independently of canonical facts.
-    struct ListingPresentationState final {
-        /// UI bookmark markers retained independently of canonical project facts.
-        JsonValue::Array bookmarks;
-        /// Breakpoint definitions owned by the session.
-        JsonValue::Array breakpoints;
-        /// Listing display settings exposed by the frontend.
-        JsonValue settings{ListingRpcService::default_settings()};
-        /// Version of listing state associated with this snapshot.
-        std::uint64_t listing_version{};
-        /// Sequence number used to identify the active marker update.
-        std::uint64_t marker_sequence{};
-        /// Service timestamp recorded for this listing presentation state.
-        std::uint64_t service_timestamp{};
-    };
-
-    /// Owns process-local naming overlays and generated source artifacts layered over canonical project data.
-    struct SourcePresentationState final {
-        /// Generated-source repository that owns artifact caching and lookup.
-        GeneratedSourceRepository repository;
-        /// User-selected function names indexed by function identity.
-        std::map<std::string, std::pair<std::string, std::string>> function_renames;
-        /// Name overrides applied to variables in generated function sources.
-        std::map<std::string, std::pair<std::string, std::string>> variable_renames;
-        /// User-selected global names indexed by symbol identity.
-        std::map<std::string, std::pair<std::string, std::string>> global_renames;
-        /// User-selected source types indexed by symbol identity.
-        std::map<std::string, std::string> global_type_overrides;
-        /// User-selected source types indexed by stable function-scoped local identity.
-        std::map<std::string, std::string> local_type_overrides;
-        /// User-selected local variables with the mapped storage and type sent to native decompilation.
-        std::map<std::string, core::VariableDescription> local_variable_type_bindings;
-        /// Function ABI inferred before local type locks, reused to keep native casts and declarations stable.
-        std::map<std::string, core::FunctionSignature> local_type_signature_overrides;
-        /// Resolved global names indexed by symbol identity.
-        mutable std::map<std::string, std::string> global_symbol_names;
-        /// Stable symbol names assigned to function parameters.
-        mutable std::map<std::string, std::string> parameter_symbol_names;
-        /// Stable symbol names assigned to function locals.
-        mutable std::map<std::string, std::string> local_symbol_names;
-        /// Revision from which the generated source was produced.
-        std::uint64_t source_revision{};
-        /// Project identity for which the current asynchronous function-source generation is running.
-        std::string generation_project_id;
-        /// True while the background worker is producing functions for the current project revision.
-        bool generation_pending{};
-        /// True once every function for the current source version was attempted.
-        bool generation_complete{};
-        /// True while the source-generation worker still owns a batch, including cancellation between projects.
-        bool generation_worker_running{};
-        /// Monotonic token preventing a stale project worker from publishing into a replacement project.
-        std::uint64_t generation_epoch{};
-        /// Canonical source version associated with the current generation status.
-        std::uint64_t generation_source_version{};
-        /// Number of functions whose source and header have been materialized.
-        std::size_t generation_completed_functions{};
-        /// Number of functions scheduled for the current generation pass.
-        std::size_t generation_total_functions{};
-        /// One bounded repair pass for cache entries lost during concurrent project refreshes.
-        std::size_t generation_repair_attempts{};
-        /// Failures retained so callers can distinguish partial output from active generation.
-        std::vector<source::SourceTreeGenerationError> generation_errors;
-        /// Function source/header pairs already published in the current source revision.
-        std::set<std::string> materialized_function_ids;
-    };
+    /// State bundles are shared with endpoint collaborators without transferring their ownership.
 
     /// Immutable startup policy for automatic full-source generation.
     source::FunctionGenerationConfiguration function_generation_configuration_;
@@ -6908,24 +5523,30 @@ private:
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.
     TraceRecordingCoordinator trace_recording_;
-    /// Process-local read-epoch leases shared across temporary per-request RPC service values.
-    std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases_;
     /// Transport callback for best-effort analysis lifecycle updates.
     std::function<void(JsonValue)> analysis_progress_publisher_;
+    /// Transport callback for migration phases, per-family counters, and terminal outcomes.
+    std::function<void(JsonValue)> migration_progress_publisher_;
     /// Current project lifecycle and facade state.
-    ProjectLifecycleState project_state_;
+    service::BackendProjectState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.
-    QueryIndexState query_state_;
+    service::BackendQueryState query_state_;
     /// Frontend listing markers and display settings.
-    ListingPresentationState listing_state_;
+    service::BackendListingState listing_state_;
     /// Generated-source repository and process-local naming overlays.
-    SourcePresentationState source_state_;
+    service::BackendSourceState source_state_;
     /// Mutex that protects the associated mutable state from concurrent access.
     /// Serializes RPC lifecycles while a project transition releases the state mutex to drain background work.
     mutable std::mutex request_mutex_;
     mutable std::mutex mutex_;
+    /// Counts lock-held RPCs awaiting decompiler workers so output publishers can break state-lock cycles safely.
+    std::atomic_uint32_t queued_task_waiters_{};
+    /// Serializes task callbacks that publish generated-source cache and files concurrently.
+    std::mutex source_publication_mutex_;
     /// Background worker for generated function sources; decompilation runs without the backend request lock.
     std::jthread source_generation_worker_;
+    /// Persistent generated-source adapter; its worker captures remain valid until backend shutdown.
+    service::BackendSourceRpcService source_rpc_;
 };
 
 } // namespace recode::runtime::rpc

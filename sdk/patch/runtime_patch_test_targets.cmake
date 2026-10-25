@@ -28,10 +28,13 @@ if(RECODE_BUILD_RUNTIME_PATCH_TESTS)
     )
     target_compile_features(ReCodePatchSnapshotTests PRIVATE cxx_std_23)
     target_compile_definitions(ReCodePatchSnapshotTests PRIVATE UNICODE _UNICODE)
-    # The shared workflow preset uses Release for vcpkg compatibility, so opt this isolated executable into
-    # unoptimized MSVC source/debug information without changing the injected DLL or normal user targets.
-    target_compile_options(ReCodePatchSnapshotTests PRIVATE /Zi /Od /Ob0 /Oy-)
-    target_link_options(ReCodePatchSnapshotTests PRIVATE /DEBUG:FULL)
+    # The shared workflow preset uses Release for vcpkg compatibility, so keep this isolated executable unoptimized
+    # without changing the injected DLL or normal user targets. PDB-dependent symbol data is opt-in per build.
+    target_compile_options(ReCodePatchSnapshotTests PRIVATE /Od /Ob0 /Oy-)
+    if(NOT RECODE_DISABLE_PDB)
+        target_compile_options(ReCodePatchSnapshotTests PRIVATE /Zi)
+        target_link_options(ReCodePatchSnapshotTests PRIVATE /DEBUG:FULL)
+    endif()
     set_target_properties(ReCodePatchSnapshotTests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${RECODE_ROOT}/build/bin/tests"
         PDB_OUTPUT_DIRECTORY "${RECODE_ROOT}/build/bin/tests"

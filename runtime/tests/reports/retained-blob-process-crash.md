@@ -8,9 +8,9 @@ A child process is terminated without stack unwinding after a retained payload h
 
 | Blob boundary | Child exit | Files before retry | Revision before retry | Retry revision | Reference-frame bytes | Files after retry | Payload replay |
 |---|---:|---:|---:|---:|---:|---:|---|
-| after_temp_flush | 86 | 1 | 1 | 2 | 366 | 2 | exact |
-| before_atomic_rename | 86 | 1 | 1 | 2 | 366 | 2 | exact |
-| after_atomic_rename | 86 | 1 | 1 | 2 | 366 | 1 | exact |
+| after_temp_flush | 86 | 1 | 1 | 2 | 368 | 2 | exact |
+| before_atomic_rename | 86 | 1 | 1 | 2 | 368 | 2 | exact |
+| after_atomic_rename | 86 | 1 | 1 | 2 | 368 | 1 | exact |
 
 ## Invariant and oracle results
 

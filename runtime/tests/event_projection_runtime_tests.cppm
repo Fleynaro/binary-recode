@@ -1,0 +1,2659 @@
+// Module purpose: Verifies committed event replay, listing and symbol projection identity, and stable project-query snapshots.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.runtime.tests.event_projection;
+
+import recode.runtime.tests;
+import recode.core;
+import recode.runtime.event_bus;
+import recode.runtime.event_store.log;
+import recode.runtime.event_store.codec;
+import recode.runtime.analysis.coalescer;
+import recode.runtime.analysis.registry;
+import recode.runtime.analysis.scheduler;
+import recode.runtime.analysis.read_set_currentness;
+import recode.runtime.projections.coordinator;
+import recode.runtime.projections.software_model;
+import recode.runtime.projections.software_model.query;
+import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.sqlite_entity_query;
+import recode.runtime.storage.format_versions;
+import recode.runtime.storage.projection;
+import recode.runtime.storage.listing.instruction_chunk;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
+import recode.runtime.storage.objects.store;
+import recode.runtime.storage.retained_blob_store;
+import recode.observability.telemetry;
+import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
+import recode.test_report_snapshots;
+import std;
+namespace recode::runtime::tests {
+namespace {
+
+namespace telemetry = recode::observability::telemetry;
+namespace format_versions = recode::runtime::storage::format_versions;
+
+/// Verifies projection replay rejects unregistered event families and superseded payload versions before changing
+/// the visible revision, so unsupported history cannot be mistaken for a complete but empty rebuild.
+TEST(RuntimeInfrastructureTest, SoftwareProjectionRejectsUnsupportedActiveEventSchemas) {
+    const core::ProjectId project{"unsupported-event-schema-project"};
+    const core::CorrelationId correlation{"unsupported-event-schema-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const std::array unsupported_events{
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "future_family", "future-aggregate", "FutureEventChanged", 1U,
+                                     correlation, std::nullopt, "runtime-test", "future-event-key", "value=1;"},
+            1U, "future-event-schema"),
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "project", project.value(), "ProjectCreated", 0U, correlation,
+                                     std::nullopt, "runtime-test", "old-project-event-key", ""},
+            2U, "old-project-event-schema"),
+    };
+
+    for (const auto& event : unsupported_events) {
+        const auto applied = projection->apply(event);
+        ASSERT_FALSE(applied);
+        EXPECT_EQ(applied.error().code, core::DiagnosticCode::unsupported);
+        EXPECT_NE(applied.error().remediation.find("primary inputs"), std::string::npos);
+        EXPECT_EQ(projection->checkpoint().value, 0U);
+    }
+}
+
+/// Confirms a self-unsubscribe during one envelope stops delivery before the next envelope in the same batch.
+TEST(RuntimeInfrastructureTest, EventBusUnsubscribeTakesEffectWithinPublishedBatch) {
+    const core::ProjectId project{"event-bus-unsubscribe-project"};
+    const core::CorrelationId correlation{"event-bus-unsubscribe-correlation"};
+    auto bus = std::make_shared<event_bus::EventBus>();
+    std::size_t delivery_count{};
+    core::contracts::SubscriptionId subscription{};
+    // The first callback removes its own subscription so the second envelope must observe the updated registry.
+    subscription = bus->subscribe(project, [&](const core::events::EventEnvelope&) {
+        ++delivery_count;
+        bus->unsubscribe(subscription);
+    });
+    const std::array events{
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "test", "first", "TestStateChanged", 1U, correlation, std::nullopt,
+                                     "runtime-test", "event-bus-first-key", "first"},
+            1U, "event-bus-first"),
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "test", "second", "TestStateChanged", 1U, correlation, std::nullopt,
+                                     "runtime-test", "event-bus-second-key", "second"},
+            2U, "event-bus-second"),
+    };
+
+    const auto published = bus->publish(events);
+    ASSERT_TRUE(published);
+    EXPECT_EQ(delivery_count, 1U);
+}
+
+/// Verifies later instruction snapshots replace one listing row while exact retries remain idempotent through replay.
+TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
+    const auto directory = temporary_project_path("replay");
+    const core::ProjectId project{"replay-project"};
+    const core::CorrelationId correlation{"correlation-1"};
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"instruction-1"}, {core::AddressSpaceId{"ram"}, 0x140001000}};
+    instruction.length = 1;
+    instruction.mnemonic = "ret";
+    instruction.assembly = "ret";
+    instruction.provenance = "sleigh";
+    const auto draft = core::events::listing_state_changed(project, instruction, correlation);
+    const auto committed = coordinator.commit(project, std::span{&draft, 1});
+    ASSERT_TRUE(committed);
+    ASSERT_EQ(projection->instructions().size(), 1U);
+
+    // Re-analysis can change decoded facts and provenance for the same entity, so both updates need distinct keys.
+    auto updated_instruction = instruction;
+    updated_instruction.mnemonic = "mov";
+    updated_instruction.assembly = "mov rax, rbx";
+    const auto updated_draft = core::events::listing_state_changed(project, updated_instruction, correlation);
+    EXPECT_NE(draft.idempotency_key, updated_draft.idempotency_key);
+    const auto updated_commit = coordinator.commit(project, std::span{&updated_draft, 1});
+    ASSERT_TRUE(updated_commit);
+    EXPECT_EQ(projection->instructions().front().mnemonic, "mov");
+
+    updated_instruction.provenance = "legacy-analyzer";
+    const core::CorrelationId analysis_correlation{"correlation-2"};
+    const auto redecoded_draft = core::events::listing_state_changed(project, updated_instruction, analysis_correlation);
+    EXPECT_NE(updated_draft.idempotency_key, redecoded_draft.idempotency_key);
+    const auto redecoded_commit = coordinator.commit(project, std::span{&redecoded_draft, 1});
+    ASSERT_TRUE(redecoded_commit);
+    const auto duplicate_retry = coordinator.commit(project, std::span{&redecoded_draft, 1});
+    ASSERT_TRUE(duplicate_retry);
+    EXPECT_EQ(duplicate_retry->committed_revision, redecoded_commit->committed_revision);
+    EXPECT_EQ(projection->instructions().front().provenance, "legacy-analyzer");
+
+    auto reopened = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(reopened);
+    auto rebuilt = std::make_shared<projections::SoftwareModelProjection>(project);
+    // Read from the first event sequence so replay includes each snapshot version in history.
+    const auto stream = (*reopened)->read(project, core::Revision{1});
+    ASSERT_TRUE(stream);
+    ASSERT_EQ(stream->events.size(), 3U);
+    ASSERT_TRUE(rebuilt->rebuild(stream->events));
+    ASSERT_EQ(rebuilt->instructions().size(), 1U);
+    EXPECT_EQ(rebuilt->instructions().front().mnemonic, "mov");
+    EXPECT_EQ(rebuilt->instructions().front().provenance, "legacy-analyzer");
+    EXPECT_EQ(rebuilt->checkpoint(), projection->checkpoint());
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies one SQLite projection batch advances one checkpoint, reuses its fixed SQL set, and emits no row-level spans.
+TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetry) {
+    constexpr std::size_t batch_size{8U};
+    const auto directory = temporary_project_path("sqlite-batch-aggregate");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"sqlite-batch-aggregate-project"};
+    const core::CorrelationId correlation{"sqlite-batch-aggregate-correlation"};
+    storage::SqliteProjectionStore projection_store{database_path};
+    ASSERT_TRUE(projection_store.open(project));
+
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(batch_size);
+    for (std::size_t index = 0U; index < batch_size; ++index) {
+        events.push_back(make_projection_test_envelope(
+            core::events::project_created(project, correlation), index + 1U,
+            "sqlite-batch-aggregate-event-" + std::to_string(index)));
+    }
+
+    std::size_t captured_span_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto persisted = projection_store.persist_batch(events);
+        ASSERT_TRUE(persisted);
+        captured_span_count = captured_spans.spans().size();
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(captured_span_count, 3U);
+
+    const auto statistics = projection_store.statement_statistics();
+    // The project-created batch reuses five prepared statements instead of preparing SQL once per event.
+    EXPECT_EQ(statistics.execution_calls, 33U);
+    EXPECT_EQ(statistics.preparations, 5U);
+    EXPECT_EQ(statistics.cache_hits, 28U);
+    EXPECT_EQ(statistics.failure_count, 0U);
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader);
+    const auto checkpoint = (*reader)->scalar_u64(
+        "SELECT sequence FROM projection_checkpoint WHERE project_id='sqlite-batch-aggregate-project';");
+    ASSERT_TRUE(checkpoint);
+    EXPECT_EQ(*checkpoint, batch_size);
+    for (const auto& table : {"applied_events", "event_history", "event_history_fts_v2_keys",
+                              "event_history_fts_v2"}) {
+        const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
+        ASSERT_TRUE(count) << table;
+        EXPECT_EQ(*count, batch_size) << table;
+    }
+    const auto redundant_payload_table = (*reader)->scalar_u64(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='projection_events';");
+    ASSERT_TRUE(redundant_payload_table);
+    EXPECT_EQ(*redundant_payload_table, 0U);
+}
+
+/// Forces a projection insert to fail after earlier cached writes and verifies SQLite rolls the whole batch back.
+TEST(RuntimeInfrastructureTest, SqliteProjectionBatchFailureRollsBackEveryPriorWrite) {
+    const auto directory = temporary_project_path("sqlite-batch-rollback");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"sqlite-batch-rollback-project"};
+    const core::CorrelationId correlation{"sqlite-batch-rollback-correlation"};
+    storage::SqliteProjectionStore projection_store{database_path};
+    ASSERT_TRUE(projection_store.open(project));
+    const auto fault_connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(fault_connection);
+    ASSERT_TRUE((*fault_connection)->execute(
+        "CREATE TRIGGER fail_second_event BEFORE INSERT ON event_history "
+        "WHEN NEW.event_id='sqlite-t04-injected-failure' BEGIN "
+        "SELECT RAISE(ABORT,'injected failure after prior cached writes'); END;"));
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"sqlite-t04-instruction"},
+                                           {core::AddressSpaceId{"ram"}, 0x1000U}};
+    instruction.length = 1U;
+    instruction.mnemonic = "ret";
+    instruction.assembly = "ret";
+    instruction.provenance = "test";
+    const std::array events{
+        make_projection_test_envelope(core::events::listing_state_changed(project, instruction, correlation), 1U,
+                                      "sqlite-t04-first-event"),
+        make_projection_test_envelope(core::events::project_created(project, correlation), 2U,
+                                      "sqlite-t04-injected-failure"),
+    };
+    std::size_t captured_span_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto persisted = projection_store.persist_batch(events);
+        ASSERT_FALSE(persisted);
+        captured_span_count = captured_spans.spans().size();
+        EXPECT_NE(persisted.error().message.find("injected failure"), std::string::npos);
+    }
+    EXPECT_EQ(captured_span_count, 4U);
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader);
+    for (const auto& table : {"applied_events", "event_history", "event_history_fts_v2_keys",
+                              "event_history_fts_v2", "instructions", "references_projection"}) {
+        const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
+        ASSERT_TRUE(count) << table;
+        EXPECT_EQ(*count, 0U) << table;
+    }
+    const auto checkpoint = (*reader)->query_text_rows(
+        "SELECT sequence FROM projection_checkpoint WHERE project_id='sqlite-batch-rollback-project';");
+    ASSERT_TRUE(checkpoint);
+    EXPECT_TRUE(checkpoint->empty());
+}
+
+/// Confirms exact instruction snapshots retry idempotently while changed decode facts can update the same entity.
+TEST(RuntimeInfrastructureTest, ListingStateChangesAllowDistinctSnapshotsForSameInstructionEntity) {
+    const auto directory = temporary_project_path("listing-snapshots");
+    const core::ProjectId project{"listing-snapshot-project"};
+    core::Instruction instruction;
+    instruction.key =
+        core::InstructionKey{core::EntityId{"instruction-140001000"}, {core::AddressSpaceId{"ram"}, 0x140001000U}};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.assembly = "nop";
+    instruction.provenance = "legacy-analyzer";
+
+    const auto first = core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-one"});
+    const auto identical_retry =
+        core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-retry"});
+    EXPECT_EQ(first.idempotency_key, identical_retry.idempotency_key);
+
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+    ASSERT_TRUE(coordinator.commit(project, std::span{&first, 1U}));
+
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    instruction.mnemonic = "int3";
+    instruction.assembly = "int3";
+    const auto changed = core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-two"});
+    EXPECT_NE(first.idempotency_key, changed.idempotency_key);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&changed, 1U}));
+
+    const auto current_instruction = projection->instruction_at(instruction.key.address);
+    ASSERT_TRUE(current_instruction);
+    EXPECT_EQ(current_instruction->mnemonic, "int3");
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies typed-data candidates coexist with code and retain facts, tombstones, and complete memory-range identity.
+/// Both projected range endpoints must preserve their address space so listing traversal can validate mapped bytes.
+TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTombstones) {
+    const auto directory = temporary_project_path("typed-data-candidates");
+    const core::ProjectId project{"typed-data-candidates-project"};
+    const core::CorrelationId correlation{"typed-data-candidates-correlation"};
+    auto event_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(event_log) << (event_log ? "" : event_log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*event_log, projection, projection_store, bus};
+
+    core::DataObject unknown_value;
+    unknown_value.id = core::EntityId{"typed-data-candidate-a"};
+    unknown_value.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x2000U},
+                                             core::Address{core::AddressSpaceId{"ram"}, 0x2003U}};
+    unknown_value.type_state = core::FactState::unknown;
+    unknown_value.value_state = core::FactState::present;
+    unknown_value.value = "removed_runtime_marker";
+    unknown_value.display = "removed marker";
+    unknown_value.string_value = true;
+    unknown_value.selection = core::CandidateSelectionState::candidate;
+    core::DataObject selected_value;
+    selected_value.id = core::EntityId{"typed-data-candidate-b"};
+    selected_value.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x2002U},
+                                              core::Address{core::AddressSpaceId{"ram"}, 0x2005U}};
+    selected_value.type_state = core::FactState::present;
+    selected_value.type = core::DataTypeId{"u32"};
+    selected_value.value_state = core::FactState::unavailable;
+    selected_value.display = "u32";
+    selected_value.selection = core::CandidateSelectionState::selected;
+    core::MemoryRegion region;
+    region.id = core::EntityId{"typed-data-candidate-region"};
+    region.range = core::AddressRange{core::Address{core::AddressSpaceId{"ram"}, 0x2000U},
+                                      core::Address{core::AddressSpaceId{"ram"}, 0x2fffU}};
+    region.name = "initialized-image-data";
+    region.initialized = true;
+    region.headers = true;
+    region.file_backed = true;
+    region.artifact_range = std::pair<std::uint64_t, std::uint64_t>{0x2000U, 0x1000U};
+    region.artifact_range_state = core::FactState::present;
+    region.provenance = "primary-image-loader";
+    core::Instruction overlapping_code;
+    overlapping_code.key = core::InstructionKey{core::EntityId{"typed-data-overlap-code"},
+                                                core::Address{core::AddressSpaceId{"ram"}, 0x2002U}};
+    overlapping_code.length = 1U;
+    overlapping_code.mnemonic = "nop";
+    overlapping_code.assembly = "nop";
+    overlapping_code.architecture = "x86-64";
+    overlapping_code.provenance = "decoder";
+    const std::array candidate_events{
+        core::events::data_object_state_changed(project, unknown_value, correlation),
+        core::events::data_object_state_changed(project, selected_value, correlation),
+        core::events::memory_state_changed(project, region, correlation),
+        core::events::listing_state_changed(project, overlapping_code, correlation)};
+    const auto candidates_committed = coordinator.commit(project, std::span{candidate_events});
+    ASSERT_TRUE(candidates_committed) << (candidates_committed ? "" : candidates_committed.error().message);
+
+    const auto page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::data_objects}, 0U, 8U);
+    ASSERT_TRUE(page) << (page ? "" : page.error().message);
+    ASSERT_EQ(page->total_count, 2U);
+    const auto* rows = std::get_if<std::vector<core::DataObject>>(&page->rows);
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->size(), 2U);
+    EXPECT_EQ((*rows)[0].range.start.offset, 0x2000U);
+    EXPECT_EQ((*rows)[1].range.start.offset, 0x2002U);
+    EXPECT_EQ((*rows)[0].type_state, core::FactState::unknown);
+    EXPECT_EQ((*rows)[0].value_state, core::FactState::present);
+    EXPECT_EQ((*rows)[1].type, core::DataTypeId{"u32"});
+    EXPECT_EQ((*rows)[1].value_state, core::FactState::unavailable);
+    EXPECT_EQ((*rows)[1].selection, core::CandidateSelectionState::selected);
+
+    // Query stored content and display text separately to prove both external-content FTS columns stay searchable.
+    const auto string_connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(string_connection) << (string_connection ? "" : string_connection.error().message);
+    storage::SqliteEntityQuery string_query{*string_connection, *event_log, project, projection->current_revision()};
+    core::contracts::ProjectModelStringTextSearchRequest string_search_request{
+        .query = "removed_runtime_marker", .limit = 5U};
+    telemetry::SpanCaptureScope string_search_spans;
+    const auto string_search = string_query.string_text_search_page(string_search_request);
+    ASSERT_TRUE(string_search) << (string_search ? "" : string_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(string_search_request, *string_search));
+    ASSERT_EQ(string_search->total_count, 1U);
+    ASSERT_EQ(string_search->matches.size(), 1U);
+    EXPECT_EQ(string_search->matches.front().entity_id, unknown_value.id.value());
+    EXPECT_EQ(string_search->matches.front().name, unknown_value.display);
+    EXPECT_EQ(string_search->matches.front().address, unknown_value.range.start.offset);
+    auto display_search_request = string_search_request;
+    display_search_request.query = "removed marker";
+    const auto display_search = string_query.string_text_search_page(display_search_request);
+    ASSERT_TRUE(display_search) << (display_search ? "" : display_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(display_search_request, *display_search));
+    ASSERT_EQ(display_search->total_count, 1U);
+    EXPECT_EQ(display_search->matches.front().entity_id, unknown_value.id.value());
+    const auto string_search_span_count = std::ranges::count_if(string_search_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.string_text_search";
+    });
+    EXPECT_EQ(string_search_span_count, 2U);
+    const auto memory_regions = projection->memory_regions();
+    ASSERT_EQ(memory_regions.size(), 1U);
+    EXPECT_EQ(memory_regions.front().range.start.space.name(), "ram");
+    EXPECT_EQ(memory_regions.front().range.end.space.name(), "ram");
+    EXPECT_EQ(memory_regions.front().range.start.offset, region.range.start.offset);
+    EXPECT_EQ(memory_regions.front().range.end.offset, region.range.end.offset);
+    EXPECT_TRUE(memory_regions.front().initialized);
+    EXPECT_TRUE(memory_regions.front().headers);
+    EXPECT_TRUE(memory_regions.front().file_backed);
+    EXPECT_EQ(memory_regions.front().artifact_range, region.artifact_range);
+    EXPECT_EQ(memory_regions.front().provenance, "primary-image-loader");
+    const auto current_code = projection->instruction_at(overlapping_code.key.address);
+    ASSERT_TRUE(current_code);
+    EXPECT_EQ(current_code->key.entity, overlapping_code.key.entity);
+
+    const auto removal = core::events::data_object_removed(project, unknown_value.id, correlation,
+                                                            "remove-typed-data-candidate-a");
+    const auto removed = coordinator.commit(project, std::span{&removal, 1U});
+    ASSERT_TRUE(removed) << (removed ? "" : removed.error().message);
+    const auto after_removal_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::data_objects}, 0U, 8U);
+    ASSERT_TRUE(after_removal_page) << (after_removal_page ? "" : after_removal_page.error().message);
+    ASSERT_EQ(after_removal_page->total_count, 1U);
+    const auto* remaining_page_rows = std::get_if<std::vector<core::DataObject>>(&after_removal_page->rows);
+    ASSERT_NE(remaining_page_rows, nullptr);
+    ASSERT_EQ(remaining_page_rows->size(), 1U);
+    EXPECT_EQ(remaining_page_rows->front().id, selected_value.id);
+    storage::SqliteEntityQuery after_remove_query{*string_connection, *event_log, project,
+                                                  projection->current_revision()};
+    const auto removed_string_search = after_remove_query.string_text_search_page(string_search_request);
+    ASSERT_TRUE(removed_string_search) << (removed_string_search ? "" : removed_string_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(string_search_request,
+                                                                                 *removed_string_search));
+    EXPECT_EQ(removed_string_search->total_count, 0U);
+    EXPECT_TRUE(removed_string_search->matches.empty());
+
+    // Replacing an ordinary typed object must not ask FTS5 to delete a posting that was never indexed.
+    auto updated_selected_value = selected_value;
+    updated_selected_value.type = core::DataTypeId{"u64"};
+    updated_selected_value.display = "u64";
+    const auto update_selected = core::events::data_object_state_changed(project, updated_selected_value, correlation);
+    const auto updated = coordinator.commit(project, std::span{&update_selected, 1U});
+    ASSERT_TRUE(updated) << (updated ? "" : updated.error().message);
+    const auto after_update_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::data_objects}, 0U, 8U);
+    ASSERT_TRUE(after_update_page) << (after_update_page ? "" : after_update_page.error().message);
+    ASSERT_EQ(after_update_page->total_count, 1U);
+    const auto* updated_rows = std::get_if<std::vector<core::DataObject>>(&after_update_page->rows);
+    ASSERT_NE(updated_rows, nullptr);
+    ASSERT_EQ(updated_rows->size(), 1U);
+    EXPECT_EQ(updated_rows->front().type, core::DataTypeId{"u64"});
+    EXPECT_EQ(updated_rows->front().display, "u64");
+
+    // Removing the same non-string object exercises the matching FTS guard on the tombstone path.
+    const auto remove_selected = core::events::data_object_removed(project, updated_selected_value.id, correlation,
+                                                                    "remove-typed-data-candidate-b");
+    const auto selected_removed = coordinator.commit(project, std::span{&remove_selected, 1U});
+    ASSERT_TRUE(selected_removed) << (selected_removed ? "" : selected_removed.error().message);
+    const auto after_removal = projection->data_objects();
+    EXPECT_TRUE(after_removal.empty());
+    const auto rebuilt = coordinator.rebuild(project);
+    ASSERT_TRUE(rebuilt) << (rebuilt ? "" : rebuilt.error().message);
+    const auto after_replay = projection->data_objects();
+    EXPECT_TRUE(after_replay.empty());
+    storage::SqliteEntityQuery replayed_query{*string_connection, *event_log, project, projection->current_revision()};
+    const auto replayed_string_search = replayed_query.string_text_search_page(string_search_request);
+    ASSERT_TRUE(replayed_string_search) << (replayed_string_search ? "" : replayed_string_search.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_string_text_search_page(string_search_request,
+                                                                                 *replayed_string_search));
+    EXPECT_EQ(replayed_string_search->total_count, 0U);
+    EXPECT_TRUE(replayed_string_search->matches.empty());
+    const auto replayed_regions = projection->memory_regions();
+    ASSERT_EQ(replayed_regions.size(), 1U);
+    EXPECT_EQ(replayed_regions.front().range.start.space.name(), "ram");
+    EXPECT_EQ(replayed_regions.front().range.end.space.name(), "ram");
+    EXPECT_EQ(replayed_regions.front().range.start.offset, region.range.start.offset);
+    EXPECT_EQ(replayed_regions.front().range.end.offset, region.range.end.offset);
+    EXPECT_EQ(replayed_regions.front().artifact_range, region.artifact_range);
+    EXPECT_TRUE(replayed_regions.front().file_backed);
+    const auto replayed_code = projection->instruction_at(overlapping_code.key.address);
+    ASSERT_TRUE(replayed_code);
+    EXPECT_EQ(replayed_code->key.entity, overlapping_code.key.entity);
+}
+
+/// Verifies function metadata and committed locals survive the live reducer and a complete event-log rebuild.
+TEST(RuntimeInfrastructureTest, CommittedFunctionFactsPersistAndReplayWithoutTransientLocals) {
+    const auto directory = temporary_project_path("committed-function-facts");
+    const core::ProjectId project{"committed-function-facts-project"};
+    const core::CorrelationId correlation{"committed-function-facts-correlation"};
+    auto event_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(event_log) << (event_log ? "" : event_log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*event_log, projection, projection_store, bus};
+
+    const core::AddressSpaceId ram{"ram"};
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"committed-function"}, core::Address{ram, 0x4000U}};
+    function.name = "committed_function";
+    function.external = true;
+    function.external_state = core::FactState::present;
+    function.thunk_target = core::FunctionKey{core::EntityId{"committed-function.target"},
+                                              core::Address{ram, 0x3f00U}};
+    function.thunk_target_state = core::FactState::present;
+    function.stack_frame = core::VariableStorage{{core::StorageLocation{"stack", 0x20U, 8U}}};
+    function.stack_frame_state = core::FactState::present;
+    function.variables_state = core::FactState::present;
+    core::VariableDescription committed_local;
+    committed_local.id = core::EntityId{"committed-function.local.result"};
+    committed_local.name = "result";
+    committed_local.name_state = core::FactState::present;
+    committed_local.type = core::DataTypeId{"u64"};
+    committed_local.type_state = core::FactState::present;
+    committed_local.storage.pieces.emplace_back("stack", 0x28U, 8U);
+    committed_local.storage_state = core::FactState::present;
+    committed_local.live_ranges.push_back(
+        core::AddressRange{core::Address{ram, 0x4000U}, core::Address{ram, 0x4010U}});
+    committed_local.live_ranges_state = core::FactState::present;
+    committed_local.committed = true;
+    committed_local.source = "user";
+    function.variables.push_back(committed_local);
+    core::VariableDescription transient_local;
+    transient_local.id = core::EntityId{"committed-function.local.temporary"};
+    transient_local.name = "temporary";
+    function.variables.push_back(transient_local);
+
+    const auto draft = core::events::function_state_changed(project, function, correlation);
+    const auto committed = coordinator.commit(project, std::span{&draft, 1U});
+    ASSERT_TRUE(committed) << (committed ? "" : committed.error().message);
+    // Reuse one assertion block so the live reducer and full replay must expose the same committed-only facts.
+    const auto assert_facts = [&](const std::vector<core::FunctionSnapshot>& functions) {
+        const auto current = std::ranges::find_if(functions, [&](const auto& candidate) {
+            return candidate.key.entity == function.key.entity;
+        });
+        ASSERT_NE(current, functions.end());
+        EXPECT_TRUE(current->external);
+        EXPECT_EQ(current->thunk_target, function.thunk_target);
+        ASSERT_TRUE(current->stack_frame);
+        ASSERT_EQ(current->stack_frame->pieces.size(), 1U);
+        EXPECT_EQ(current->stack_frame_state, core::FactState::present);
+        ASSERT_EQ(current->variables.size(), 1U);
+        EXPECT_EQ(current->variables.front().id, committed_local.id);
+        EXPECT_EQ(current->variables.front().type, committed_local.type);
+        EXPECT_EQ(current->variables.front().live_ranges, committed_local.live_ranges);
+    };
+    const auto function_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::functions}, 0U, 8U);
+    ASSERT_TRUE(function_page) << (function_page ? "" : function_page.error().message);
+    const auto* function_rows = std::get_if<std::vector<core::FunctionSnapshot>>(&function_page->rows);
+    ASSERT_NE(function_rows, nullptr);
+    assert_facts(*function_rows);
+    ASSERT_TRUE(coordinator.rebuild(project));
+    const auto replayed_function_page = projection->project_model_enumeration_page(
+        {core::contracts::ProjectModelEnumerationKind::functions}, 0U, 8U);
+    ASSERT_TRUE(replayed_function_page) << (replayed_function_page ? "" : replayed_function_page.error().message);
+    const auto* replayed_function_rows =
+        std::get_if<std::vector<core::FunctionSnapshot>>(&replayed_function_page->rows);
+    ASSERT_NE(replayed_function_rows, nullptr);
+    assert_facts(*replayed_function_rows);
+}
+
+/// Verifies a dense compatibility snapshot decodes one large chunk scope once instead of rereading it per page.
+TEST(RuntimeInfrastructureTest, ListingCompatibilityScanLoadsEachScopeOnlyOnce) {
+    const auto directory = temporary_project_path("listing-compatibility-single-scan");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"listing-compatibility-single-scan-project"};
+    const core::CorrelationId correlation{"listing-compatibility-single-scan-correlation"};
+    constexpr std::size_t instruction_count{600U};
+    constexpr std::uint64_t first_address{0x140001000ULL};
+    constexpr std::uint64_t scope_start =
+        first_address - first_address % recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr std::uint64_t scope_end =
+        scope_start + recode::runtime::storage::listing::instruction_chunk_scope_size - 1U;
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    std::vector<core::Instruction> instructions;
+    instructions.reserve(instruction_count);
+    for (std::size_t index{}; index < instruction_count; ++index) {
+        core::Instruction instruction;
+        instruction.key = core::InstructionKey{
+            core::EntityId{"listing-scan-instruction-" + std::to_string(index)},
+            {core::AddressSpaceId{"ram"}, first_address + index}};
+        instruction.length = 1U;
+        instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+        instruction.mnemonic = "nop";
+        instruction.assembly = "nop";
+        instruction.provenance = "sleigh";
+        instructions.push_back(std::move(instruction));
+    }
+    const recode::runtime::storage::listing::InstructionChunkHeader header{
+        core::AddressSpaceId{"ram"}, "primary-image", scope_start, scope_end, "sleigh", "primary-binary",
+        std::string(64U, 'a'), "decoder-scan-v1-" + std::string(64U, 'b')};
+    auto draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, header, instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(draft) << (draft ? "" : draft.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*draft, 1U}));
+
+    std::vector<core::Instruction> materialized;
+    std::size_t chunk_deserializations{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        materialized = projection->instructions();
+        chunk_deserializations = static_cast<std::size_t>(std::ranges::count_if(
+            captured_spans.spans(), [](const auto& span) {
+                return span.name == "storage.instruction_chunk.deserialize";
+            }));
+    }
+    EXPECT_EQ(materialized.size(), instruction_count);
+    // Six hundred rows cross the positional page limit, but the full scan must decode their shared scope only once.
+    EXPECT_EQ(chunk_deserializations, 1U);
+}
+
+/// Verifies chunk publication order, deterministic retry identity, producer replacement, flow cleanup, and replay.
+TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentlyAndReplays) {
+    const auto directory = temporary_project_path("listing-chunk-event-replay");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"listing-chunk-event-project"};
+    const core::CorrelationId correlation{"listing-chunk-event-correlation"};
+    const std::string module_id{"primary-image"};
+    const std::string input_digest(64U, 'a');
+    const std::string decoder_fingerprint{"decoder-adapter-v1-sha256-" + std::string(64U, 'b')};
+    constexpr std::string_view producer{"sleigh"};
+    constexpr std::string_view candidate{"primary-binary"};
+    constexpr std::uint64_t instruction_address{0x140001000ULL};
+    constexpr std::uint64_t scope_start{instruction_address - instruction_address %
+                                        recode::runtime::storage::listing::instruction_chunk_scope_size};
+    constexpr std::uint64_t scope_end{scope_start +
+                                      recode::runtime::storage::listing::instruction_chunk_scope_size - 1U};
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    core::Instruction original;
+    original.key = core::InstructionKey{core::EntityId{"listing-chunk-instruction"},
+                                       {core::AddressSpaceId{"ram"}, instruction_address}};
+    original.length = 5U;
+    original.bytes = core::Bytes{std::vector<std::uint8_t>{0xe9U, 0xfbU, 0x0fU, 0x00U, 0x00U}};
+    original.mnemonic = "jmp";
+    original.assembly = "jmp 0x140002000";
+    original.provenance = std::string{producer};
+    original.flow.kind = core::FlowKind::branch;
+    original.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140002000ULL};
+    original.flow.has_fallthrough = false;
+    core::Instruction second_original;
+    second_original.key = core::InstructionKey{
+        core::EntityId{"listing-chunk-second-instruction"},
+        {core::AddressSpaceId{"ram"}, instruction_address + original.length}};
+    second_original.length = 2U;
+    second_original.bytes = core::Bytes{std::vector<std::uint8_t>{0x75U, 0x01U}};
+    second_original.mnemonic = "jne";
+    second_original.assembly = "jne 0x140003000";
+    second_original.provenance = std::string{producer};
+    second_original.flow.kind = core::FlowKind::conditional_branch;
+    second_original.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140003000ULL};
+    second_original.flow.has_fallthrough = true;
+    const auto original_instructions = std::array{original, second_original};
+    const auto flow_query = "SELECT COUNT(*) FROM references_projection WHERE "
+                            "producer_id='listing_flow_projection' AND source_space_id=(SELECT space_id "
+                            "FROM reference_address_spaces WHERE name='ram');";
+    // Hold scope identity constant across content retries so only the immutable snapshot changes publication identity.
+    const auto make_header = [&] {
+        return recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end, std::string{producer},
+            std::string{candidate}, input_digest, decoder_fingerprint};
+    };
+    auto first_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), original_instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(first_draft) << (first_draft ? "" : first_draft.error().message);
+    auto identical_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), original_instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope,
+        core::CorrelationId{"listing-chunk-retry-correlation"});
+    ASSERT_TRUE(identical_draft) << (identical_draft ? "" : identical_draft.error().message);
+    EXPECT_EQ(first_draft->idempotency_key, identical_draft->idempotency_key);
+    EXPECT_EQ(first_draft->payload, identical_draft->payload);
+
+    // Publishing an object without committing its event may leave an orphan, but it cannot create visible instructions.
+    EXPECT_TRUE(projection->instructions().empty());
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*first_draft, 1U}));
+    // The event-history record explains the new manifest effect rather than claiming per-instruction SQL rows exist.
+    const auto publication_history = projection_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"}, .page_size = 10U});
+    ASSERT_TRUE(publication_history) << (publication_history ? "" : publication_history.error().message);
+    ASSERT_EQ(publication_history->items.size(), 1U);
+    EXPECT_NE(publication_history->items.front().description.find("active listing manifest"), std::string::npos);
+    EXPECT_NE(publication_history->items.front().description.find("being duplicated as individual"), std::string::npos);
+    ASSERT_EQ(projection->instructions().size(), 2U);
+    EXPECT_EQ(projection->instruction_at(original.key.address)->mnemonic, "jmp");
+    // The new chunk path exposes bounded candidate pages instead of writing one SQL instruction row per boundary.
+    auto first_page = projection->listing_page(0U, 1U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    EXPECT_EQ(first_page->total_count, 2U);
+    ASSERT_EQ(first_page->records.size(), 1U);
+    EXPECT_EQ(first_page->records.front().instruction.key.address.offset, instruction_address);
+    // A low-priority scan receives identical rows while bypassing interactive LRU promotion and decoded-value caching.
+    const auto scan_page = projection->listing_page(
+        0U, 1U, core::contracts::ListingQueryDirection::forward, {},
+        core::contracts::QueryAccessPattern::sequential_scan);
+    ASSERT_TRUE(scan_page) << (scan_page ? "" : scan_page.error().message);
+    ASSERT_EQ(scan_page->records.size(), 1U);
+    EXPECT_EQ(scan_page->records.front().instruction.key.address.offset,
+              first_page->records.front().instruction.key.address.offset);
+    const auto listing_connection = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(listing_connection);
+    const auto duplicated_instruction_rows = (*listing_connection)->scalar_u64("SELECT COUNT(*) FROM instructions;");
+    ASSERT_TRUE(duplicated_instruction_rows);
+    EXPECT_EQ(*duplicated_instruction_rows, 0U);
+    const auto chunk_history_rows = (*listing_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history WHERE event_type='ListingChunkPublished';");
+    const auto chunk_search_rows = (*listing_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history_fts_v2 WHERE event_id IN "
+        "(SELECT event_id FROM event_history WHERE event_type='ListingChunkPublished');");
+    ASSERT_TRUE(chunk_history_rows);
+    ASSERT_TRUE(chunk_search_rows);
+    EXPECT_EQ(*chunk_history_rows, 1U)
+        << "One chunk publication describes both contained instruction boundaries in one history row";
+    EXPECT_EQ(*chunk_search_rows, 1U)
+        << "Bulk listing history is indexed once per chunk rather than once per contained instruction";
+
+    // A reverse page and an address-space-specific range keep the second wide-address boundary and its bytes intact.
+    auto reverse_page = projection->listing_page(0U, 1U, core::contracts::ListingQueryDirection::reverse);
+    ASSERT_TRUE(reverse_page) << (reverse_page ? "" : reverse_page.error().message);
+    ASSERT_EQ(reverse_page->records.size(), 1U);
+    EXPECT_EQ(reverse_page->records.front().instruction.key.address.offset, second_original.key.address.offset);
+    const core::contracts::ListingQueryRange query_range{
+        core::AddressSpaceId{"ram"}, instruction_address, instruction_address + 6U, 0U, 8U,
+        core::contracts::ListingQueryDirection::forward};
+    auto range_page = projection->listing_range_page(query_range);
+    ASSERT_TRUE(range_page) << (range_page ? "" : range_page.error().message);
+    EXPECT_EQ(range_page->total_count, 2U);
+    const core::contracts::ListingQueryRange reverse_query_range{
+        core::AddressSpaceId{"ram"}, instruction_address, instruction_address + 6U, 0U, 1U,
+        core::contracts::ListingQueryDirection::reverse};
+    auto reverse_range_page = projection->listing_range_page(reverse_query_range);
+    ASSERT_TRUE(reverse_range_page) << (reverse_range_page ? "" : reverse_range_page.error().message);
+    EXPECT_EQ(reverse_range_page->total_count, 2U);
+    ASSERT_EQ(reverse_range_page->records.size(), 1U);
+    EXPECT_EQ(reverse_range_page->records.front().instruction.key.address.offset, second_original.key.address.offset);
+
+    // A point inside a multi-byte instruction resolves its owning boundary; an uncovered byte reports a known gap.
+    auto overlapping = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, instruction_address + 2U});
+    ASSERT_TRUE(overlapping) << (overlapping ? "" : overlapping.error().message);
+    ASSERT_EQ(overlapping->candidates.size(), 1U);
+    EXPECT_EQ(overlapping->candidates.front().instruction.key.address.offset, instruction_address);
+    auto gap = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, instruction_address + 7U});
+    ASSERT_TRUE(gap) << (gap ? "" : gap.error().message);
+    EXPECT_TRUE(gap->candidates.empty());
+    ASSERT_TRUE(gap->undecoded_gap);
+    EXPECT_EQ(gap->undecoded_gap->start.offset, instruction_address + 7U);
+
+    // Cancellation is observed before a manifest/object read, so a caller never receives a partial page as success.
+    std::stop_source listing_stop;
+    listing_stop.request_stop();
+    const auto cancelled_page = projection->listing_page(
+        0U, 1U, core::contracts::ListingQueryDirection::forward, listing_stop.get_token());
+    ASSERT_FALSE(cancelled_page);
+    EXPECT_EQ(cancelled_page.error().code, core::DiagnosticCode::cancelled);
+    const auto flow_connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(flow_connection);
+    auto direct_flow_rows = (*flow_connection)->scalar_u64(flow_query);
+    ASSERT_TRUE(direct_flow_rows);
+    EXPECT_EQ(*direct_flow_rows, 2U);
+
+    auto legacy_point = original;
+    legacy_point.provenance = "legacy-analyzer";
+    legacy_point.mnemonic = "manual";
+    legacy_point.assembly = "manual";
+    legacy_point.flow = {};
+    const auto legacy_point_draft = core::events::listing_state_changed(project, legacy_point, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&legacy_point_draft, 1U}));
+    EXPECT_EQ(projection->instruction_at(legacy_point.key.address)->mnemonic, "manual");
+
+    auto replacement = original;
+    replacement.bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    replacement.length = 1U;
+    replacement.mnemonic = "int3";
+    replacement.assembly = "int3";
+    replacement.flow = {};
+    auto changed_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), std::span{&replacement, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(changed_draft) << (changed_draft ? "" : changed_draft.error().message);
+    ASSERT_NE(first_draft->idempotency_key, changed_draft->idempotency_key);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*changed_draft, 1U}));
+    ASSERT_EQ(projection->instructions().size(), 1U);
+    EXPECT_EQ(projection->instruction_at(replacement.key.address)->mnemonic, "int3");
+    direct_flow_rows = (*flow_connection)->scalar_u64(flow_query);
+    ASSERT_TRUE(direct_flow_rows);
+    EXPECT_EQ(*direct_flow_rows, 0U);
+
+    auto changed_retry = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), std::span{&replacement, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope,
+        core::CorrelationId{"listing-chunk-changed-retry"});
+    ASSERT_TRUE(changed_retry) << (changed_retry ? "" : changed_retry.error().message);
+    EXPECT_EQ(changed_draft->idempotency_key, changed_retry->idempotency_key);
+    const auto retry_commit = coordinator.commit(project, std::span{&*changed_retry, 1U});
+    ASSERT_TRUE(retry_commit);
+    EXPECT_EQ(retry_commit->committed_revision, core::Revision{3U});
+
+    // Simulate termination after the authoritative event append by failing its SQLite projection transaction.
+    auto interrupted_instruction = replacement;
+    interrupted_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xc3U}};
+    interrupted_instruction.mnemonic = "ret";
+    interrupted_instruction.assembly = "ret";
+    interrupted_instruction.flow.kind = core::FlowKind::return_op;
+    interrupted_instruction.flow.terminal = true;
+    interrupted_instruction.flow.has_fallthrough = false;
+    auto interrupted_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), std::span{&interrupted_instruction, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(interrupted_draft) << (interrupted_draft ? "" : interrupted_draft.error().message);
+    auto fault_connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(fault_connection);
+    ASSERT_TRUE((*fault_connection)->execute(
+        "CREATE TRIGGER fail_listing_chunk_projection BEFORE INSERT ON listing_chunk_scopes BEGIN "
+        "SELECT RAISE(ABORT,'injected listing chunk projection failure'); END;"));
+    const auto interrupted_commit = coordinator.commit(project, std::span{&*interrupted_draft, 1U});
+    ASSERT_FALSE(interrupted_commit);
+    EXPECT_EQ(interrupted_commit.error().code, core::DiagnosticCode::committed_projection_pending);
+    EXPECT_EQ(projection->checkpoint(), core::Revision{3U});
+    EXPECT_EQ(projection->instruction_at(replacement.key.address)->mnemonic, "int3");
+    ASSERT_TRUE((*fault_connection)->execute("DROP TRIGGER fail_listing_chunk_projection;"));
+    ASSERT_TRUE(coordinator.rebuild(project));
+    EXPECT_EQ(projection->checkpoint(), core::Revision{4U});
+    EXPECT_EQ(projection->instruction_at(replacement.key.address)->mnemonic, "ret");
+    const auto interrupted_retry = coordinator.commit(project, std::span{&*interrupted_draft, 1U});
+    ASSERT_TRUE(interrupted_retry);
+    EXPECT_EQ(interrupted_retry->committed_revision, core::Revision{4U});
+
+    // Capture a two-page keyset view so a fresh projection rebuild must preserve both its watermark and page boundary.
+    const auto history_filter = core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"}, .page_size = 2U};
+    const auto history_before_reopen = projection_store->event_history_page(history_filter);
+    ASSERT_TRUE(history_before_reopen);
+    ASSERT_EQ(history_before_reopen->items.size(), 2U);
+    ASSERT_TRUE(history_before_reopen->next_sequence);
+    const auto older_history_before_reopen = projection_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"},
+        .snapshot_sequence = history_before_reopen->snapshot_sequence,
+        .before_sequence = history_before_reopen->next_sequence,
+        .page_size = 2U});
+    ASSERT_TRUE(older_history_before_reopen);
+    ASSERT_EQ(older_history_before_reopen->items.size(), 1U);
+
+    auto reopened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(reopened_log);
+    auto recovered_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "recovered-projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(recovered_store->open(project));
+    auto recovered_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, recovered_store, *object_store);
+    auto recovered_coordinator =
+        projections::ProjectionCoordinator{*reopened_log, recovered_projection, recovered_store, bus};
+    ASSERT_TRUE(recovered_coordinator.rebuild(project));
+    ASSERT_EQ(recovered_projection->instructions().size(), 1U);
+    EXPECT_EQ(recovered_projection->instruction_at(replacement.key.address)->mnemonic, "ret");
+    auto recovered_connection = storage::SqliteConnection::open_readonly(directory / "recovered-projection.sqlite");
+    ASSERT_TRUE(recovered_connection);
+    direct_flow_rows = (*recovered_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
+    ASSERT_TRUE(direct_flow_rows);
+    EXPECT_EQ(*direct_flow_rows, 0U);
+    const auto history_page = recovered_store->event_history_page(history_filter);
+    ASSERT_TRUE(history_page);
+    ASSERT_EQ(history_page->snapshot_sequence, history_before_reopen->snapshot_sequence);
+    ASSERT_EQ(history_page->items.size(), history_before_reopen->items.size());
+    EXPECT_EQ(history_page->items[0].event_id, history_before_reopen->items[0].event_id);
+    EXPECT_EQ(history_page->items[1].event_id, history_before_reopen->items[1].event_id);
+    EXPECT_EQ(history_page->next_sequence, history_before_reopen->next_sequence);
+    EXPECT_NE(history_page->items.back().description.find("instruction"), std::string::npos);
+    const auto older_history_page = recovered_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"},
+        .snapshot_sequence = history_page->snapshot_sequence,
+        .before_sequence = history_page->next_sequence,
+        .page_size = 2U});
+    ASSERT_TRUE(older_history_page);
+    ASSERT_EQ(older_history_page->items.size(), older_history_before_reopen->items.size());
+    EXPECT_EQ(older_history_page->items.front().event_id, older_history_before_reopen->items.front().event_id);
+
+    const auto invalidation = core::events::listing_chunk_unpublished(
+        project, "ram", module_id, scope_start, scope_end, candidate, producer, input_digest, decoder_fingerprint,
+        correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&invalidation, 1U}));
+    EXPECT_TRUE(projection->instructions().empty());
+    const auto scopes = (*flow_connection)->scalar_u64("SELECT COUNT(*) FROM listing_chunk_scopes;");
+    ASSERT_TRUE(scopes);
+    EXPECT_EQ(*scopes, 0U);
+
+    // A reader captured before the next scope commit keeps its manifest snapshot even after the writer advances.
+    const auto before_scope_commit = projection->pinned_snapshot();
+    ASSERT_EQ(before_scope_commit->current_revision().value, 5U);
+    const auto next_scope_start = scope_start +
+                                  recode::runtime::storage::listing::instruction_chunk_scope_size;
+    const auto next_scope_end = next_scope_start +
+                                recode::runtime::storage::listing::instruction_chunk_scope_size - 1U;
+    auto next_scope_instruction = original;
+    next_scope_instruction.key = core::InstructionKey{core::EntityId{"listing-chunk-next-scope"},
+                                                      {core::AddressSpaceId{"ram"}, next_scope_start + 9U}};
+    next_scope_instruction.mnemonic = "nop";
+    next_scope_instruction.assembly = "nop";
+    next_scope_instruction.flow = {};
+    const auto next_scope_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project,
+        recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, next_scope_start, next_scope_end, std::string{producer},
+            std::string{candidate}, input_digest, decoder_fingerprint},
+        std::span{&next_scope_instruction, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(next_scope_draft) << (next_scope_draft ? "" : next_scope_draft.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*next_scope_draft, 1U}));
+    const auto old_snapshot_page = before_scope_commit->listing_page(
+        0U, 10U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(old_snapshot_page) << (old_snapshot_page ? "" : old_snapshot_page.error().message);
+    EXPECT_EQ(old_snapshot_page->total_count, 0U);
+    const auto current_snapshot_page = projection->listing_page(
+        0U, 10U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(current_snapshot_page) << (current_snapshot_page ? "" : current_snapshot_page.error().message);
+    EXPECT_EQ(current_snapshot_page->total_count, 1U);
+    // The address index must jump to the later scope rather than scanning or aliasing the prior one.
+    const auto next_scope_lookup = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, next_scope_start + 9U});
+    ASSERT_TRUE(next_scope_lookup) << (next_scope_lookup ? "" : next_scope_lookup.error().message);
+    ASSERT_EQ(next_scope_lookup->candidates.size(), 1U);
+    EXPECT_EQ(next_scope_lookup->candidates.front().instruction.key.address.offset, next_scope_start + 9U);
+    const core::contracts::ListingQueryRange next_scope_range{
+        core::AddressSpaceId{"ram"}, next_scope_start, next_scope_end, 0U, 1U,
+        core::contracts::ListingQueryDirection::forward};
+    const auto next_scope_range_page = projection->listing_range_page(next_scope_range);
+    ASSERT_TRUE(next_scope_range_page) << (next_scope_range_page ? "" : next_scope_range_page.error().message);
+    EXPECT_EQ(next_scope_range_page->total_count, 1U);
+}
+
+/// Verifies sparse listing edits preserve the base chunk, compose with alternatives, and replay undo state.
+TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithoutRewritingChunks) {
+    const auto directory = temporary_project_path("sparse-instruction-overlays");
+    const core::ProjectId project{"sparse-instruction-overlays-project"};
+    const core::CorrelationId correlation{"sparse-instruction-overlays-correlation"};
+    constexpr std::uint64_t instruction_address{0x140001000ULL};
+    constexpr auto scope_size = recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr auto scope_start = instruction_address - instruction_address % scope_size;
+    constexpr auto scope_end = scope_start + scope_size - 1U;
+    const std::string module_id{"primary-image"};
+    const std::string producer_id{"sleigh"};
+    const std::string candidate_id{"primary-binary"};
+    const std::string input_digest(64U, 'e');
+    const std::string decoder_fingerprint{"decoder-adapter-v1-sha256-" + std::string(64U, 'f')};
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto event_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(event_log) << (event_log ? "" : event_log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*event_log, projection, projection_store, bus};
+
+    core::Instruction base_instruction;
+    base_instruction.key = core::InstructionKey{
+        core::EntityId{"overlay-base-instruction"}, {core::AddressSpaceId{"ram"}, instruction_address}};
+    base_instruction.length = 5U;
+    base_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xe9U, 0xfbU, 0x0fU, 0x00U, 0x00U}};
+    base_instruction.mnemonic = "jmp";
+    base_instruction.assembly = "jmp 0x140002000";
+    base_instruction.provenance = producer_id;
+    base_instruction.flow.kind = core::FlowKind::branch;
+    base_instruction.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140002000ULL};
+    base_instruction.flow.has_fallthrough = false;
+    core::Instruction following_instruction;
+    following_instruction.key = core::InstructionKey{
+        core::EntityId{"overlay-following-instruction"},
+        {core::AddressSpaceId{"ram"}, instruction_address + base_instruction.length}};
+    following_instruction.length = 2U;
+    following_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x75U, 0x01U}};
+    following_instruction.mnemonic = "jne";
+    following_instruction.assembly = "jne 0x140003000";
+    following_instruction.provenance = producer_id;
+    following_instruction.flow.kind = core::FlowKind::conditional_branch;
+    following_instruction.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140003000ULL};
+    following_instruction.flow.has_fallthrough = true;
+    const auto base_instructions = std::array{base_instruction, following_instruction};
+    const auto publication = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project,
+        recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end, producer_id, candidate_id,
+            input_digest, decoder_fingerprint},
+        base_instructions, core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*publication, 1U}));
+    const auto flow_connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(flow_connection);
+
+    auto base_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(base_lookup) << (base_lookup ? "" : base_lookup.error().message);
+    ASSERT_EQ(base_lookup->candidates.size(), 1U);
+    const auto& base_candidate = base_lookup->candidates.front();
+    EXPECT_EQ(base_candidate.base_candidate_identity, candidate_id);
+    EXPECT_EQ(base_candidate.base_publication_identity, base_candidate.publication_identity);
+
+    // A failed stale precondition must roll back its SQLite batch before any listing or overlay row is written.
+    core::events::InstructionOverride stale_edit;
+    stale_edit.override_identity = "overlay-stale-edit";
+    stale_edit.operation = core::events::InstructionOverrideOperation::replace;
+    stale_edit.address = base_instruction.key.address;
+    stale_edit.module_identity = module_id;
+    stale_edit.base_producer_identity = producer_id;
+    stale_edit.base_candidate_identity = candidate_id;
+    stale_edit.candidate_identity = candidate_id;
+    stale_edit.base_publication_identity = "stale-publication-identity";
+    stale_edit.instruction = base_instruction;
+    const auto stale_draft = core::events::instruction_override_changed(project, stale_edit, correlation);
+    const auto stale_envelope = make_projection_test_envelope(stale_draft, 2U, "overlay-stale-event");
+    const auto stale_result = projection_store->persist(stale_envelope);
+    ASSERT_FALSE(stale_result);
+    EXPECT_EQ(stale_result.error().code, core::DiagnosticCode::conflict);
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"overlay-function"}, base_instruction.key.address};
+    function.name = "overlay_function";
+    function.analysis_status = "analyzed";
+    function.body.add(core::AddressRange{base_instruction.key.address,
+                                         core::Address{base_instruction.key.address.space,
+                                                       following_instruction.key.address.offset + 1U}});
+    function.instruction_starts = {instruction_address, following_instruction.key.address.offset};
+    core::BasicBlock block;
+    block.id = core::EntityId{"overlay-function.block.0"};
+    block.kind = core::BasicBlockKind::entry;
+    block.ranges.add(function.body.ranges().front());
+    block.instruction_starts = function.instruction_starts;
+    function.blocks.push_back(block);
+    const auto function_draft = core::events::function_state_changed(project, function, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&function_draft, 1U}));
+
+    // The base mask is scoped to the original five-byte boundary and remains valid when replacement history is undone.
+    core::events::InstructionOverride mask_edit;
+    mask_edit.override_identity = "overlay-mask-edit";
+    mask_edit.operation = core::events::InstructionOverrideOperation::set_mask;
+    mask_edit.address = base_instruction.key.address;
+    mask_edit.module_identity = module_id;
+    mask_edit.base_producer_identity = producer_id;
+    mask_edit.base_candidate_identity = candidate_id;
+    mask_edit.candidate_identity = candidate_id;
+    mask_edit.base_publication_identity = base_candidate.publication_identity;
+    mask_edit.instruction_mask = {0xffU, 0xffU, 0xffU, 0xffU, 0xffU};
+    const auto mask_draft = core::events::instruction_override_changed(project, mask_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&mask_draft, 1U}));
+    auto masked_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(masked_lookup) << (masked_lookup ? "" : masked_lookup.error().message);
+    ASSERT_EQ(masked_lookup->candidates.size(), 1U);
+    EXPECT_EQ(masked_lookup->candidates.front().instruction.instruction_mask.size(), 5U);
+
+    core::events::InstructionOverride context_edit;
+    context_edit.override_identity = "overlay-context-edit";
+    context_edit.operation = core::events::InstructionOverrideOperation::set_context;
+    context_edit.address = base_instruction.key.address;
+    context_edit.module_identity = module_id;
+    context_edit.base_producer_identity = producer_id;
+    context_edit.base_candidate_identity = candidate_id;
+    context_edit.candidate_identity = candidate_id;
+    context_edit.base_publication_identity = base_candidate.publication_identity;
+    context_edit.processor_context.values = {{"mode", 1U}};
+    const auto context_draft = core::events::instruction_override_changed(project, context_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&context_draft, 1U}));
+    auto contextual_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(contextual_lookup) << (contextual_lookup ? "" : contextual_lookup.error().message);
+    ASSERT_EQ(contextual_lookup->candidates.size(), 1U);
+    ASSERT_EQ(contextual_lookup->candidates.front().processor_context.values.size(), 1U);
+    EXPECT_EQ(contextual_lookup->candidates.front().processor_context.values.front(),
+              (std::pair<std::string, std::uint64_t>{"mode", 1U}));
+
+    auto replacement = base_instruction;
+    replacement.length = 1U;
+    replacement.bytes = core::Bytes{std::vector<std::uint8_t>{0xc3U}};
+    replacement.mnemonic = "ret";
+    replacement.assembly = "ret";
+    replacement.architecture = "x86-64";
+    replacement.flow.kind = core::FlowKind::conditional_call;
+    replacement.flow.target = core::Address{core::AddressSpaceId{"overlay"}, 0x90U};
+    replacement.flow.has_fallthrough = true;
+    core::InstructionOperand replacement_operand;
+    replacement_operand.text = "rax+4";
+    replacement_operand.kind = core::OperandKind::memory;
+    replacement_operand.scalar = core::Scalar{0x104U, 32U, false, true, true};
+    replacement_operand.address = core::Address{core::AddressSpaceId{"overlay"}, 0x104U};
+    replacement_operand.register_value = core::RegisterDescriptor{
+        "rax", core::StorageLocation{"register", 0U, 8U}, "RAX", std::string{"xmm0"}, 8U, 32U};
+    replacement_operand.value_mask = {0xf0U, 0x0fU};
+    replacement_operand.objects.push_back(
+        core::OperandObject{core::OperandObject::Kind::address, 0x104, true, true, true});
+    replacement.operands.push_back(replacement_operand);
+    core::events::InstructionOverride replacement_edit;
+    replacement_edit.override_identity = "overlay-replacement-edit";
+    replacement_edit.operation = core::events::InstructionOverrideOperation::replace;
+    replacement_edit.address = base_instruction.key.address;
+    replacement_edit.module_identity = module_id;
+    replacement_edit.base_producer_identity = producer_id;
+    replacement_edit.base_candidate_identity = candidate_id;
+    replacement_edit.candidate_identity = candidate_id;
+    replacement_edit.base_publication_identity = base_candidate.publication_identity;
+    replacement_edit.instruction = replacement;
+    const auto replacement_draft = core::events::instruction_override_changed(project, replacement_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&replacement_draft, 1U}));
+    auto replaced_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(replaced_lookup) << (replaced_lookup ? "" : replaced_lookup.error().message);
+    ASSERT_EQ(replaced_lookup->candidates.size(), 1U);
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.mnemonic, "ret");
+    EXPECT_EQ(replaced_lookup->candidates.front().override_identity, replacement_edit.override_identity);
+    EXPECT_TRUE(replaced_lookup->candidates.front().instruction.instruction_mask.empty());
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.architecture, "x86-64");
+    ASSERT_TRUE(replaced_lookup->candidates.front().instruction.flow.target);
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.flow.target->space.name(), "overlay");
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.flow.target->offset, 0x90U);
+    ASSERT_EQ(replaced_lookup->candidates.front().instruction.operands.size(), 1U);
+    const auto& replaced_operand = replaced_lookup->candidates.front().instruction.operands.front();
+    EXPECT_EQ(replaced_operand.text, "rax+4");
+    EXPECT_EQ(replaced_operand.scalar, replacement_operand.scalar);
+    EXPECT_EQ(replaced_operand.address, replacement_operand.address);
+    ASSERT_TRUE(replaced_operand.register_value);
+    EXPECT_EQ(replaced_operand.register_value->parent, replacement_operand.register_value->parent);
+    EXPECT_EQ(replaced_operand.value_mask, replacement_operand.value_mask);
+    ASSERT_EQ(replaced_operand.objects.size(), 1U);
+    EXPECT_EQ(replaced_operand.objects.front().value, 0x104);
+    EXPECT_TRUE(replaced_operand.objects.front().address_scalar);
+
+    // A stable override ID is its retry key: different content with that ID conflicts before the event log advances.
+    auto conflicting_retry = replacement_edit;
+    conflicting_retry.instruction->bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    conflicting_retry.instruction->mnemonic = "int3";
+    conflicting_retry.instruction->assembly = "int3";
+    const auto conflicting_draft =
+        core::events::instruction_override_changed(project, conflicting_retry, correlation);
+    const auto revision_before_conflict = projection->checkpoint();
+    const auto conflicting_commit = coordinator.commit(project, std::span{&conflicting_draft, 1U});
+    ASSERT_FALSE(conflicting_commit);
+    EXPECT_EQ(conflicting_commit.error().code, core::DiagnosticCode::conflict);
+    EXPECT_EQ(projection->checkpoint(), revision_before_conflict);
+
+    const auto invalidated_function = projection->function_at(function.key.entry);
+    ASSERT_TRUE(invalidated_function);
+    EXPECT_TRUE(invalidated_function->listing_state_stale);
+    EXPECT_TRUE(invalidated_function->instruction_starts.empty());
+    EXPECT_TRUE(invalidated_function->blocks.empty());
+
+    // The replacement's cross-space conditional call and the following branch each own one current flow row.
+    auto flow_rows = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
+    ASSERT_TRUE(flow_rows);
+    EXPECT_EQ(*flow_rows, 2U);
+    const auto cross_space_flow = (*flow_connection)->query_text_rows(
+        "SELECT target_space.name,flow.target_address FROM references_projection AS flow "
+        "JOIN reference_address_spaces AS source_space ON source_space.space_id=flow.source_space_id "
+        "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=flow.target_space_id "
+        "WHERE flow.producer_id=? AND source_space.name=? AND flow.source_address=?;",
+        std::vector<std::string>{"listing_flow_projection", "ram", std::to_string(instruction_address)});
+    ASSERT_TRUE(cross_space_flow);
+    ASSERT_EQ(cross_space_flow->size(), 1U);
+    ASSERT_EQ(cross_space_flow->front().size(), 2U);
+    EXPECT_EQ(cross_space_flow->front()[0], "overlay");
+    EXPECT_EQ(cross_space_flow->front()[1], std::to_string(0x90U));
+
+    core::Instruction alternative = replacement;
+    alternative.key.entity = core::EntityId{"overlay-user-alternative"};
+    alternative.length = 6U;
+    alternative.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U, 0x90U, 0x90U, 0x90U, 0x90U, 0x90U}};
+    alternative.mnemonic = "alt_nop";
+    alternative.assembly = "alt_nop";
+    core::events::InstructionOverride alternative_edit = replacement_edit;
+    alternative_edit.override_identity = "overlay-alternative-edit";
+    alternative_edit.operation = core::events::InstructionOverrideOperation::alternative;
+    alternative_edit.candidate_identity = "user-alternative-1";
+    alternative_edit.instruction = alternative;
+    const auto alternative_draft = core::events::instruction_override_changed(project, alternative_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&alternative_draft, 1U}));
+    const core::contracts::ListingQueryRange all_scope{
+        core::AddressSpaceId{"ram"}, instruction_address, instruction_address + 6U, 0U, 8U,
+        core::contracts::ListingQueryDirection::forward};
+    auto alternatives_page = projection->listing_range_page(all_scope);
+    ASSERT_TRUE(alternatives_page) << (alternatives_page ? "" : alternatives_page.error().message);
+    EXPECT_EQ(alternatives_page->total_count, 3U);
+    const auto overlap = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, instruction_address + 5U});
+    ASSERT_TRUE(overlap) << (overlap ? "" : overlap.error().message);
+    ASSERT_EQ(overlap->candidates.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(overlap->candidates, [](const auto& item) {
+        return item.candidate_identity == "user-alternative-1" && item.instruction.length == 6U;
+    }));
+
+    // Undefining the base and toggling the alternative changes only visibility rows, preserving all candidate IDs.
+    core::events::InstructionOverride undefine_edit = replacement_edit;
+    undefine_edit.override_identity = "overlay-undefine-edit";
+    undefine_edit.operation = core::events::InstructionOverrideOperation::undefine;
+    undefine_edit.instruction.reset();
+    const auto undefine_draft = core::events::instruction_override_changed(project, undefine_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&undefine_draft, 1U}));
+    auto hidden_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(hidden_page) << (hidden_page ? "" : hidden_page.error().message);
+    EXPECT_EQ(hidden_page->total_count, 2U);
+
+    core::events::InstructionOverride revert_alternative;
+    revert_alternative.override_identity = "overlay-revert-alternative";
+    revert_alternative.operation = core::events::InstructionOverrideOperation::revert;
+    revert_alternative.target_override_identity = alternative_edit.override_identity;
+    const auto revert_alternative_draft =
+        core::events::instruction_override_changed(project, revert_alternative, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&revert_alternative_draft, 1U}));
+    auto reverted_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(reverted_page) << (reverted_page ? "" : reverted_page.error().message);
+    EXPECT_EQ(reverted_page->total_count, 1U);
+
+    core::events::InstructionOverride restore_alternative = revert_alternative;
+    restore_alternative.override_identity = "overlay-restore-alternative";
+    restore_alternative.operation = core::events::InstructionOverrideOperation::restore;
+    const auto restore_alternative_draft =
+        core::events::instruction_override_changed(project, restore_alternative, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&restore_alternative_draft, 1U}));
+
+    core::events::InstructionOverride revert_undefine = revert_alternative;
+    revert_undefine.override_identity = "overlay-revert-undefine";
+    revert_undefine.target_override_identity = undefine_edit.override_identity;
+    const auto revert_undefine_draft = core::events::instruction_override_changed(project, revert_undefine, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&revert_undefine_draft, 1U}));
+
+    // Reverting the replacement restores the immutable original boundary while retaining later sparse mask/context edits.
+    core::events::InstructionOverride revert_replacement = revert_alternative;
+    revert_replacement.override_identity = "overlay-revert-replacement";
+    revert_replacement.target_override_identity = replacement_edit.override_identity;
+    const auto revert_replacement_draft =
+        core::events::instruction_override_changed(project, revert_replacement, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&revert_replacement_draft, 1U}));
+    const auto restored_base = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(restored_base) << (restored_base ? "" : restored_base.error().message);
+    const auto restored_original = std::ranges::find(restored_base->candidates, candidate_id,
+                                                    &core::contracts::ListingQueryRecord::candidate_identity);
+    ASSERT_NE(restored_original, restored_base->candidates.end());
+    EXPECT_EQ(restored_original->instruction.mnemonic, "jmp");
+    EXPECT_EQ(restored_original->instruction.instruction_mask.size(), 5U);
+    EXPECT_EQ(restored_original->processor_context.value("mode"), 1U);
+    const auto restored_base_flow_rows = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection' "
+        "AND source_space_id=(SELECT space_id FROM reference_address_spaces WHERE name='ram') "
+        "AND source_address=" + std::to_string(instruction_address) + ";");
+    ASSERT_TRUE(restored_base_flow_rows);
+    EXPECT_EQ(*restored_base_flow_rows, 1U);
+    const auto restored_base_flow = (*flow_connection)->query_text_rows(
+        "SELECT provenance FROM references_projection WHERE producer_id='listing_flow_projection' "
+        "AND source_space_id=(SELECT space_id FROM reference_address_spaces WHERE name='ram') "
+        "AND source_address=" + std::to_string(instruction_address) + ";");
+    ASSERT_TRUE(restored_base_flow);
+    ASSERT_EQ(restored_base_flow->size(), 1U);
+    EXPECT_EQ(restored_base_flow->front().front(), producer_id);
+    const auto total_flow_rows_after_restore = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
+    ASSERT_TRUE(total_flow_rows_after_restore);
+    EXPECT_EQ(*total_flow_rows_after_restore, 2U);
+
+    const auto database = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(database);
+    const auto base_chunk_count = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_chunks;");
+    const auto overlay_row_count = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_instruction_overlays;");
+    const auto materialized_instruction_rows = (*database)->scalar_u64("SELECT COUNT(*) FROM instructions;");
+    ASSERT_TRUE(base_chunk_count);
+    ASSERT_TRUE(overlay_row_count);
+    ASSERT_TRUE(materialized_instruction_rows);
+    EXPECT_EQ(*base_chunk_count, 1U);
+    EXPECT_EQ(*overlay_row_count, 5U);
+    EXPECT_EQ(*materialized_instruction_rows, 0U);
+
+    const auto replayed = coordinator.rebuild(project);
+    ASSERT_TRUE(replayed) << (replayed ? "" : replayed.error().message);
+    const auto replayed_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(replayed_page) << (replayed_page ? "" : replayed_page.error().message);
+    EXPECT_EQ(replayed_page->total_count, 3U);
+    const auto replayed_function = projection->function_at(function.key.entry);
+    ASSERT_TRUE(replayed_function);
+    EXPECT_TRUE(replayed_function->listing_state_stale);
+}
+
+/// Verifies 64-bit offsets with equal numeric values remain isolated by their named address-space identity.
+TEST(RuntimeInfrastructureTest, ListingChunkRangeAndPointQueriesKeepAddressSpacesDistinct) {
+    const auto directory = temporary_project_path("listing-chunk-address-spaces");
+    const core::ProjectId project{"listing-chunk-address-space-project"};
+    const core::CorrelationId correlation{"listing-chunk-address-space-correlation"};
+    constexpr std::uint64_t instruction_address{0x100000005ULL};
+    constexpr auto scope_size = recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr auto scope_start = instruction_address - instruction_address % scope_size;
+    constexpr auto scope_end = scope_start + scope_size - 1U;
+    const std::string module{"shared-module"};
+    const std::string input_digest(64U, 'c');
+    const std::string decoder_fingerprint{"decoder-adapter-v1-sha256-" + std::string(64U, 'd')};
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    core::Instruction ram_instruction;
+    ram_instruction.key = core::InstructionKey{core::EntityId{"listing-ram-wide-address"},
+                                                {core::AddressSpaceId{"ram"}, instruction_address}};
+    ram_instruction.length = 1U;
+    ram_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    ram_instruction.mnemonic = "nop";
+    ram_instruction.assembly = "nop";
+    core::Instruction register_instruction = ram_instruction;
+    register_instruction.key = core::InstructionKey{core::EntityId{"listing-register-wide-address"},
+                                                     {core::AddressSpaceId{"register"}, instruction_address}};
+    register_instruction.mnemonic = "regop";
+    register_instruction.assembly = "regop";
+
+    const auto make_publication = [&](const core::Instruction& instruction, std::string_view producer) {
+        return recode::runtime::storage::listing::publish_instruction_chunk(
+            **object_store, project,
+            recode::runtime::storage::listing::InstructionChunkHeader{
+                instruction.key.address.space, module, scope_start, scope_end, std::string{producer}, "same-offset",
+                input_digest, decoder_fingerprint},
+            std::span{&instruction, 1U}, core::events::ListingChunkReplacementSemantics::replace_producer_scope,
+            correlation);
+    };
+    auto ram_publication = make_publication(ram_instruction, "ram-decoder");
+    ASSERT_TRUE(ram_publication) << (ram_publication ? "" : ram_publication.error().message);
+    auto register_publication = make_publication(register_instruction, "register-decoder");
+    ASSERT_TRUE(register_publication) << (register_publication ? "" : register_publication.error().message);
+    const std::array publications{std::move(*ram_publication), std::move(*register_publication)};
+    ASSERT_TRUE(coordinator.commit(project, publications));
+
+    const auto read_space = [&](std::string_view space) {
+        return projection->listing_range_page(core::contracts::ListingQueryRange{
+            core::AddressSpaceId{std::string{space}}, instruction_address, instruction_address, 0U, 4U,
+            core::contracts::ListingQueryDirection::forward});
+    };
+    auto ram_page = read_space("ram");
+    ASSERT_TRUE(ram_page) << (ram_page ? "" : ram_page.error().message);
+    ASSERT_EQ(ram_page->total_count, 1U);
+    ASSERT_EQ(ram_page->records.size(), 1U);
+    EXPECT_EQ(ram_page->records.front().instruction.key.address.space.name(), "ram");
+    auto register_page = read_space("register");
+    ASSERT_TRUE(register_page) << (register_page ? "" : register_page.error().message);
+    ASSERT_EQ(register_page->total_count, 1U);
+    EXPECT_EQ(register_page->records.front().instruction.key.address.space.name(), "register");
+    auto point = projection->lookup_listing_address(core::Address{core::AddressSpaceId{"register"}, instruction_address});
+    ASSERT_TRUE(point) << (point ? "" : point.error().message);
+    ASSERT_EQ(point->candidates.size(), 1U);
+    EXPECT_EQ(point->candidates.front().instruction.key.entity.value(), "listing-register-wide-address");
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies the active symbol schema preserves classification, provenance, data types, and address spaces on replay.
+TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) {
+    const core::ProjectId project_id{"symbol-event-replay"};
+    core::Symbol imported;
+    imported.id = core::EntityId{"import-17"};
+    imported.address = core::Address{core::AddressSpaceId{"ram"}, 0x14000C0D8U};
+    imported.external_identity = "KERNEL32.dll!FlsGetValue";
+    imported.name = "FlsGetValue";
+    imported.namespace_name = "KERNEL32.dll";
+    imported.kind = core::SymbolKind::external;
+    imported.primary = true;
+    imported.source = core::SymbolSource::import;
+    imported.source_priority = 4;
+    imported.supersedes_symbol_id = core::EntityId{"import-previous"};
+
+    const auto draft = core::events::symbol_state_changed(
+        project_id, imported, core::CorrelationId{"symbol-event-replay-correlation"});
+    EXPECT_EQ(draft.schema_version, core::events::symbol_event_schema_version);
+    const auto event = make_projection_test_envelope(draft, 1U, "symbol-import-v2");
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    ASSERT_TRUE(projection->apply(event));
+    core::Symbol typed_global;
+    typed_global.id = core::EntityId{"pdb-global-array"};
+    typed_global.address = core::Address{core::AddressSpaceId{"register"}, 0x14001A000U};
+    typed_global.name = "function_pointers";
+    typed_global.kind = core::SymbolKind::data;
+    typed_global.primary = true;
+    typed_global.source = core::SymbolSource::pdb;
+    typed_global.source_priority = 3;
+    typed_global.data_type = core::DataTypeId{"type.pdb.node.5910"};
+    const auto typed_global_draft = core::events::symbol_state_changed(
+        project_id, typed_global, core::CorrelationId{"symbol-event-replay-correlation"});
+    const auto typed_global_event = make_projection_test_envelope(typed_global_draft, 2U, "symbol-pdb-array-v3");
+    ASSERT_TRUE(projection->apply(typed_global_event));
+    const auto projected_symbols = projection->symbols();
+    const auto projected = std::ranges::find_if(projected_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-17"};
+    });
+    ASSERT_NE(projected, projected_symbols.end());
+    EXPECT_EQ(projected->address, imported.address);
+    EXPECT_EQ(projected->external_identity, imported.external_identity);
+    EXPECT_EQ(projected->name, imported.name);
+    EXPECT_EQ(projected->namespace_name, imported.namespace_name);
+    EXPECT_EQ(projected->kind, imported.kind);
+    EXPECT_EQ(projected->primary, imported.primary);
+    EXPECT_EQ(projected->source, imported.source);
+    EXPECT_EQ(projected->source_priority, imported.source_priority);
+    EXPECT_EQ(projected->supersedes_symbol_id, imported.supersedes_symbol_id);
+    const auto projected_global = std::ranges::find_if(projected_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"pdb-global-array"};
+    });
+    ASSERT_NE(projected_global, projected_symbols.end());
+    EXPECT_EQ(projected_global->data_type, typed_global.data_type);
+    EXPECT_EQ(projected_global->address, typed_global.address);
+
+    // Rebuilding from the durable envelope is the path used after project reopen, so it must keep the same contract.
+    auto replayed = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const std::array replay_events{event, typed_global_event};
+    ASSERT_TRUE(replayed->rebuild(replay_events));
+    const auto replayed_symbols = replayed->symbols();
+    const auto replayed_import = std::ranges::find_if(replayed_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-17"};
+    });
+    ASSERT_NE(replayed_import, replayed_symbols.end());
+    EXPECT_EQ(replayed_import->kind, imported.kind);
+    EXPECT_EQ(replayed_import->source, imported.source);
+    EXPECT_EQ(replayed_import->address, imported.address);
+    EXPECT_EQ(replayed_import->external_identity, imported.external_identity);
+    EXPECT_EQ(replayed_import->supersedes_symbol_id, imported.supersedes_symbol_id);
+    const auto replayed_global = std::ranges::find_if(replayed_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"pdb-global-array"};
+    });
+    ASSERT_NE(replayed_global, replayed_symbols.end());
+    EXPECT_EQ(replayed_global->data_type, typed_global.data_type);
+
+    // Superseded event formats fail closed instead of inferring facts from entity-name conventions.
+    core::events::EventDraft legacy_draft = draft;
+    legacy_draft.aggregate_id = "import-legacy";
+    legacy_draft.idempotency_key = "symbol-import-v1";
+    legacy_draft.schema_version = 1U;
+    legacy_draft.payload = core::events::encode_fields({{"id", "import-legacy"},
+                                                        {"address", std::to_string(imported.address->offset)},
+                                                        {"name", imported.name},
+                                                        {"namespace", imported.namespace_name},
+                                                        {"priority", std::to_string(imported.source_priority)}});
+    const auto legacy_event = make_projection_test_envelope(std::move(legacy_draft), 1U, "symbol-import-v1");
+    auto legacy_projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const auto unsupported = legacy_projection->apply(legacy_event);
+    ASSERT_FALSE(unsupported);
+    EXPECT_EQ(unsupported.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_TRUE(legacy_projection->symbols().empty());
+
+    auto unknown_symbol_draft = draft;
+    auto unknown_symbol_fields = core::events::decode_fields(unknown_symbol_draft.payload);
+    unknown_symbol_fields.emplace("symbol.unrecognized", "unexpected");
+    unknown_symbol_draft.payload = core::events::encode_fields(unknown_symbol_fields);
+    auto unknown_symbol_projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const auto unknown_symbol_result = unknown_symbol_projection->apply(make_projection_test_envelope(
+        unknown_symbol_draft, 1U, "symbol-unrecognized-field"));
+    ASSERT_FALSE(unknown_symbol_result);
+    EXPECT_EQ(unknown_symbol_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(unknown_symbol_projection->symbols().empty());
+}
+
+/// Verifies function and type reducers reject superseded versions and unrecognized fields before changing state.
+TEST(RuntimeInfrastructureTest, EntityEventSchemasRejectUnsupportedVersionsAndFields) {
+    const core::ProjectId project{"strict-entity-event-project"};
+    const core::CorrelationId correlation{"strict-entity-event-correlation"};
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"strict-function"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x1000U}};
+    function.name = "strict_function";
+    function.body.add(core::AddressRange{function.key.entry, function.key.entry});
+    auto function_draft = core::events::function_state_changed(project, function, correlation);
+    auto old_function_draft = function_draft;
+    old_function_draft.schema_version = 1U;
+    auto old_function_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto old_function_result = old_function_projection->apply(
+        make_projection_test_envelope(old_function_draft, 1U, "strict-function-old-version"));
+    ASSERT_FALSE(old_function_result);
+    EXPECT_EQ(old_function_result.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_TRUE(old_function_projection->functions().empty());
+
+    auto function_fields = core::events::decode_fields(function_draft.payload);
+    function_fields.emplace("function.unknown", "unexpected");
+    function_draft.payload = core::events::encode_fields(function_fields);
+    auto unknown_function_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto unknown_function_result = unknown_function_projection->apply(
+        make_projection_test_envelope(function_draft, 1U, "strict-function-unknown-field"));
+    ASSERT_FALSE(unknown_function_result);
+    EXPECT_EQ(unknown_function_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(unknown_function_projection->functions().empty());
+
+    core::DataTypeDescriptor type;
+    type.id = "strict-type";
+    type.name = "StrictType";
+    type.kind = core::DataTypeKind::structure;
+    auto type_draft = core::events::type_state_changed(project, type, correlation);
+    auto old_type_draft = type_draft;
+    old_type_draft.schema_version = 1U;
+    auto old_type_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto old_type_result = old_type_projection->apply(
+        make_projection_test_envelope(old_type_draft, 1U, "strict-type-old-version"));
+    ASSERT_FALSE(old_type_result);
+    EXPECT_EQ(old_type_result.error().code, core::DiagnosticCode::unsupported);
+    EXPECT_TRUE(old_type_projection->data_types().empty());
+
+    auto type_fields = core::events::decode_fields(type_draft.payload);
+    type_fields.emplace("field.0.unknown", "unexpected");
+    type_draft.payload = core::events::encode_fields(type_fields);
+    auto unknown_type_projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const auto unknown_type_result = unknown_type_projection->apply(
+        make_projection_test_envelope(type_draft, 1U, "strict-type-unknown-field"));
+    ASSERT_FALSE(unknown_type_result);
+    EXPECT_EQ(unknown_type_result.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_TRUE(unknown_type_projection->data_types().empty());
+}
+
+/// Verifies the in-memory materialization preserves multiple function candidates with shared or overlapping ranges.
+TEST(RuntimeInfrastructureTest, InMemoryProjectionPreservesOverlappingFunctionCandidates) {
+    const core::ProjectId project{"overlapping-function-candidates-project"};
+    const core::CorrelationId correlation{"overlapping-function-candidates-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    const core::AddressSpaceId ram{"ram"};
+
+    core::FunctionSnapshot first;
+    first.key = core::FunctionKey{core::EntityId{"candidate-first"}, core::Address{ram, 0x1000U}};
+    first.name = "first_candidate";
+    first.body.add(core::AddressRange{core::Address{ram, 0x1000U}, core::Address{ram, 0x1010U}});
+    core::FunctionSnapshot same_entry;
+    same_entry.key = core::FunctionKey{core::EntityId{"candidate-same-entry"}, core::Address{ram, 0x1000U}};
+    same_entry.name = "same_entry_candidate";
+    same_entry.body.add(core::AddressRange{core::Address{ram, 0x1000U}, core::Address{ram, 0x1002U}});
+    core::FunctionSnapshot overlapping;
+    overlapping.key = core::FunctionKey{core::EntityId{"candidate-overlap"}, core::Address{ram, 0x1004U}};
+    overlapping.name = "overlapping_candidate";
+    overlapping.body.add(core::AddressRange{core::Address{ram, 0x1004U}, core::Address{ram, 0x1008U}});
+
+    const std::array events{
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, first, correlation), 1U, "candidate-first-event"),
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, same_entry, correlation), 2U, "candidate-same-entry-event"),
+        make_projection_test_envelope(
+            core::events::function_state_changed(project, overlapping, correlation), 3U, "candidate-overlap-event"),
+    };
+    ASSERT_TRUE(projection->apply_batch(events));
+    ASSERT_EQ(projection->functions().size(), 3U);
+
+    const auto at_shared_entry = projection->function_candidates_containing(core::Address{ram, 0x1000U});
+    ASSERT_TRUE(at_shared_entry) << (at_shared_entry ? "" : at_shared_entry.error().message);
+    ASSERT_EQ(at_shared_entry->size(), 2U);
+    const auto shared_tail = projection->function_candidates_containing(core::Address{ram, 0x1005U});
+    ASSERT_TRUE(shared_tail) << (shared_tail ? "" : shared_tail.error().message);
+    ASSERT_EQ(shared_tail->size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(*shared_tail, [](const auto& function) {
+        return function.key.entity == core::EntityId{"candidate-first"};
+    }));
+    EXPECT_TRUE(std::ranges::any_of(*shared_tail, [](const auto& function) {
+        return function.key.entity == core::EntityId{"candidate-overlap"};
+    }));
+}
+
+/// Confirms schema validation failure after earlier writes restores every row and event identity for a valid retry.
+TEST(RuntimeInfrastructureTest, ProjectionBatchValidationFailureRollsBackPriorRows) {
+    const core::ProjectId project{"projection-exception-rollback-project"};
+    const core::CorrelationId correlation{"projection-exception-rollback-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    core::Symbol original;
+    original.id = core::EntityId{"projection-exception-symbol"};
+    original.name = "before-batch";
+    core::DataTypeDescriptor type;
+    type.id = "projection-exception-type";
+    type.name = "ExceptionType";
+    type.kind = core::DataTypeKind::structure;
+    type.size = 4U;
+    type.alignment = 4U;
+    core::DataTypeFileBinding type_file;
+    type_file.id = "projection-exception-type-file";
+    type_file.relative_path = "types/exception-type.h";
+    type_file.type_ids = {type.id};
+    const std::array seed{
+        make_projection_test_envelope(
+            core::events::symbol_state_changed(project, original, correlation), 1U, "projection-exception-seed"),
+        make_projection_test_envelope(
+            core::events::type_state_changed(project, type, correlation), 2U, "projection-exception-type-seed"),
+        make_projection_test_envelope(
+            core::events::type_file_state_changed(project, type_file, correlation), 3U,
+            "projection-exception-file-seed"),
+    };
+    ASSERT_TRUE(projection->apply_batch(seed));
+
+    auto replacement = original;
+    replacement.name = "tentative-batch-value";
+    const auto first = make_projection_test_envelope(
+        core::events::symbol_state_changed(project, replacement, correlation), 4U, "projection-exception-first");
+    const auto removal = make_projection_test_envelope(
+        core::events::type_removed(project, type.id, correlation), 5U, "projection-exception-type-removal");
+    auto malformed = make_projection_test_envelope(
+        core::events::symbol_state_changed(project, replacement, correlation), 6U, "projection-exception-second");
+    auto fields = core::events::decode_fields(malformed.payload);
+    fields["priority"] = "not-a-number";
+    malformed.payload = core::events::encode_fields(fields);
+    malformed.payload_length = malformed.payload.size();
+    malformed.checksum = core::events::checksum(malformed.payload);
+    const std::array batch{first, removal, malformed};
+
+    const auto applied = projection->apply_batch(batch);
+    ASSERT_FALSE(applied);
+    EXPECT_EQ(applied.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_EQ(projection->checkpoint().value, 3U);
+    const auto restored_symbols = projection->symbols();
+    const auto restored = std::ranges::find_if(restored_symbols, [&](const core::Symbol& symbol) {
+        return symbol.id == original.id;
+    });
+    ASSERT_NE(restored, restored_symbols.end());
+    EXPECT_EQ(restored->name, "before-batch");
+    const auto restored_types = projection->data_types();
+    ASSERT_EQ(restored_types.size(), 1U);
+    EXPECT_EQ(restored_types.front().id, type.id);
+    const auto restored_type_files = projection->data_type_files();
+    ASSERT_EQ(restored_type_files.size(), 1U);
+    ASSERT_EQ(restored_type_files.front().type_ids.size(), 1U);
+    EXPECT_EQ(restored_type_files.front().type_ids.front(), type.id);
+
+    // Retrying both successful prefixes proves rollback removed their event IDs and restored dependent type rows.
+    ASSERT_TRUE(projection->apply(first));
+    EXPECT_EQ(projection->checkpoint().value, 4U);
+    const auto retried_symbols = projection->symbols();
+    const auto retried = std::ranges::find_if(retried_symbols, [&](const core::Symbol& symbol) {
+        return symbol.id == original.id;
+    });
+    ASSERT_NE(retried, retried_symbols.end());
+    EXPECT_EQ(retried->name, "tentative-batch-value");
+    ASSERT_TRUE(projection->apply(removal));
+    EXPECT_EQ(projection->checkpoint().value, 5U);
+    EXPECT_TRUE(projection->data_types().empty());
+    const auto removed_type_files = projection->data_type_files();
+    ASSERT_EQ(removed_type_files.size(), 1U);
+    EXPECT_TRUE(removed_type_files.front().type_ids.empty());
+}
+
+/// Confirms a pre-cancelled projection batch returns the cancellation category without publishing any row or revision.
+TEST(RuntimeInfrastructureTest, ProjectionBatchCancellationPreservesPriorRevision) {
+    const core::ProjectId project{"projection-cancelled-batch-project"};
+    const core::CorrelationId correlation{"projection-cancelled-batch-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    core::Symbol first_symbol;
+    first_symbol.id = core::EntityId{"projection-cancelled-symbol-one"};
+    first_symbol.name = "first";
+    core::Symbol second_symbol;
+    second_symbol.id = core::EntityId{"projection-cancelled-symbol-two"};
+    second_symbol.name = "second";
+    const std::array batch{
+        make_projection_test_envelope(core::events::symbol_state_changed(project, first_symbol, correlation), 1U,
+                                      "projection-cancelled-first"),
+        make_projection_test_envelope(core::events::symbol_state_changed(project, second_symbol, correlation), 2U,
+                                      "projection-cancelled-second"),
+    };
+    workers::OperationControl operation;
+    operation.request_cancel();
+
+    const auto cancellation = core::contracts::CancellationQuery{
+        [token = operation.cancellation()] { return token.stop_requested(); }};
+    const auto applied = projection->apply_batch(batch, cancellation);
+    ASSERT_FALSE(applied);
+    EXPECT_EQ(applied.error().code, core::DiagnosticCode::cancelled);
+    EXPECT_EQ(projection->checkpoint().value, 0U);
+    EXPECT_TRUE(projection->symbols().empty());
+}
+
+/// Runs a multi-row batch beside repeated immutable queries and accepts only complete revision-one or revision-N views.
+TEST(RuntimeInfrastructureTest, ProjectionSnapshotsObserveOnlyCompleteBatchRevisions) {
+    constexpr std::size_t batch_size{512U};
+    const core::ProjectId project{"projection-concurrent-snapshots-project"};
+    const core::CorrelationId correlation{"projection-concurrent-snapshots-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    core::Symbol initial;
+    initial.id = core::EntityId{"projection-snapshot-initial"};
+    initial.name = "initial";
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::symbol_state_changed(project, initial, correlation), 1U, "projection-snapshot-initial-event")));
+
+    std::vector<core::events::EventEnvelope> batch;
+    batch.reserve(batch_size);
+    for (std::size_t index = 0U; index < batch_size; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"projection-snapshot-batch-" + std::to_string(index)};
+        symbol.name = "batch-" + std::to_string(index);
+        batch.push_back(make_projection_test_envelope(
+            core::events::symbol_state_changed(project, symbol, correlation), index + 2U,
+            "projection-snapshot-event-" + std::to_string(index)));
+    }
+
+    std::atomic_bool stop_reader{};
+    std::atomic_bool inconsistent_snapshot{};
+    std::atomic<std::uint64_t> snapshot_count{};
+    std::latch reader_ready{1U};
+    std::thread reader([&] {
+        reader_ready.count_down();
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            const auto snapshot = projection->pinned_snapshot();
+            const auto revision = snapshot->current_revision().value;
+            const auto symbol_count = snapshot->symbols().size();
+            // A snapshot may contain the prior or new revision, but its rows and revision must always match.
+            if ((revision == 1U && symbol_count != 1U) ||
+                (revision == batch_size + 1U && symbol_count != batch_size + 1U) ||
+                (revision != 1U && revision != batch_size + 1U))
+                inconsistent_snapshot.store(true, std::memory_order_relaxed);
+            snapshot_count.fetch_add(1U, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    reader_ready.wait();
+    while (snapshot_count.load(std::memory_order_relaxed) == 0U)
+        std::this_thread::yield();
+    core::Result<void> writer_result;
+    std::thread writer([&] { writer_result = projection->apply_batch(batch); });
+    writer.join();
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
+    ASSERT_TRUE(writer_result);
+    EXPECT_FALSE(inconsistent_snapshot.load(std::memory_order_relaxed));
+    EXPECT_GT(snapshot_count.load(std::memory_order_relaxed), 0U);
+    EXPECT_EQ(projection->checkpoint().value, batch_size + 1U);
+    EXPECT_EQ(projection->symbols().size(), batch_size + 1U);
+}
+
+/// Verifies one captured project query keeps model rows and its revision fixed across later commits.
+TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevision) {
+    const auto directory = temporary_project_path("project-query-snapshot");
+    const core::ProjectId project{"project-query-snapshot-project"};
+    const core::CorrelationId correlation{"project-query-snapshot-correlation"};
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+
+    core::Instruction first;
+    first.key = core::InstructionKey{core::EntityId{"snapshot-instruction-1"}, {core::AddressSpaceId{"ram"}, 0x1000}};
+    first.length = 1;
+    first.mnemonic = "nop";
+    first.assembly = "nop";
+    first.provenance = "test";
+    const auto first_draft = core::events::listing_state_changed(project, first, correlation);
+    const auto first_commit = coordinator.commit(project, std::span{&first_draft, 1});
+    ASSERT_TRUE(first_commit);
+
+    const auto pinned = projection->pinned_snapshot();
+    ASSERT_EQ(pinned->current_revision(), first_commit->committed_revision);
+    ASSERT_EQ(pinned->instructions().size(), 1U);
+
+    // The second commit changes the live projection while the captured query must retain its first row set.
+    core::Instruction later;
+    later.key = core::InstructionKey{core::EntityId{"snapshot-instruction-2"}, {core::AddressSpaceId{"ram"}, 0x1001}};
+    later.length = 1;
+    later.mnemonic = "ret";
+    later.assembly = "ret";
+    later.provenance = "test";
+    const auto later_draft = core::events::listing_state_changed(project, later, correlation);
+    const auto later_commit = coordinator.commit(project, std::span{&later_draft, 1U});
+    ASSERT_TRUE(later_commit);
+
+    EXPECT_EQ(pinned->current_revision(), first_commit->committed_revision);
+    EXPECT_EQ(pinned->instructions().size(), 1U);
+    EXPECT_FALSE(pinned->instruction_at(later.key.address));
+    EXPECT_EQ(projection->current_revision(), later_commit->committed_revision);
+    EXPECT_EQ(projection->instructions().size(), 2U);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies SQLite-backed pages preserve typed rows, same-entry function candidates, and pinned results after commits.
+TEST(RuntimeInfrastructureTest, SqliteEntityPagesStayPinnedAndHydrateTypedProjectRows) {
+    const auto directory = temporary_project_path("sqlite-entity-query-pages");
+    const core::ProjectId project{"sqlite-entity-query-pages-project"};
+    const core::CorrelationId correlation{"sqlite-entity-query-pages-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    constexpr std::size_t symbol_count{130U};
+    std::vector<core::events::EventDraft> initial_events;
+    initial_events.reserve(symbol_count + 6U);
+    for (std::size_t index = 0U; index < symbol_count; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"indexed-symbol-" + std::to_string(index)};
+        symbol.name = index == 1U || index == 2U || index == 3U
+                          ? "shared-name"
+                          : "indexed-name-" + std::to_string(index);
+        symbol.namespace_name = index == 3U ? "different" : index == 1U || index == 2U ? "shared" : "indexed";
+        if (index == 1U)
+            symbol.address = core::Address{core::AddressSpaceId{"register"}, 0x222U};
+        symbol.source = core::SymbolSource::analysis;
+        initial_events.push_back(core::events::symbol_state_changed(project, symbol, correlation));
+    }
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"indexed-function"},
+                                     core::Address{core::AddressSpaceId{"ram"}, 0x7200U}};
+    function.name = "indexed_function";
+    function.namespace_name = "runtime";
+    function.body.add(core::AddressRange{function.key.entry,
+                                         core::Address{function.key.entry.space, function.key.entry.offset + 1U}});
+    function.body.add(core::AddressRange{
+        core::Address{function.key.entry.space, function.key.entry.offset + 4U},
+        core::Address{function.key.entry.space, function.key.entry.offset + 5U}});
+    core::FunctionSignature prototype;
+    prototype.return_type = core::DataTypeId{"indexed-type"};
+    function.signature = prototype;
+    initial_events.push_back(core::events::function_state_changed(project, function, correlation, "runtime-test"));
+
+    core::FunctionSnapshot overloaded_function;
+    overloaded_function.key = core::FunctionKey{core::EntityId{"indexed-function-overload"},
+                                                 function.key.entry};
+    overloaded_function.name = function.name;
+    overloaded_function.namespace_name = function.namespace_name;
+    overloaded_function.body.add(core::AddressRange{
+        overloaded_function.key.entry,
+        core::Address{overloaded_function.key.entry.space, overloaded_function.key.entry.offset + 1U}});
+    initial_events.push_back(
+        core::events::function_state_changed(project, overloaded_function, correlation, "runtime-test"));
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"indexed-instruction"},
+                                           core::Address{core::AddressSpaceId{"ram"}, 0x7201U}};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.assembly = "nop";
+    instruction.provenance = "runtime-test";
+    initial_events.push_back(core::events::listing_state_changed(project, instruction, correlation));
+
+    core::DataTypeDescriptor type;
+    type.id = "indexed-type";
+    type.name = "indexed_type";
+    type.kind = core::DataTypeKind::structure;
+    type.size = 8U;
+    type.alignment = 8U;
+    initial_events.push_back(core::events::type_state_changed(project, type, correlation));
+    core::DataTypeDescriptor removed_type;
+    removed_type.id = "indexed-type-removed";
+    removed_type.name = "indexed_type_removed";
+    removed_type.kind = core::DataTypeKind::structure;
+    removed_type.size = 4U;
+    removed_type.alignment = 4U;
+    initial_events.push_back(core::events::type_state_changed(project, removed_type, correlation));
+    core::DataTypeFileBinding type_file;
+    type_file.id = "indexed-type-file";
+    type_file.relative_path = "types/indexed.h";
+    type_file.type_ids = {type.id, removed_type.id};
+    type_file.revision = 9U;
+    initial_events.push_back(core::events::type_file_state_changed(project, type_file, correlation));
+    const auto initial_commit = coordinator.commit(project, initial_events);
+    ASSERT_TRUE(initial_commit) << (initial_commit ? "" : initial_commit.error().message);
+
+    std::shared_ptr<const core::contracts::IProjectQuery> pinned;
+    std::size_t query_snapshot_span_count{};
+    {
+        // A live query creates one measured SQLite snapshot, while asking that immutable view for a nested snapshot
+        // only shares its existing readers and must not emit another per-item operation span.
+        telemetry::SpanCaptureScope captured_spans;
+        pinned = projection->pinned_snapshot();
+        ASSERT_NE(pinned, nullptr);
+        ASSERT_NE(pinned->pinned_snapshot(), nullptr);
+        for (const auto& span : captured_spans.spans())
+            if (span.name == "projection.query_snapshot")
+                ++query_snapshot_span_count;
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(query_snapshot_span_count, 1U);
+    ASSERT_EQ(pinned->current_revision(), initial_commit->committed_revision);
+    std::size_t repeated_type_lookup_snapshot_count{};
+    {
+        // Type and candidate resolution can perform many indexed lookups inside one RPC; the pinned reader must
+        // serve them without reopening or re-instrumenting the same SQLite snapshot for every requested identity.
+        telemetry::SpanCaptureScope captured_spans;
+        for (std::size_t index = 0U; index < 32U; ++index)
+            ASSERT_TRUE(pinned->data_type(type.id));
+        for (const auto& span : captured_spans.spans())
+            if (span.name == "storage.sqlite_projection.query_snapshot")
+                ++repeated_type_lookup_snapshot_count;
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(repeated_type_lookup_snapshot_count, 0U);
+    const std::array function_identity_batch{
+        std::string{"indexed-function-overload"}, std::string{"indexed-function"}, std::string{"missing-function"},
+        std::string{"indexed-function"}};
+    std::vector<core::contracts::FunctionIdentityMetadata> function_metadata;
+    std::size_t function_identity_query_count{};
+    std::size_t event_batch_read_count{};
+    std::size_t individual_event_read_count{};
+    std::size_t per_function_projection_snapshot_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto metadata = pinned->function_metadata_by_identity(function_identity_batch);
+        ASSERT_TRUE(metadata) << (metadata ? "" : metadata.error().message);
+        function_metadata = *metadata;
+        function_identity_query_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.functions_by_identity";
+        });
+        event_batch_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_events";
+        });
+        individual_event_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_event";
+        });
+        per_function_projection_snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "projection.query_snapshot";
+        });
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    ASSERT_EQ(function_metadata.size(), 2U);
+    EXPECT_EQ(function_metadata[0].identity, core::EntityId{"indexed-function"});
+    EXPECT_EQ(function_metadata[0].name, function.name);
+    EXPECT_EQ(function_metadata[0].entry, function.key.entry);
+    EXPECT_EQ(function_metadata[1].identity, core::EntityId{"indexed-function-overload"});
+    EXPECT_EQ(function_identity_query_count, 1U);
+    EXPECT_EQ(event_batch_read_count, 1U);
+    EXPECT_EQ(individual_event_read_count, 0U);
+    EXPECT_EQ(per_function_projection_snapshot_count, 0U);
+    const std::array modified_identities{std::string{"indexed-type"}, std::string{"indexed-type-removed"},
+                                         std::string{"missing-type"}, std::string{"indexed-type"}};
+    std::vector<std::uint64_t> modified_timestamps;
+    std::size_t timestamp_batch_span_count{};
+    std::size_t timestamp_snapshot_span_count{};
+    {
+        // A timestamp batch is one indexed SQL statement and preserves input order, including missing and repeated IDs.
+        telemetry::SpanCaptureScope captured_spans;
+        const auto timestamps = pinned->last_modified_at_batch(modified_identities, "type");
+        ASSERT_TRUE(timestamps) << (timestamps ? "" : timestamps.error().message);
+        modified_timestamps = *timestamps;
+        timestamp_batch_span_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.last_modified_at_batch";
+        });
+        timestamp_snapshot_span_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_projection.query_snapshot";
+        });
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    ASSERT_EQ(modified_timestamps.size(), modified_identities.size());
+    EXPECT_EQ(modified_timestamps[0], pinned->last_modified_at(modified_identities[0]).value_or(0U));
+    EXPECT_EQ(modified_timestamps[1], pinned->last_modified_at(modified_identities[1]).value_or(0U));
+    EXPECT_EQ(modified_timestamps[2], 0U);
+    EXPECT_EQ(modified_timestamps[3], modified_timestamps[0]);
+    EXPECT_EQ(timestamp_batch_span_count, 1U);
+    EXPECT_EQ(timestamp_snapshot_span_count, 0U);
+    const core::contracts::ProjectModelEnumeration symbol_enumeration{
+        core::contracts::ProjectModelEnumerationKind::symbols};
+    std::size_t indexed_page_span_count{};
+    std::size_t row_projection_span_count{};
+    {
+        // One page-level span must cover all typed row hydration without emitting a trace span for every event.
+        telemetry::SpanCaptureScope captured_spans;
+        const auto middle_page = pinned->project_model_enumeration_page(symbol_enumeration, 64U, 64U);
+        ASSERT_TRUE(middle_page) << (middle_page ? "" : middle_page.error().message);
+        ASSERT_TRUE(core::contracts::validate_project_model_enumeration_page(
+            *middle_page, symbol_enumeration.kind, 64U, 64U, symbol_count));
+        ASSERT_EQ(std::get<std::vector<core::Symbol>>(middle_page->rows).size(), 64U);
+        for (const auto& span : captured_spans.spans()) {
+            if (span.name == "storage.sqlite_entity_query.page")
+                ++indexed_page_span_count;
+            if (span.name == "projection.apply_batch")
+                ++row_projection_span_count;
+        }
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(indexed_page_span_count, 1U);
+    EXPECT_EQ(row_projection_span_count, 0U);
+    EXPECT_EQ(pinned->symbols().size(), symbol_count);
+    const core::contracts::ProjectModelNameSearch shared_symbols{
+        core::contracts::ProjectModelNameSearchKind::symbols, "shared-name", "shared"};
+    const auto first_named_symbol = pinned->project_model_name_search_page(shared_symbols, 0U, 1U);
+    ASSERT_TRUE(first_named_symbol) << (first_named_symbol ? "" : first_named_symbol.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_name_search_page(
+        *first_named_symbol, shared_symbols.kind, 0U, 1U));
+    ASSERT_EQ(first_named_symbol->total_count, 2U);
+    ASSERT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).size(), 1U);
+    EXPECT_EQ(std::get<std::vector<core::Symbol>>(first_named_symbol->rows).front().id,
+              core::EntityId{"indexed-symbol-1"});
+    const auto sqlite = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(sqlite) << (sqlite ? "" : sqlite.error().message);
+    const auto scoped_symbol_row = (*sqlite)->query_text_rows(
+        "SELECT space,address FROM symbols WHERE entity_id=?;", std::array<std::string, 1>{"indexed-symbol-1"});
+    ASSERT_TRUE(scoped_symbol_row) << (scoped_symbol_row ? "" : scoped_symbol_row.error().message);
+    ASSERT_EQ(scoped_symbol_row->size(), 1U);
+    ASSERT_EQ(scoped_symbol_row->front().size(), 2U);
+    EXPECT_EQ(scoped_symbol_row->front()[0], "register");
+    EXPECT_EQ(scoped_symbol_row->front()[1], "546");
+    const auto type_payload_size = (*sqlite)->scalar_u64(
+        "SELECT length(payload) FROM data_types WHERE entity_id='indexed-type';");
+    ASSERT_TRUE(type_payload_size);
+    EXPECT_EQ(*type_payload_size, 0U);
+    const auto type_file_payload_size = (*sqlite)->scalar_u64(
+        "SELECT length(payload) FROM data_type_files WHERE entity_id='indexed-type-file';");
+    ASSERT_TRUE(type_file_payload_size);
+    EXPECT_EQ(*type_file_payload_size, 0U);
+    const auto prototype_id_size = (*sqlite)->scalar_u64(
+        "SELECT length(signature_id) FROM function_current_prototypes WHERE entity_id='indexed-function';");
+    ASSERT_TRUE(prototype_id_size);
+    EXPECT_EQ(*prototype_id_size, 64U);
+    const auto second_named_symbol = pinned->project_model_name_search_page(shared_symbols, 1U, 1U);
+    ASSERT_TRUE(second_named_symbol) << (second_named_symbol ? "" : second_named_symbol.error().message);
+    ASSERT_EQ(std::get<std::vector<core::Symbol>>(second_named_symbol->rows).front().id,
+              core::EntityId{"indexed-symbol-2"});
+    const core::contracts::ProjectModelNameSearch named_functions{
+        core::contracts::ProjectModelNameSearchKind::functions, function.name, function.namespace_name};
+    const auto function_candidates = pinned->project_model_name_search_page(named_functions, 0U, 64U);
+    ASSERT_TRUE(function_candidates) << (function_candidates ? "" : function_candidates.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_name_search_page(
+        *function_candidates, named_functions.kind, 0U, 64U));
+    ASSERT_EQ(function_candidates->total_count, 2U);
+    EXPECT_EQ(std::get<std::vector<core::FunctionSnapshot>>(function_candidates->rows).size(), 2U);
+    const core::contracts::ProjectModelEnumeration function_enumeration{
+        core::contracts::ProjectModelEnumerationKind::functions};
+    const auto first_function_page = pinned->project_model_enumeration_page(function_enumeration, 0U, 1U);
+    ASSERT_TRUE(first_function_page) << (first_function_page ? "" : first_function_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_enumeration_page(
+        *first_function_page, function_enumeration.kind, 0U, 1U, 2U));
+    const auto& first_function_rows = std::get<std::vector<core::FunctionSnapshot>>(first_function_page->rows);
+    ASSERT_EQ(first_function_rows.size(), 1U);
+    EXPECT_EQ(first_function_rows.front().key.entity, function.key.entity);
+    const auto pinned_function = pinned->function_at(function.key.entry);
+    ASSERT_TRUE(pinned_function);
+    EXPECT_EQ(pinned_function->key.entity, function.key.entity);
+    EXPECT_EQ(pinned_function->name, function.name);
+    const auto entry_candidates = pinned->function_candidates_at(function.key.entry);
+    ASSERT_TRUE(entry_candidates) << (entry_candidates ? "" : entry_candidates.error().message);
+    ASSERT_EQ(entry_candidates->size(), 2U);
+    EXPECT_EQ(entry_candidates->front().key.entity, function.key.entity);
+    const auto containing_candidates = pinned->function_candidates_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 1U});
+    ASSERT_TRUE(containing_candidates) << (containing_candidates ? "" : containing_candidates.error().message);
+    ASSERT_EQ(containing_candidates->size(), 2U);
+    EXPECT_EQ(containing_candidates->front().key.entity, function.key.entity);
+    const auto gap_candidates = pinned->function_candidates_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 2U});
+    ASSERT_TRUE(gap_candidates) << (gap_candidates ? "" : gap_candidates.error().message);
+    EXPECT_TRUE(gap_candidates->empty());
+    const auto disconnected_candidates = pinned->function_candidates_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 4U});
+    ASSERT_TRUE(disconnected_candidates)
+        << (disconnected_candidates ? "" : disconnected_candidates.error().message);
+    ASSERT_EQ(disconnected_candidates->size(), 1U);
+    EXPECT_EQ(disconnected_candidates->front().key.entity, function.key.entity);
+    const auto containing_function = pinned->function_containing(
+        core::Address{function.key.entry.space, function.key.entry.offset + 1U});
+    ASSERT_TRUE(containing_function);
+    EXPECT_EQ(containing_function->key.entity, function.key.entity);
+    const auto pinned_type = pinned->data_type(type.id);
+    ASSERT_TRUE(pinned_type);
+    EXPECT_EQ(pinned_type->name, type.name);
+    const auto pinned_type_files = pinned->data_type_files();
+    ASSERT_EQ(pinned_type_files.size(), 1U);
+    ASSERT_EQ(pinned_type_files.front().type_ids.size(), 2U);
+    EXPECT_EQ(pinned->instruction_at(instruction.key.address)->mnemonic, instruction.mnemonic);
+
+    const core::contracts::ProjectModelPartition instruction_scope{
+        core::contracts::ProjectModelPartitionKind::instruction_range, core::Address{},
+        {core::AddressRange{instruction.key.address, instruction.key.address}}};
+    const auto instruction_page = pinned->project_model_partition_page(instruction_scope, 0U, 64U);
+    ASSERT_TRUE(instruction_page) << (instruction_page ? "" : instruction_page.error().message);
+    ASSERT_TRUE(core::contracts::validate_project_model_partition_page(
+        *instruction_page, instruction_scope.kind, 0U, 64U));
+    ASSERT_EQ(std::get<std::vector<core::Instruction>>(instruction_page->rows).size(), 1U);
+
+    core::Symbol changed_symbol;
+    changed_symbol.id = core::EntityId{"indexed-symbol-0"};
+    changed_symbol.name = "updated-indexed-name";
+    changed_symbol.namespace_name = "indexed";
+    changed_symbol.source = core::SymbolSource::analysis;
+    auto changed_event = core::events::symbol_state_changed(
+        project, changed_symbol, core::CorrelationId{"sqlite-entity-query-pages-update"});
+    changed_event.idempotency_key = "symbol-indexed-symbol-0-update";
+    const auto type_removal = core::events::type_removed(
+        project, removed_type.id, core::CorrelationId{"sqlite-entity-query-pages-type-removal"});
+    const auto changed_events = std::array{changed_event, type_removal};
+
+    std::atomic_bool stop_reader{};
+    std::atomic_bool inconsistent_page{};
+    std::atomic_size_t reader_page_count{};
+    std::latch reader_ready{1U};
+    std::thread reader([&] {
+        reader_ready.count_down();
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            const auto page = pinned->project_model_name_search_page(shared_symbols, 0U, 1U);
+            if (!page || page->total_count != 2U ||
+                std::get<std::vector<core::Symbol>>(page->rows).front().id != core::EntityId{"indexed-symbol-1"})
+                inconsistent_page.store(true, std::memory_order_release);
+            reader_page_count.fetch_add(1U, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    reader_ready.wait();
+    while (reader_page_count.load(std::memory_order_relaxed) == 0U)
+        std::this_thread::yield();
+    const auto changed_commit = coordinator.commit(project, changed_events);
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+    ASSERT_TRUE(changed_commit) << (changed_commit ? "" : changed_commit.error().message);
+    EXPECT_FALSE(inconsistent_page.load(std::memory_order_acquire));
+
+    EXPECT_EQ(pinned->current_revision(), initial_commit->committed_revision);
+    const auto stable_symbols = pinned->symbols();
+    const auto original_symbol = std::ranges::find_if(stable_symbols, [](const auto& value) {
+        return value.id == core::EntityId{"indexed-symbol-0"};
+    });
+    ASSERT_NE(original_symbol, stable_symbols.end());
+    EXPECT_EQ(original_symbol->name, "indexed-name-0");
+    const auto current_symbols = projection->symbols();
+    const auto updated_symbol = std::ranges::find_if(current_symbols, [](const auto& value) {
+        return value.id == core::EntityId{"indexed-symbol-0"};
+    });
+    ASSERT_NE(updated_symbol, current_symbols.end());
+    EXPECT_EQ(updated_symbol->name, "updated-indexed-name");
+    EXPECT_TRUE(pinned->data_type(removed_type.id));
+    EXPECT_FALSE(projection->data_type(removed_type.id));
+    const auto stable_type_files = pinned->data_type_files();
+    ASSERT_EQ(stable_type_files.size(), 1U);
+    EXPECT_EQ(stable_type_files.front().type_ids.size(), 2U);
+    const auto current_type_files = projection->data_type_files();
+    ASSERT_EQ(current_type_files.size(), 1U);
+    EXPECT_EQ(current_type_files.front().type_ids, std::vector<std::string>{type.id});
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies a current checkpoint writes no history, a one-event tail writes one row, and an ahead checkpoint rebuilds.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryReusesCurrentCheckpointAndReplaysOnlyMissingTail) {
+    const auto directory = temporary_project_path("projection-fast-open");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-fast-open-project"};
+    const core::CorrelationId correlation{"projection-fast-open-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+    // Stable symbols produce ordinary reducer events without introducing object-store dependencies.
+    const auto make_symbol_event = [&](std::string id, std::string name) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{std::move(id)};
+        symbol.name = std::move(name);
+        symbol.namespace_name = "recovery";
+        symbol.source = core::SymbolSource::analysis;
+        return core::events::symbol_state_changed(project, symbol, correlation);
+    };
+    const auto first = make_symbol_event("fast-open-first", "First");
+    const auto first_commit = coordinator.commit(project, std::span{&first, 1U});
+    ASSERT_TRUE(first_commit);
+
+    const auto current_recovery = coordinator.recover(project);
+    ASSERT_TRUE(current_recovery);
+    EXPECT_EQ(current_recovery->strategy, projections::ProjectionRecoveryStrategy::verified_projection);
+    EXPECT_EQ(current_recovery->events_persisted_to_sqlite, 0U);
+    EXPECT_EQ(current_recovery->events_read_for_memory, 1U);
+    auto history = projection_store->event_history_page(core::events::EventHistoryFilter{.page_size = 16U});
+    ASSERT_TRUE(history);
+    ASSERT_EQ(history->items.size(), 1U);
+
+    const auto second = make_symbol_event("fast-open-second", "Second");
+    const auto second_append = (*log)->append(project, std::span{&second, 1U});
+    ASSERT_TRUE(second_append);
+    const auto tail_recovery = coordinator.recover(project);
+    ASSERT_TRUE(tail_recovery);
+    EXPECT_EQ(tail_recovery->strategy, projections::ProjectionRecoveryStrategy::tail_replay);
+    EXPECT_EQ(tail_recovery->events_persisted_to_sqlite, 1U);
+    EXPECT_EQ(tail_recovery->final_revision, second_append->committed_revision);
+    EXPECT_EQ(projection->symbols().size(), 2U);
+    history = projection_store->event_history_page(core::events::EventHistoryFilter{.page_size = 16U});
+    ASSERT_TRUE(history);
+    ASSERT_EQ(history->items.size(), 2U);
+
+    // A numerically ahead checkpoint cannot be trusted and must trigger a full derivation from the log.
+    auto tamper = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(tamper);
+    ASSERT_TRUE((*tamper)->execute("UPDATE projection_checkpoint SET sequence=99 WHERE project_id='projection-fast-open-project';"));
+    (*tamper).reset();
+    const auto ahead_recovery = coordinator.recover(project);
+    ASSERT_TRUE(ahead_recovery);
+    EXPECT_EQ(ahead_recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+    EXPECT_EQ(ahead_recovery->events_persisted_to_sqlite, 2U);
+    EXPECT_EQ(projection->checkpoint(), second_append->committed_revision);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies SQLite and RAM reduce an idempotent retry whose caller draft order interleaves old and new revisions.
+TEST(RuntimeInfrastructureTest, ProjectionCommitPersistsMixedIdempotentRetryInSequenceOrder) {
+    const auto directory = temporary_project_path("projection-idempotent-order");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-idempotent-order-project"};
+    const core::CorrelationId correlation{"projection-idempotent-order-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+    // Recreating the same symbol yields the same stable event identity for the idempotent duplicate draft.
+    const auto make_symbol_event = [&](std::string id, std::string name) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{std::move(id)};
+        symbol.name = std::move(name);
+        symbol.namespace_name = "idempotent-order";
+        symbol.source = core::SymbolSource::analysis;
+        return core::events::symbol_state_changed(project, symbol, correlation);
+    };
+
+    const auto first = make_symbol_event("idempotent-order-first", "First");
+    const auto initial = coordinator.commit(project, std::span{&first, 1U});
+    ASSERT_TRUE(initial);
+    const auto new_event = make_symbol_event("idempotent-order-second", "Second");
+    const std::array retried_drafts{new_event, first};
+    const auto retry = coordinator.commit(project, retried_drafts);
+    ASSERT_TRUE(retry) << (retry ? "" : retry.error().message);
+    ASSERT_EQ(retry->batch.events.size(), 2U);
+    EXPECT_EQ(retry->batch.events[0].global_sequence, 2U);
+    EXPECT_EQ(retry->batch.events[1].global_sequence, 1U);
+    EXPECT_EQ(projection->checkpoint(), core::Revision{2U});
+    EXPECT_EQ(projection->symbols().size(), 2U);
+    const auto checkpoint = projection_store->checkpoint_state(project);
+    ASSERT_TRUE(checkpoint);
+    ASSERT_TRUE(*checkpoint);
+    EXPECT_EQ((**checkpoint).revision, core::Revision{2U});
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies a same-sequence divergent event branch invalidates the stored prefix and replaces all durable rows.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryRejectsDivergentHistoryAtTheSameSequence) {
+    const auto directory = temporary_project_path("projection-divergent-branch");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-divergent-project"};
+    const core::CorrelationId correlation{"projection-divergent-correlation"};
+    {
+        auto original_log = event_store::AppendOnlyLog::open(directory / "original.log");
+        ASSERT_TRUE(original_log);
+        auto original_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *original_log);
+        ASSERT_TRUE(original_store->open(project));
+        auto original_projection = std::make_shared<projections::SoftwareModelProjection>(project, original_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator =
+            projections::ProjectionCoordinator{*original_log, original_projection, original_store, bus};
+        core::Symbol original;
+        original.id = core::EntityId{"divergent-symbol"};
+        original.name = "Original branch";
+        original.namespace_name = "recovery";
+        original.source = core::SymbolSource::analysis;
+        const auto draft = core::events::symbol_state_changed(project, original, correlation);
+        const auto committed = coordinator.commit(project, std::span{&draft, 1U});
+        ASSERT_TRUE(committed);
+        EXPECT_EQ(committed->committed_revision, core::Revision{1U});
+    }
+
+    auto divergent_log = event_store::AppendOnlyLog::open(directory / "divergent.log");
+    ASSERT_TRUE(divergent_log);
+    core::Symbol divergent;
+    divergent.id = core::EntityId{"divergent-symbol"};
+    divergent.name = "Replacement branch";
+    divergent.namespace_name = "recovery";
+    divergent.source = core::SymbolSource::analysis;
+    const auto divergent_draft = core::events::symbol_state_changed(project, divergent, correlation);
+    const auto branch_append = (*divergent_log)->append(project, std::span{&divergent_draft, 1U});
+    ASSERT_TRUE(branch_append);
+    ASSERT_EQ(branch_append->committed_revision, core::Revision{1U});
+
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *divergent_log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*divergent_log, projection, projection_store, bus};
+    const auto recovery = coordinator.recover(project);
+    ASSERT_TRUE(recovery);
+    EXPECT_EQ(recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+    EXPECT_EQ(recovery->events_persisted_to_sqlite, 1U);
+    const auto symbols = projection->symbols();
+    ASSERT_EQ(symbols.size(), 1U);
+    EXPECT_EQ(symbols.front().name, "Replacement branch");
+    const auto checkpoint = projection_store->checkpoint_state(project);
+    ASSERT_TRUE(checkpoint);
+    ASSERT_TRUE(*checkpoint);
+    EXPECT_EQ((**checkpoint).last_event_id, branch_append->batch.events.front().event_id);
+    EXPECT_EQ((**checkpoint).revision, branch_append->committed_revision);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies deleted and malformed SQLite files both rebuild from event history with identical current rows.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsDeletedAndCorruptSqlite) {
+    const auto directory = temporary_project_path("projection-disposable-sqlite");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-disposable-project"};
+    const core::CorrelationId correlation{"projection-disposable-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    std::vector<core::Symbol> expected_symbols;
+    {
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+        for (std::size_t index = 0U; index < 2U; ++index) {
+            core::Symbol symbol;
+            symbol.id = core::EntityId{"disposable-symbol-" + std::to_string(index)};
+            symbol.name = "Symbol " + std::to_string(index);
+            symbol.namespace_name = "recovery";
+            symbol.source = core::SymbolSource::analysis;
+            expected_symbols.push_back(symbol);
+            const auto draft = core::events::symbol_state_changed(project, symbol, correlation);
+            ASSERT_TRUE(coordinator.commit(project, std::span{&draft, 1U}));
+        }
+    }
+
+    // Remove only the replaceable projection and its SQLite journal sidecars; the event log remains authoritative.
+    const std::array projection_files{database_path, std::filesystem::path{database_path.string() + "-wal"},
+                                      std::filesystem::path{database_path.string() + "-shm"},
+                                      std::filesystem::path{database_path.string() + "-journal"}};
+    for (const auto& path : projection_files) {
+        std::error_code error;
+        static_cast<void>(std::filesystem::remove(path, error));
+        ASSERT_FALSE(error);
+    }
+    {
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+        const auto recovery = coordinator.recover(project);
+        ASSERT_TRUE(recovery);
+        EXPECT_EQ(recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+        EXPECT_EQ(recovery->events_persisted_to_sqlite, 2U);
+        EXPECT_EQ(projection->symbols().size(), expected_symbols.size());
+        for (std::size_t index = 0U; index < expected_symbols.size(); ++index)
+            EXPECT_EQ(projection->symbols()[index].name, expected_symbols[index].name);
+    }
+
+    {
+        std::ofstream corrupt(database_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(corrupt);
+        corrupt << "not a SQLite database";
+        corrupt.close();
+        ASSERT_TRUE(corrupt);
+    }
+    auto recovered_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(recovered_store->open(project));
+    auto recovered_projection = std::make_shared<projections::SoftwareModelProjection>(project, recovered_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, recovered_projection, recovered_store, bus};
+    const auto corrupt_recovery = coordinator.recover(project);
+    ASSERT_TRUE(corrupt_recovery);
+    EXPECT_EQ(corrupt_recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+    EXPECT_EQ(corrupt_recovery->events_persisted_to_sqlite, 2U);
+    ASSERT_EQ(recovered_projection->symbols().size(), expected_symbols.size());
+    for (std::size_t index = 0U; index < expected_symbols.size(); ++index)
+        EXPECT_EQ(recovered_projection->symbols()[index].name, expected_symbols[index].name);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies an unversioned non-empty projection is discarded and rebuilt from current event history without row
+/// conversion, then stamps the rebuilt cache with the one active SQLite schema version.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryRebuildsUnsupportedSqliteSchemaVersion) {
+    const auto directory = temporary_project_path("projection-active-schema");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-active-schema-project"};
+    const core::CorrelationId correlation{"projection-active-schema-correlation"};
+    core::Symbol expected_symbol;
+    expected_symbol.id = core::EntityId{"active-schema-symbol"};
+    expected_symbol.name = "Rebuilt active-schema symbol";
+    expected_symbol.namespace_name = "recovery";
+    expected_symbol.source = core::SymbolSource::analysis;
+    {
+        // Close every event-log and SQLite handle before deleting its temporary project files on Windows.
+        auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+        ASSERT_TRUE(log);
+        {
+            auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+                database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+            ASSERT_TRUE(projection_store->open(project));
+            auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+            auto bus = std::make_shared<event_bus::EventBus>();
+            auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+            const auto draft = core::events::symbol_state_changed(project, expected_symbol, correlation);
+            ASSERT_TRUE(coordinator.commit(project, std::span{&draft, 1U}));
+        }
+        {
+            auto old_projection = storage::SqliteConnection::open(database_path);
+            ASSERT_TRUE(old_projection);
+            ASSERT_TRUE((*old_projection)->execute("PRAGMA user_version=0;"));
+        }
+
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+        const auto recovery = coordinator.recover(project);
+        ASSERT_TRUE(recovery);
+        EXPECT_EQ(recovery->strategy, projections::ProjectionRecoveryStrategy::full_rebuild);
+        EXPECT_EQ(recovery->events_persisted_to_sqlite, 1U);
+        ASSERT_EQ(projection->symbols().size(), 1U);
+        EXPECT_EQ(projection->symbols().front().name, expected_symbol.name);
+        auto version_reader = storage::SqliteConnection::open(database_path);
+        ASSERT_TRUE(version_reader);
+        const auto stored_version = (*version_reader)->scalar_u64("PRAGMA user_version;");
+        ASSERT_TRUE(stored_version);
+        EXPECT_EQ(*stored_version, format_versions::sqlite_projection_schema);
+    }
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    EXPECT_FALSE(error);
+}
+
+/// Verifies each completed SQLite batch remains resumable when cancellation interrupts a bounded history scan.
+TEST(RuntimeInfrastructureTest, ProjectionRecoveryCancellationResumesAfterTheDurableBatch) {
+    constexpr std::size_t event_count{core::contracts::target_event_chunk_count + 6U};
+    const auto directory = temporary_project_path("projection-cancel-resume");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-cancel-resume-project"};
+    const core::CorrelationId correlation{"projection-cancel-resume-correlation"};
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log);
+    std::vector<core::events::EventDraft> drafts;
+    drafts.reserve(event_count);
+    for (std::size_t index = 0U; index < event_count; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"cancel-resume-symbol-" + std::to_string(index)};
+        symbol.name = "Symbol " + std::to_string(index);
+        symbol.namespace_name = "recovery";
+        symbol.source = core::SymbolSource::analysis;
+        drafts.push_back(core::events::symbol_state_changed(project, symbol, correlation));
+    }
+    const auto appended = (*log)->append(project, std::span{drafts});
+    ASSERT_TRUE(appended);
+
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, nullptr, *log);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+    workers::OperationControl control;
+    projections::ProjectionRecoveryOptions options;
+    options.cancellation = core::contracts::CancellationQuery{
+        [token = control.cancellation()] { return token.stop_requested(); }};
+    options.progress = [&control](const projections::ProjectionRecoveryProgress& progress) {
+        if (progress.batches_completed == 1U)
+            control.request_cancel();
+    };
+    const auto interrupted = coordinator.recover(project, std::move(options));
+    ASSERT_FALSE(interrupted);
+    EXPECT_EQ(interrupted.error().code, core::DiagnosticCode::cancelled);
+    const auto durable_prefix = projection_store->checkpoint(project);
+    ASSERT_TRUE(durable_prefix);
+    EXPECT_EQ(durable_prefix->value, core::contracts::target_event_chunk_count);
+
+    const auto resumed = coordinator.recover(project);
+    ASSERT_TRUE(resumed);
+    EXPECT_EQ(resumed->strategy, projections::ProjectionRecoveryStrategy::tail_replay);
+    EXPECT_EQ(resumed->events_persisted_to_sqlite, 6U);
+    EXPECT_EQ(resumed->final_revision, appended->committed_revision);
+    EXPECT_EQ(projection->symbols().size(), event_count);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Owns temporary paths until the function-local SQLite handles have been destroyed.
+class ScopedProjectionTestDirectories final {
+public:
+    /// Removes every tracked directory after earlier-declared SQLite and event-log objects leave scope.
+    ~ScopedProjectionTestDirectories() {
+        for (const auto& path : paths_) {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    }
+
+    /// Tracks one already-created fixture path for last-in-scope cleanup.
+    /// @param path Temporary project directory whose open handles are owned by later locals.
+    void track(std::filesystem::path path) {
+        paths_.push_back(std::move(path));
+    }
+
+private:
+    /// Temporary project directories removed after local infrastructure handles close.
+    std::vector<std::filesystem::path> paths_;
+};
+
+/// Verifies durable refresh preparation precedes event append, failed preparation prevents the mutation, and an
+/// append failure can release its now-redundant work without advancing project history.
+TEST(RuntimeInfrastructureTest, CommitHooksEnqueueBeforeEventLogAndReleaseOnlyAtKnownBoundaries) {
+    ScopedProjectionTestDirectories cleanup;
+    const core::ProjectId project{"commit-hook-boundary-project"};
+    const core::CorrelationId correlation{"commit-hook-boundary-correlation"};
+    const auto make_symbol_draft = [&] {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"commit-hook-symbol"};
+        symbol.name = "Boundary";
+        symbol.namespace_name = "runtime-test";
+        symbol.source = core::SymbolSource::analysis;
+        return core::events::symbol_state_changed(project, symbol, correlation);
+    };
+
+    const auto rejected_directory = temporary_project_path("commit-hook-rejected");
+    cleanup.track(rejected_directory);
+    auto rejected_log = event_store::AppendOnlyLog::open(rejected_directory / "events.log");
+    ASSERT_TRUE(rejected_log);
+    auto rejected_projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        rejected_directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *rejected_log);
+    ASSERT_TRUE(rejected_projection_store->open(project));
+    auto rejected_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, rejected_projection_store);
+    auto rejected_bus = std::make_shared<event_bus::EventBus>();
+    auto rejected_coordinator =
+        projections::ProjectionCoordinator{*rejected_log, rejected_projection, rejected_projection_store, rejected_bus};
+    bool after_boundary_called{};
+    projections::ProjectionCommitHooks failed_enqueue_hooks;
+    failed_enqueue_hooks.before_append = [](core::Revision revision,
+                                            std::span<const core::events::EventDraft> drafts) {
+        EXPECT_EQ(revision.value, 0U);
+        EXPECT_EQ(drafts.size(), 1U);
+        // A durable queue write failure must abort before the event log can make the mutation authoritative.
+        return core::Result<void>{std::unexpected(core::Error::make(
+            core::DiagnosticCode::io_failure, "Injected queue persistence failure"))};
+    };
+    failed_enqueue_hooks.after_boundary = [&after_boundary_called](std::string_view) {
+        after_boundary_called = true;
+        return core::Result<void>{};
+    };
+    const auto rejected_draft = make_symbol_draft();
+    const auto rejected = rejected_coordinator.commit(project, std::span{&rejected_draft, 1U}, std::nullopt,
+                                                        std::move(failed_enqueue_hooks));
+    ASSERT_FALSE(rejected);
+    EXPECT_FALSE(after_boundary_called);
+    const auto rejected_revision = (*rejected_log)->last_revision(project);
+    ASSERT_TRUE(rejected_revision);
+    EXPECT_EQ(rejected_revision->value, 0U);
+
+    const auto failed_append_directory = temporary_project_path("commit-hook-append-failure");
+    cleanup.track(failed_append_directory);
+    std::vector<std::string> append_observed_order;
+    std::vector<std::string> lifecycle;
+    const auto append_fault = [&append_observed_order, &lifecycle](event_store::EventLogAppendFaultPoint point) {
+        if (point == event_store::EventLogAppendFaultPoint::before_commit_flush) {
+            append_observed_order = lifecycle;
+            return true;
+        }
+        return false;
+    };
+    auto failed_append_log =
+        event_store::AppendOnlyLog::open(failed_append_directory / "events.log", append_fault);
+    ASSERT_TRUE(failed_append_log);
+    auto failed_append_projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        failed_append_directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *failed_append_log);
+    ASSERT_TRUE(failed_append_projection_store->open(project));
+    auto failed_append_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, failed_append_projection_store);
+    auto failed_append_bus = std::make_shared<event_bus::EventBus>();
+    auto failed_append_coordinator = projections::ProjectionCoordinator{
+        *failed_append_log, failed_append_projection, failed_append_projection_store, failed_append_bus};
+    projections::ProjectionCommitHooks append_failure_hooks;
+    append_failure_hooks.before_append = [&lifecycle](core::Revision revision,
+                                                       std::span<const core::events::EventDraft>) {
+        EXPECT_EQ(revision.value, 0U);
+        lifecycle.emplace_back("refresh_work_durable");
+        return core::Result<void>{};
+    };
+    append_failure_hooks.after_boundary = [&lifecycle](std::string_view boundary) {
+        lifecycle.emplace_back(boundary);
+        return core::Result<void>{};
+    };
+    const auto append_failure_draft = make_symbol_draft();
+    const auto append_failure = failed_append_coordinator.commit(
+        project, std::span{&append_failure_draft, 1U}, std::nullopt, std::move(append_failure_hooks));
+    ASSERT_FALSE(append_failure);
+    EXPECT_EQ(append_observed_order, (std::vector<std::string>{"refresh_work_durable"}));
+    EXPECT_EQ(lifecycle, (std::vector<std::string>{"refresh_work_durable", "append_failed"}));
+    const auto failed_revision = (*failed_append_log)->last_revision(project);
+    ASSERT_TRUE(failed_revision);
+    EXPECT_EQ(failed_revision->value, 0U);
+
+    const auto successful_directory = temporary_project_path("commit-hook-success");
+    cleanup.track(successful_directory);
+    auto successful_log = event_store::AppendOnlyLog::open(successful_directory / "events.log");
+    ASSERT_TRUE(successful_log);
+    auto successful_projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        successful_directory / "projection.sqlite", storage::SqliteConnectionOptions{}, nullptr, *successful_log);
+    ASSERT_TRUE(successful_projection_store->open(project));
+    auto successful_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, successful_projection_store);
+    auto successful_bus = std::make_shared<event_bus::EventBus>();
+    auto successful_coordinator = projections::ProjectionCoordinator{
+        *successful_log, successful_projection, successful_projection_store, successful_bus};
+    std::vector<std::string> successful_lifecycle;
+    projections::ProjectionCommitHooks successful_hooks;
+    successful_hooks.before_append = [&successful_lifecycle](core::Revision revision,
+                                                              std::span<const core::events::EventDraft>) {
+        EXPECT_EQ(revision.value, 0U);
+        successful_lifecycle.emplace_back("refresh_work_durable");
+        return core::Result<void>{};
+    };
+    successful_hooks.after_boundary = [&successful_lifecycle, &successful_projection](
+                                          std::string_view boundary) {
+        EXPECT_EQ(boundary, "projection_visible");
+        EXPECT_EQ(successful_projection->checkpoint().value, 1U);
+        successful_lifecycle.emplace_back(boundary);
+        return core::Result<void>{};
+    };
+    const auto successful_draft = make_symbol_draft();
+    const auto successful_commit = successful_coordinator.commit(
+        project, std::span{&successful_draft, 1U}, std::nullopt, std::move(successful_hooks));
+    ASSERT_TRUE(successful_commit) << (successful_commit ? "" : successful_commit.error().message);
+    EXPECT_EQ(successful_lifecycle, (std::vector<std::string>{"refresh_work_durable", "projection_visible"}));
+
+}
+
+} // namespace
+} // namespace recode::runtime::tests

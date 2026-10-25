@@ -193,7 +193,7 @@ private:
             return true;
         };
         try {
-            const auto source_digest = core::hypothesis_digest_hex(image.file_bytes());
+            const auto source_digest = core::sha256_digest_hex(image.file_bytes());
             if (!append("pe-loader-memory-adapter.v1") || !append(source_digest) ||
                 !append(options.strict ? "strict" : "permissive") ||
                 !append(options.parse_directories ? "directories" : "no-directories") ||
@@ -228,7 +228,7 @@ private:
                         "PE memory-view identity exceeds its canonical fingerprint limit"));
                 }
             }
-            return "pe-memory-view-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+            return "pe-memory-view-sha256-v1-" + core::sha256_digest_hex(canonical);
         } catch (const std::exception&) {
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::resource_unavailable,
@@ -306,7 +306,7 @@ private:
                              telemetry::SpanKind::internal, "pe_loader"};
         const auto& source_bytes = image.file_bytes();
         const auto source_size = static_cast<std::uint64_t>(source_bytes.size());
-        const auto source_digest = core::hypothesis_digest_hex(std::span<const std::uint8_t>{source_bytes});
+        const auto source_digest = core::sha256_digest_hex(std::span<const std::uint8_t>{source_bytes});
         // Caller-provided identity is a pinned assertion; reject it when the parsed bytes disagree instead of
         // silently replacing evidence that may identify an expected project input.
         if ((artifact.byte_size != 0U && artifact.byte_size != source_size) ||
@@ -330,7 +330,7 @@ private:
         }
 
         // A missing digest is completed from the same immutable byte owner used by this parser result, so promoted
-        // analysis and all later hypotheses can bind to a content-addressed resource.
+        // analysis can bind its results to a content-addressed resource.
         artifact.byte_size = source_size;
         artifact.sha256 = source_digest;
         span.attribute("recode.pe.source_byte_size", static_cast<std::int64_t>(source_size));

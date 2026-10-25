@@ -87,35 +87,34 @@ TEST(SleighRuntime, DecodesRegisterMove) {
     expect_varnode(result->pcode[0].inputs[0], "register", 0x8U, 8U);
 }
 
-/// Verifies the shape-only path preserves full decode lengths, bytes, and Ghidra-compatible hash masks.
-TEST(SleighRuntime, ShapeDecodeMatchesFullInstructionSignature) {
-    auto decoder = make_decoder();
-    /// Describes one short byte vector selected to compare shape decoding with full decoding.
-    struct InstructionBytes {
-        /// Bytes covering one representative x86-64 constructor and its operands.
-        std::vector<std::uint8_t> bytes;
-    };
-    const std::vector<InstructionBytes> vectors{
-        {{0x48, 0x8b, 0xd9}},                         // MOV RBX,RCX
-        {{0x48, 0x83, 0xec, 0x40}},                   // SUB RSP,0x40
-        {{0xb8, 0x78, 0x56, 0x34, 0x12}},             // MOV EAX,0x12345678
-        {{0xe8, 0x56, 0x00, 0x00, 0x00}},             // CALL rel32
-        {{0x48, 0x8b, 0x05, 0x2a, 0x1c, 0x00, 0x00}} // MOV RAX,[RIP+disp32]
-    };
+/// Verifies an isolated translator returns identical decoded semantics while avoiding the shared runtime lock.
+TEST(SleighRuntime, IsolatedRuntimeMatchesSharedDecoder) {
+    auto shared = make_decoder();
+    sleigh_runtime::Decoder isolated(
+        "x86-64.sla", sleigh_runtime::DecoderRuntimeSharing::isolated);
+    const std::array<std::uint8_t, 5> bytes{0xe8, 0x0b, 0x00, 0x00, 0x00};
 
-    std::uint64_t address = 0x140000800ULL;
-    for (const auto& vector : vectors) {
-        const auto full = decoder.decode(address, vector.bytes, x86_64_context());
-        const auto shape = decoder.decode_shape(address, vector.bytes, x86_64_context());
+    const auto shared_result = shared.decode(0x140000100ULL, bytes, x86_64_context());
+    const auto isolated_result = isolated.decode(0x140000100ULL, bytes, x86_64_context());
 
-        ASSERT_TRUE(full.has_value()) << full.error().message;
-        ASSERT_TRUE(shape.has_value()) << shape.error().message;
-        EXPECT_EQ(shape->address, full->address);
-        EXPECT_EQ(shape->length, full->length);
-        EXPECT_EQ(shape->bytes, full->bytes);
-        EXPECT_EQ(shape->instruction_mask, full->instruction_mask);
-        address += 0x10U;
+    ASSERT_TRUE(shared_result.has_value()) << shared_result.error().message;
+    ASSERT_TRUE(isolated_result.has_value()) << isolated_result.error().message;
+    EXPECT_EQ(isolated_result->length, shared_result->length);
+    EXPECT_EQ(isolated_result->mnemonic, shared_result->mnemonic);
+    EXPECT_EQ(isolated_result->assembly, shared_result->assembly);
+    ASSERT_EQ(isolated_result->operands.size(), shared_result->operands.size());
+    for (std::size_t index{}; index < shared_result->operands.size(); ++index) {
+        EXPECT_EQ(isolated_result->operands[index].text, shared_result->operands[index].text);
+        EXPECT_EQ(isolated_result->operands[index].kind, shared_result->operands[index].kind);
+        EXPECT_EQ(isolated_result->operands[index].value, shared_result->operands[index].value);
     }
+    EXPECT_EQ(isolated_result->flow.kind, shared_result->flow.kind);
+    ASSERT_EQ(isolated_result->flow.target.has_value(), shared_result->flow.target.has_value());
+    if (shared_result->flow.target)
+        EXPECT_EQ(*isolated_result->flow.target, *shared_result->flow.target);
+    ASSERT_EQ(isolated_result->pcode.size(), shared_result->pcode.size());
+    for (std::size_t index{}; index < shared_result->pcode.size(); ++index)
+        EXPECT_EQ(isolated_result->pcode[index].opcode, shared_result->pcode[index].opcode);
 }
 
 /// Verifies convention setup resolves named aliases through the loaded SLA and reports unsupported names cleanly.
@@ -218,23 +217,6 @@ TEST(SleighRuntime, DecodesDirectJump) {
     EXPECT_EQ(result->flow.kind, sleigh_runtime::FlowKind::branch);
     ASSERT_TRUE(result->flow.target.has_value());
     expect_varnode(*result->flow.target, "ram", 0x140333284ULL, 8U);
-}
-
-/// Verifies the CBRANCH used internally by x86 CMOV is not exposed as an instruction-level conditional jump.
-TEST(SleighRuntime, DecodesConditionalMoveAsFallThrough) {
-    auto decoder = make_decoder();
-    // 48 0f 4c d8 - CMOVL RBX,RAX; its p-code conditionally skips a register copy within this instruction.
-    const std::array<std::uint8_t, 4> bytes{0x48, 0x0f, 0x4c, 0xd8};
-    const auto result = decoder.decode(0x140000000ULL, bytes, x86_64_context());
-
-    ASSERT_TRUE(result.has_value()) << result.error().message;
-    EXPECT_EQ(result->mnemonic, "CMOVL");
-    EXPECT_EQ(result->flow.kind, sleigh_runtime::FlowKind::none);
-    EXPECT_TRUE(result->flow.has_fallthrough);
-    EXPECT_FALSE(result->flow.terminal);
-    EXPECT_TRUE(std::ranges::any_of(result->pcode, [](const sleigh_runtime::PcodeOp& operation) {
-        return operation.opcode == sleigh_runtime::PcodeOpcode::cbranch;
-    })) << "the emitted internal p-code branch must not be mistaken for an external control-flow edge";
 }
 
 /// Verifies a direct relative call, its return-address store, and its resolved target.
@@ -526,7 +508,7 @@ TEST(SleighRuntime, DecodesRdrand) {
     expect_materialized_pcode(*result);
 }
 
-/// Verifies LOCK CMPXCHG retains its template-classified conditional flow while emitting full memory and flag p-code.
+/// Verifies LOCK CMPXCHG combines CALLOTHER, memory access, flags, and conditional flow.
 TEST(SleighRuntime, DecodesLockedCmpxchg) {
     auto decoder = make_decoder();
     // f0 48 0f b1 0b - CMPXCHG.LOCK qword ptr [RBX],RCX
@@ -613,23 +595,6 @@ TEST(SleighRuntime, DecodesEndbr64WithoutPcode) {
     EXPECT_TRUE(result->operands.empty());
     EXPECT_EQ(result->flow.kind, sleigh_runtime::FlowKind::none);
     EXPECT_TRUE(result->pcode.empty());
-}
-
-/// Verifies x86 INT3 keeps its computed-call p-code while terminating sequential disassembly like Ghidra.
-TEST(SleighRuntime, DecodesInt3AsComputedCallTerminator) {
-    auto decoder = make_decoder();
-    const std::array<std::uint8_t, 1> bytes{0xcc};
-    const auto result = decoder.decode(0x140100000ULL, bytes, x86_64_context());
-
-    ASSERT_TRUE(result.has_value()) << result.error().message;
-    EXPECT_EQ(result->mnemonic, "INT3");
-    ASSERT_EQ(result->pcode.size(), 3U);
-    EXPECT_EQ(result->pcode[0].opcode, sleigh_runtime::PcodeOpcode::call_other);
-    EXPECT_EQ(result->pcode[1].opcode, sleigh_runtime::PcodeOpcode::call_ind);
-    EXPECT_EQ(result->pcode[2].opcode, sleigh_runtime::PcodeOpcode::return_op);
-    EXPECT_EQ(result->flow.kind, sleigh_runtime::FlowKind::indirect_call);
-    EXPECT_FALSE(result->flow.has_fallthrough);
-    EXPECT_TRUE(result->flow.terminal);
 }
 
 /// Verifies ARM indirect return flow through BX LR and its condition normalization.

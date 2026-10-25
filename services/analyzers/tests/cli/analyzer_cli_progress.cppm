@@ -870,7 +870,6 @@ private:
             {"pdb_symbols", context.pdb_symbols().size()},
             {"pdb_types", context.pdb_types().size()},
             {"external_entries", context.external_entries().size()},
-            {"function_candidate_proposals", context.function_candidate_proposal_count()},
         };
     }
 
@@ -906,7 +905,6 @@ private:
                     {"external_entries", delta.external_entries},
                     {"strings", delta.strings},
                     {"function_start_candidates", delta.function_start_candidates},
-                    {"function_candidate_proposals", delta.function_candidate_proposals},
                 }},
                 {"detail", analyzer.detail},
             });
@@ -1337,7 +1335,7 @@ private:
         std::cout << "│ Stage: " << message_ << '\n';
         std::cout << "├─ ENTITY COUNTS ──────────────────────────────────────────────────────────────┤\n";
         print_artifact_line("instructions", "functions", "references", "data_items");
-        print_artifact_line("strings", "symbols", "stack_variables", "function_candidate_proposals");
+        print_artifact_line("strings", "symbols", "stack_variables");
         if (disassembly_progress_) {
             const auto& work = *disassembly_progress_;
             std::cout << "│ DISASSEMBLY  seeds " << work.seeds_completed << '/' << work.seed_count

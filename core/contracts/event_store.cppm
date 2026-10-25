@@ -19,11 +19,87 @@ struct AppendResult {
     events::EventBatch batch;
 };
 
+/// Summarizes a logical bulk operation committed through several individually atomic event frames.
+struct ChunkedCommitSummary {
+    /// Project revision immediately before the first chunk.
+    Revision previous_revision;
+    /// Project revision produced by the last successful chunk.
+    Revision committed_revision;
+    /// Number of committed event identities, including idempotent rows returned by successful chunks.
+    std::size_t committed_event_count{};
+    /// Number of bounded physical frames successfully published by this operation.
+    std::size_t chunk_count{};
+};
+
 /// Owns an ordered read stream of committed project events.
 struct EventStream {
     /// Committed event envelopes with every retained payload verified and hydrated before the stream is returned.
     std::vector<events::EventEnvelope> events;
 };
+
+/// Identifies one verified committed event-history prefix without materializing its envelopes.
+struct EventHistoryPosition final {
+    /// Project whose committed history prefix is described.
+    ProjectId project;
+    /// Global sequence at the end of the selected prefix; zero denotes the empty history.
+    Revision revision;
+    /// Event at the end of a non-empty prefix; the empty history has no event identity.
+    std::optional<EventId> last_event_id;
+    /// SHA-256 chain over every canonical committed event through the selected revision.
+    std::string prefix_identity;
+};
+
+/// Maximum number of envelopes allowed in one atomic physical event-log frame.
+inline constexpr std::size_t maximum_event_batch_event_count{4096U};
+
+/// Maximum source payload bytes staged by one atomic physical event-log frame.
+inline constexpr std::uint64_t maximum_event_batch_input_bytes{64U * 1024U * 1024U};
+
+/// Maximum encoded bytes written for one new v2 frame, including event metadata and length prefixes.
+inline constexpr std::uint64_t maximum_event_batch_encoded_bytes{128U * 1024U * 1024U};
+
+/// Target event count used when a logical bulk operation publishes bounded atomic chunks.
+inline constexpr std::size_t target_event_chunk_count{1024U};
+
+/// Target source payload bytes used when a logical bulk operation publishes bounded atomic chunks.
+inline constexpr std::uint64_t target_event_chunk_input_bytes{8U * 1024U * 1024U};
+
+/// Estimates the source bytes one event draft can contribute to a bounded staging operation.
+/// @param draft Event content used to select a safe chunk boundary before envelope encoding begins.
+/// @return A saturating byte estimate that includes payload, metadata strings, and framing overhead.
+[[nodiscard]] inline std::uint64_t estimate_event_draft_storage_bytes(const events::EventDraft& draft) noexcept {
+    // Reserve the generated event ID, scalar fields, and length prefixes before adding caller-owned string bytes.
+    auto total = std::uint64_t{128U};
+    // Saturation keeps untrusted metadata sizes from wrapping below the configured chunk and frame budgets.
+    const auto add = [&total](std::size_t size) {
+        const auto bytes = static_cast<std::uint64_t>(size);
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - total)
+            total = std::numeric_limits<std::uint64_t>::max();
+        else
+            total += bytes;
+    };
+    add(draft.project.value().size());
+    add(draft.aggregate_kind.size());
+    add(draft.aggregate_id.size());
+    add(draft.event_type.size());
+    add(draft.correlation.value().size());
+    if (draft.causation)
+        add(draft.causation->value().size());
+    add(draft.source_service.size());
+    add(draft.idempotency_key.size());
+    add(draft.payload.size());
+    return total;
+}
+
+/// Receives one ordered, bounded slice of hydrated committed events during sequential history traversal.
+using EventBatchVisitor = std::function<Result<void>(std::span<const events::EventEnvelope>)>;
+
+/// Receives a bounded project batch with the exact verified log position at its final event.
+using EventPositionedBatchVisitor =
+    std::function<Result<void>(std::span<const events::EventEnvelope>, const EventHistoryPosition&)>;
+
+/// Supplies bounded event batches to a consumer without materializing the complete history.
+using EventHistoryReader = std::function<Result<void>(const EventBatchVisitor&)>;
 
 /// Persists append-only project history and performs torn-tail recovery.
 class IEventStore {
@@ -45,9 +121,53 @@ public:
     /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] virtual Result<EventStream> read(const ProjectId& project, Revision from) const = 0;
 
+    /// Loads one committed event by stable identity from authoritative storage.
+    /// @param project Project identity that scopes this lookup.
+    /// @param event_id Stable event identity selected by a history consumer.
+    /// @return The fully hydrated event, an empty optional when the project has no such event, or an integrity/I/O error.
+    [[nodiscard]] virtual Result<std::optional<events::EventEnvelope>>
+    read_event(const ProjectId& project, const EventId& event_id) const = 0;
+
+    /// Loads a bounded set of committed events by stable identity under one read operation.
+    /// Missing identities, identities owned by another project, or corrupted frames fail the whole batch because
+    /// callers use this contract to materialize rows already selected by an authoritative projection index.
+    /// @param project Project identity that scopes every requested record.
+    /// @param event_ids Stable event identities selected from a bounded index page, in the required result order.
+    /// @return Fully hydrated events in the same order, or an argument, history, payload, or integrity diagnostic.
+    [[nodiscard]] virtual Result<std::vector<events::EventEnvelope>>
+    read_events(const ProjectId& project, std::span<const EventId> event_ids) const = 0;
+
+    /// Visits committed events from a revision in bounded, sequence-ordered batches.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Inclusive global sequence from which to begin traversal.
+    /// @param maximum_batch_events Upper bound for each callback span; implementations may use a smaller bound.
+    /// @param visitor Consumer that must finish before the next batch is read; the span is valid only during callback.
+    /// @return Success after traversal and every callback, or the first history, payload, or consumer error.
+    [[nodiscard]] virtual Result<void> for_each_batch(const ProjectId& project, Revision from,
+                                                       std::size_t maximum_batch_events,
+                                                       const EventBatchVisitor& visitor) const = 0;
+
+    /// Visits committed events with the exact event-log position for each delivered batch.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Inclusive global sequence from which to begin traversal.
+    /// @param maximum_batch_events Upper bound for each callback span; implementations may use a smaller bound.
+    /// @param visitor Consumer that must finish before the next batch is read; both arguments are callback-scoped.
+    /// @return Success after traversal and every callback, or the first history, payload, or consumer error.
+    [[nodiscard]] virtual Result<void>
+    for_each_batch_with_position(const ProjectId& project, Revision from, std::size_t maximum_batch_events,
+                                 const EventPositionedBatchVisitor& visitor) const = 0;
+
     /// Returns the last committed project revision.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<Revision> last_revision(const ProjectId& project) const = 0;
+
+    /// Returns the immutable identity of one exact committed prefix for checkpoint validation.
+    /// @param project Project identity that scopes this history position.
+    /// @param revision Exact global sequence at the end of the requested prefix; zero selects the empty prefix.
+    /// @return The matching project prefix, empty when the sequence is not a committed project boundary, or an
+    /// integrity/I/O diagnostic.
+    [[nodiscard]] virtual Result<std::optional<EventHistoryPosition>>
+    history_position(const ProjectId& project, Revision revision) const = 0;
 
     /// Flushes durable bytes according to the store policy.
     [[nodiscard]] virtual Result<void> flush() = 0;

@@ -655,7 +655,8 @@ struct AnalysisOptions {
     /// Worker count for the immutable discovered no-return evidence scan; one preserves the serial reference path.
     std::size_t non_returning_evidence_workers{1};
     std::size_t maximum_disassembly_instructions{100000};
-    std::size_t maximum_events{1000000};
+    /// Maximum scheduler events per run; SIZE_MAX disables the policy cap.
+    std::size_t maximum_events{std::numeric_limits<std::size_t>::max()};
     /// Keeps per-instruction p-code for analyzers that consume the decoded listing directly; CLI benchmarks may turn
     /// this off only when selected analyzers re-decode p-code on demand or do not use it.
     bool retain_decoded_pcode{true};

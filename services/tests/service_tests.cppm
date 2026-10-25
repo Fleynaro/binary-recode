@@ -1,3 +1,4 @@
+// Module purpose: Verifies service interfaces translate portable inputs into shared core results using current API contracts.
 module;
 
 #include <gtest/gtest.h>
@@ -7,7 +8,6 @@ export module recode.services.tests;
 import recode.core;
 import recode.service.pe_loader;
 import recode.service.sleigh;
-import recode.runtime.workers.pool;
 import std;
 
 namespace recode::services::tests {
@@ -35,11 +35,9 @@ TEST(ServiceBoundaryTest, PeLoaderProducesCoreImageFacts) {
 
 /// Verifies that a compiled SLA resource decodes an actual machine-code byte window into core values.
 TEST(ServiceBoundaryTest, SleighServiceProducesCanonicalInstruction) {
-    auto pool =
-        std::make_shared<recode::runtime::workers::WorkerPool>(recode::runtime::workers::WorkerPoolConfig{1, 8});
     const auto path =
         std::filesystem::path(RECODE_SERVICE_FIXTURE_DIR) / "services" / "sleigh" / "specifications" / "x86-64.sla";
-    auto service = sleigh::SleighService::open(path, pool);
+    auto service = sleigh::SleighService::open(path);
     ASSERT_TRUE(service) << (service ? "" : service.error().message);
     core::contracts::DecodeRequest request;
     request.address = core::Address{core::AddressSpaceId{"ram"}, 0x1000};

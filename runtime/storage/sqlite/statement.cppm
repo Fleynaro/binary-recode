@@ -1,5 +1,5 @@
-// Module purpose: This module owns SQLite statement preparation, binding, stepping, and finalization so prepared
-// database resources are always released safely.
+// Module purpose: This module owns SQLite statement preparation, typed binding, stepping, reset/reuse, and
+// finalization so cached and one-shot database resources are always released safely.
 module;
 
 #include <sqlite3.h>
@@ -86,10 +86,49 @@ public:
         if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite text parameter exceeds the supported size"));
-        const auto result = sqlite3_bind_text(statement_, static_cast<int>(index), value.data(),
+        // SQLite treats a null data pointer as SQL NULL even when the byte count is zero; bind a stable empty-string
+        // pointer so borrowed empty values remain TEXT and continue satisfying NOT NULL projection columns.
+        const auto* data = value.empty() ? "" : value.data();
+        const auto result = sqlite3_bind_text(statement_, static_cast<int>(index), data,
                                               static_cast<int>(value.size()), SQLITE_TRANSIENT);
         if (result != SQLITE_OK)
             return std::unexpected(make_error(database_, "Unable to bind SQLite text parameter"));
+        return {};
+    }
+
+    /// Binds a signed integer without converting it through SQLite's text affinity rules.
+    /// @param index One-based SQLite parameter position.
+    /// @param value Exact signed 64-bit value stored in an INTEGER column.
+    /// @return Success or a diagnostic for an inactive statement, invalid index, or native bind failure.
+    [[nodiscard]] core::Result<void> bind_int64(std::size_t index, std::int64_t value) {
+        if (statement_ == nullptr || index == 0U || index > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite integer bind requires an active statement and valid index"));
+        const auto result = sqlite3_bind_int64(statement_, static_cast<int>(index), value);
+        if (result != SQLITE_OK)
+            return std::unexpected(make_error(database_, "Unable to bind SQLite integer parameter"));
+        return {};
+    }
+
+    /// Binds binary bytes as a BLOB while preserving empty BLOB distinct from SQL NULL.
+    /// @param index One-based SQLite parameter position.
+    /// @param value Exact byte sequence stored in a BLOB column.
+    /// @return Success or a diagnostic for an inactive statement, invalid index, oversized value, or native bind failure.
+    [[nodiscard]] core::Result<void> bind_blob(std::size_t index, std::span<const std::byte> value) {
+        if (statement_ == nullptr || index == 0U || index > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite BLOB bind requires an active statement and valid index"));
+        if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite BLOB parameter exceeds the supported size"));
+        // SQLite treats a null pointer as SQL NULL even when the requested byte count is zero.
+        const std::byte empty_blob{};
+        const void* bytes = value.empty() ? static_cast<const void*>(&empty_blob)
+                                          : static_cast<const void*>(value.data());
+        const auto result = sqlite3_bind_blob(statement_, static_cast<int>(index), bytes,
+                                              static_cast<int>(value.size()), SQLITE_TRANSIENT);
+        if (result != SQLITE_OK)
+            return std::unexpected(make_error(database_, "Unable to bind SQLite BLOB parameter"));
         return {};
     }
 
@@ -128,6 +167,21 @@ public:
     /// Returns the number of result columns exposed by the active SELECT statement.
     [[nodiscard]] std::size_t column_count() const noexcept {
         return static_cast<std::size_t>(sqlite3_column_count(statement_));
+    }
+
+    /// Resets a completed statement and removes every previous binding before a cached reuse.
+    /// @return Success, or a diagnostic for the previous step result or native reset/clear failure.
+    [[nodiscard]] core::Result<void> reset_for_reuse() {
+        if (statement_ == nullptr)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite reset requires an active statement"));
+        const auto reset_result = sqlite3_reset(statement_);
+        const auto clear_result = sqlite3_clear_bindings(statement_);
+        if (reset_result != SQLITE_OK)
+            return std::unexpected(make_error(database_, "Unable to reset SQLite statement"));
+        if (clear_result != SQLITE_OK)
+            return std::unexpected(make_error(database_, "Unable to clear SQLite statement bindings"));
+        return {};
     }
 
     /// Finalizes the statement now and reports SQLite's finalization result.

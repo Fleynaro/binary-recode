@@ -7,10 +7,13 @@ import analyzer;
 import recode.core;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.config;
+import recode.runtime.project.input_manifest;
 import recode.runtime.project.state;
 import recode.observability.telemetry;
 import recode.runtime.projections.software_model;
-import recode.runtime.workers.pool;
+import recode.runtime.storage.listing.instruction_chunk;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
+import recode.runtime.storage.objects.store;
 import recode.service.decompiler;
 import recode.service.pe_loader;
 import recode.service.sleigh;
@@ -23,9 +26,10 @@ namespace legacy = recode::analyzer;
 namespace pe_service = recode::services::pe_loader;
 namespace sleigh_service = recode::services::sleigh;
 namespace decompiler_service = recode::services::decompiler;
-namespace runtime_workers = recode::runtime::workers;
 namespace project_projections = recode::runtime::projections;
 namespace telemetry = recode::observability::telemetry;
+namespace listing = recode::runtime::storage::listing;
+namespace storage_objects = recode::runtime::storage::objects;
 
 /// Owns the load-to-seed algorithm while borrowing project state, service handles, and commit/decode callbacks.
 /// The caller retains the project mutation lock and owns every referenced object for the complete call.
@@ -36,26 +40,25 @@ public:
     /// @param state Project lifecycle status and revision updated by load failures and commits.
     /// @param next_operation Monotonic sequence used to create this session's event correlation identity.
     /// @param loader PE service that validates the artifact and opens the immutable memory image.
-    /// @param worker_pool Shared worker pool borrowed by the decoder and decompiler services.
     /// @param image_output Receives the opened PE image used by decoding and later project providers.
     /// @param decoder_output Receives the initialized Sleigh decoder used by later project operations.
     /// @param decompiler Receives the decompiler service after at least one function seed commits.
     /// @param architecture Receives the architecture snapshot derived from the loaded image.
     /// @param projection Current query projection shared with the newly created decompiler service.
     /// @param span Active project-load span used for bounded lifecycle results and attributes.
+    /// @param object_store Project object store used to publish each chunk before its event is committed.
     /// @param commit Callback that appends/applies event drafts through the ProjectSession commit lane.
     /// @param decode_entry Callback that decodes an entry window using the session's canonical decoder path.
     /// @return The committed revision and PE/decode summary, or the first project/service diagnostic.
     template <typename Commit, typename DecodeEntry>
     [[nodiscard]] static core::Result<LoadSummary>
     load(ProjectConfig& config, ProjectState& state, std::uint64_t& next_operation, pe_service::PeLoaderService& loader,
-         const std::shared_ptr<runtime_workers::WorkerPool>& worker_pool,
          std::shared_ptr<pe_service::PeImage>& image_output,
          std::shared_ptr<sleigh_service::SleighService>& decoder_output,
          std::shared_ptr<decompiler_service::DecompilerService>& decompiler,
          std::shared_ptr<const core::ArchitectureDescription>& architecture,
          const std::shared_ptr<project_projections::SoftwareModelProjection>& projection, telemetry::Span& span,
-         Commit&& commit, DecodeEntry&& decode_entry) {
+         const std::shared_ptr<storage_objects::ObjectStore>& object_store, Commit&& commit, DecodeEntry&& decode_entry) {
         span.attribute("recode.pe.input.artifact_id", config.primary_artifact.id.value());
         span.attribute("recode.pe.input.format",
                        config.primary_artifact.format.empty() ? "unknown" : config.primary_artifact.format);
@@ -63,15 +66,25 @@ public:
             span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
         }
+        auto prepared_input = InputArtifactManifestStore::prepare(config.directory, config.primary_artifact);
+        if (!prepared_input) {
+            state.status = ProjectStatus::failed;
+            span.fail(prepared_input.error(), "prepare_pinned_input");
+            return std::unexpected(prepared_input.error());
+        }
+        // The descriptor locator remains provenance; only this private loader copy points at verified project bytes.
+        auto resolved_artifact = config.primary_artifact;
+        resolved_artifact.locator = prepared_input->resolved_path.string();
+        config.primary_artifact_content_location = prepared_input->resolved_path;
         state.status = ProjectStatus::loading;
         const auto correlation = core::CorrelationId{core::make_identifier("load", next_operation++)};
-        auto loaded = loader.load(config.primary_artifact, config.load_options);
+        auto loaded = loader.load(resolved_artifact, config.load_options);
         if (!loaded) {
             state.status = ProjectStatus::failed;
             span.fail(loaded.error(), "pe_parse_load");
             return std::unexpected(loaded.error());
         }
-        auto image = loader.open(config.primary_artifact.locator, config.load_options);
+        auto image = loader.open(prepared_input->resolved_path, config.load_options);
         if (!image) {
             state.status = ProjectStatus::failed;
             span.fail(image.error(), "pe_image_open");
@@ -80,7 +93,7 @@ public:
         // PE facts and the long-lived memory provider open the path separately; bind them only when both parses saw
         // the same bytes, otherwise initial symbols and the later decoder image could describe different binaries.
         const auto& provider_bytes = (*image)->parsed_image().file_bytes();
-        const auto provider_digest = core::hypothesis_digest_hex(std::span<const std::uint8_t>{provider_bytes});
+        const auto provider_digest = core::sha256_digest_hex(std::span<const std::uint8_t>{provider_bytes});
         if (provider_digest != loaded->artifact.sha256 ||
             static_cast<std::uint64_t>(provider_bytes.size()) != loaded->artifact.byte_size) {
             state.status = ProjectStatus::failed;
@@ -91,7 +104,16 @@ public:
             span.fail(error, "source_identity_changed_during_load");
             return std::unexpected(error);
         }
-        config.primary_artifact = loaded->artifact;
+        if (const auto recorded = InputArtifactManifestStore::record_loaded_image(
+                *prepared_input, config.load_options, (*image)->parsed_image());
+            !recorded) {
+            state.status = ProjectStatus::failed;
+            span.fail(recorded.error(), "record_pinned_input_mapping");
+            return std::unexpected(recorded.error());
+        }
+        // Preserve the original path in project history while updating only the digest facts established by parsing.
+        config.primary_artifact.byte_size = loaded->artifact.byte_size;
+        config.primary_artifact.sha256 = loaded->artifact.sha256;
         span.attribute("recode.pe.input.artifact_digest", config.primary_artifact.sha256);
         span.attribute("recode.pe.input.byte_size_bytes",
                        static_cast<std::int64_t>(config.primary_artifact.byte_size));
@@ -106,13 +128,12 @@ public:
         drafts.push_back(core::events::project_inputs_changed(config.id, config.primary_artifact, correlation));
         for (const auto& region : image_output->regions())
             drafts.push_back(core::events::memory_state_changed(config.id, region, correlation));
-        for (const auto& symbol : loaded->exported_symbols)
-            drafts.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
-        for (const auto& symbol : loaded->imported_symbols)
-            drafts.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
         telemetry::Span initial_commit_span{"project.load.initial_commit", telemetry::current_operation_id(),
                                             telemetry::SpanKind::internal, "project"};
         initial_commit_span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
+        initial_commit_span.attribute(
+            "recode.pe.symbol_count",
+            static_cast<std::int64_t>(loaded->exported_symbols.size() + loaded->imported_symbols.size()));
         if (const auto committed = commit(drafts, std::nullopt); !committed) {
             state.status = ProjectStatus::failed;
             initial_commit_span.fail(committed.error(), "initial_fact_commit");
@@ -120,6 +141,55 @@ public:
             return std::unexpected(committed.error());
         }
         initial_commit_span.result("committed");
+        constexpr std::size_t maximum_symbols_per_commit{128U};
+        std::vector<core::events::EventDraft> symbol_batch;
+        symbol_batch.reserve(maximum_symbols_per_commit);
+        std::size_t committed_symbol_count{};
+        std::size_t symbol_batch_count{};
+        telemetry::Span symbol_commit_span{"project.load.symbol_commit", telemetry::current_operation_id(),
+                                            telemetry::SpanKind::internal, "project"};
+        symbol_commit_span.attribute(
+            "recode.pe.symbol_count",
+            static_cast<std::int64_t>(loaded->exported_symbols.size() + loaded->imported_symbols.size()));
+        // PE discovery can produce large symbol sets; bound staged event drafts while preserving one event per symbol.
+        const auto commit_symbol_batch = [&]() -> core::Result<void> {
+            if (symbol_batch.empty())
+                return {};
+            const auto committed = commit(symbol_batch, std::nullopt);
+            if (!committed)
+                return std::unexpected(committed.error());
+            committed_symbol_count += symbol_batch.size();
+            ++symbol_batch_count;
+            symbol_batch.clear();
+            return {};
+        };
+        const auto append_symbols = [&](const auto& symbols) -> core::Result<void> {
+            for (const auto& symbol : symbols) {
+                symbol_batch.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
+                if (symbol_batch.size() == maximum_symbols_per_commit)
+                    if (const auto committed = commit_symbol_batch(); !committed)
+                        return std::unexpected(committed.error());
+            }
+            return {};
+        };
+        core::Result<void> symbol_publication;
+        if (const auto exported = append_symbols(loaded->exported_symbols); !exported)
+            symbol_publication = std::unexpected(exported.error());
+        if (symbol_publication)
+            if (const auto imported = append_symbols(loaded->imported_symbols); !imported)
+                symbol_publication = std::unexpected(imported.error());
+        if (symbol_publication)
+            symbol_publication = commit_symbol_batch();
+        symbol_commit_span.attribute("recode.event.committed_count",
+                                     static_cast<std::int64_t>(committed_symbol_count));
+        symbol_commit_span.attribute("recode.event.batch_count", static_cast<std::int64_t>(symbol_batch_count));
+        if (!symbol_publication) {
+            state.status = ProjectStatus::failed;
+            symbol_commit_span.fail(symbol_publication.error(), "symbol_publication");
+            span.fail(symbol_publication.error(), "symbol_publication");
+            return std::unexpected(symbol_publication.error());
+        }
+        symbol_commit_span.result("committed");
         if (config.sleigh_specification.empty())
             config.sleigh_specification = std::filesystem::path(SLEIGH_RUNTIME_SPECIFICATION_DIR) / "x86-64.sla";
         telemetry::Span decoder_open_span{"project.load.decoder_open", telemetry::current_operation_id(),
@@ -129,7 +199,7 @@ public:
         decoder_open_span.attribute("recode.sleigh.sla_filename", sla_filename.empty() ? "unavailable" : sla_filename);
         decoder_open_span.attribute("recode.sleigh.language_id", architecture->language_id);
         decoder_open_span.attribute("recode.sleigh.compiler_spec_id", architecture->compiler_spec_id);
-        auto decoder = sleigh_service::SleighService::open(config.sleigh_specification, worker_pool);
+        auto decoder = sleigh_service::SleighService::open(config.sleigh_specification);
         if (!decoder) {
             decoder_open_span.fail(decoder.error(), "decoder_acquisition");
             span.fail(decoder.error(), "decoder_acquisition");
@@ -137,6 +207,19 @@ public:
         }
         decoder_output = std::move(*decoder);
         decoder_open_span.result("opened");
+        if (!object_store) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Project instruction chunks require the immutable object store");
+            decoder_open_span.fail(error, "object_store_unavailable");
+            span.fail(error, "object_store_unavailable");
+            return std::unexpected(error);
+        }
+        auto decoder_fingerprint = decoder_output->configuration_fingerprint();
+        if (!decoder_fingerprint) {
+            decoder_open_span.fail(decoder_fingerprint.error(), "decoder_fingerprint");
+            span.fail(decoder_fingerprint.error(), "decoder_fingerprint");
+            return std::unexpected(decoder_fingerprint.error());
+        }
         telemetry::Span entry_resolve_span{"project.load.entry_resolve", telemetry::current_operation_id(),
                                            telemetry::SpanKind::internal, "pe_loader"};
         auto entry = image_output->entry_point();
@@ -148,14 +231,30 @@ public:
         entry_resolve_span.attribute("recode.decode.entry", core::format_address(*entry));
         entry_resolve_span.result("resolved");
 
-        /// Couples one PE export-derived function snapshot with its bounded decode batch.
-        struct FunctionSeed {
-            /// Function identity or snapshot to which this value applies.
-            core::FunctionSnapshot function;
-            /// The body associated with this function seed.
-            core::contracts::DecodeBatchResult body;
+        /// Stores one seed's stable decode request so the listing and function passes can be replayed separately.
+        struct SeedCandidate final {
+            /// Entry address decoded for this executable function seed.
+            core::Address address;
+            /// Export or entry name retained by the resulting function snapshot.
+            std::string name;
+            /// Original seed source used for bounded lifecycle counters and skip samples.
+            std::string source;
+            /// Seed encounter order, retained because function event IDs and first-function selection use it.
+            std::size_t ordinal{};
+            /// Whether the first decode pass produced a usable function body.
+            bool accepted{};
         };
-        std::vector<FunctionSeed> seeds;
+
+        /// Owns one seed's bounded materialized instructions and derived function state for the active pass.
+        struct PreparedSeed final {
+            /// Function summary reconstructed from this exact decoded instruction window.
+            core::FunctionSnapshot function;
+            /// Valid instruction states consumed by either chunk publication or CFG construction.
+            std::vector<core::Instruction> instructions;
+            /// Raw decoder result count retained for the stable LoadSummary metric.
+            std::size_t decoded_instruction_count{};
+        };
+        std::vector<SeedCandidate> seed_candidates;
         std::set<core::Address> function_boundaries{*entry};
         for (const auto& symbol : loaded->exported_symbols)
             if (symbol.address && image_output->is_executable(*symbol.address))
@@ -174,6 +273,7 @@ public:
         std::size_t skipped_seed_sample_count{};
         std::size_t skipped_seed_samples_suppressed{};
         constexpr std::size_t maximum_skipped_seed_samples = 12U;
+        // Keep trace diagnostics bounded so exporting a large symbol table cannot produce an unbounded span value.
         const auto record_seed_skip = [&](std::string_view source, std::string_view reason,
                                           const core::Address& address) {
             if (!telemetry::enabled(telemetry::Severity::trace, "project"))
@@ -191,8 +291,7 @@ public:
             skipped_seed_samples.append(core::format_address(address));
             ++skipped_seed_sample_count;
         };
-        // Each executable PE export is a deterministic seed; duplicate RVAs are
-        // intentionally coalesced before event creation.
+        // Each executable PE export is a deterministic seed; duplicate RVAs are intentionally coalesced before decode.
         const auto add_seed = [&](core::Address address, std::string name, std::string_view source) -> core::Result<void> {
             if (source == "entry")
                 ++entry_seed_attempted;
@@ -208,54 +307,8 @@ public:
                 record_seed_skip(source, "duplicate_address", address);
                 return {};
             }
-            const auto next_boundary = function_boundaries.upper_bound(address);
-            auto body =
-                decode_entry(address, correlation,
-                             next_boundary == function_boundaries.end() ? std::nullopt
-                                                                        : std::optional<core::Address>{*next_boundary});
-            if (!body) {
-                span.fail(body.error(), "seed_decode");
-                return std::unexpected(body.error());
-            }
-            if (body->instructions.empty()) {
-                ++skipped_empty_decode;
-                record_seed_skip(source, "no_decoded_instructions", address);
-                return {};
-            }
-            core::FunctionSnapshot function;
-            function.key =
-                core::FunctionKey{core::EntityId{core::make_identifier("function", address.offset)}, address};
-            function.name = std::move(name);
-            function.analysis_status = "decoded";
-            function.instruction_starts.reserve(body->instructions.size());
-            std::vector<core::Instruction> decoded_instructions;
-            decoded_instructions.reserve(body->instructions.size());
-            for (const auto& decoded_instruction : body->instructions) {
-                const auto instruction = core::materialize_decoded_instruction(
-                    decoded_instruction, core::Address{address.space, decoded_instruction.address});
-                if (instruction.length == 0 ||
-                    instruction.length > std::numeric_limits<std::uint64_t>::max() - instruction.key.address.offset) {
-                    ++skipped_invalid_instruction;
-                    continue;
-                }
-                function.instruction_starts.push_back(instruction.key.address.offset);
-                const auto end = instruction.key.address.offset + instruction.length - 1;
-                function.body.add(
-                    core::AddressRange{instruction.key.address, core::Address{instruction.key.address.space, end}});
-                decoded_instructions.push_back(instruction);
-            }
-            if (function.body.empty()) {
-                ++skipped_empty_body;
-                record_seed_skip(source, "no_valid_body_ranges", address);
-                return {};
-            }
-            // Entry/export decoding already knows branch targets, so persist its CFG before optional analyzers run.
-            function.blocks = core::build_basic_blocks(function, decoded_instructions);
-            seeds.push_back(FunctionSeed{std::move(function), std::move(*body)});
-            if (source == "entry")
-                ++entry_seed_accepted;
-            else
-                ++export_seed_accepted;
+            seed_candidates.push_back(
+                SeedCandidate{address, std::move(name), std::string{source}, seed_candidates.size(), false});
             return {};
         };
 
@@ -279,6 +332,238 @@ public:
                     span.fail(seeded.error(), "export_seed_decode");
                     return std::unexpected(seeded.error());
                 }
+        std::ranges::sort(seed_candidates, {}, &SeedCandidate::address);
+        // Reconstruct one bounded decoded body in each pass instead of retaining all decoded exports at once.
+        const auto prepare_seed = [&](const SeedCandidate& candidate, bool count_skips)
+            -> core::Result<std::optional<PreparedSeed>> {
+            const auto next_boundary = function_boundaries.upper_bound(candidate.address);
+            auto body = decode_entry(candidate.address, correlation,
+                                     next_boundary == function_boundaries.end()
+                                         ? std::nullopt
+                                         : std::optional<core::Address>{*next_boundary});
+            if (!body)
+                return std::unexpected(body.error());
+            if (body->instructions.empty()) {
+                if (count_skips) {
+                    ++skipped_empty_decode;
+                    record_seed_skip(candidate.source, "no_decoded_instructions", candidate.address);
+                }
+                return std::optional<PreparedSeed>{};
+            }
+            PreparedSeed prepared;
+            prepared.function.key = core::FunctionKey{
+                core::EntityId{core::make_identifier("function", candidate.address.offset)}, candidate.address};
+            prepared.function.name = candidate.name;
+            prepared.function.analysis_status = "decoded";
+            prepared.function.instruction_starts.reserve(body->instructions.size());
+            prepared.instructions.reserve(body->instructions.size());
+            prepared.decoded_instruction_count = body->instructions.size();
+            for (const auto& decoded_instruction : body->instructions) {
+                auto instruction = core::materialize_decoded_instruction(
+                    decoded_instruction, core::Address{candidate.address.space, decoded_instruction.address});
+                if (instruction.length == 0U ||
+                    instruction.length > std::numeric_limits<std::uint64_t>::max() - instruction.key.address.offset) {
+                    if (count_skips)
+                        ++skipped_invalid_instruction;
+                    continue;
+                }
+                prepared.function.instruction_starts.push_back(instruction.key.address.offset);
+                const auto end = instruction.key.address.offset + instruction.length - 1U;
+                prepared.function.body.add(core::AddressRange{
+                    instruction.key.address, core::Address{instruction.key.address.space, end}});
+                prepared.instructions.push_back(std::move(instruction));
+            }
+            if (prepared.function.body.empty()) {
+                if (count_skips) {
+                    ++skipped_empty_body;
+                    record_seed_skip(candidate.source, "no_valid_body_ranges", candidate.address);
+                }
+                return std::optional<PreparedSeed>{};
+            }
+            // Entry/export decoding already knows branch targets, so persist its CFG before optional analyzers run.
+            prepared.function.blocks = core::build_basic_blocks(prepared.function, prepared.instructions);
+            return std::optional<PreparedSeed>{std::move(prepared)};
+        };
+
+        const auto module_id = config.primary_artifact.id.value();
+        constexpr std::string_view producer_id{"sleigh"};
+        constexpr std::string_view candidate_identity{"primary-binary"};
+        const listing::ListingChunkScopeOwner owner{"ram", module_id, std::string{producer_id},
+                                                     std::string{candidate_identity}};
+        const auto previous_scopes = projection->listing_chunk_scopes(owner);
+        std::set<std::uint64_t> published_scopes;
+        std::vector<core::Instruction> scope_instructions;
+        std::optional<std::uint64_t> active_scope;
+        std::optional<std::uint64_t> previous_address;
+        std::size_t chunk_event_count{};
+        std::size_t decoded_instructions{};
+        std::size_t function_count{};
+        std::optional<core::FunctionKey> first_function;
+        telemetry::Span listing_commit_span{"project.load.listing_commit", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "project"};
+
+        // Route each object-backed scope transition through the same serialized project commit lane as other events.
+        const auto commit_one = [&](const core::events::EventDraft& event) -> core::Result<void> {
+            if (const auto committed = commit(std::span{&event, 1U}, std::nullopt); !committed)
+                return std::unexpected(committed.error());
+            return {};
+        };
+        // Close one aligned scope only after its final candidate window, preserving producer replacement boundaries.
+        const auto flush_scope = [&]() -> core::Result<void> {
+            if (!active_scope || scope_instructions.empty())
+                return {};
+            const auto scope_start = *active_scope;
+            const auto scope_end = scope_start + listing::instruction_chunk_scope_size - 1U;
+            listing::InstructionChunkHeader header{core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end,
+                                                    std::string{producer_id}, std::string{candidate_identity},
+                                                    config.primary_artifact.sha256, *decoder_fingerprint};
+            auto published = listing::publish_instruction_chunk(
+                *object_store, config.id, header, scope_instructions,
+                core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+            if (!published)
+                return std::unexpected(published.error());
+            if (const auto committed = commit_one(*published); !committed)
+                return std::unexpected(committed.error());
+            published_scopes.insert(scope_start);
+            ++chunk_event_count;
+            scope_instructions.clear();
+            return {};
+        };
+
+        // Sorted seed windows are disjoint by their exclusive next-function bound, so one decoded body and one
+        // address scope are sufficient to retain the former deterministic lowest-seed selection without a k-way heap.
+        for (std::size_t index{}; index < seed_candidates.size(); ++index) {
+            auto& candidate = seed_candidates[index];
+            auto prepared = prepare_seed(candidate, true);
+            if (!prepared) {
+                state.status = ProjectStatus::failed;
+                seed_span.fail(prepared.error(), "listing_seed_decode");
+                span.fail(prepared.error(), "listing_seed_decode");
+                return std::unexpected(prepared.error());
+            }
+            if (*prepared) {
+                candidate.accepted = true;
+                if (candidate.source == "entry")
+                    ++entry_seed_accepted;
+                else
+                    ++export_seed_accepted;
+                decoded_instructions += prepared->value().decoded_instruction_count;
+                for (const auto& instruction : prepared->value().instructions) {
+                    if (instruction.length == 0U ||
+                        instruction.length > listing::instruction_chunk_maximum_instruction_length ||
+                        instruction.length - 1U >
+                            std::numeric_limits<std::uint64_t>::max() - instruction.key.address.offset ||
+                        (previous_address && instruction.key.address.offset == *previous_address))
+                        continue;
+                    const auto scope_start = instruction.key.address.offset -
+                                             instruction.key.address.offset % listing::instruction_chunk_scope_size;
+                    if (active_scope && scope_start != *active_scope) {
+                        if (const auto flushed = flush_scope(); !flushed) {
+                            state.status = ProjectStatus::failed;
+                            listing_commit_span.fail(flushed.error(), "publish_chunk");
+                            span.fail(flushed.error(), "listing_publication");
+                            return std::unexpected(flushed.error());
+                        }
+                    }
+                    if (!active_scope || scope_start != *active_scope) {
+                        active_scope = scope_start;
+                        scope_instructions.clear();
+                    }
+                    scope_instructions.push_back(instruction);
+                    previous_address = instruction.key.address.offset;
+                }
+            }
+            // The decoder cannot produce starts at or beyond the next seed's upper bound, so an earlier scope can
+            // be committed as soon as the following seed begins outside it.
+            if (active_scope &&
+                (index + 1U == seed_candidates.size() ||
+                 *active_scope + listing::instruction_chunk_scope_size - 1U < seed_candidates[index + 1U].address.offset)) {
+                if (const auto flushed = flush_scope(); !flushed) {
+                    state.status = ProjectStatus::failed;
+                    listing_commit_span.fail(flushed.error(), "publish_completed_scope");
+                    span.fail(flushed.error(), "listing_publication");
+                    return std::unexpected(flushed.error());
+                }
+            }
+        }
+        if (const auto flushed = flush_scope(); !flushed) {
+            state.status = ProjectStatus::failed;
+            listing_commit_span.fail(flushed.error(), "publish_final_chunk");
+            span.fail(flushed.error(), "listing_publication");
+            return std::unexpected(flushed.error());
+        }
+        for (const auto old_scope : previous_scopes) {
+            if (published_scopes.contains(old_scope))
+                continue;
+            const auto invalidation = core::events::listing_chunk_unpublished(
+                config.id, "ram", module_id, old_scope,
+                old_scope + listing::instruction_chunk_scope_size - 1U, candidate_identity, producer_id,
+                config.primary_artifact.sha256, *decoder_fingerprint, correlation);
+            if (const auto committed = commit_one(invalidation); !committed) {
+                state.status = ProjectStatus::failed;
+                listing_commit_span.fail(committed.error(), "invalidate_missing_scope");
+                span.fail(committed.error(), "listing_publication");
+                return std::unexpected(committed.error());
+            }
+            ++chunk_event_count;
+        }
+
+        // Re-decode after listing commits so function snapshots stay ordered after their listing scopes without
+        // retaining every function body or a binary-wide EventDraft vector in memory.
+        std::ranges::sort(seed_candidates, {}, &SeedCandidate::ordinal);
+        constexpr std::size_t maximum_function_events_per_commit{128U};
+        std::vector<core::events::EventDraft> function_events;
+        function_events.reserve(maximum_function_events_per_commit);
+        // Bound function-event drafts independently of the number of entry and export seeds.
+        const auto commit_function_batch = [&]() -> core::Result<void> {
+            if (function_events.empty())
+                return {};
+            auto committed = commit(function_events, std::nullopt);
+            if (!committed)
+                return std::unexpected(committed.error());
+            function_events.clear();
+            return {};
+        };
+        for (const auto& candidate : seed_candidates) {
+            auto prepared = prepare_seed(candidate, false);
+            if (!prepared) {
+                state.status = ProjectStatus::failed;
+                seed_span.fail(prepared.error(), "function_seed_decode");
+                span.fail(prepared.error(), "function_seed_decode");
+                return std::unexpected(prepared.error());
+            }
+            if (prepared->has_value() != candidate.accepted) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Primary image or decoder output changed between bounded listing and function passes",
+                    "Retry loading the project after restoring its pinned input and decoder configuration.");
+                state.status = ProjectStatus::failed;
+                seed_span.fail(error, "function_seed_consistency");
+                span.fail(error, "function_seed_consistency");
+                return std::unexpected(error);
+            }
+            if (!*prepared)
+                continue;
+            ++function_count;
+            if (!first_function)
+                first_function = prepared->value().function.key;
+            function_events.push_back(core::events::function_state_changed(
+                config.id, prepared->value().function, correlation, "sleigh"));
+            if (function_events.size() == maximum_function_events_per_commit)
+                if (const auto committed = commit_function_batch(); !committed) {
+                    state.status = ProjectStatus::failed;
+                    listing_commit_span.fail(committed.error(), "function_snapshot_publication");
+                    span.fail(committed.error(), "function_snapshot_publication");
+                    return std::unexpected(committed.error());
+                }
+        }
+        if (const auto committed = commit_function_batch(); !committed) {
+            state.status = ProjectStatus::failed;
+            listing_commit_span.fail(committed.error(), "final_function_snapshot_publication");
+            span.fail(committed.error(), "function_snapshot_publication");
+            return std::unexpected(committed.error());
+        }
+
         seed_span.attribute("recode.function.seed.attempted_entry_count",
                             static_cast<std::int64_t>(entry_seed_attempted));
         seed_span.attribute("recode.function.seed.accepted_entry_count",
@@ -297,7 +582,8 @@ public:
                             static_cast<std::int64_t>(skipped_empty_body));
         seed_span.attribute("recode.function.seed.skipped_invalid_instruction_count",
                             static_cast<std::int64_t>(skipped_invalid_instruction));
-        seed_span.result(seeds.empty() ? "no_accepted_seeds" : "seeds_ready");
+        seed_span.attribute("recode.function.seed.decode_pass_count", std::int64_t{2});
+        seed_span.result(function_count == 0U ? "no_accepted_seeds" : "seeds_ready");
         telemetry::log(telemetry::Severity::debug, "project", "Primary binary function seed summary",
                        std::array{telemetry::Field{"recode.program.id", config.id.value()},
                                   telemetry::Field{"recode.function.seed.attempted_entry_count",
@@ -326,88 +612,30 @@ public:
                                   telemetry::Field{"recode.function.seed.skip_samples_suppressed",
                                                    static_cast<std::int64_t>(skipped_seed_samples_suppressed)}});
 
-        if (!seeds.empty()) {
-            std::vector<core::events::EventDraft> listing;
-            std::vector<legacy::FunctionCandidateProposal> body_proposals;
-            std::set<core::Address> materialized_addresses;
-            std::size_t decoded_instructions{};
-            const auto artifact_key = config.primary_artifact.sha256.empty()
-                                          ? config.id.value() + ":" + config.primary_artifact.id.value()
-                                          : config.primary_artifact.sha256;
-            const bool hypothesis_body_authority =
-                projection->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
-                core::contracts::SemanticAuthority::hypothesis;
-            for (auto& seed : seeds) {
-                decoded_instructions += seed.body.instructions.size();
-                std::vector<legacy::AddressRange> body_ranges;
-                body_ranges.reserve(seed.function.body.ranges().size());
-                for (const auto& range : seed.function.body.ranges())
-                    body_ranges.push_back(legacy::AddressRange{range.start.offset, range.end.offset});
-                std::vector<core::FunctionInstructionEvidence> instruction_evidence;
-                instruction_evidence.reserve(seed.function.instruction_starts.size());
-                for (const auto& decoded_instruction : seed.body.instructions) {
-                    const auto instruction = core::materialize_decoded_instruction(
-                        decoded_instruction, core::Address{seed.function.key.entry.space, decoded_instruction.address});
-                    if (instruction.length == 0)
-                        continue;
-                    if (hypothesis_body_authority && instruction.bytes.size() == instruction.length)
-                        instruction_evidence.push_back(core::FunctionInstructionEvidence{instruction.key.address.offset,
-                                                                                         instruction.bytes.values()});
-                    if (!materialized_addresses.insert(instruction.key.address).second)
-                        continue;
-                    listing.push_back(core::events::listing_state_changed(config.id, instruction, correlation));
-                }
-                if (hypothesis_body_authority) {
-                    body_proposals.push_back(legacy::FunctionCandidateProposal{
-                        seed.function.key.entry.offset, seed.function.name, std::move(body_ranges),
-                        seed.function.instruction_starts, "sleigh-primary-loader.v1", "sleigh-decoded-listing.v1",
-                        std::move(instruction_evidence)});
-                    listing.push_back(
-                        core::events::function_metadata_changed(config.id, seed.function, correlation, "sleigh"));
-                } else {
-                    listing.push_back(
-                        core::events::function_state_changed(config.id, seed.function, correlation, "sleigh"));
-                }
-            }
-            if (hypothesis_body_authority) {
-                const auto candidate_events =
-                    analysis::LegacyAnalysisAdapter::candidate_events(config, body_proposals, correlation);
-                if (!candidate_events) {
-                    state.status = ProjectStatus::failed;
-                    span.fail("Post-cut primary-binary function bodies could not be encoded as candidates");
-                    return std::unexpected(candidate_events.error());
-                }
-                listing.insert(listing.end(), candidate_events->begin(), candidate_events->end());
-            }
-            telemetry::Span listing_commit_span{"project.load.listing_commit", telemetry::current_operation_id(),
-                                                 telemetry::SpanKind::internal, "project"};
-            listing_commit_span.attribute("recode.event.count", static_cast<std::int64_t>(listing.size()));
-            if (const auto committed = commit(listing, std::nullopt); !committed) {
-                listing_commit_span.fail(committed.error(), "listing_publication");
-                span.fail(committed.error(), "listing_publication");
-                return std::unexpected(committed.error());
-            }
-            listing_commit_span.result("committed");
+        listing_commit_span.attribute("recode.storage.listing.chunk_event_count",
+                                      static_cast<std::int64_t>(chunk_event_count));
+        listing_commit_span.result("committed");
+        if (function_count != 0U) {
             decompiler = std::make_shared<decompiler_service::DecompilerService>(config.sleigh_specification,
-                                                                                 projection, image_output, worker_pool);
+                                                                                 projection, image_output);
             state.status = ProjectStatus::ready;
             span.attribute("recode.pe.region_count", static_cast<std::int64_t>(image_output->regions().size()));
             span.attribute("recode.sleigh.instruction_count", static_cast<std::int64_t>(decoded_instructions));
-            span.attribute("recode.function.seed_count", static_cast<std::int64_t>(seeds.size()));
+            span.attribute("recode.function.seed_count", static_cast<std::int64_t>(function_count));
             span.result("ok");
             telemetry::log(
                 telemetry::Severity::info, "project", "Primary binary loaded",
                 std::array{telemetry::Field{"recode.program.id", config.id.value()},
                            telemetry::Field{"recode.pe.region_count",
                                             static_cast<std::int64_t>(image_output->regions().size())},
-                           telemetry::Field{"recode.function.seed_count", static_cast<std::int64_t>(seeds.size())},
+                           telemetry::Field{"recode.function.seed_count", static_cast<std::int64_t>(function_count)},
                            telemetry::Field{"recode.sleigh.instruction_count",
                                             static_cast<std::int64_t>(decoded_instructions)}});
             return LoadSummary{state.revision,
                                image_output->regions().size(),
                                image_output->parsed_image().optional_header().image_base,
                                decoded_instructions,
-                               seeds.front().function.key,
+                               first_function,
                                {}};
         }
         state.status = ProjectStatus::ready;

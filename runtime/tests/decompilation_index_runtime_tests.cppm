@@ -1,0 +1,806 @@
+// Module purpose: Verifies transactional artifact publication, reverse dependency lookup, and lossless nested access
+// path persistence against a private runtime SQLite sidecar.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.runtime.tests.decompilation_index;
+
+import recode.core;
+import recode.runtime.decompilation_index.snapshot;
+import recode.runtime.decompilation_index.index;
+import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.storage.sqlite_connection;
+import std;
+
+namespace recode::runtime::tests {
+namespace decompilation_index = recode::runtime::decompilation_index;
+namespace queue = recode::runtime::task_queue;
+
+/// Owns a unique temporary directory and removes its sidecar after index handles are closed.
+class ScopedDependencyIndexDirectory final {
+public:
+    /// Creates an isolated test directory with a monotonic suffix to avoid concurrent test collisions.
+    /// @param label Short test label used to make leftover paths diagnosable.
+    explicit ScopedDependencyIndexDirectory(std::string_view label) {
+        static std::atomic_uint64_t sequence{};
+        path_ = std::filesystem::temp_directory_path() /
+                ("recode-dependency-index-" + std::string(label) + "-" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+                 std::to_string(sequence.fetch_add(1U)));
+        std::filesystem::create_directories(path_);
+    }
+
+    /// Removes the temporary directory after all SQLite handles have been destroyed.
+    ~ScopedDependencyIndexDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+    /// Returns the isolated directory used by the test.
+    /// @return Owned temporary directory path.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+private:
+    /// Temporary path owned by this test helper.
+    std::filesystem::path path_;
+};
+
+/// Builds the shared site for an expression whose ordered path traverses pointers, nested fields, and an array item.
+/// @return Stable access site equivalent to a nested expression such as p->field1->field2[23].
+[[nodiscard]] decompilation_index::DependencyAccessSite nested_field_access_site() {
+    return decompilation_index::DependencyAccessSite{
+        "space:ram/address:401000/op:7", "local:p",
+        {{decompilation_index::AccessPathSegmentKind::pointer_dereference, {}, {}, "type:outer"},
+         {decompilation_index::AccessPathSegmentKind::field, "field:outer.field1", {}, "type:inner-pointer"},
+         {decompilation_index::AccessPathSegmentKind::pointer_dereference, {}, {}, "type:inner"},
+         {decompilation_index::AccessPathSegmentKind::field, "field:inner.field2", {}, "type:array"},
+         {decompilation_index::AccessPathSegmentKind::array_index, {}, "23", "type:leaf"}},
+        "type:leaf", 7U};
+}
+
+/// Builds the artifact and dependency snapshot pair required for one atomic function generation publication.
+/// @param task_id Monotonic queue task identity used to fence older running results.
+/// @param second_field Stable nested field identity used to verify exact reverse lookup.
+/// @return Matching artifact and complete dependency snapshot for one function.
+[[nodiscard]] std::pair<decompilation_index::FunctionArtifactEnvelope, decompilation_index::FunctionDependencySnapshot>
+make_nested_generation(std::uint64_t task_id, std::string second_field = "field:inner.field2",
+                       std::string input_fingerprint = "input:5", std::uint64_t project_revision = 5U) {
+    const auto site = nested_field_access_site();
+    decompilation_index::FunctionArtifactEnvelope artifact{"function:consumer", input_fingerprint, project_revision,
+                                                   R"({"source":"int consumer(void) { return 1; }"})",
+                                                   R"({"nodes":[]})", R"({"ops":[],"values":[]})",
+                                                   R"({"returnType":"int","inferred":true})", task_id};
+    decompilation_index::FunctionDependencySnapshot dependencies{
+        "function:consumer",
+        std::move(input_fingerprint),
+        project_revision,
+        decompilation_index::DependencyCoverage::complete,
+        {{{decompilation_index::DependencyEntityKind::global_symbol, "symbol:root", "read"}, "memory_read", site},
+         {{decompilation_index::DependencyEntityKind::memory_region, "ram:0x140017ab4", "read"}, "memory_reference",
+          std::nullopt},
+         {{decompilation_index::DependencyEntityKind::structure_field, "field:outer.field1", "read"}, "field_read", site},
+         {{decompilation_index::DependencyEntityKind::structure_field, std::move(second_field), "read"}, "field_read", site},
+         {{decompilation_index::DependencyEntityKind::data_type, "type:leaf", "type_use"}, "value_type", site},
+         {{decompilation_index::DependencyEntityKind::function, "function:callee", "call"}, "direct_call", std::nullopt}}};
+    return {std::move(artifact), std::move(dependencies)};
+}
+
+/// Verifies native publication and queue completion are atomic, then checks RPC projections survive a sidecar reopen.
+TEST(RuntimeDependencyIndex, AtomicPublicationCompletesTheClaimedQueueRow) {
+    ScopedDependencyIndexDirectory directory{"atomic-publication"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:consumer",
+                                          "function:consumer", R"({"schemaVersion":1})", "input:5", 5U, 10,
+                                          std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:atomic", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:atomic");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [artifact, dependencies] = make_nested_generation(enqueued->front().task_id);
+    const auto publication = (*index)->publish_and_complete(std::move(artifact), std::move(dependencies),
+                                                            claimed->value().lease_owner);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    EXPECT_EQ(*publication, decompilation_index::ArtifactPublicationStatus::published);
+    const auto counts = (*queue)->counts("decompilation");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->completed, 1U);
+    EXPECT_EQ(counts->running, 0U);
+    const auto stored = (*index)->get_artifact("function:consumer", "input:5");
+    ASSERT_TRUE(stored) << (stored ? "" : stored.error().message);
+    EXPECT_TRUE(stored->has_value());
+    const std::string presentation_json = R"({"schemaVersion":1,"operations":[],"values":[]})";
+    const auto cached_presentation =
+        (*index)->cache_presentation_artifact("function:consumer", "input:5", presentation_json);
+    ASSERT_TRUE(cached_presentation) << (cached_presentation ? "" : cached_presentation.error().message);
+    auto reopened_index =
+        decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:atomic");
+    ASSERT_TRUE(reopened_index) << (reopened_index ? "" : reopened_index.error().message);
+    const auto restored = (*reopened_index)->get_artifact("function:consumer", "input:5");
+    ASSERT_TRUE(restored) << (restored ? "" : restored.error().message);
+    ASSERT_TRUE(restored->has_value());
+    EXPECT_NE(restored->value().artifact_json.find("\"rpcArtifact\""), std::string::npos);
+
+    const queue::TaskRequest successor{"decompilation", "decompile_function", "function:consumer",
+                                            "function:consumer", R"({"schemaVersion":1})", "input:5", 6U, 10,
+                                            std::nullopt};
+    const auto queued_successor = (*queue)->enqueue_page(std::span{&successor, 1U});
+    ASSERT_TRUE(queued_successor) << (queued_successor ? "" : queued_successor.error().message);
+    const auto invalidated = (*index)->get_artifact("function:consumer", "input:5");
+    ASSERT_TRUE(invalidated) << (invalidated ? "" : invalidated.error().message);
+    EXPECT_FALSE(invalidated->has_value());
+}
+
+/// Verifies a generated-source task stays running after SQLite persistence until its output publisher confirms disk writes.
+TEST(RuntimeDependencyIndex, SourceArtifactRemainsRunningUntilOutputIsPublished) {
+    ScopedDependencyIndexDirectory directory{"source-output-completion"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{
+        "decompilation", "decompile_function", "function:consumer", "function:consumer",
+        R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})", "input:5", 5U, 10,
+        std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:source-output", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:source-output");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [artifact, dependencies] = make_nested_generation(enqueued->front().task_id);
+    const auto publication = (*index)->publish_before_output_completion(
+        std::move(artifact), std::move(dependencies), claimed->value().lease_owner);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    ASSERT_EQ(*publication, decompilation_index::ArtifactPublicationStatus::published);
+    const auto during_output = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(during_output) << (during_output ? "" : during_output.error().message);
+    EXPECT_EQ(during_output->status, "running");
+    EXPECT_EQ(during_output->result_key, "");
+
+    // The successful guard stands in for the source callback's completed `.cpp` and `.h` writes.
+    const auto authorization = (*index)->authorize_output_publication(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:consumer", claimed->value().lease_owner);
+    ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
+    ASSERT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::published);
+    const auto completion = (*index)->complete_after_output_publication(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:consumer", claimed->value().lease_owner,
+        "source:" + std::to_string(enqueued->front().task_id));
+    ASSERT_TRUE(completion) << (completion ? "" : completion.error().message);
+    ASSERT_EQ(*completion, decompilation_index::ArtifactPublicationStatus::published);
+    const auto after_output = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(after_output) << (after_output ? "" : after_output.error().message);
+    EXPECT_EQ(after_output->status, "completed");
+    EXPECT_EQ(after_output->result_key, "source:" + std::to_string(enqueued->front().task_id));
+}
+
+/// Verifies a no-code result atomically completes its task and does not re-enter resumable dependency backfill.
+TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameInputs) {
+    ScopedDependencyIndexDirectory directory{"no-code-terminal"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code",
+                                     "function:no-code", R"({"schemaVersion":1})", "input:5", 5U, 10,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code", "input:5", "input:5", 5U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "completed");
+    EXPECT_EQ(stored_task->result_key, "no_code:instruction_exceeds_function_body");
+    const auto no_code = (*index)->has_no_code_result("function:no-code", "input:5");
+    ASSERT_TRUE(no_code) << (no_code ? "" : no_code.error().message);
+    EXPECT_TRUE(*no_code);
+
+    const auto lease = (*index)->claim_backfill("lease:backfill", 5U, 1U);
+    ASSERT_TRUE(lease) << (lease ? "" : lease.error().message);
+    ASSERT_TRUE(*lease);
+    const std::array<std::pair<std::string, std::string>, 1> staged{{{"function:no-code", "input:5"}}};
+    const auto unresolved = (*index)->stage_backfill_functions("lease:backfill", staged);
+    ASSERT_TRUE(unresolved) << (unresolved ? "" : unresolved.error().message);
+    EXPECT_TRUE(unresolved->empty());
+    ASSERT_TRUE((*index)->advance_backfill("lease:backfill", std::nullopt, {}, true));
+    ASSERT_TRUE((*index)->reconcile_coverage(5U));
+    const auto coverage = (*index)->coverage();
+    ASSERT_TRUE(coverage) << (coverage ? "" : coverage.error().message);
+    EXPECT_TRUE(coverage->complete);
+    EXPECT_EQ(coverage->total_functions, 1U);
+    EXPECT_EQ(coverage->complete_functions, 1U);
+
+    auto reopened = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code");
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto restored = (*reopened)->has_no_code_result("function:no-code", "input:5");
+    ASSERT_TRUE(restored) << (restored ? "" : restored.error().message);
+    EXPECT_TRUE(*restored);
+}
+
+/// Verifies identity-scoped refresh tasks can record no-code status using the worker's current input fingerprint.
+TEST(RuntimeDependencyIndex, NoCodeDispositionAcceptsAnUnfingerprintedRefreshTask) {
+    ScopedDependencyIndexDirectory directory{"no-code-unfingerprinted-refresh"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code-refresh",
+                                     "function:no-code-refresh", R"({"schemaVersion":1})", "", 7U, 0,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code-refresh", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code-refresh");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-refresh", "", "current:7", 7U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "completed");
+    const auto disposition = (*index)->has_no_code_result("function:no-code-refresh", "current:7");
+    ASSERT_TRUE(disposition) << (disposition ? "" : disposition.error().message);
+    EXPECT_TRUE(*disposition);
+}
+
+/// Verifies a no-code task for stale inputs is completed as superseded without storing a result for new inputs.
+TEST(RuntimeDependencyIndex, NoCodeDispositionSupersedesAStaleFingerprint) {
+    ScopedDependencyIndexDirectory directory{"no-code-stale-refresh"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code-stale",
+                                     "function:no-code-stale", R"({"schemaVersion":1})", "old:4", 4U, 0,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code-stale", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code-stale");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-stale", "old:4", "current:5", 5U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::superseded);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "superseded");
+    const auto disposition = (*index)->has_no_code_result("function:no-code-stale", "current:5");
+    ASSERT_TRUE(disposition) << (disposition ? "" : disposition.error().message);
+    EXPECT_FALSE(*disposition);
+}
+
+/// Verifies a newer generation queued during source publication prevents the older task from writing files.
+TEST(RuntimeDependencyIndex, SourceOutputAuthorizationSupersedesOlderGeneration) {
+    ScopedDependencyIndexDirectory directory{"source-output-successor"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    queue::TaskRequest original{
+        "decompilation", "decompile_function", "function:consumer", "function:consumer",
+        R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})", "input:5", 5U,
+        10, std::nullopt};
+    const auto first = (*queue)->enqueue_page(std::span{&original, 1U});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    const auto old_claim = (*queue)->claim_next("decompilation", "lease:source-old", std::chrono::minutes{1});
+    ASSERT_TRUE(old_claim) << (old_claim ? "" : old_claim.error().message);
+    ASSERT_TRUE(old_claim->has_value());
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:source-output-successor");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [artifact, dependencies] = make_nested_generation(first->front().task_id);
+    const auto persisted = (*index)->publish_before_output_completion(
+        std::move(artifact), std::move(dependencies), old_claim->value().lease_owner);
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    ASSERT_EQ(*persisted, decompilation_index::ArtifactPublicationStatus::published);
+
+    auto successor = original;
+    successor.input_fingerprint = "input:6";
+    successor.requested_revision = 6U;
+    const auto second = (*queue)->enqueue_page(std::span{&successor, 1U});
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_EQ(second->size(), 1U);
+
+    const auto authorization = (*index)->authorize_output_publication(
+        static_cast<std::uint64_t>(first->front().task_id), "function:consumer", old_claim->value().lease_owner);
+    ASSERT_TRUE(authorization) << (authorization ? "" : authorization.error().message);
+    EXPECT_EQ(*authorization, decompilation_index::ArtifactPublicationStatus::superseded);
+    const auto stale_task = (*queue)->read_task(first->front().task_id);
+    ASSERT_TRUE(stale_task) << (stale_task ? "" : stale_task.error().message);
+    EXPECT_EQ(stale_task->status, "superseded");
+    const auto current_task = (*queue)->read_task(second->front().task_id);
+    ASSERT_TRUE(current_task) << (current_task ? "" : current_task.error().message);
+    EXPECT_EQ(current_task->status, "pending");
+}
+
+/// Verifies a running result cannot publish after a duplicate request created its pending successor.
+TEST(RuntimeDependencyIndex, RunningSuccessorFencesAndSupersedesTheOlderPublication) {
+    ScopedDependencyIndexDirectory directory{"successor-fence"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    queue::TaskRequest original{"decompilation", "decompile_function", "function:consumer",
+                                     "function:consumer", R"({"schemaVersion":1})", "input:5", 5U, 10,
+                                     std::nullopt};
+    const auto first = (*queue)->enqueue_page(std::span{&original, 1U});
+    ASSERT_TRUE(first) << (first ? "" : first.error().message);
+    const auto old_claim = (*queue)->claim_next("decompilation", "lease:old", std::chrono::minutes{1});
+    ASSERT_TRUE(old_claim) << (old_claim ? "" : old_claim.error().message);
+    ASSERT_TRUE(old_claim->has_value());
+
+    auto successor = original;
+    successor.input_fingerprint = "input:6";
+    successor.requested_revision = 6U;
+    const auto second = (*queue)->enqueue_page(std::span{&successor, 1U});
+    ASSERT_TRUE(second) << (second ? "" : second.error().message);
+    ASSERT_EQ(second->size(), 1U);
+    ASSERT_GT(second->front().task_id, first->front().task_id);
+
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:successor");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [stale_artifact, stale_dependencies] = make_nested_generation(first->front().task_id, "field:old");
+    const auto stale = (*index)->publish_and_complete(std::move(stale_artifact), std::move(stale_dependencies),
+                                                     old_claim->value().lease_owner);
+    ASSERT_TRUE(stale) << (stale ? "" : stale.error().message);
+    EXPECT_EQ(*stale, decompilation_index::ArtifactPublicationStatus::superseded);
+    const auto after_stale = (*queue)->counts("decompilation");
+    ASSERT_TRUE(after_stale) << (after_stale ? "" : after_stale.error().message);
+    EXPECT_EQ(after_stale->superseded, 1U);
+    EXPECT_EQ(after_stale->pending, 1U);
+    EXPECT_EQ(after_stale->running, 0U);
+    const auto old_artifact = (*index)->get_artifact("function:consumer", "input:5");
+    ASSERT_TRUE(old_artifact) << (old_artifact ? "" : old_artifact.error().message);
+    EXPECT_FALSE(old_artifact->has_value());
+
+    const auto current_claim = (*queue)->claim_next("decompilation", "lease:new", std::chrono::minutes{1});
+    ASSERT_TRUE(current_claim) << (current_claim ? "" : current_claim.error().message);
+    ASSERT_TRUE(current_claim->has_value());
+    auto [current_artifact, current_dependencies] =
+        make_nested_generation(second->front().task_id, "field:new", "input:6", 6U);
+    const auto current = (*index)->publish_and_complete(std::move(current_artifact), std::move(current_dependencies),
+                                                        current_claim->value().lease_owner);
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    EXPECT_EQ(*current, decompilation_index::ArtifactPublicationStatus::published);
+}
+
+/// Verifies backfill cursors survive reopen, leases exclude concurrent scans, and only unresolved identities remain uncovered.
+TEST(RuntimeDependencyIndex, BackfillLeaseResumesPagesAndReconcilesCoverage) {
+    ScopedDependencyIndexDirectory directory{"backfill-resume"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:backfill");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto claimed = (*index)->claim_backfill("worker:first", 5U, 1U);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(*claimed);
+    const std::array<std::pair<std::string, std::string>, 1> first_page{
+        std::pair<std::string, std::string>{"function:consumer", "input:5"}};
+    const auto first_staged = (*index)->stage_backfill_functions("worker:first", first_page);
+    ASSERT_TRUE(first_staged) << (first_staged ? "" : first_staged.error().message);
+    EXPECT_EQ(*first_staged, (std::vector<std::string>{"function:consumer"}));
+    ASSERT_TRUE((*index)->advance_backfill("worker:first", 200U, "function:consumer", false));
+
+    auto reopened = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:backfill");
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto concurrent_claim = (*reopened)->claim_backfill("worker:second", 5U, 1U);
+    ASSERT_TRUE(concurrent_claim) << (concurrent_claim ? "" : concurrent_claim.error().message);
+    EXPECT_FALSE(*concurrent_claim) << "A live lease prevents two processes from advancing one cursor";
+    ASSERT_TRUE((*reopened)->release_backfill("worker:first"));
+    const auto resumed_claim = (*reopened)->claim_backfill("worker:second", 5U, 1U);
+    ASSERT_TRUE(resumed_claim) << (resumed_claim ? "" : resumed_claim.error().message);
+    ASSERT_TRUE(*resumed_claim);
+    const auto resumed_progress = (*reopened)->backfill_progress();
+    ASSERT_TRUE(resumed_progress) << (resumed_progress ? "" : resumed_progress.error().message);
+    ASSERT_TRUE(resumed_progress->has_value());
+    EXPECT_EQ(resumed_progress->value().cursor_last_modified_at, 200U);
+    EXPECT_EQ(resumed_progress->value().cursor_function_identity, "function:consumer");
+
+    const std::array<std::pair<std::string, std::string>, 1> second_page{
+        std::pair<std::string, std::string>{"function:missing", "input:1"}};
+    const auto second_staged = (*reopened)->stage_backfill_functions("worker:second", second_page);
+    ASSERT_TRUE(second_staged) << (second_staged ? "" : second_staged.error().message);
+    EXPECT_EQ(*second_staged, (std::vector<std::string>{"function:missing"}));
+    auto [artifact, dependencies] = make_nested_generation(41U);
+    ASSERT_TRUE((*reopened)->publish(std::move(artifact), std::move(dependencies)));
+    const auto finished = (*reopened)->advance_backfill("worker:second", 100U, "function:missing", true);
+    ASSERT_TRUE(finished) << (finished ? "" : finished.error().message);
+    const auto reconciled = (*reopened)->reconcile_coverage(5U);
+    ASSERT_TRUE(reconciled) << (reconciled ? "" : reconciled.error().message);
+
+    const auto partial = (*reopened)->coverage();
+    ASSERT_TRUE(partial) << (partial ? "" : partial.error().message);
+    EXPECT_FALSE(partial->complete);
+    EXPECT_EQ(partial->total_functions, 2U);
+    EXPECT_EQ(partial->complete_functions, 1U);
+    const auto uncovered = (*reopened)->uncovered_function_page({}, 10U);
+    ASSERT_TRUE(uncovered) << (uncovered ? "" : uncovered.error().message);
+    EXPECT_EQ(uncovered->function_identities, (std::vector<std::string>{"function:missing"}));
+
+    ASSERT_TRUE((*reopened)->mark_function_removed("function:missing"));
+    ASSERT_TRUE((*reopened)->reconcile_coverage(5U));
+    const auto complete = (*reopened)->coverage();
+    ASSERT_TRUE(complete) << (complete ? "" : complete.error().message);
+    EXPECT_TRUE(complete->complete);
+    EXPECT_EQ(complete->total_functions, 1U);
+
+    const auto changed_revision_claim = (*reopened)->claim_backfill("worker:second", 6U, 1U);
+    ASSERT_TRUE(changed_revision_claim) << (changed_revision_claim ? "" : changed_revision_claim.error().message);
+    ASSERT_TRUE(*changed_revision_claim);
+    const auto reset_progress = (*reopened)->backfill_progress();
+    ASSERT_TRUE(reset_progress) << (reset_progress ? "" : reset_progress.error().message);
+    ASSERT_TRUE(reset_progress->has_value());
+    EXPECT_EQ(reset_progress->value().project_revision, 6U);
+    EXPECT_TRUE(reset_progress->value().registry_initialized);
+    EXPECT_FALSE(reset_progress->value().cursor_last_modified_at.has_value());
+    const auto unchanged_scan = (*reopened)->stage_backfill_functions("worker:second", first_page);
+    ASSERT_TRUE(unchanged_scan) << (unchanged_scan ? "" : unchanged_scan.error().message);
+    EXPECT_TRUE(unchanged_scan->empty()) << "Unchanged complete functions survive ordinary revision rescans";
+    const std::array<std::pair<std::string, std::string>, 1> changed_function{
+        std::pair<std::string, std::string>{"function:consumer", "input:6"}};
+    const auto changed_scan = (*reopened)->stage_backfill_functions("worker:second", changed_function);
+    ASSERT_TRUE(changed_scan) << (changed_scan ? "" : changed_scan.error().message);
+    EXPECT_EQ(*changed_scan, (std::vector<std::string>{"function:consumer"}));
+    const auto changed_coverage = (*reopened)->reconcile_coverage(6U);
+    ASSERT_TRUE(changed_coverage);
+    const auto unknown = (*reopened)->coverage();
+    ASSERT_TRUE(unknown);
+    EXPECT_FALSE(unknown->complete);
+}
+
+/// Verifies extractor v1-to-v2 migration resumes from bounded cached-artifact pages without invalidating completed work.
+TEST(RuntimeDependencyIndex, CachedGlobalDependencyMigrationResumesWithoutRequeueingFunctions) {
+    ScopedDependencyIndexDirectory directory{"cached-global-migration"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:cached-global-migration");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto claimed = (*index)->claim_backfill("worker:migration", 5U, 1U);
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(*claimed);
+    const std::array<std::pair<std::string, std::string>, 2> functions{{
+        {"function:a", "input:a"}, {"function:b", "input:b"}}};
+    const auto staged = (*index)->stage_backfill_functions("worker:migration", functions);
+    ASSERT_TRUE(staged) << (staged ? "" : staged.error().message);
+    ASSERT_EQ(staged->size(), 2U);
+
+    const auto artifact_json =
+        R"json({"rpcBuildInput":{"varnodes":[{"createIndex":10,"space":"ram","offset":"4660","name":"first"},{"createIndex":11,"space":"ram","offset":"4660","name":"first"},{"createIndex":12,"space":"register","offset":"4660","name":"reg"},{"createIndex":13,"space":"ram","offset":"4661","name":""}]}})json";
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        auto [artifact, dependencies] = make_nested_generation(100U + i, "field:inner.field2", functions[i].second, 5U);
+        artifact.function_identity = functions[i].first;
+        artifact.artifact_json = artifact_json;
+        dependencies.function_identity = functions[i].first;
+        const auto published = (*index)->publish(std::move(artifact), std::move(dependencies));
+        ASSERT_TRUE(published) << (published ? "" : published.error().message);
+    }
+    ASSERT_TRUE((*index)->advance_backfill("worker:migration", 200U, "function:b", true));
+    const auto old_global = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1234", ""}, {}, 10U);
+    ASSERT_TRUE(old_global) << (old_global ? "" : old_global.error().message);
+    EXPECT_TRUE(old_global->function_identities.empty());
+
+    const auto first_page = (*index)->migrate_cached_global_dependencies_page(1U);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    EXPECT_EQ(first_page->artifact_count, 1U);
+    EXPECT_EQ(first_page->dependency_count, 1U);
+    EXPECT_FALSE(first_page->complete);
+    const auto second_page = (*index)->migrate_cached_global_dependencies_page(1U);
+    ASSERT_TRUE(second_page) << (second_page ? "" : second_page.error().message);
+    EXPECT_EQ(second_page->artifact_count, 1U);
+    EXPECT_EQ(second_page->dependency_count, 1U);
+    EXPECT_TRUE(second_page->complete);
+
+    const auto migrated_global = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x1234", ""}, {}, 10U);
+    ASSERT_TRUE(migrated_global) << (migrated_global ? "" : migrated_global.error().message);
+    EXPECT_EQ(migrated_global->function_identities, (std::vector<std::string>{"function:a", "function:b"}));
+    const auto sites = (*index)->access_sites("function:a");
+    ASSERT_TRUE(sites) << (sites ? "" : sites.error().message);
+    EXPECT_TRUE(std::ranges::any_of(*sites, [](const auto& site) {
+        return site.site_identity == "function:a:high-symbol-global:10" &&
+               site.root_identity == "global.ram.0x1234" && site.source_ordinal == 10U;
+    }));
+
+    const auto progress = (*index)->backfill_progress();
+    ASSERT_TRUE(progress) << (progress ? "" : progress.error().message);
+    ASSERT_TRUE(progress->has_value());
+    EXPECT_EQ(progress->value().extractor_version, 2U);
+    EXPECT_TRUE(progress->value().enumeration_complete);
+    const auto no_rebuild = (*index)->claim_backfill("worker:migration", 5U, 2U);
+    ASSERT_TRUE(no_rebuild) << (no_rebuild ? "" : no_rebuild.error().message);
+    EXPECT_FALSE(*no_rebuild) << "The cached migration must preserve completed function coverage";
+}
+
+/// Verifies exact deep-field lookup, unresolved address-backed global lookup, and the full nested path round-trip.
+TEST(RuntimeDependencyIndex, NestedFieldsAndArrayIndexesRoundTripThroughTheSidecar) {
+    ScopedDependencyIndexDirectory directory{"nested"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:nested");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [artifact, dependencies] = make_nested_generation(12U);
+    ASSERT_TRUE((*index)->publish(std::move(artifact), std::move(dependencies)))
+        << "A valid nested dependency snapshot must commit together with its artifact";
+    ASSERT_TRUE((*index)->set_coverage(5U, 1U, 1U));
+
+    const auto outer = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::structure_field, "field:outer.field1", "read"}, {}, 20U);
+    ASSERT_TRUE(outer) << (outer ? "" : outer.error().message);
+    ASSERT_EQ(outer->function_identities, (std::vector<std::string>{"function:consumer"}));
+    EXPECT_EQ(outer->coverage, decompilation_index::DependencyCoverage::complete);
+
+    const auto leaf = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::structure_field, "field:inner.field2", "read"}, {}, 20U);
+    ASSERT_TRUE(leaf) << (leaf ? "" : leaf.error().message);
+    EXPECT_EQ(leaf->function_identities, (std::vector<std::string>{"function:consumer"}));
+    const auto address_backed_global = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "global.ram.0x140017AB4", "read"}, {}, 20U);
+    ASSERT_TRUE(address_backed_global) << (address_backed_global ? "" : address_backed_global.error().message);
+    EXPECT_EQ(address_backed_global->function_identities, (std::vector<std::string>{"function:consumer"}));
+    const auto unrelated = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::structure_field, "field:unrelated", "read"}, {}, 20U);
+    ASSERT_TRUE(unrelated) << (unrelated ? "" : unrelated.error().message);
+    EXPECT_TRUE(unrelated->function_identities.empty());
+
+    const auto persisted = (*index)->access_sites("function:consumer");
+    ASSERT_TRUE(persisted) << (persisted ? "" : persisted.error().message);
+    ASSERT_EQ(persisted->size(), 1U);
+    EXPECT_EQ(persisted->front(), nested_field_access_site());
+    const auto hit = (*index)->get_artifact("function:consumer", "input:5");
+    ASSERT_TRUE(hit) << (hit ? "" : hit.error().message);
+    ASSERT_TRUE(hit->has_value());
+    EXPECT_EQ(hit->value().task_id, 12U);
+    EXPECT_EQ(hit->value().inferred_prototype_json, R"({"returnType":"int","inferred":true})");
+}
+
+/// Verifies an older running generation cannot replace artifacts or dependency rows published by its successor.
+TEST(RuntimeDependencyIndex, OlderTaskGenerationCannotReplaceNewerArtifactAndEdges) {
+    ScopedDependencyIndexDirectory directory{"fencing"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:fencing");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [newer_artifact, newer_dependencies] = make_nested_generation(22U, "field:new");
+    ASSERT_TRUE((*index)->publish(std::move(newer_artifact), std::move(newer_dependencies)));
+    auto [older_artifact, older_dependencies] = make_nested_generation(19U, "field:old");
+    const auto stale_publish = (*index)->publish(std::move(older_artifact), std::move(older_dependencies));
+    ASSERT_FALSE(stale_publish);
+    EXPECT_EQ(stale_publish.error().code, recode::core::DiagnosticCode::conflict);
+
+    const auto current = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::structure_field, "field:new", "read"}, {}, 10U);
+    ASSERT_TRUE(current) << (current ? "" : current.error().message);
+    EXPECT_EQ(current->function_identities, (std::vector<std::string>{"function:consumer"}));
+    const auto stale = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::structure_field, "field:old", "read"}, {}, 10U);
+    ASSERT_TRUE(stale) << (stale ? "" : stale.error().message);
+    EXPECT_TRUE(stale->function_identities.empty());
+}
+
+/// Verifies a malformed replacement is rejected before deleting the prior complete artifact and dependency generation.
+TEST(RuntimeDependencyIndex, InvalidReplacementLeavesPriorGenerationAvailable) {
+    ScopedDependencyIndexDirectory directory{"rollback"};
+    auto index = decompilation_index::SqliteDependencyIndex::open(directory.path() / "runtime.sqlite", "project:rollback");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto [original_artifact, original_dependencies] = make_nested_generation(31U, "field:stable");
+    ASSERT_TRUE((*index)->publish(std::move(original_artifact), std::move(original_dependencies)));
+
+    auto [invalid_artifact, invalid_dependencies] = make_nested_generation(32U, "field:replacement");
+    // Find the field edge explicitly because earlier dependency rows include entries without an access site.
+    const auto invalid_dependency = std::ranges::find_if(
+        invalid_dependencies.dependencies, [](const auto& dependency) {
+            return dependency.key.entity_kind == decompilation_index::DependencyEntityKind::structure_field;
+        });
+    ASSERT_NE(invalid_dependency, invalid_dependencies.dependencies.end());
+    ASSERT_TRUE(invalid_dependency->access_site.has_value());
+    ASSERT_GT(invalid_dependency->access_site->path.size(), 1U);
+    auto& invalid_segment = invalid_dependency->access_site->path[1];
+    invalid_segment.field_identity.clear();
+    const auto rejected = (*index)->publish(std::move(invalid_artifact), std::move(invalid_dependencies));
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, recode::core::DiagnosticCode::invalid_argument);
+    const auto previous = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::structure_field, "field:stable", "read"}, {}, 10U);
+    ASSERT_TRUE(previous) << (previous ? "" : previous.error().message);
+    EXPECT_EQ(previous->function_identities, (std::vector<std::string>{"function:consumer"}));
+}
+
+
+
+
+
+
+
+
+
+/// Measures indexed lookup and bounded task fan-out with 200,000 synthetic functions and a 1% impact set.
+TEST(RuntimeDependencyIndex, TwoHundredThousandFunctionLookupUsesBoundedPages) {
+    ScopedDependencyIndexDirectory directory{"scale-200k"};
+    const auto database_path = directory.path() / "runtime.sqlite";
+    auto queue = queue::SqliteTaskQueue::open(database_path);
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 4U));
+    auto index = decompilation_index::SqliteDependencyIndex::open(database_path, "project:scale-200k");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+    auto seed_connection = recode::runtime::storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(seed_connection) << (seed_connection ? "" : seed_connection.error().message);
+
+    constexpr std::uint64_t function_count = 200'000U;
+    constexpr std::uint64_t matching_stride = 100U;
+    constexpr std::uint64_t expected_matches = function_count / matching_stride;
+    const auto seed_started = std::chrono::steady_clock::now();
+    const auto seeded = (*seed_connection)->execute(
+        "WITH RECURSIVE function_number(value) AS ("
+        "SELECT 1 UNION ALL SELECT value+1 FROM function_number WHERE value<200000) "
+        "INSERT INTO function_dependencies(project_id,function_identity,input_fingerprint,entity_kind,entity_id,"
+        "facet,relation,site_identity) "
+        "SELECT 'project:scale-200k','function:'||printf('%06d',value),'input:'||value,'global_symbol',"
+        "CASE WHEN value%100=0 THEN 'symbol:shared' ELSE 'symbol:'||printf('%06d',value) END,"
+        "'read','memory_read','' FROM function_number;"
+        "INSERT INTO dependency_project_coverage(singleton,indexed_revision,total_functions,complete_functions,status,"
+        "updated_at_ms) VALUES(1,1,200000,200000,'complete',0);");
+    ASSERT_TRUE(seeded) << (seeded ? "" : seeded.error().message);
+    const auto seed_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - seed_started);
+
+    constexpr std::uint32_t page_size = 100U;
+    std::string cursor;
+    std::uint64_t returned_functions{};
+    std::uint64_t enqueued_functions{};
+    std::uint64_t reverse_query_count{};
+    std::size_t largest_materialized_page{};
+    std::chrono::microseconds large_reverse_query_elapsed{};
+    std::chrono::microseconds queue_insert_elapsed{};
+    const auto fanout_started = std::chrono::steady_clock::now();
+    for (;;) {
+        const auto reverse_query_started = std::chrono::steady_clock::now();
+        const auto page = (*index)->query_dependents(
+            {decompilation_index::DependencyEntityKind::global_symbol, "symbol:shared", "read"}, cursor, page_size);
+        large_reverse_query_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - reverse_query_started);
+        ASSERT_TRUE(page) << (page ? "" : page.error().message);
+        ASSERT_TRUE(page->function_identities.size() <= page_size);
+        ++reverse_query_count;
+        returned_functions += page->function_identities.size();
+        largest_materialized_page = std::max(largest_materialized_page, page->function_identities.size());
+
+        std::vector<queue::TaskRequest> requests;
+        requests.reserve(page->function_identities.size());
+        for (const auto& identity : page->function_identities) {
+            requests.push_back(queue::TaskRequest{
+                "decompilation", "decompile_function", identity, identity, R"({"schemaVersion":1})",
+                "input:scale-200k", 1U, 20, std::nullopt});
+        }
+        const auto queue_insert_started = std::chrono::steady_clock::now();
+        const auto inserted = (*queue)->enqueue_page(requests);
+        queue_insert_elapsed += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - queue_insert_started);
+        ASSERT_TRUE(inserted) << (inserted ? "" : inserted.error().message);
+        enqueued_functions += inserted->size();
+        if (!page->next_cursor)
+            break;
+        cursor = *page->next_cursor;
+    }
+    const auto fanout_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - fanout_started);
+
+    EXPECT_EQ(returned_functions, expected_matches);
+    EXPECT_EQ(enqueued_functions, expected_matches);
+    EXPECT_EQ(reverse_query_count, expected_matches / page_size);
+    EXPECT_EQ(largest_materialized_page, page_size);
+    const auto counts = (*queue)->counts("decompilation");
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->pending, expected_matches);
+
+    const auto zero_hit_started = std::chrono::steady_clock::now();
+    const auto zero_hit = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "symbol:absent", "read"}, {}, page_size);
+    const auto zero_hit_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - zero_hit_started);
+    ASSERT_TRUE(zero_hit) << (zero_hit ? "" : zero_hit.error().message);
+    EXPECT_TRUE(zero_hit->function_identities.empty());
+    EXPECT_FALSE(zero_hit->next_cursor.has_value());
+
+    const auto small_hit_started = std::chrono::steady_clock::now();
+    const auto small_hit = (*index)->query_dependents(
+        {decompilation_index::DependencyEntityKind::global_symbol, "symbol:000001", "read"}, {}, page_size);
+    const auto small_hit_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - small_hit_started);
+    ASSERT_TRUE(small_hit) << (small_hit ? "" : small_hit.error().message);
+    ASSERT_EQ(small_hit->function_identities.size(), 1U);
+    EXPECT_EQ(small_hit->function_identities.front(), "function:000001");
+    EXPECT_FALSE(small_hit->next_cursor.has_value());
+
+    constexpr std::string_view sample_source_json{
+        R"({"source":"int sample(void) { return 42; }","schemaVersion":1})"};
+    constexpr std::string_view sample_cfg_json{R"({"blocks":[{"id":"entry","successors":[]}]})"};
+    constexpr std::string_view sample_dfg_json{R"({"ops":[{"id":1,"opcode":"COPY"}],"values":[]})"};
+    constexpr std::string_view sample_prototype_json{R"({"returnType":"int","parameters":[],"inferred":true})"};
+    decompilation_index::FunctionArtifactEnvelope sample_artifact{
+        "function:artifact-benchmark", "input:artifact-benchmark", 1U,
+        std::string{sample_source_json}, std::string{sample_cfg_json}, std::string{sample_dfg_json},
+        std::string{sample_prototype_json}, 1U};
+    decompilation_index::FunctionDependencySnapshot sample_dependencies{
+        "function:artifact-benchmark", "input:artifact-benchmark", 1U,
+        decompilation_index::DependencyCoverage::complete, {}};
+    const auto sample_published = (*index)->publish(std::move(sample_artifact), std::move(sample_dependencies));
+    ASSERT_TRUE(sample_published) << (sample_published ? "" : sample_published.error().message);
+    const auto restored_sample = (*index)->get_artifact("function:artifact-benchmark", "input:artifact-benchmark");
+    ASSERT_TRUE(restored_sample) << (restored_sample ? "" : restored_sample.error().message);
+    ASSERT_TRUE(restored_sample->has_value());
+    const auto restored_sample_json_bytes = restored_sample->value().artifact_json.size() +
+                                            restored_sample->value().cfg_json.size() +
+                                            restored_sample->value().dfg_json.size() +
+                                            restored_sample->value().inferred_prototype_json.size();
+
+    std::error_code size_error;
+    const auto main_database_bytes = std::filesystem::file_size(database_path, size_error);
+    ASSERT_FALSE(size_error) << "Unable to measure the synthetic runtime sidecar: " << size_error.message();
+    std::error_code wal_size_error;
+    const auto write_ahead_log_bytes = std::filesystem::file_size(
+        std::filesystem::path{database_path.string() + "-wal"}, wal_size_error);
+    if (wal_size_error == std::errc::no_such_file_or_directory)
+        wal_size_error.clear();
+    ASSERT_FALSE(wal_size_error) << "Unable to measure the synthetic WAL: " << wal_size_error.message();
+    const auto sidecar_bytes = main_database_bytes + write_ahead_log_bytes;
+    const auto bytes_per_function = static_cast<double>(sidecar_bytes) / static_cast<double>(function_count);
+
+    std::error_code directory_error;
+    const auto report_directory = std::filesystem::path{RECODE_RUNTIME_TEST_OUTPUT_DIR};
+    std::filesystem::create_directories(report_directory, directory_error);
+    ASSERT_FALSE(directory_error) << directory_error.message();
+    std::ofstream report{report_directory / "dependency-index-scale-200k.json", std::ios::binary | std::ios::trunc};
+    ASSERT_TRUE(report) << "Unable to write the generated scale measurement";
+    report << "{\n"
+           << "  \"synthetic_functions\": " << function_count << ",\n"
+           << "  \"dependency_rows\": " << function_count << ",\n"
+           << "  \"matched_functions\": " << returned_functions << ",\n"
+           << "  \"reverse_query_pages\": " << reverse_query_count << ",\n"
+           << "  \"maximum_materialized_page\": " << largest_materialized_page << ",\n"
+           << "  \"queue_rows_inserted\": " << enqueued_functions << ",\n"
+           << "  \"database_and_wal_bytes\": " << sidecar_bytes << ",\n"
+           << "  \"database_and_wal_bytes_per_function\": " << bytes_per_function << ",\n"
+           << "  \"sample_artifact_json_bytes_raw\": " << restored_sample_json_bytes << ",\n"
+           << "  \"artifact_json_codec\": \"uncompressed\",\n"
+           << "  \"artifact_json_compressed_bytes\": null,\n"
+           << "  \"zero_hit_lookup_us\": " << zero_hit_elapsed.count() << ",\n"
+           << "  \"one_hit_lookup_us\": " << small_hit_elapsed.count() << ",\n"
+           << "  \"large_reverse_query_us\": " << large_reverse_query_elapsed.count() << ",\n"
+           << "  \"queue_insert_us\": " << queue_insert_elapsed.count() << ",\n"
+           << "  \"seed_elapsed_ms\": " << seed_elapsed.count() << ",\n"
+           << "  \"lookup_and_fanout_elapsed_ms\": " << fanout_elapsed.count() << "\n"
+           << "}\n";
+    report.flush();
+    ASSERT_TRUE(report) << "Unable to finish writing the generated scale measurement";
+}
+
+
+
+} // namespace recode::runtime::tests

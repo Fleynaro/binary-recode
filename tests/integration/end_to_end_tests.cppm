@@ -104,6 +104,37 @@ protected:
         }
     }
 
+    /// Waits for full source-tree generation before comparing every report's C section with its oracle snapshot.
+    /// @return The completed source manifest.
+    /// @throws std::runtime_error If queued generation fails or does not finish within five minutes.
+    [[nodiscard]] recode::runtime::rpc::JsonValue wait_for_generated_source_tree() {
+        auto tree = service().handle(
+            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
+        const auto manifest_path = project_root_ / "recode" / ".function-generation.json";
+        if (!tree.at("generationPending").boolean()) {
+            if (tree.at("generation").at("state").string() == "complete" &&
+                !std::filesystem::is_regular_file(manifest_path))
+                throw std::runtime_error("Source generation reported complete before its manifest was published: " +
+                                         manifest_path.string());
+            return tree;
+        }
+
+        auto status = service().handle("source/tree/status", recode::runtime::rpc::object({}));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+        while ((status.at("state").string() == "queued" || status.at("state").string() == "running") &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            status = service().handle("source/tree/status", recode::runtime::rpc::object({}));
+        }
+        if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
+            throw std::runtime_error("Full native function source generation did not complete: " + status.stringify());
+        if (!std::filesystem::is_regular_file(manifest_path))
+            throw std::runtime_error("Source generation reported complete before its manifest was published: " +
+                                     manifest_path.string());
+        return service().handle(
+            "source/tree", recode::runtime::rpc::object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    }
+
     /// Owns the project image used for both the PE and its adjacent analyzer PDB.
     std::filesystem::path fixture_path_;
     /// Owns persistent runtime state until the backend is destroyed during teardown.
@@ -184,14 +215,18 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     // The PE seed must expose its branch graph before the optional legacy analysis pass runs.
     ASSERT_EQ(initial_conditional_function->blocks.size(), 3U);
     const auto entry = initial_conditional_function->key.entry.offset;
-    EXPECT_EQ(initial_conditional_function->blocks[0].instruction_starts.front(), entry);
-    EXPECT_GT(initial_conditional_function->blocks[1].instruction_starts.front(), entry);
-    EXPECT_GT(initial_conditional_function->blocks[2].instruction_starts.front(), entry);
+    // CFG ownership is durable through each block range; instruction_starts is intentionally a transient cache.
+    const auto block_start = [](const auto& block) { return block.ranges.ranges().front().start.offset; };
+    for (const auto& block : initial_conditional_function->blocks)
+        ASSERT_FALSE(block.ranges.ranges().empty()) << "A persisted CFG block must own at least one address range";
+    EXPECT_EQ(block_start(initial_conditional_function->blocks[0]), entry);
+    EXPECT_GT(block_start(initial_conditional_function->blocks[1]), entry);
+    EXPECT_GT(block_start(initial_conditional_function->blocks[2]), entry);
     ASSERT_EQ(initial_conditional_function->blocks[0].successors.size(), 2U);
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
     ASSERT_TRUE(report::wait_for_project_analysis_quiescence(*facade, runtime->workers()))
-        << "Analysis-triggered hypothesis deltas did not return to a stable idle state";
+        << "Analysis-triggered analysis deltas did not return to a stable idle state";
 
     const auto functions = facade->query()->functions();
     const auto symbols = facade->query()->symbols();
@@ -295,6 +330,7 @@ TEST_F(NativeFunctionReportGenerationTest, FunctionReportGenerationWritesAllOrac
     const auto analysis = start_analysis_when_idle(
         object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
                 {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
+    static_cast<void>(wait_for_generated_source_tree());
     const auto reports = service().handle("function/reports/generate", object({}));
     const auto workspace = service().handle("workspace/load", object({}));
     const auto& image = workspace.at("image");

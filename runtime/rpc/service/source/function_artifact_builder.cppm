@@ -14,6 +14,298 @@ export namespace recode::runtime::rpc::service::source {
 
 namespace core = recode::core;
 
+namespace function_artifact_decoder_detail {
+
+namespace rpc = recode::runtime::rpc;
+
+/// Parses one portable unsigned integer encoded as a decimal string or nonnegative JSON integer.
+/// @param value Serialized value to parse.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed unsigned value.
+/// @throws std::runtime_error when the value is absent, partial, negative, or out of range.
+[[nodiscard]] std::uint64_t parse_u64(const rpc::JsonValue& value, std::string_view label) {
+    if (value.is_integer()) {
+        const auto number = value.integer();
+        if (number < 0)
+            throw std::runtime_error("Durable decompilation contains a negative " + std::string(label));
+        return static_cast<std::uint64_t>(number);
+    }
+    if (!value.is_string())
+        throw std::runtime_error("Durable decompilation " + std::string(label) + " must be an unsigned integer");
+    const auto& text = value.string();
+    std::uint64_t parsed{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (error != std::errc{} || end != text.data() + text.size())
+        throw std::runtime_error("Durable decompilation contains an invalid " + std::string(label));
+    return parsed;
+}
+
+/// Parses one JSON integer into a 32-bit field after checking its signed representation.
+/// @param value Serialized integer to parse.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed 32-bit value.
+/// @throws std::runtime_error when the value is negative or exceeds the target field.
+[[nodiscard]] std::uint32_t parse_u32(const rpc::JsonValue& value, std::string_view label) {
+    const auto parsed = parse_u64(value, label);
+    if (parsed > std::numeric_limits<std::uint32_t>::max())
+        throw std::runtime_error("Durable decompilation contains an out-of-range " + std::string(label));
+    return static_cast<std::uint32_t>(parsed);
+}
+
+/// Parses an optional unsigned integer while preserving JSON null as the absent state.
+/// @param value Serialized optional value.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed integer or no value.
+[[nodiscard]] std::optional<std::uint64_t> parse_optional_u64(const rpc::JsonValue& value,
+                                                               std::string_view label) {
+    return value.is_null() ? std::nullopt : std::optional<std::uint64_t>{parse_u64(value, label)};
+}
+
+/// Parses an optional 32-bit integer while preserving JSON null as the absent state.
+/// @param value Serialized optional value.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Parsed integer or no value.
+[[nodiscard]] std::optional<std::uint32_t> parse_optional_u32(const rpc::JsonValue& value,
+                                                               std::string_view label) {
+    return value.is_null() ? std::nullopt : std::optional<std::uint32_t>{parse_u32(value, label)};
+}
+
+/// Parses one documented variable-fact certainty spelling used in durable source-builder inputs.
+/// @param value Serialized fact-state spelling.
+/// @return Matching core fact state.
+/// @throws std::runtime_error when the spelling is not part of the versioned vocabulary.
+[[nodiscard]] core::FactState parse_fact_state(const rpc::JsonValue& value) {
+    if (!value.is_string())
+        throw std::runtime_error("Durable decompilation fact state must be a string");
+    if (value.string() == "unknown")
+        return core::FactState::unknown;
+    if (value.string() == "unavailable")
+        return core::FactState::unavailable;
+    if (value.string() == "empty")
+        return core::FactState::empty;
+    if (value.string() == "present")
+        return core::FactState::present;
+    throw std::runtime_error("Durable decompilation contains an unsupported fact state");
+}
+
+/// Parses a required JSON boolean without accepting integer-like substitutes.
+/// @param value Serialized flag.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Boolean flag.
+[[nodiscard]] bool parse_bool(const rpc::JsonValue& value, std::string_view label) {
+    if (!value.is_boolean())
+        throw std::runtime_error("Durable decompilation " + std::string(label) + " must be a boolean");
+    return value.boolean();
+}
+
+/// Parses a nullable JSON boolean for native flags whose absence is semantically meaningful.
+/// @param value Serialized optional flag.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Boolean value or no value.
+[[nodiscard]] std::optional<bool> parse_optional_bool(const rpc::JsonValue& value, std::string_view label) {
+    if (value.is_null())
+        return std::nullopt;
+    return parse_bool(value, label);
+}
+
+/// Restores one sequence of 64-bit identities from the portable decimal-string array.
+/// @param value JSON array of operation or markup identities.
+/// @param label Field name used in malformed-artifact diagnostics.
+/// @return Ordered identities as captured by the native result.
+[[nodiscard]] std::vector<std::uint64_t> parse_u64_array(const rpc::JsonValue& value, std::string_view label) {
+    if (!value.is_array())
+        throw std::runtime_error("Durable decompilation " + std::string(label) + " must be an array");
+    std::vector<std::uint64_t> result;
+    result.reserve(value.array().size());
+    for (const auto& item : value.array())
+        result.push_back(parse_u64(item, label));
+    return result;
+}
+
+/// Restores a data-flow variable using stable identities and the exact captured storage/live-range facts.
+/// @param value JSON object representing one recovered native variable.
+/// @return Owned variable description with no native pointer dependencies.
+[[nodiscard]] core::VariableDescription parse_variable(const rpc::JsonValue& value) {
+    if (!value.is_object())
+        throw std::runtime_error("Durable decompilation variable must be an object");
+    core::VariableDescription variable;
+    variable.id = core::EntityId{value.at("id").string()};
+    variable.name_state = parse_fact_state(value.at("nameState"));
+    variable.name = value.at("name").string();
+    variable.type_state = parse_fact_state(value.at("typeState"));
+    variable.type = core::DataTypeId{value.at("type").string()};
+    variable.storage_state = parse_fact_state(value.at("storageState"));
+    for (const auto& piece : value.at("storage").array())
+        variable.storage.pieces.emplace_back(piece.at("space").string(), parse_u64(piece.at("offset"), "storage offset"),
+                                             parse_u32(piece.at("size"), "storage size"));
+    variable.live_ranges_state = parse_fact_state(value.at("liveRangesState"));
+    for (const auto& range : value.at("liveRanges").array())
+        variable.live_ranges.push_back(core::AddressRange{
+            core::Address{core::AddressSpaceId{range.at("startSpace").string()},
+                         parse_u64(range.at("startOffset"), "live-range start")},
+            core::Address{core::AddressSpaceId{range.at("endSpace").string()},
+                         parse_u64(range.at("endOffset"), "live-range end")}});
+    variable.source = value.at("source").string();
+    variable.isolated = parse_bool(value.at("isolated"), "variable isolated flag");
+    variable.committed = parse_bool(value.at("committed"), "variable committed flag");
+    variable.first_use_address = parse_optional_u64(value.at("firstUseAddress"), "variable first-use address");
+    return variable;
+}
+
+/// Restores the source-builder subset of one complete native result from a durable artifact envelope.
+/// @param function Current canonical function snapshot that owns the immutable native evidence.
+/// @param envelope Durable artifact JSON object with the versioned `rpcBuildInput` member.
+/// @return Reconstructed complete result fields needed by `GeneratedFunctionArtifactBuilder`.
+/// @throws std::runtime_error when the envelope is malformed or uses an unsupported build-input version.
+[[nodiscard]] core::Decompilation restore(const core::FunctionSnapshot& function, const rpc::JsonValue& envelope) {
+    if (!envelope.is_object())
+        throw std::runtime_error("Durable function artifact must be a JSON object");
+    const auto* input = envelope.find("rpcBuildInput");
+    if (input == nullptr || !input->is_object() || !input->find("version") ||
+        !input->at("version").is_integer() || input->at("version").integer() != 1)
+        throw std::runtime_error("Durable function artifact has no supported RPC build input");
+    core::Decompilation result;
+    result.function = function.key;
+    result.read_revision = core::Revision{parse_u64(envelope.at("readRevision"), "read revision")};
+    result.status = core::DecompilationStatus::complete;
+    result.c_source = input->at("cSource").string();
+    result.high_pcode = input->at("highPcode").string();
+
+    for (const auto& value : input->at("markupNodes").array()) {
+        core::DecompilationMarkupNode node;
+        node.id = parse_u64(value.at("id"), "markup node identity");
+        node.element = value.at("element").string();
+        node.content = value.at("content").string();
+        node.selectable = parse_bool(value.at("selectable"), "markup selectable flag");
+        node.parent_id = parse_optional_u64(value.at("parentId"), "markup parent identity");
+        node.statement_id = parse_optional_u64(value.at("statementId"), "markup statement identity");
+        node.varnode_ref = parse_optional_u32(value.at("varnodeRef"), "markup varnode reference");
+        if (!value.at("fieldOffset").is_null()) {
+            if (!value.at("fieldOffset").is_integer())
+                throw std::runtime_error("Durable decompilation field offset must be an integer or null");
+            node.field_offset = value.at("fieldOffset").integer();
+        }
+        node.primary_operation_ref = parse_optional_u64(value.at("primaryOperationRef"), "markup operation reference");
+        node.operation_refs = parse_u64_array(value.at("operationRefs"), "markup operation references");
+        node.originating_addresses = parse_u64_array(value.at("originatingAddresses"), "markup source addresses");
+        result.markup_nodes.push_back(std::move(node));
+    }
+
+    for (const auto& value : input->at("varnodes").array()) {
+        core::DecompilationVarnodeProvenance varnode;
+        varnode.create_index = parse_u32(value.at("createIndex"), "varnode creation index");
+        varnode.space = value.at("space").string();
+        varnode.offset = parse_u64(value.at("offset"), "varnode offset");
+        varnode.size = parse_u32(value.at("size"), "varnode size");
+        varnode.defining_op = parse_optional_u64(value.at("definingOp"), "varnode definition");
+        varnode.high_variable_name = value.at("name").string();
+        varnode.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "varnode markup identities");
+        varnode.referenced_operation = parse_optional_u64(value.at("referencedOperation"), "referenced operation");
+        varnode.stable_symbol_identity = value.at("symbolIdentity").string();
+        varnode.symbol_first_use_address =
+            parse_optional_u64(value.at("symbolFirstUseAddress"), "symbol first-use address");
+        result.varnode_provenance.push_back(std::move(varnode));
+    }
+
+    for (const auto& value : input->at("pcodeOperations").array()) {
+        core::DecompilationPcodeOperationProvenance operation;
+        operation.sequence = parse_u64(value.at("sequence"), "P-code sequence");
+        operation.opcode = value.at("opcode").string();
+        operation.opcode_value = parse_u32(value.at("opcodeValue"), "P-code opcode value");
+        operation.address_space = value.at("addressSpace").string();
+        operation.address = parse_u64(value.at("address"), "P-code address");
+        operation.output_varnode = parse_optional_u32(value.at("outputVarnode"), "P-code output varnode");
+        for (const auto& input_id : value.at("inputVarnodes").array())
+            operation.input_varnodes.push_back(parse_u32(input_id, "P-code input varnode"));
+        operation.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "P-code markup identities");
+        operation.parent_block = parse_optional_u32(value.at("parentBlock"), "P-code parent block");
+        for (const auto& phi_value : value.at("phiInputs").array()) {
+            core::DecompilationPhiInputProvenance phi;
+            phi.operand_ordinal = parse_u32(phi_value.at("operandOrdinal"), "phi operand ordinal");
+            phi.predecessor_block = parse_optional_u32(phi_value.at("predecessorBlock"), "phi predecessor block");
+            phi.predecessor_outgoing_ordinal =
+                parse_optional_u32(phi_value.at("predecessorOutgoingOrdinal"), "phi outgoing ordinal");
+            phi.incoming_ordinal = parse_optional_u32(phi_value.at("incomingOrdinal"), "phi incoming ordinal");
+            operation.phi_inputs.push_back(std::move(phi));
+        }
+        if (!value.at("memorySpace").is_null())
+            operation.memory_space = value.at("memorySpace").string();
+        if (!value.at("callTargetSpace").is_null())
+            operation.call_target_space = value.at("callTargetSpace").string();
+        operation.call_target_address = parse_optional_u64(value.at("callTargetAddress"), "callee address");
+        result.pcode_provenance.push_back(std::move(operation));
+    }
+
+    for (const auto& value : input->at("instructionProvenance").array()) {
+        core::DecompilationInstructionProvenance instruction;
+        instruction.address_space = value.at("addressSpace").string();
+        instruction.address = parse_u64(value.at("address"), "instruction address");
+        instruction.length = parse_u32(value.at("length"), "instruction length");
+        instruction.pcode_operations = parse_u64_array(value.at("pcodeOperations"), "instruction P-code references");
+        instruction.clang_node_ids = parse_u64_array(value.at("clangNodeIds"), "instruction markup identities");
+        result.instruction_provenance.push_back(std::move(instruction));
+    }
+
+    for (const auto& value : input->at("debugMappings").array()) {
+        core::DecompilationDebugInstructionMapping mapping;
+        mapping.address = parse_u64(value.at("address"), "debug instruction address");
+        mapping.length = parse_u32(value.at("length"), "debug instruction length");
+        mapping.source_anchor_id = parse_u64(value.at("sourceAnchorId"), "debug source anchor");
+        const auto& kind = value.at("kind").string();
+        if (kind == "semantic")
+            mapping.kind = core::DecompilationDebugMappingKind::semantic;
+        else if (kind == "dataFlow")
+            mapping.kind = core::DecompilationDebugMappingKind::data_flow;
+        else if (kind == "coverage")
+            mapping.kind = core::DecompilationDebugMappingKind::coverage;
+        else
+            throw std::runtime_error("Durable decompilation contains an unsupported debug mapping kind");
+        result.debug_instruction_mappings.push_back(mapping);
+    }
+
+    for (const auto& value : input->at("recoveredVariables").array())
+        result.recovered_variables.push_back(parse_variable(value));
+
+    for (const auto& value : input->at("controlFlowBlocks").array()) {
+        core::DecompilationHighControlFlowBlock block;
+        block.id = parse_u32(value.at("id"), "CFG block identity");
+        block.address_space = value.at("addressSpace").string();
+        block.entry_address = parse_optional_u64(value.at("entryAddress"), "CFG block entry address");
+        result.high_control_flow_blocks.push_back(std::move(block));
+    }
+
+    for (const auto& value : input->at("controlFlowEdges").array()) {
+        core::DecompilationHighControlFlowEdge edge;
+        edge.source_block = parse_u32(value.at("sourceBlock"), "CFG source block");
+        edge.target_block = parse_u32(value.at("targetBlock"), "CFG target block");
+        edge.outgoing_ordinal = parse_u32(value.at("outgoingOrdinal"), "CFG outgoing ordinal");
+        edge.incoming_ordinal = parse_u32(value.at("incomingOrdinal"), "CFG incoming ordinal");
+        edge.back_edge = parse_bool(value.at("backEdge"), "CFG back-edge flag");
+        edge.loop_edge = parse_bool(value.at("loopEdge"), "CFG loop-edge flag");
+        edge.irreducible = parse_bool(value.at("irreducible"), "CFG irreducible flag");
+        edge.goto_edge = parse_bool(value.at("gotoEdge"), "CFG goto-edge flag");
+        edge.loop_exit = parse_bool(value.at("loopExit"), "CFG loop-exit flag");
+        edge.default_switch = parse_bool(value.at("defaultSwitch"), "CFG default-switch flag");
+        const auto& condition = value.at("conditionState").string();
+        if (condition == "unknown")
+            edge.condition_state = core::DecompilationHighControlFlowConditionState::unknown;
+        else if (condition == "noCondition")
+            edge.condition_state = core::DecompilationHighControlFlowConditionState::no_condition;
+        else if (condition == "cbranch")
+            edge.condition_state = core::DecompilationHighControlFlowConditionState::cbranch;
+        else
+            throw std::runtime_error("Durable decompilation contains an unsupported CFG condition state");
+        edge.branch_condition_value = parse_optional_u32(value.at("branchConditionValue"), "CFG condition varnode");
+        edge.native_true_edge = parse_optional_bool(value.at("nativeTrueEdge"), "CFG native true-edge flag");
+        edge.condition_boolean_flip = parse_optional_bool(value.at("conditionBooleanFlip"), "CFG boolean flip flag");
+        edge.fallthrough_when_true = parse_optional_bool(value.at("fallthroughWhenTrue"), "CFG fallthrough polarity");
+        result.high_control_flow_edges.push_back(std::move(edge));
+    }
+    return result;
+}
+
+} // namespace function_artifact_decoder_detail
+
 /// Supplies project-owned snapshots, overlays, and callbacks for one synchronous artifact build.
 /// All spans and references are borrowed until `GeneratedFunctionArtifactBuilder::build` returns.
 struct GeneratedFunctionArtifactBuildContext final {
@@ -23,6 +315,10 @@ struct GeneratedFunctionArtifactBuildContext final {
     std::span<const core::DataObject> data_objects;
     /// Address-backed project symbols whose canonical data types may cover interior global references.
     std::span<const core::Symbol> symbols;
+    /// Optional indexed lookup into the same pinned type snapshot; empty callers fall back to the borrowed type span.
+    std::function<const core::DataTypeDescriptor*(std::string_view)> find_data_type;
+    /// Optional interval lookup for typed global references; empty callers scan the borrowed symbol span.
+    std::function<const core::Symbol*(std::string_view, std::uint64_t)> find_typed_global_symbol;
     /// Name overrides applied to variables in generated function sources.
     const std::map<std::string, std::pair<std::string, std::string>>& variable_renames;
     /// User-selected global names indexed by stable symbol identity.
@@ -50,6 +346,8 @@ struct GeneratedFunctionArtifactBuildContext final {
         render_function_declaration;
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Callback that resolves a register-space coordinate to the language-defined register name, or empty when unknown.
+    std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)> register_name;
     /// Callback that returns functions directly called by the supplied function.
     std::function<std::vector<const core::FunctionSnapshot*>(const core::FunctionSnapshot&)> called_functions;
     /// Callback that builds a project-relative path for generated function source.
@@ -68,10 +366,35 @@ struct GeneratedFunctionArtifactBuildContext final {
 /// Converts one completed native decompilation into the immutable generated source and mapping artifact.
 class GeneratedFunctionArtifactBuilder final {
 public:
-    /// Builds generated text, P-Code DTOs, source mappings, and symbol entries without owning cache or project state.
+    /// Restores the native evidence subset required by RPC artifact and generated-test snapshot builders.
+    /// @param function Current canonical function snapshot owning the durable artifact.
+    /// @param durable_envelope Parsed durable native-artifact JSON object.
+    /// @return Reconstructed complete native result fields consumed by RPC-level builders.
+    /// @throws std::exception when the versioned source-builder input is malformed or unsupported.
+    [[nodiscard]] static core::Decompilation restore_from_durable(const core::FunctionSnapshot& function,
+                                                                  const JsonValue& durable_envelope) {
+        return function_artifact_decoder_detail::restore(function, durable_envelope);
+    }
+
+    /// Rebuilds a complete RPC presentation from provenance retained with the durable native artifact.
+    /// @param function Current canonical function snapshot selected by the project query.
+    /// @param durable_envelope Versioned native artifact object read from the runtime SQLite sidecar.
+    /// @param context Operation context carrying type/register resolution and source-map callbacks.
+    /// @return Generated source, High-Pcode DTOs, local bindings, and navigation mappings.
+    /// @throws std::exception when the durable build input is absent, malformed, or unsupported.
+    [[nodiscard]] static GeneratedFunctionArtifact
+    build_from_durable(const core::FunctionSnapshot& function, const JsonValue& durable_envelope,
+                       const GeneratedFunctionArtifactBuildContext& context) {
+        const auto restored = restore_from_durable(function, durable_envelope);
+        return build(function, restored, context);
+    }
+
+    /// Builds generated text, P-Code DTOs, recovered local-variable storage, source mappings, and symbol entries.
     /// @param function Function identity or snapshot to process.
     /// @param decompilation Decompilation result used to build the generated function artifact.
-    /// @param context Operation context carrying cancellation and logical identity into this work.
+    /// @param context Operation context carrying identity, type/register resolution, and project-owned source mappings.
+    /// @return Immutable generated source, P-Code, storage, and navigation data for one function revision.
+    /// @throws std::exception when artifact construction or a required context callback fails.
     [[nodiscard]] static GeneratedFunctionArtifact build(const core::FunctionSnapshot& function,
                                                          const core::Decompilation& decompilation,
                                                          const GeneratedFunctionArtifactBuildContext& context) {
@@ -116,9 +439,117 @@ public:
             }
             return std::nullopt;
         };
+        // Reattach a user-approved variable to the latest native decompilation by its persisted symbol identity or
+        // by an unambiguous storage range plus first-use scope. The latter survives native HighSymbol resizing after
+        // a type edit while avoiding accidental capture of another variable that reuses the same stack slot.
+        const auto committed_local_for = [&](std::string_view native_symbol_id,
+                                             const core::DecompilationVarnodeProvenance& varnode)
+            -> const core::VariableDescription* {
+            const auto exact = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                return candidate.committed && candidate.id.value() == native_symbol_id;
+            });
+            if (exact != function.variables.end())
+                return &*exact;
+
+            const core::VariableDescription* storage_match = nullptr;
+            for (const auto& candidate : function.variables) {
+                if (!candidate.committed || candidate.storage_state != core::FactState::present ||
+                    candidate.storage.pieces.empty())
+                    continue;
+                if (candidate.first_use_address &&
+                    candidate.first_use_address != varnode.symbol_first_use_address)
+                    continue;
+                const bool contains_native_value = std::ranges::any_of(candidate.storage.pieces, [&](const auto& piece) {
+                    return piece.size != 0U && piece.space.name() == varnode.space && varnode.offset >= piece.offset &&
+                           varnode.offset - piece.offset < piece.size &&
+                           (candidate.first_use_address.has_value() || varnode.offset == piece.offset);
+                });
+                if (!contains_native_value)
+                    continue;
+                // Overlapping committed storage without a unique first-use match is ambiguous; derive current facts
+                // from the native result instead of binding one user's edit to the wrong value.
+                if (storage_match != nullptr)
+                    return nullptr;
+                storage_match = &candidate;
+            }
+            return storage_match;
+        };
+        // Declaration-only arrays may have no source varnode, so reconnect them through the exact recovered storage
+        // object and its first-use scope before assigning a new generated-local identity.
+        const auto committed_local_for_recovered = [&](std::string_view native_symbol_id,
+                                                       const core::VariableDescription& recovered)
+            -> const core::VariableDescription* {
+            const auto exact = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                return candidate.committed && candidate.id.value() == native_symbol_id;
+            });
+            if (exact != function.variables.end())
+                return &*exact;
+            if (const auto binding = context.local_variable_type_bindings.find(std::string{native_symbol_id});
+                binding != context.local_variable_type_bindings.end())
+                return &binding->second;
+
+            const core::VariableDescription* storage_match = nullptr;
+            std::string storage_match_id;
+            bool ambiguous_storage_match{};
+            const auto consider_storage = [&](std::string_view candidate_id,
+                                              const core::VariableDescription& candidate) {
+                if (candidate.storage_state != core::FactState::present || candidate.storage.pieces.empty() ||
+                    (candidate.first_use_address && candidate.first_use_address != recovered.first_use_address))
+                    return;
+                const bool contains_recovered_storage = std::ranges::any_of(
+                    candidate.storage.pieces, [&](const auto& selected_piece) {
+                        return selected_piece.size != 0U && std::ranges::any_of(
+                            recovered.storage.pieces, [&](const auto& recovered_piece) {
+                                return recovered_piece.size != 0U &&
+                                       selected_piece.space == recovered_piece.space &&
+                                       recovered_piece.offset >= selected_piece.offset &&
+                                       recovered_piece.offset - selected_piece.offset < selected_piece.size &&
+                                       (candidate.first_use_address.has_value() ||
+                                        recovered_piece.offset == selected_piece.offset);
+                            });
+                    });
+                if (!contains_recovered_storage)
+                    return;
+                if (!storage_match_id.empty() && storage_match_id != candidate_id) {
+                    ambiguous_storage_match = true;
+                    return;
+                }
+                storage_match_id = candidate_id;
+                storage_match = &candidate;
+            };
+            for (const auto& candidate : function.variables)
+                if (candidate.committed)
+                    consider_storage(candidate.id.value(), candidate);
+            for (const auto& [candidate_id, candidate] : context.local_variable_type_bindings)
+                if (candidate_id.starts_with(local_scope_prefix))
+                    consider_storage(candidate_id, candidate);
+            return ambiguous_storage_match ? nullptr : storage_match;
+        };
         const auto data_objects = context.data_objects;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
+        std::map<std::string, std::string> committed_name_corrections;
+        std::set<std::string> ambiguous_committed_names;
+        const auto remember_committed_name = [&](std::string_view native_name, std::string_view selected_name) {
+            if (native_name.empty() || selected_name.empty() || native_name == selected_name ||
+                ambiguous_committed_names.contains(std::string{native_name}))
+                return;
+            const auto [entry, inserted] = committed_name_corrections.emplace(native_name, selected_name);
+            if (!inserted && entry->second != selected_name) {
+                committed_name_corrections.erase(entry);
+                ambiguous_committed_names.emplace(native_name);
+            }
+        };
+        // Reuse each exact language-register lookup because many SSA values share the same physical register range.
+        std::map<std::tuple<std::string, std::uint64_t, std::uint32_t>, std::string> register_names;
+        const auto register_name_for = [&](std::string_view space, std::uint64_t offset,
+                                           std::uint32_t size) -> const std::string& {
+            const auto key = std::tuple{std::string{space}, offset, size};
+            const auto [entry, inserted] = register_names.try_emplace(key);
+            if (inserted && context.register_name)
+                entry->second = context.register_name(space, offset, size);
+            return entry->second;
+        };
         for (const auto& varnode : result->varnode_provenance)
             value_labels.emplace(varnode.create_index, high_pcode_value_label(varnode));
         for (const auto& operation : result->pcode_provenance)
@@ -135,12 +566,14 @@ public:
                                                         varnode.space == "stack" || varnode.space == "unique")) {
                 const bool global = varnode.space == "ram";
                 const auto* data_symbol = global ? typed_global_symbol_for(
-                                                        context.symbols, context.data_types,
-                                                        varnode.space, varnode.offset)
+                                                        context, varnode.space, varnode.offset)
                                                   : nullptr;
                 const auto global_offset = data_symbol && data_symbol->address
                                                ? data_symbol->address->offset
                                                : varnode.offset;
+                const auto* named_global_symbol = global ? named_global_symbol_for(
+                                                               context.symbols, varnode.space, global_offset)
+                                                         : nullptr;
                 std::optional<std::size_t> parameter_ordinal;
                 if (!global && artifact.signature) {
                     for (std::size_t index = 0; index < artifact.signature->parameters.size(); ++index) {
@@ -174,12 +607,32 @@ public:
                     symbol_id = function.key.entity.value() +
                                 (varnode.space == "stack" || varnode.space == "unique" ? ".local." : ".parameter.") +
                                 std::to_string(varnode.create_index);
+                const core::VariableDescription* committed_variable = nullptr;
+                if (!global && !parameter_ordinal && symbol_id) {
+                    committed_variable = committed_local_for(*symbol_id, varnode);
+                    if (committed_variable != nullptr) {
+                        symbol_id = committed_variable->id.value();
+                        if (committed_variable->name_state == core::FactState::present &&
+                            !committed_variable->name.empty()) {
+                            symbol_name = committed_variable->name;
+                            remember_committed_name(varnode.high_variable_name, symbol_name);
+                        }
+                        if (committed_variable->type_state == core::FactState::present &&
+                            !committed_variable->type.value().empty())
+                            effective_local_type_overrides.insert_or_assign(*symbol_id,
+                                                                            committed_variable->type.value());
+                    }
+                }
                 if (global) {
                     if (const auto rename = context.global_renames.find(*symbol_id);
                         rename != context.global_renames.end())
                         symbol_name = rename->second.second;
                     else if (data_symbol != nullptr)
                         symbol_name = data_symbol->name;
+                    else if (named_global_symbol != nullptr) {
+                        symbol_name = named_global_symbol->name;
+                        remember_committed_name(varnode.high_variable_name, symbol_name);
+                    }
                 } else {
                     if (const auto rename = context.variable_renames.find(*symbol_id);
                         rename != context.variable_renames.end())
@@ -199,7 +652,7 @@ public:
                     // their stable identity here so declaration-only names and type ranges can still be mapped.
                     context.local_symbol_names.insert_or_assign(*symbol_id, symbol_name);
                     if (const auto selected_type = local_type_override_for(*symbol_id, varnode))
-                        effective_local_type_overrides.try_emplace(*symbol_id, *selected_type);
+                        effective_local_type_overrides.insert_or_assign(*symbol_id, *selected_type);
                 }
 
                 std::string type_id;
@@ -220,18 +673,26 @@ public:
                     if (!parameter_ordinal && symbol_id)
                         if (const auto type = local_type_override_for(*symbol_id, varnode))
                             type_id = *type;
-                    const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
-                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
-                    });
-                    if (type_id.empty() && variable != function.variables.end()) {
-                        type_id = variable->type.value();
-                    } else if (type_id.empty() && function.signature) {
-                        const auto parameter =
-                            std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
-                                return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                    if (type_id.empty()) {
+                        if (committed_variable != nullptr) {
+                            if (committed_variable->type_state == core::FactState::present)
+                                type_id = committed_variable->type.value();
+                        } else {
+                            const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
+                                return !candidate.committed &&
+                                       (candidate.name == varnode.high_variable_name || candidate.name == symbol_name);
                             });
-                        if (parameter != function.signature->parameters.end())
-                            type_id = parameter->type.value();
+                            if (variable != function.variables.end())
+                                type_id = variable->type.value();
+                            if (type_id.empty() && function.signature) {
+                                const auto parameter =
+                                    std::ranges::find_if(function.signature->parameters, [&](const auto& candidate) {
+                                        return candidate.name == varnode.high_variable_name || candidate.name == symbol_name;
+                                    });
+                                if (parameter != function.signature->parameters.end())
+                                    type_id = parameter->type.value();
+                            }
+                        }
                     }
                 }
                 if (!type_id.empty())
@@ -259,6 +720,13 @@ public:
                 if (display_type)
                     value.emplace("displayType", *display_type);
             }
+            if (varnode.space == "register") {
+                // Resolve physical storage through the loaded language so the UI never mistakes an address-space
+                // offset for a user-facing register name.
+                const auto& name = register_name_for(varnode.space, varnode.offset, varnode.size);
+                if (!name.empty())
+                    value.emplace("registerName", name);
+            }
             if (varnode.defining_op)
                 value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
             artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
@@ -266,15 +734,79 @@ public:
         for (const auto& variable : result->recovered_variables) {
             if (variable.name.empty() || variable.id.value().empty())
                 continue;
-            const auto symbol_id = local_symbol_id(function, variable.id.value());
+            auto symbol_id = local_symbol_id(function, variable.id.value());
+            const auto* committed_variable = committed_local_for_recovered(symbol_id, variable);
+            if (committed_variable != nullptr)
+                symbol_id = committed_variable->id.value();
             const auto rename = context.variable_renames.find(symbol_id);
-            const auto& symbol_name = rename == context.variable_renames.end() ? variable.name : rename->second.second;
+            const auto stored_name = context.local_symbol_names.find(symbol_id);
+            const std::string symbol_name = rename != context.variable_renames.end()
+                                                ? rename->second.second
+                                            : committed_variable != nullptr &&
+                                                      committed_variable->name_state == core::FactState::present
+                                                ? committed_variable->name
+                                            : stored_name != context.local_symbol_names.end()
+                                                ? stored_name->second
+                                                : variable.name;
+            remember_committed_name(variable.name, symbol_name);
             current_local_names.insert_or_assign(symbol_id, symbol_name);
             context.local_symbol_names.insert_or_assign(symbol_id, symbol_name);
-            artifact.local_symbol_bindings.insert_or_assign(symbol_id, variable);
-            // Exact recovered identities let declaration-only arrays keep their chosen type across another decompile.
-            if (const auto selected_type = context.local_type_overrides.find(symbol_id);
-                selected_type != context.local_type_overrides.end())
+            auto local_binding = variable;
+            local_binding.id = core::EntityId{symbol_id};
+            local_binding.name = symbol_name;
+            local_binding.name_state = core::FactState::present;
+            if (committed_variable != nullptr) {
+                if (committed_variable->type_state == core::FactState::present) {
+                    local_binding.type = committed_variable->type;
+                    local_binding.type_state = committed_variable->type_state;
+                }
+                if (committed_variable->storage_state == core::FactState::present &&
+                    !committed_variable->storage.pieces.empty()) {
+                    local_binding.storage = committed_variable->storage;
+                    local_binding.storage_state = committed_variable->storage_state;
+                }
+                if (committed_variable->first_use_address)
+                    local_binding.first_use_address = committed_variable->first_use_address;
+                local_binding.committed = true;
+            }
+            artifact.local_symbol_bindings.insert_or_assign(symbol_id, std::move(local_binding));
+            JsonValue::Array storage_pieces;
+            for (const auto& location : variable.storage.pieces) {
+                const auto space = std::string(location.space.name());
+                auto storage = object({{"space", space},
+                                       {"offset", address_string(location.offset)},
+                                       {"size", static_cast<std::int64_t>(location.size)}});
+                if (space == "register") {
+                    // Variable storage and SSA values use the same language register map and exact byte width.
+                    const auto& register_name = register_name_for(space, location.offset, location.size);
+                    if (!register_name.empty())
+                        storage.object().emplace("registerName", register_name);
+                }
+                storage_pieces.push_back(std::move(storage));
+            }
+            auto type_id = variable.type.value();
+            if (committed_variable != nullptr && committed_variable->type_state == core::FactState::present)
+                type_id = committed_variable->type.value();
+            if (const auto selected_type = effective_local_type_overrides.find(symbol_id);
+                selected_type != effective_local_type_overrides.end())
+                type_id = selected_type->second;
+            else if (const auto direct_type_override = context.local_type_overrides.find(symbol_id);
+                     direct_type_override != context.local_type_overrides.end())
+                type_id = direct_type_override->second;
+            auto local = object({{"id", symbol_id},
+                                 {"name", symbol_name},
+                                 {"typeId", type_id},
+                                 {"displayType", context.type_name(type_id)},
+                                 {"storage", std::move(storage_pieces)}});
+            if (variable.first_use_address)
+                local.object().emplace("firstUseAddress", address_string(*variable.first_use_address));
+            artifact.high_pcode_local_variables.push_back(std::move(local));
+            // Declaration-only arrays retain committed source types even when native storage resizing changes IDs.
+            if (!type_id.empty() && committed_variable != nullptr &&
+                committed_variable->type_state == core::FactState::present)
+                effective_local_type_overrides.insert_or_assign(symbol_id, type_id);
+            else if (const auto selected_type = context.local_type_overrides.find(symbol_id);
+                     selected_type != context.local_type_overrides.end())
                 effective_local_type_overrides.insert_or_assign(symbol_id, selected_type->second);
         }
         // The block IDs are local to this exact decompilation and are shared by operation ownership,
@@ -379,6 +911,9 @@ public:
         for (const auto& [variable_id, rename] : context.variable_renames)
             if (variable_id.starts_with(function.key.entity.value() + "."))
                 artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
+        // Durable edits rebuild native C from the decoder, so reapply only uniquely mapped committed renames.
+        for (const auto& [native_name, selected_name] : committed_name_corrections)
+            artifact.source = replace_identifier(std::move(artifact.source), native_name, selected_name);
         for (const auto& [global_id, rename] : context.global_renames) {
             static_cast<void>(global_id);
             artifact.source = replace_identifier(std::move(artifact.source), rename.first, rename.second);
@@ -402,10 +937,8 @@ public:
                 continue;
             const auto type_resolver = [&context](std::string_view requested_id)
                 -> std::optional<core::DataTypeDescriptor> {
-                const auto type = std::ranges::find_if(context.data_types, [&](const auto& candidate) {
-                    return candidate.id == requested_id;
-                });
-                return type == context.data_types.end() ? std::nullopt : std::optional{*type};
+                const auto* type = type_descriptor(context, requested_id);
+                return type == nullptr ? std::nullopt : std::optional{*type};
             };
             const auto declaration = TypeRendering::source_declaration(type_id, *local_name, type_resolver);
             const auto function_rename = context.function_renames.find(function.key.entity.value());
@@ -421,40 +954,71 @@ public:
             const auto declaration = context.render_function_declaration(function, artifact.source, artifact.signature);
             const auto open_brace = artifact.source.find('{');
             if (!declaration.empty() && open_brace != std::string::npos) {
-                auto line_end = open_brace;
-                std::size_t declaration_start = open_brace;
-                bool found_declaration_text = false;
-                while (line_end != 0U) {
-                    const auto line_start = artifact.source.rfind('\n', line_end - 1U);
-                    const auto content_start = line_start == std::string::npos ? 0U : line_start + 1U;
-                    const auto line = std::string_view{artifact.source}.substr(content_start, line_end - content_start);
-                    const auto first = line.find_first_not_of(" \t\r");
-                    if (first == std::string_view::npos) {
-                        // Blank lines below the signature are layout; the first blank above it ends the declaration.
-                        if (found_declaration_text)
-                            break;
-                        if (line_start == std::string::npos)
-                            break;
-                        line_end = line_start;
-                        continue;
-                    }
-                    const auto first_token = line.substr(first);
-                    if (found_declaration_text &&
-                        (first_token.starts_with("/*") || first_token.starts_with("//") ||
-                         first_token.starts_with("*"))) {
-                        // Keep decompiler warning comments attached to the function instead of deleting them.
+                auto declaration_end = open_brace;
+                while (declaration_end != 0U &&
+                       std::string_view{" \t\r\n"}.find(artifact.source[declaration_end - 1U]) !=
+                           std::string_view::npos)
+                    --declaration_end;
+                const auto last_line_break = artifact.source.rfind('\n', declaration_end - 1U);
+                auto declaration_start = last_line_break == std::string::npos ? 0U : last_line_break + 1U;
+                // A wrapped prototype spans several nonempty lines; stop at comments or blank lines so warning notes
+                // and future source annotations remain attached to the function rather than replaced as C syntax.
+                while (declaration_start != 0U) {
+                    const auto previous_line_end = declaration_start - 1U;
+                    if (previous_line_end == 0U)
                         break;
-                    }
-                    found_declaration_text = true;
-                    declaration_start = content_start;
-                    if (line_start == std::string::npos)
+                    const auto previous_line_break = artifact.source.rfind('\n', previous_line_end - 1U);
+                    const auto previous_line_start =
+                        previous_line_break == std::string::npos ? 0U : previous_line_break + 1U;
+                    const auto previous_line = std::string_view{artifact.source}.substr(
+                        previous_line_start, previous_line_end - previous_line_start);
+                    const auto first = previous_line.find_first_not_of(" \t\r");
+                    if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
+                        previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
                         break;
-                    line_end = line_start;
+                    declaration_start = previous_line_start;
                 }
-                if (found_declaration_text) {
-                    // A single rendered declaration replaces every wrapped native signature line but leaves its body.
-                    artifact.source.replace(declaration_start, open_brace - declaration_start, declaration + "\n\n");
-                }
+                const auto declarations_match = [](std::string_view original, std::string_view rendered) {
+                    std::size_t original_offset{};
+                    std::size_t rendered_offset{};
+                    const auto identifier = [](char value) {
+                        const auto character = static_cast<unsigned char>(value);
+                        return std::isalnum(character) != 0 || value == '_';
+                    };
+                    while (true) {
+                        while (original_offset < original.size() &&
+                               std::isspace(static_cast<unsigned char>(original[original_offset])))
+                            ++original_offset;
+                        while (rendered_offset < rendered.size() &&
+                               std::isspace(static_cast<unsigned char>(rendered[rendered_offset])))
+                            ++rendered_offset;
+                        if (original_offset == original.size() || rendered_offset == rendered.size())
+                            return original_offset == original.size() && rendered_offset == rendered.size();
+                        const bool original_identifier = identifier(original[original_offset]);
+                        const bool rendered_identifier = identifier(rendered[rendered_offset]);
+                        if (original_identifier != rendered_identifier)
+                            return false;
+                        if (!original_identifier) {
+                            if (original[original_offset++] != rendered[rendered_offset++])
+                                return false;
+                            continue;
+                        }
+                        const auto original_start = original_offset;
+                        const auto rendered_start = rendered_offset;
+                        while (original_offset < original.size() && identifier(original[original_offset]))
+                            ++original_offset;
+                        while (rendered_offset < rendered.size() && identifier(rendered[rendered_offset]))
+                            ++rendered_offset;
+                        if (original.substr(original_start, original_offset - original_start) !=
+                            rendered.substr(rendered_start, rendered_offset - rendered_start))
+                            return false;
+                    }
+                };
+                const auto original_declaration = std::string_view{artifact.source}.substr(
+                    declaration_start, declaration_end - declaration_start);
+                // Avoid reflowing valid native prototypes when canonical rendering differs only in whitespace.
+                if (declaration_end > declaration_start && !declarations_match(original_declaration, declaration))
+                    artifact.source.replace(declaration_start, declaration_end - declaration_start, declaration);
             }
         }
 
@@ -468,16 +1032,19 @@ public:
             if (varnode == result->varnode_provenance.end() || varnode->space != "ram" ||
                 varnode->high_variable_name.empty())
                 continue;
-            const auto* data_symbol = typed_global_symbol_for(
-                context.symbols, context.data_types, varnode->space, varnode->offset);
+            const auto* data_symbol = typed_global_symbol_for(context, varnode->space, varnode->offset);
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
                                            : varnode->offset;
+            const auto* named_global_symbol = named_global_symbol_for(
+                context.symbols, varnode->space, global_offset);
             const auto id = global_symbol_id(varnode->space, global_offset);
             const auto rename = context.global_renames.find(id);
             const auto name = rename != context.global_renames.end()
                                   ? rename->second.second
-                                  : data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name;
+                                  : data_symbol != nullptr ? data_symbol->name
+                                  : named_global_symbol != nullptr ? named_global_symbol->name
+                                                                   : varnode->high_variable_name;
             std::string type_id;
             const core::Address address{core::AddressSpaceId{varnode->space}, varnode->offset};
             // Exact data objects win; otherwise a containing typed PDB symbol supplies the aggregate extent.
@@ -487,7 +1054,7 @@ public:
                 type_id = data_object->type.value();
             else if (data_symbol != nullptr && data_symbol->data_type)
                 type_id = data_symbol->data_type->value();
-            const auto* declared_type = type_descriptor(context.data_types, type_id);
+            const auto* declared_type = type_descriptor(context, type_id);
             const auto global_size = declared_type != nullptr && declared_type->size != 0U
                                          ? declared_type->size
                                          : varnode->size;
@@ -642,7 +1209,15 @@ public:
         std::map<std::uint64_t, std::uint64_t> operation_addresses;
         for (const auto& operation : result->pcode_provenance)
             operation_addresses.emplace(operation.sequence, operation.address);
-        using ExactOperationRange = std::pair<std::uint64_t, std::pair<std::size_t, std::size_t>>;
+        /// Retains the exact markup owner and parent needed to widen conditional branch mappings to their predicate.
+        struct ExactOperationRange final {
+            /// Highest P-code operation sequence retained for this native instruction.
+            std::uint64_t operation_sequence{};
+            /// Exact generated-source token range owning that operation.
+            std::pair<std::size_t, std::size_t> source_range;
+            /// Parent expression node whose sibling tokens make up the complete condition.
+            std::optional<std::uint64_t> parent_id;
+        };
         std::map<std::string, ExactOperationRange> exact_markup_operation_ranges;
         for (const auto& node : result->markup_nodes) {
             if (!node.primary_operation_ref)
@@ -651,8 +1226,8 @@ public:
             const auto exact_source_range = node_ranges.find(node.id);
             const auto source_anchor = node.statement_id ? source_anchor_ranges.find(*node.statement_id)
                                                          : source_anchor_ranges.end();
-            // Prefer the exact markup token so a condition stays on its IF line when statement-wide anchors overlap
-            // the first command in its body. Use the enclosing statement only when that token span is unavailable.
+            // Prefer exact markup tokens so branch instructions stay on their conditional line instead of bleeding into a
+            // body statement; predicate sibling ranges are reunited below when selection needs the whole condition.
             if (operation == operation_addresses.end() ||
                 (exact_source_range == node_ranges.end() && source_anchor == source_anchor_ranges.end()))
                 continue;
@@ -662,9 +1237,10 @@ public:
             // origin set. When one machine instruction lowers to several such operations, retain the final operation;
             // if the same operation appears in repeated source text, try_emplace preserves its first token occurrence.
             auto [candidate, inserted] = exact_markup_operation_ranges.try_emplace(
-                address_string(operation->second), ExactOperationRange{*node.primary_operation_ref, source_range});
-            if (!inserted && *node.primary_operation_ref > candidate->second.first)
-                candidate->second = ExactOperationRange{*node.primary_operation_ref, source_range};
+                address_string(operation->second),
+                ExactOperationRange{*node.primary_operation_ref, source_range, node.parent_id});
+            if (!inserted && *node.primary_operation_ref > candidate->second.operation_sequence)
+                candidate->second = ExactOperationRange{*node.primary_operation_ref, source_range, node.parent_id};
         }
         std::map<std::string, std::pair<std::size_t, std::size_t>> debug_statement_ranges;
         for (const auto& mapping : result->debug_instruction_mappings) {
@@ -691,24 +1267,56 @@ public:
                 continue;
             JsonValue::Array addresses{JsonValue{address}};
             mapped_source_addresses.insert(address);
+            const auto preceding_condition_address =
+                context.preceding_branch_condition_address(function, provenance.address);
             // ReCode's Clang branch token is attached to the conditional jump,
             // while x86 emits the comparison immediately before it. Carry that
-            // neighboring CMP/TEST address into the same source range so a C
-            // condition selects the instruction users actually expect.
-            if (const auto previous_address =
-                    context.preceding_branch_condition_address(function, provenance.address)) {
+            // neighboring CMP/TEST address into the complete predicate range so selecting its operands maps the branch.
+            if (preceding_condition_address) {
                 if (!std::ranges::any_of(addresses,
-                                         [&](const auto& value) { return value.string() == *previous_address; }))
-                    addresses.emplace_back(*previous_address);
-                mapped_source_addresses.insert(*previous_address);
+                                         [&](const auto& value) { return value.string() == *preceding_condition_address; }))
+                    addresses.emplace_back(*preceding_condition_address);
+                mapped_source_addresses.insert(*preceding_condition_address);
             }
             // Prefer the statement containing this node's exact operation reference. Debugger statement anchors
             // repair instructions with no direct markup op, while token spans remain the compatibility fallback.
             auto range = token == token_ranges.end() ? std::pair<std::size_t, std::size_t>{} : token->second;
             if (debug_statement != debug_statement_ranges.end())
                 range = debug_statement->second;
-            if (exact_operation != exact_markup_operation_ranges.end())
-                range = exact_operation->second.second;
+            if (exact_operation != exact_markup_operation_ranges.end()) {
+                range = exact_operation->second.source_range;
+                // A return-value operation can originate at only its literal token, but reverse navigation should
+                // select the complete return statement. The debugger anchor provides that statement span without
+                // widening ordinary expressions or merging instructions from nested statements.
+                if (debug_statement != debug_statement_ranges.end()) {
+                    const auto statement_source = std::string_view{artifact.source}.substr(
+                        debug_statement->second.first, debug_statement->second.second - debug_statement->second.first);
+                    const bool return_keyword_ends_statement_or_expression =
+                        statement_source.size() == std::string_view{"return"}.size() ||
+                        (statement_source.size() > std::string_view{"return"}.size() &&
+                         (statement_source[std::string_view{"return"}.size()] == ' ' ||
+                          statement_source[std::string_view{"return"}.size()] == '\t' ||
+                          statement_source[std::string_view{"return"}.size()] == '\r' ||
+                          statement_source[std::string_view{"return"}.size()] == '\n' ||
+                          statement_source[std::string_view{"return"}.size()] == '(' ||
+                          statement_source[std::string_view{"return"}.size()] == ';'));
+                    if (statement_source.starts_with("return") && return_keyword_ends_statement_or_expression)
+                        range = debug_statement->second;
+                }
+                // Conditional operators and operands are sibling Clang tokens; their union makes the visible predicate
+                // selectable without assigning body statements to the branch instruction.
+                if (preceding_condition_address && exact_operation->second.parent_id) {
+                    for (const auto& sibling : result->markup_nodes) {
+                        if (sibling.parent_id != exact_operation->second.parent_id)
+                            continue;
+                        const auto sibling_range = node_ranges.find(sibling.id);
+                        if (sibling_range == node_ranges.end())
+                            continue;
+                        range.first = std::min(range.first, sibling_range->second.first);
+                        range.second = std::max(range.second, sibling_range->second.second);
+                    }
+                }
+            }
             artifact.instruction_mappings.push_back(object({
                 {"range", range_for(range.first, range.second)},
                 {"functionId", function.key.entity.value()},
@@ -825,9 +1433,8 @@ public:
             -> std::optional<std::tuple<std::string, std::string, std::string, std::string>> {
             std::set<std::string> visited;
             while (!root_type_id.empty() && visited.insert(root_type_id).second) {
-                const auto type = std::ranges::find_if(
-                    type_descriptors, [&](const auto& candidate) { return candidate.id == root_type_id; });
-                if (type == type_descriptors.end())
+                const auto* type = type_descriptor(context, root_type_id);
+                if (type == nullptr)
                     return std::nullopt;
                 if (type->kind == core::DataTypeKind::structure || type->kind == core::DataTypeKind::union_type) {
                     const auto field = std::ranges::find_if(type->fields, [&](const auto& candidate) {
@@ -871,8 +1478,17 @@ public:
                             if (parameter != function.signature->parameters.end())
                                 return parameter->type.value();
                         }
+                        const auto symbol_id = provenance->stable_symbol_identity.empty()
+                                                   ? function.key.entity.value() + ".local." +
+                                                         std::to_string(provenance->create_index)
+                                                   : local_symbol_id(function, provenance->stable_symbol_identity);
+                        if (const auto selected_type = local_type_override_for(symbol_id, *provenance))
+                            return selected_type;
+                        if (const auto* committed = committed_local_for(symbol_id, *provenance);
+                            committed != nullptr && committed->type_state == core::FactState::present)
+                            return committed->type.value();
                         const auto variable = std::ranges::find_if(function.variables, [&](const auto& candidate) {
-                            return candidate.name == provenance->high_variable_name;
+                            return !candidate.committed && candidate.name == provenance->high_variable_name;
                         });
                         if (variable != function.variables.end())
                             return variable->type.value();
@@ -1142,12 +1758,14 @@ public:
             }
             const bool parameter = parameter_ordinal.has_value();
             const auto* data_symbol = global ? typed_global_symbol_for(
-                                                   context.symbols, context.data_types,
-                                                   varnode->space, varnode->offset)
+                                                   context, varnode->space, varnode->offset)
                                              : nullptr;
             const auto global_offset = data_symbol && data_symbol->address
                                            ? data_symbol->address->offset
                                            : varnode->offset;
+            const auto* named_global_symbol = global ? named_global_symbol_for(
+                                                           context.symbols, varnode->space, global_offset)
+                                                     : nullptr;
             std::string symbol_id;
             if (global) {
                 symbol_id = global_symbol_id(varnode->space, global_offset);
@@ -1163,18 +1781,36 @@ public:
                                 ? function.key.entity.value() + ".local." + std::to_string(varnode->create_index)
                                 : variable->id.value();
             }
+            const core::VariableDescription* committed_variable = nullptr;
+            if (!global && !parameter) {
+                committed_variable = committed_local_for(symbol_id, *varnode);
+                if (committed_variable != nullptr)
+                    symbol_id = committed_variable->id.value();
+            }
             const auto global_rename = global ? context.global_renames.find(symbol_id) : context.global_renames.end();
             const auto variable_rename =
                 global ? context.variable_renames.end() : context.variable_renames.find(symbol_id);
-            const auto symbol_name =
-                global ? (global_rename == context.global_renames.end()
-                              ? (data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name)
-                              : global_rename->second.second)
-                       : (variable_rename == context.variable_renames.end() ? varnode->high_variable_name
-                                                                            : variable_rename->second.second);
+            auto symbol_name = varnode->high_variable_name;
+            if (global) {
+                if (global_rename != context.global_renames.end())
+                    symbol_name = global_rename->second.second;
+                else if (data_symbol != nullptr)
+                    symbol_name = data_symbol->name;
+                else if (named_global_symbol != nullptr)
+                    symbol_name = named_global_symbol->name;
+            } else if (variable_rename != context.variable_renames.end()) {
+                // A live overlay wins during the current edit; otherwise keep the committed spelling over native text.
+                symbol_name = variable_rename->second.second;
+            } else if (!parameter && committed_variable != nullptr &&
+                       committed_variable->name_state == core::FactState::present &&
+                       !committed_variable->name.empty()) {
+                symbol_name = committed_variable->name;
+            }
             if (global)
                 context.global_symbol_names.try_emplace(
-                    symbol_id, data_symbol != nullptr ? data_symbol->name : varnode->high_variable_name);
+                    symbol_id, data_symbol != nullptr ? data_symbol->name
+                              : named_global_symbol != nullptr ? named_global_symbol->name
+                                                               : varnode->high_variable_name);
             else if (parameter)
                 context.parameter_symbol_names[symbol_id] = symbol_name;
             else
@@ -1275,6 +1911,49 @@ private:
         return type == data_types.end() ? nullptr : &*type;
     }
 
+    /// Uses the service's revision-local type index when available while preserving span-only test and utility callers.
+    /// @param context Project metadata and optional indexed type resolver for this artifact build.
+    /// @param type_id Canonical identity carried by a symbol, local override, or field owner.
+    /// @return Descriptor borrowed from the callback or context span, or null when the ID is absent.
+    [[nodiscard]] static const core::DataTypeDescriptor* type_descriptor(
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view type_id) {
+        if (context.find_data_type)
+            return context.find_data_type(type_id);
+        return type_descriptor(context.data_types, type_id);
+    }
+
+    /// Resolves an exact address-backed name when a provider saved a label but no data-type layout.
+    /// @param symbols Project symbols captured at the same revision as the function and datatype snapshots.
+    /// @param space Address-space name of the native memory varnode.
+    /// @param offset Exact address whose saved global spelling may replace a generated DAT_ fallback.
+    /// @return Best named data/label symbol at the address, or null when no global spelling was saved.
+    [[nodiscard]] static const core::Symbol* named_global_symbol_for(
+        std::span<const core::Symbol> symbols, std::string_view space, std::uint64_t offset) {
+        const core::Symbol* selected{};
+        for (const auto& symbol : symbols) {
+            if (!symbol.address || symbol.address->space.name() != space || symbol.address->offset != offset ||
+                symbol.name.empty() || (symbol.kind != core::SymbolKind::data && symbol.kind != core::SymbolKind::label))
+                continue;
+            // A typed data identity defines storage first; primary and stronger source metadata then disambiguate aliases.
+            const auto is_better = [&] {
+                if (selected == nullptr)
+                    return true;
+                const bool candidate_is_data = symbol.kind == core::SymbolKind::data;
+                const bool selected_is_data = selected->kind == core::SymbolKind::data;
+                if (candidate_is_data != selected_is_data)
+                    return candidate_is_data;
+                if (symbol.primary != selected->primary)
+                    return symbol.primary;
+                if (symbol.source_priority != selected->source_priority)
+                    return symbol.source_priority > selected->source_priority;
+                return std::tie(symbol.name, symbol.id) < std::tie(selected->name, selected->id);
+            };
+            if (is_better())
+                selected = &symbol;
+        }
+        return selected;
+    }
+
     /// Resolves an interior global reference to the most specific imported data object that contains it.
     /// @param symbols Project symbols captured from the same revision as the type descriptors.
     /// @param data_types Canonical descriptors used to bound each typed symbol's storage.
@@ -1282,15 +1961,16 @@ private:
     /// @param offset Address offset referenced by native p-code.
     /// @return A typed project data symbol containing the reference, with deterministic alias selection.
     [[nodiscard]] static const core::Symbol* typed_global_symbol_for(
-        std::span<const core::Symbol> symbols, std::span<const core::DataTypeDescriptor> data_types,
-        std::string_view space, std::uint64_t offset) {
+        const GeneratedFunctionArtifactBuildContext& context, std::string_view space, std::uint64_t offset) {
+        if (context.find_typed_global_symbol)
+            return context.find_typed_global_symbol(space, offset);
         const core::Symbol* selected{};
         std::uint32_t selected_size = std::numeric_limits<std::uint32_t>::max();
-        for (const auto& symbol : symbols) {
+        for (const auto& symbol : context.symbols) {
             if (symbol.kind != core::SymbolKind::data || !symbol.address || !symbol.data_type ||
                 symbol.address->space.name() != space || offset < symbol.address->offset)
                 continue;
-            const auto* type = type_descriptor(data_types, symbol.data_type->value());
+            const auto* type = type_descriptor(context, symbol.data_type->value());
             if (type == nullptr || type->size == 0U || offset - symbol.address->offset >= type->size)
                 continue;
             const bool more_specific = selected == nullptr || type->size < selected_size;

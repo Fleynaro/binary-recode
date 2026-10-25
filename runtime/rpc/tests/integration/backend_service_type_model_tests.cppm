@@ -1,0 +1,525 @@
+// Module purpose: Covers data-type CRUD, layout validation, bit fields, and generated ABI compilation.
+// Each case exercises the real BackendService dispatcher with the shared fixture and checked-in test inputs.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+export module recode.runtime.rpc.backend_service.type_model_integration_tests;
+
+import recode.runtime.rpc.backend_service.integration_tests;
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
+import recode.core.debugger;
+import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
+import recode.observability.telemetry;
+import recode.test_report_snapshots;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace {
+namespace telemetry = recode::observability::telemetry;
+
+/// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
+TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto struct_create = service().handle(
+        "type/create", object({{"type", structure_descriptor("type.rpc.struct", "RpcStruct", "type-file.rpc.struct")},
+                               {"relativePath", "types/rpc-struct.h"}}));
+    EXPECT_EQ(struct_create.at("entityId").string(), "type.rpc.struct");
+    const auto struct_detail = service().handle("type/get", object({{"typeId", "type.rpc.struct"}}));
+    EXPECT_EQ(struct_detail.at("fields").array().size(), 2U);
+    EXPECT_EQ(struct_detail.at("fields").array().front().at("typeName").string(), "uint32_t");
+    // Opening one type must preserve its exact editor file binding without loading every project header binding.
+    EXPECT_EQ(struct_detail.at("fileBinding").at("fileId").string(), "type-file.rpc.struct");
+    EXPECT_EQ(struct_detail.at("fileBinding").at("relativePath").string(), "types/rpc-struct.h");
+
+    const auto enum_create = service().handle(
+        "type/create", object({{"type", enum_descriptor("type.rpc.enum", "RpcMode", "type-file.rpc.enum")},
+                               {"relativePath", "types/rpc-enum.h"}}));
+    EXPECT_EQ(enum_create.at("type").at("enumValues").array().size(), 2U);
+    const auto typedef_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.typedef"},
+                                                                 {"name", "RpcAlias"},
+                                                                 {"kind", "typedef"},
+                                                                 {"size", std::int64_t{4}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"targetTypeId", "type.uint32"},
+                                                                 {"fileId", "type-file.rpc.typedef"}})},
+                                                {"relativePath", "types/rpc-typedef.h"}}));
+    EXPECT_EQ(typedef_create.at("type").at("targetTypeId").string(), "type.uint32");
+    const auto signature_create = service().handle(
+        "type/create", object({{"type", signature_descriptor("type.rpc.signature", "RpcCallback", "type-file.rpc.sig")},
+                               {"relativePath", "types/rpc-signature.h"}}));
+    EXPECT_EQ(signature_create.at("type").at("functionSignature").at("parameters").array().size(), 1U);
+
+    const auto pointer_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.pointer"},
+                                                                 {"name", "RpcStructPtr"},
+                                                                 {"kind", "pointer"},
+                                                                 {"size", std::int64_t{8}},
+                                                                 {"alignment", std::int64_t{8}},
+                                                                 {"targetTypeId", "type.rpc.struct"},
+                                                                 {"fileId", "type-file.rpc.pointer"}})}}));
+    EXPECT_EQ(pointer_create.at("type").at("targetTypeId").string(), "type.rpc.struct");
+    const auto array_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.array"},
+                                                                 {"name", "RpcStructArray"},
+                                                                 {"kind", "array"},
+                                                                 {"size", std::int64_t{16}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"elementTypeId", "type.uint32"},
+                                                                 {"elementCount", std::int64_t{4}},
+                                                                 {"fileId", "type-file.rpc.array"}})}}));
+    EXPECT_EQ(array_create.at("type").at("elementCount").integer(), 4);
+    const auto union_field = object({{"id", "field.rpc.union"},
+                                     {"name", "value"},
+                                     {"typeId", "type.uint32"},
+                                     {"offset", std::int64_t{0}},
+                                     {"length", std::int64_t{4}}});
+    const auto union_create =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.union"},
+                                                                 {"name", "RpcUnion"},
+                                                                 {"kind", "union"},
+                                                                 {"size", std::int64_t{4}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"fields", JsonValue{JsonValue::Array{union_field}}},
+                                                                 {"fileId", "type-file.rpc.union"}})}}));
+    EXPECT_EQ(union_create.at("type").at("kind").string(), "union");
+
+    const auto old_revision = struct_detail.at("revision").integer();
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/update",
+                                    object({{"typeId", "type.rpc.struct"}, {"expectedRevision", old_revision + 1}}));
+        },
+        -32602, "Stale data type revision");
+    const auto updated = service().handle(
+        "type/update", object({{"typeId", "type.rpc.struct"},
+                               {"expectedRevision", old_revision},
+                               {"type", object({{"name", "RpcStructRenamed"}, {"comment", "Updated structure"}})}}));
+    EXPECT_EQ(updated.at("type").at("name").string(), "RpcStructRenamed");
+    const auto impact = service().handle("type/impact", object({{"typeId", "type.rpc.struct"}}));
+    EXPECT_NE(std::ranges::find(impact.at("affectedTypeIds").array(), "type.rpc.pointer",
+                                [](const auto& value) { return value.string(); }),
+              impact.at("affectedTypeIds").array().end());
+
+    JsonValue types{JsonValue::Array{}};
+    std::size_t type_timestamp_batch_count{};
+    std::size_t type_snapshot_count{};
+    std::size_t individual_type_event_read_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        types = service().handle("types/get", object({}));
+        type_timestamp_batch_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.last_modified_at_batch";
+        });
+        type_snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_projection.query_snapshot";
+        });
+        individual_type_event_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_event";
+        });
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_FALSE(types.array().empty());
+    EXPECT_EQ(type_timestamp_batch_count,
+              (types.array().size() + core::contracts::maximum_entity_last_modified_batch_size - 1U) /
+                  core::contracts::maximum_entity_last_modified_batch_size);
+    EXPECT_EQ(type_snapshot_count, 1U);
+    EXPECT_EQ(individual_type_event_read_count, 0U);
+    EXPECT_EQ(find_type_summary(types, "type.rpc.struct").at("name").string(), "RpcStructRenamed");
+    expect_rpc_error([&] { return service().handle("type/delete", object({{"typeId", "type.rpc.struct"}})); }, -32602,
+                     "dependents");
+    const auto orphan = service().handle("type/create", object({{"type", object({{"id", "type.rpc.orphan"},
+                                                                                 {"name", "RpcOrphan"},
+                                                                                 {"kind", "struct"},
+                                                                                 {"size", std::int64_t{1}},
+                                                                                 {"alignment", std::int64_t{1}}})},
+                                                                {"relativePath", "types/rpc-orphan.h"}}));
+    EXPECT_EQ(service().handle("type/delete", object({{"typeId", orphan.at("entityId")}})).at("entityId").string(),
+              orphan.at("entityId").string());
+    expect_rpc_error([&] { return service().handle("type/get", object({{"typeId", "type.rpc.orphan"}})); }, -32602,
+                     "Unknown data type");
+}
+
+/// Verifies contradictory field storage, enum representations, and union layouts are rejected at the RPC boundary.
+TEST_F(BackendServiceIntegrationTest, TypeMutationRejectsContradictoryLayoutsAndDerivesFieldStorage) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    /// Creates a uniquely identified test type through the same descriptor path used by the editor.
+    const auto create_type = [this](JsonValue type, std::string path) {
+        return service().handle("type/create", object({{"type", std::move(type)}, {"relativePath", std::move(path)}}));
+    };
+    const auto normalized =
+        create_type(object({{"id", "type.rpc.layout-normalized"},
+                            {"name", "RpcLayoutNormalized"},
+                            {"kind", "struct"},
+                            {"size", std::int64_t{8}},
+                            {"alignment", std::int64_t{4}},
+                            {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.layout-normalized.value"},
+                                                                          {"name", "value"},
+                                                                          {"typeId", "type.uint32"},
+                                                                          {"offset", std::int64_t{4}},
+                                                                          {"length", std::int64_t{1}}})}}}}),
+                    "types/rpc-layout-normalized.h");
+    const auto normalized_detail = service().handle("type/get", object({{"typeId", normalized.at("entityId")}}));
+    EXPECT_EQ(normalized_detail.at("computedSize").integer(), 8);
+    ASSERT_EQ(normalized_detail.at("fields").array().size(), 1U);
+    EXPECT_EQ(normalized_detail.at("fields").array().front().at("length").integer(), 4);
+
+    expect_rpc_error(
+        [&] {
+            return create_type(
+                object({{"id", "type.rpc.self-by-value"},
+                        {"name", "RpcSelfByValue"},
+                        {"kind", "struct"},
+                        {"size", std::int64_t{4}},
+                        {"alignment", std::int64_t{4}},
+                        {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.self-by-value"},
+                                                                      {"name", "self"},
+                                                                      {"typeId", "type.rpc.self-by-value"},
+                                                                      {"offset", std::int64_t{0}}})}}}}),
+                "types/rpc-self-by-value.h");
+        },
+        -32602, "cannot contain itself by value");
+
+    expect_rpc_error(
+        [&] {
+            return create_type(object({{"id", "type.rpc.nonzero-union"},
+                                       {"name", "RpcNonzeroUnion"},
+                                       {"kind", "union"},
+                                       {"size", std::int64_t{8}},
+                                       {"alignment", std::int64_t{4}},
+                                       {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.nonzero-union"},
+                                                                                     {"name", "value"},
+                                                                                     {"typeId", "type.uint32"},
+                                                                                     {"offset", std::int64_t{4}}})}}}}),
+                               "types/rpc-nonzero-union.h");
+        },
+        -32602, "must start at byte offset zero");
+
+    expect_rpc_error(
+        [&] {
+            return create_type(object({{"id", "type.rpc.bad-enum-width"},
+                                       {"name", "RpcBadEnumWidth"},
+                                       {"kind", "enum"},
+                                       {"size", std::int64_t{3}},
+                                       {"alignment", std::int64_t{1}}}),
+                               "types/rpc-bad-enum-width.h");
+        },
+        -32602, "size must be 1, 2, 4, or 8");
+    expect_rpc_error(
+        [&] {
+            return create_type(
+                object({{"id", "type.rpc.duplicate-enum-names"},
+                        {"name", "RpcDuplicateEnumNames"},
+                        {"kind", "enum"},
+                        {"size", std::int64_t{1}},
+                        {"alignment", std::int64_t{1}},
+                        {"enumValues",
+                         JsonValue{JsonValue::Array{
+                             object({{"id", "enum.rpc.duplicate.first"}, {"name", "Same"}, {"value", "0"}}),
+                             object({{"id", "enum.rpc.duplicate.second"}, {"name", "Same"}, {"value", "1"}})}}}}),
+                "types/rpc-duplicate-enum-names.h");
+        },
+        -32602, "duplicated");
+    expect_rpc_error(
+        [&] {
+            return create_type(
+                object({{"id", "type.rpc.unsigned-enum-overflow"},
+                        {"name", "RpcUnsignedEnumOverflow"},
+                        {"kind", "enum"},
+                        {"size", std::int64_t{1}},
+                        {"alignment", std::int64_t{1}},
+                        {"enumValues", JsonValue{JsonValue::Array{object(
+                                           {{"id", "enum.rpc.overflow"}, {"name", "TooLarge"}, {"value", "256"}})}}}}),
+                "types/rpc-unsigned-enum-overflow.h");
+        },
+        -32602, "unsigned underlying type range");
+}
+
+/// Verifies RPC bit-field creation, width/layout edits, persistence, generated C++ syntax, and invalid-layout
+/// diagnostics.
+TEST_F(BackendServiceIntegrationTest, BitFieldTypesRoundTripAndRegenerateHeaders) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    /// Builds one stable, explicit field record for the RPC create/update requests below.
+    const auto bitfield = [](std::string id, std::string name, std::int64_t bit_offset, std::int64_t bit_size,
+                             std::string comment) {
+        return object({{"id", std::move(id)},
+                       {"name", std::move(name)},
+                       {"typeId", "type.uint32"},
+                       {"offset", std::int64_t{0}},
+                       {"length", std::int64_t{4}},
+                       {"bitOffset", bit_offset},
+                       {"bitSize", bit_size},
+                       {"comment", std::move(comment)}});
+    };
+    const auto initial_fields = JsonValue::Array{
+        bitfield("field.rpc.flags.ready", "ready", 0, 1, "Ready flag"),
+        bitfield("field.rpc.flags.mode", "mode", 1, 3, "Mode bits"),
+    };
+    const auto created =
+        service().handle("type/create", object({{"type", object({{"id", "type.rpc.flags"},
+                                                                 {"name", "RpcFlags"},
+                                                                 {"kind", "struct"},
+                                                                 {"size", std::int64_t{4}},
+                                                                 {"alignment", std::int64_t{4}},
+                                                                 {"fileId", "type-file.rpc.flags"},
+                                                                 {"fields", JsonValue{initial_fields}}})},
+                                                {"relativePath", "types/rpc-flags.h"}}));
+    ASSERT_FALSE(created.at("type").is_null());
+    const auto detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
+    ASSERT_EQ(detail.at("fields").array().size(), 2U);
+    EXPECT_EQ(detail.at("fields").array()[1].at("bitOffset").integer(), 1);
+    EXPECT_EQ(detail.at("fields").array()[1].at("bitSize").integer(), 3);
+
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto header_path = std::filesystem::path(source_tree.at("rootPath").string()) / "types" / "rpc-flags.h";
+    /// Reads the regenerated type header so each mutation is checked against persisted source output.
+    const auto read_header = [&header_path]() {
+        std::ifstream file(header_path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("Unable to read generated bit-field header: " + header_path.string());
+        std::ostringstream content;
+        content << file.rdbuf();
+        return content.str();
+    };
+    const auto initial_header = read_header();
+    EXPECT_NE(initial_header.find("uint32_t ready : 1;"), std::string::npos) << initial_header;
+    EXPECT_NE(initial_header.find("uint32_t mode : 3;"), std::string::npos) << initial_header;
+    EXPECT_NE(initial_header.find("bit offset 1 | Mode bits"), std::string::npos) << initial_header;
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{2}}}));
+        },
+        -32602, "overlap");
+
+    const auto width_edit = service().handle(
+        "source/setBitFieldSize", object({{"symbolId", "field.rpc.flags.mode"}, {"bitSize", std::int64_t{2}}}));
+    EXPECT_EQ(width_edit.at("entityId").string(), "field.rpc.flags.mode");
+    EXPECT_FALSE(width_edit.at("changedFiles").array().empty());
+    const auto width_edited_detail = service().handle("type/get", object({{"typeId", "type.rpc.flags"}}));
+    EXPECT_EQ(width_edited_detail.at("fields").array()[1].at("bitSize").integer(), 2);
+    const auto width_edited_header = read_header();
+    EXPECT_NE(width_edited_header.find("uint32_t mode : 2;"), std::string::npos) << width_edited_header;
+    EXPECT_EQ(width_edited_header.find("uint32_t mode : 3;"), std::string::npos) << width_edited_header;
+
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{0}}}));
+        },
+        -32602, "positive");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "field.rpc.flags.ready"}, {"bitSize", std::int64_t{33}}}));
+        },
+        -32602, "exceeds its integer storage range");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/setBitFieldSize",
+                                    object({{"symbolId", "type.player.field.id"}, {"bitSize", std::int64_t{2}}}));
+        },
+        -32602, "not a bit-field");
+
+    auto edited_fields = initial_fields;
+    edited_fields[1] = bitfield("field.rpc.flags.mode", "mode", 4, 5, "Mode bits");
+    const auto updated =
+        service().handle("type/update", object({{"typeId", "type.rpc.flags"},
+                                                {"expectedRevision", width_edited_detail.at("revision").integer()},
+                                                {"type", object({{"fields", JsonValue{edited_fields}}})}}));
+    EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitOffset").integer(), 4);
+    EXPECT_EQ(updated.at("type").at("fields").array()[1].at("bitSize").integer(), 5);
+    const auto edited_header = read_header();
+    EXPECT_NE(edited_header.find("uint32_t mode : 5;"), std::string::npos) << edited_header;
+    EXPECT_NE(edited_header.find("bit offset 4 | Mode bits"), std::string::npos) << edited_header;
+
+    const auto overlapping_fields = JsonValue::Array{
+        bitfield("field.rpc.flags.bad.first", "first", 0, 3, ""),
+        bitfield("field.rpc.flags.bad.second", "second", 2, 2, ""),
+    };
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/create",
+                                    object({{"type", object({{"id", "type.rpc.flags.overlap"},
+                                                             {"name", "OverlappingFlags"},
+                                                             {"kind", "struct"},
+                                                             {"size", std::int64_t{4}},
+                                                             {"alignment", std::int64_t{4}},
+                                                             {"fields", JsonValue{overlapping_fields}}})},
+                                            {"relativePath", "types/rpc-flags-overlap.h"}}));
+        },
+        -32602, "Bit-fields");
+
+    const auto out_of_storage_range = JsonValue::Array{bitfield("field.rpc.flags.bad.range", "range", 31, 2, "")};
+    expect_rpc_error(
+        [&] {
+            return service().handle("type/create",
+                                    object({{"type", object({{"id", "type.rpc.flags.bad-storage-range"},
+                                                             {"name", "OutOfStorageRangeFlags"},
+                                                             {"kind", "struct"},
+                                                             {"size", std::int64_t{4}},
+                                                             {"alignment", std::int64_t{4}},
+                                                             {"fields", JsonValue{out_of_storage_range}}})},
+                                            {"relativePath", "types/rpc-flags-out-of-storage-range.h"}}));
+        },
+        -32602, "exceeds its storage length");
+}
+
+/// Compiles backend-generated aggregate headers and verifies exact native sizes, alignments, offsets, and bit values.
+TEST_F(BackendServiceIntegrationTest, GeneratedAggregateLayoutsCompileAndMatchTheSupportedMsvcAbi) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    /// Creates one uniquely bound generated type through the production RPC validation and projection path.
+    const auto create_type = [this](JsonValue type, std::string path) {
+        return service().handle("type/create", object({{"type", std::move(type)}, {"relativePath", std::move(path)}}));
+    };
+    /// Builds ordinary and bit-field records while omitting bit metadata for non-bit-field members.
+    const auto make_field = [](std::string id, std::string name, std::string type_id, std::int64_t offset,
+                               std::int64_t bit_offset = 0, std::int64_t bit_size = 0) {
+        auto field =
+            object(
+                {{"id", std::move(id)}, {"name", std::move(name)}, {"typeId", std::move(type_id)}, {"offset", offset}})
+                .object();
+        if (bit_size != 0) {
+            field.emplace("bitOffset", bit_offset);
+            field.emplace("bitSize", bit_size);
+        }
+        return JsonValue{std::move(field)};
+    };
+    const auto inner =
+        object({{"id", "type.rpc.layout.inner"},
+                {"name", "RpcLayoutInner"},
+                {"kind", "struct"},
+                {"size", std::int64_t{4}},
+                {"alignment", std::int64_t{4}},
+                {"fileId", "type-file.rpc.layout.inner"},
+                {"fields",
+                 JsonValue{JsonValue::Array{make_field("field.rpc.layout.inner.value", "value", "type.uint4", 0)}}}});
+    static_cast<void>(create_type(inner, "types/rpc-layout-inner.h"));
+    const auto words = object({{"id", "type.rpc.layout.words"},
+                               {"name", "RpcLayoutWords"},
+                               {"kind", "array"},
+                               {"size", std::int64_t{8}},
+                               {"alignment", std::int64_t{4}},
+                               {"elementTypeId", "type.uint4"},
+                               {"elementCount", std::int64_t{2}},
+                               {"fileId", "type-file.rpc.layout.words"}});
+    static_cast<void>(create_type(words, "types/rpc-layout-words.h"));
+    const auto outer = object(
+        {{"id", "type.rpc.layout.outer"},
+         {"name", "RpcLayoutOuter"},
+         {"kind", "struct"},
+         {"size", std::int64_t{28}},
+         {"alignment", std::int64_t{4}},
+         {"fileId", "type-file.rpc.layout.outer"},
+         {"fields",
+          JsonValue{JsonValue::Array{make_field("field.rpc.layout.outer.inner", "inner", "type.rpc.layout.inner", 0),
+                                     make_field("field.rpc.layout.outer.words", "words", "type.rpc.layout.words", 8),
+                                     make_field("field.rpc.layout.outer.tail", "tail", "type.uint4", 20)}}}});
+    static_cast<void>(create_type(outer, "types/rpc-layout-outer.h"));
+    const auto union_type =
+        object({{"id", "type.rpc.layout.union"},
+                {"name", "RpcLayoutUnion"},
+                {"kind", "union"},
+                {"size", std::int64_t{8}},
+                {"alignment", std::int64_t{4}},
+                {"fileId", "type-file.rpc.layout.union"},
+                {"fields",
+                 JsonValue{JsonValue::Array{make_field("field.rpc.layout.union.wide", "wide", "type.uint4", 0),
+                                            make_field("field.rpc.layout.union.narrow", "narrow", "type.uint2", 0)}}}});
+    static_cast<void>(create_type(union_type, "types/rpc-layout-union.h"));
+    const auto flags = object(
+        {{"id", "type.rpc.layout.flags"},
+         {"name", "RpcLayoutFlags"},
+         {"kind", "struct"},
+         {"size", std::int64_t{4}},
+         {"alignment", std::int64_t{4}},
+         {"fileId", "type-file.rpc.layout.flags"},
+         {"fields",
+          JsonValue{JsonValue::Array{make_field("field.rpc.layout.flags.ready", "ready", "type.uint4", 0, 0, 1),
+                                     make_field("field.rpc.layout.flags.mode", "mode", "type.uint4", 0, 1, 3)}}}});
+    static_cast<void>(create_type(flags, "types/rpc-layout-flags.h"));
+    const auto enum_type = object(
+        {{"id", "type.rpc.layout.mode"},
+         {"name", "RpcLayoutMode"},
+         {"kind", "enum"},
+         {"size", std::int64_t{4}},
+         {"alignment", std::int64_t{4}},
+         {"signed", true},
+         {"fileId", "type-file.rpc.layout.mode"},
+         {"enumValues", JsonValue{JsonValue::Array{
+                            object({{"id", "enum.rpc.layout.mode.negative"}, {"name", "Negative"}, {"value", "-1"}}),
+                            object({{"id", "enum.rpc.layout.mode.active"}, {"name", "Active"}, {"value", "7"}})}}}});
+    static_cast<void>(create_type(enum_type, "types/rpc-layout-mode.h"));
+
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto root = std::filesystem::path(source_tree.at("rootPath").string());
+    const auto source_path = root / "verify-generated-type-layouts.cpp";
+    const auto executable_path = root / "verify-generated-type-layouts.exe";
+    const auto object_path = root / "verify-generated-type-layouts.obj";
+    /// Writes compiler assertions and a runtime bit test beside the generated headers under test.
+    {
+        std::ofstream source(source_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(source) << "Unable to write generated-layout compiler fixture: " << source_path;
+        source << R"cpp(#include <cstddef>
+#include <cstdint>
+#include "types/rpc-layout-outer.h"
+#include "types/rpc-layout-union.h"
+#include "types/rpc-layout-flags.h"
+#include "types/rpc-layout-mode.h"
+
+static_assert(sizeof(RpcLayoutInner) == 4);
+static_assert(alignof(RpcLayoutInner) == 4);
+static_assert(sizeof(RpcLayoutOuter) == 28);
+static_assert(alignof(RpcLayoutOuter) == 4);
+static_assert(offsetof(RpcLayoutOuter, inner) == 0);
+static_assert(offsetof(RpcLayoutOuter, words) == 8);
+static_assert(offsetof(RpcLayoutOuter, tail) == 20);
+static_assert(sizeof(RpcLayoutUnion) == 8);
+static_assert(alignof(RpcLayoutUnion) == 4);
+static_assert(offsetof(RpcLayoutUnion, wide) == 0);
+static_assert(offsetof(RpcLayoutUnion, narrow) == 0);
+static_assert(sizeof(RpcLayoutFlags) == 4);
+static_assert(alignof(RpcLayoutFlags) == 4);
+static_assert(sizeof(RpcLayoutMode) == 4);
+static_assert(alignof(RpcLayoutMode) == 4);
+static_assert(static_cast<std::int32_t>(RpcLayoutMode::Negative) == -1);
+static_assert(static_cast<std::int32_t>(RpcLayoutMode::Active) == 7);
+
+int main() {
+    RpcLayoutFlags flags{};
+    flags.ready = 1;
+    flags.mode = 5;
+    return reinterpret_cast<const std::uint8_t*>(&flags)[0] == 0x0b ? 0 : 1;
+}
+)cpp";
+        ASSERT_TRUE(source.good()) << "Unable to finish generated-layout compiler fixture: " << source_path;
+    }
+    const auto compiler_command = shell_path(std::filesystem::path(RECODE_RUNTIME_RPC_CXX_COMPILER)) +
+                                  " /nologo /std:c++latest /EHsc /I" + shell_path(root) + " " +
+                                  shell_path(source_path) + " /Fo" + shell_path(object_path) + " /Fe" +
+                                  shell_path(executable_path);
+    const auto compile_command = "cmd.exe /d /s /c " + shell_path(compiler_command);
+    ASSERT_EQ(std::system(compile_command.c_str()), 0)
+        << "MSVC failed to compile generated type layouts: " << compile_command;
+    const auto execution_command = "cmd.exe /d /s /c " + shell_path(shell_path(executable_path));
+    ASSERT_EQ(std::system(execution_command.c_str()), 0)
+        << "Generated native bit-fields did not occupy the expected low-order bits: " << execution_command;
+}
+} // namespace
+} // namespace recode::runtime::rpc::tests

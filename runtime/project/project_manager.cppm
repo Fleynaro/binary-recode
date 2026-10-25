@@ -8,6 +8,7 @@ import recode.core;
 import recode.runtime.event_bus;
 import recode.runtime.project.config;
 import recode.runtime.project.session;
+import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.workers.pool;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
@@ -15,14 +16,18 @@ namespace telemetry = recode::observability::telemetry;
 
 export namespace recode::runtime::project {
 
+namespace storage = recode::runtime::storage;
+
 /// Owns project sessions while sharing one runtime worker pool and event bus.
 class ProjectManager final {
 public:
     /// Constructs a manager over runtime-owned infrastructure.
     /// @param workers Shared worker pool used to schedule asynchronous work.
     /// @param bus Event bus shared by the project sessions.
-    ProjectManager(std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus)
-        : workers_(std::move(workers)), bus_(std::move(bus)) {}
+    /// @param sqlite_configuration Startup SQLite settings shared by every managed project.
+    ProjectManager(std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus,
+                   storage::SqliteRuntimeConfiguration sqlite_configuration = {})
+        : workers_(std::move(workers)), bus_(std::move(bus)), sqlite_configuration_(std::move(sqlite_configuration)) {}
 
     /// Opens or returns the existing project identified by `config.id`.
     /// @param config Durable project configuration used to open the session.
@@ -40,7 +45,7 @@ public:
             return existing->second;
         }
         span.attribute("recode.project.open.reused", false);
-        auto session = ProjectSession::open(std::move(config), workers_, bus_);
+        auto session = ProjectSession::open(std::move(config), workers_, bus_, sqlite_configuration_);
         if (!session) {
             span.attribute("recode.error.code", core::diagnostic_code_name(session.error().code));
             span.fail("Project session initialization failed");
@@ -106,6 +111,8 @@ private:
     std::shared_ptr<workers::WorkerPool> workers_;
     /// Event bus used to publish committed project changes.
     std::shared_ptr<event_bus::EventBus> bus_;
+    /// Immutable SQLite startup policy passed to each new project session.
+    storage::SqliteRuntimeConfiguration sqlite_configuration_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
     /// Project sessions currently owned by the runtime.

@@ -1,6 +1,6 @@
-// Module purpose: This module declares the revision-stamped, read-only project query surface, including candidate
-// support, selection holes, and per-resource semantic authority. It keeps shared callers independent of runtime
-// infrastructure so implementations can be composed or replaced without changing the core interface.
+// Module purpose: This module declares revision-stamped read-only project queries and bounded project-model
+// currentness contracts. It keeps shared callers independent of runtime infrastructure so implementations can be
+// composed or replaced without changing the core interface.
 export module recode.core.contracts.project_query;
 
 import std;
@@ -11,17 +11,39 @@ import recode.core.function;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.memory_region;
+import recode.core.processor_context;
 import recode.core.reference;
 import recode.core.symbol;
 import recode.core.data_type;
-import recode.core.hypothesis;
-import recode.core.function_candidates;
+import recode.core.contracts.migration;
 
 export namespace recode::core::contracts {
 
+/// Maximum number of distinct type identities accepted by one generated-file dependency lookup.
+inline constexpr std::size_t maximum_project_model_type_file_path_lookup_count{4096U};
+
+/// Maximum number of function identities a caller may resolve in one bounded metadata request.
+inline constexpr std::size_t maximum_function_identity_metadata_batch_size{500U};
+
+/// Maximum number of entity identities accepted by one batched last-modified lookup.
+inline constexpr std::size_t maximum_entity_last_modified_batch_size{500U};
+
+/// Maximum number of authoritative event payloads retained while resolving function metadata.
+inline constexpr std::size_t function_identity_metadata_read_batch_size{64U};
+
+/// Carries only the function fields needed for identity-based navigation and list displays.
+struct FunctionIdentityMetadata final {
+    /// Stable project identity used to correlate the metadata with its request.
+    EntityId identity;
+    /// Current display name.
+    std::string name;
+    /// Function entry used by Listing navigation.
+    Address entry;
+};
+
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
 enum class ProjectModelPartitionKind : std::uint8_t {
-    /// One function as returned by `IProjectQuery::function_at` for its exact entry address.
+    /// One deterministic function selection returned by `IProjectQuery::function_at` for its exact entry address.
     function_entry,
     /// One instruction as returned by `IProjectQuery::instruction_at` for its exact address.
     instruction_address,
@@ -74,11 +96,554 @@ struct ProjectModelEnumeration final {
 /// Maximum number of owned project rows a provider may return in one enumeration page.
 inline constexpr std::size_t maximum_project_model_enumeration_page_size{64U};
 
+/// Maximum owned migration records returned by one internal import page; callers still retain only bounded slices.
+inline constexpr std::size_t maximum_migration_entity_page_size{4096U};
+
 /// Maximum row count a whole-collection currentness fingerprint may normalize.
 inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
 
 /// Maximum rows a scoped instruction/reference fingerprint may traverse.
 inline constexpr std::size_t maximum_project_model_partition_rows{4096U};
+
+/// Selects an exact-name search family backed by the project's indexed current entities.
+enum class ProjectModelNameSearchKind : std::uint8_t {
+    /// Functions whose decoded name and namespace exactly match the request.
+    functions,
+    /// Symbols whose decoded name and namespace exactly match the request.
+    symbols
+};
+
+/// Defines one exact name-and-namespace lookup without exposing a storage query language.
+struct ProjectModelNameSearch final {
+    /// Entity family whose current names are searched.
+    ProjectModelNameSearchKind kind{ProjectModelNameSearchKind::functions};
+    /// Case-sensitive complete name to match.
+    std::string name;
+    /// Complete namespace path compared exactly; empty selects the global namespace.
+    std::string namespace_name;
+};
+
+/// Holds one bounded, stable-identity page from a name-and-namespace search.
+struct ProjectModelNameSearchPage final {
+    /// Search family that selected these results.
+    ProjectModelNameSearchKind kind{ProjectModelNameSearchKind::functions};
+    /// Zero-based result position represented by the first row.
+    std::size_t offset{};
+    /// Total exact-name matches in the query's pinned revision.
+    std::size_t total_count{};
+    /// Typed matching entities in increasing stable-ID order.
+    std::variant<std::vector<FunctionSnapshot>, std::vector<Symbol>> rows{std::vector<FunctionSnapshot>{}};
+};
+
+/// Requests a bounded, case-insensitive substring search over current function names and qualified names.
+struct ProjectModelFunctionTextSearchRequest final {
+    /// Literal text to find inside a function name or its namespace-qualified spelling; empty matches every function.
+    std::string query;
+    /// Last-modified timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable entity identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum number of matching functions to return, capped by the shared page size.
+    std::size_t limit{};
+};
+
+/// Pairs one matching current function with the timestamp used to rank and continue its search page.
+struct ProjectModelFunctionTextSearchRow final {
+    /// Complete current function snapshot selected from the query's pinned project revision.
+    FunctionSnapshot function;
+    /// Latest persisted event timestamp in Unix milliseconds for this function.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds a bounded page of current function search matches and the stable total before keyset paging.
+struct ProjectModelFunctionTextSearchPage final {
+    /// Number of all current functions matching the literal query, independent of any page cursor.
+    std::size_t total_count{};
+    /// Ordered function rows after the supplied cursor, with at most the requested limit.
+    std::vector<ProjectModelFunctionTextSearchRow> rows;
+};
+
+/// Requests a bounded substring search over durable function-import/export and global-symbol rows.
+struct ProjectModelSymbolTextSearchRequest final {
+    /// Literal text matched in symbol names, stable identities, or global addresses.
+    std::string query;
+    /// Search family: all symbols, imports/exports, or address-backed globals.
+    std::string filter;
+    /// Optional visible function category; `internal` selects no symbol rows but keeps their totals available.
+    std::string category_filter;
+    /// Optional result group whose continuation page is requested.
+    std::string page_category;
+    /// Last-modified event timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable entity identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum selected row count for each result group.
+    std::size_t limit{};
+};
+
+/// Carries the bounded projected symbol fields needed to render one Global Search result.
+struct ProjectModelSymbolTextSearchMatch final {
+    /// Stable identity of the selected symbol.
+    std::string entity_id;
+    /// Current display name stored in the SQLite symbol projection.
+    std::string name;
+    /// Optional address used by global results and symbol navigation.
+    std::optional<Address> address;
+    /// Result category: `global`, `import`, or `export`.
+    std::string category;
+    /// Result group used to limit and continue this search page.
+    std::string page_category;
+    /// Latest persisted event timestamp used for stable ordering and cursors.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds exact symbol category totals and bounded rows selected from one pinned SQLite revision.
+struct ProjectModelSymbolTextSearchPage final {
+    /// Exact matching counts by the visible Global Search group.
+    std::map<std::string, std::size_t> category_counts;
+    /// Bounded symbol rows selected after group, category, and keyset paging.
+    std::vector<ProjectModelSymbolTextSearchMatch> rows;
+};
+
+/// Validates result groups, category totals, cursor order, and per-group limits for symbol search.
+/// @param request Query, filter, cursor, and page size issued by Global Search.
+/// @param page SQL-selected category counts and symbol rows for the same pinned revision.
+/// @return Success for a complete bounded page; otherwise an argument or projection-integrity diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_symbol_text_search_page(
+    const ProjectModelSymbolTextSearchRequest& request, const ProjectModelSymbolTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.filter != "all" && request.filter != "functions" && request.filter != "globals") ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+        (request.cursor_last_modified_at && request.page_category.empty()) ||
+        (request.filter == "functions"
+             ? request.category_filter != "all" && request.category_filter != "internal" &&
+                   request.category_filter != "import" && request.category_filter != "export"
+             : request.category_filter != "all"))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model symbol text search is outside its supported bounds"));
+
+    const auto valid_group = [&](std::string_view group) {
+        if (request.filter == "all")
+            return group == "functions" || group == "globals";
+        if (request.filter == "functions")
+            return group == "internal" || group == "import" || group == "export";
+        return group == "globals";
+    };
+    if (!request.page_category.empty() && !valid_group(request.page_category))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model symbol search page group is unsupported"));
+
+    for (const auto& [category, count] : page.category_counts) {
+        static_cast<void>(count);
+        const bool valid = request.filter == "all"
+                               ? category == "functions" || category == "globals"
+                               : request.filter == "functions" ? category == "import" || category == "export"
+                                                                 : category == "globals";
+        if (!valid)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search returned an unknown category total"));
+    }
+
+    std::set<std::pair<std::string_view, std::string_view>> seen;
+    std::map<std::string, std::size_t> rows_per_group;
+    for (const auto& row : page.rows) {
+        const bool valid_category = row.category == "global" || row.category == "import" || row.category == "export";
+        const auto expected_group = row.category == "global"
+                                        ? std::string_view{"globals"}
+                                    : request.filter == "all" ? std::string_view{"functions"}
+                                                               : std::string_view{row.category};
+        if (row.entity_id.empty() || !valid_category || row.page_category != expected_group ||
+            !valid_group(row.page_category) ||
+            (request.filter == "globals" && row.category != "global") ||
+            (request.filter == "functions" && row.category == "global") ||
+            (request.category_filter != "all" && request.category_filter != "internal" &&
+             row.category != request.category_filter) ||
+            (!request.page_category.empty() && row.page_category != request.page_category) ||
+            !seen.emplace(row.page_category, row.entity_id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search contains an invalid result row"));
+        if (request.cursor_last_modified_at &&
+            (row.last_modified_at > *request.cursor_last_modified_at ||
+             (row.last_modified_at == *request.cursor_last_modified_at &&
+              row.entity_id <= request.cursor_entity_id)))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search violated its keyset cursor"));
+        ++rows_per_group[row.page_category];
+    }
+    for (const auto& [group, count] : rows_per_group) {
+        static_cast<void>(group);
+        if (count > request.limit)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model symbol search exceeded its per-group row limit"));
+    }
+    return {};
+}
+
+/// Requests an indexed substring search over current data types and their child fields.
+struct ProjectModelTypeTextSearchRequest final {
+    /// Literal text to find across a type or field's searchable values.
+    std::string query;
+    /// Search family: all entities, only types, or only fields.
+    std::string filter;
+    /// Optional type category used to narrow returned rows while retaining all category counts.
+    std::string category_filter;
+    /// Optional result group used for one continuation page.
+    std::string page_category;
+    /// Last-modified timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable entity identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum number of matching rows to return per result group.
+    std::size_t limit{};
+};
+
+/// Identifies one matched type or field row and the owning descriptor needed for bounded hydration.
+struct ProjectModelTypeTextSearchMatch final {
+    /// Stable identity of the selected type or field result.
+    std::string entity_id;
+    /// Stable identity of the type descriptor containing this result.
+    std::string type_id;
+    /// Result category used by Global Search grouping and pagination.
+    std::string category;
+    /// Resolved generated header path for source navigation and text matching.
+    std::string relative_path;
+    /// Latest persisted event timestamp for the owning type descriptor.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds exact category totals, a bounded set of matching rows, and unique descriptors for those rows.
+struct ProjectModelTypeTextSearchPage final {
+    /// Exact counts for every matching category before page or category selection.
+    std::map<std::string, std::size_t> category_counts;
+    /// Matching type or field rows after category and keyset paging.
+    std::vector<ProjectModelTypeTextSearchMatch> matches;
+    /// Unique parent descriptors required to render the returned matches.
+    std::vector<DataTypeDescriptor> types;
+};
+
+/// Requests a bounded substring search over current string-valued typed-data objects.
+struct ProjectModelStringTextSearchRequest final {
+    /// Literal text to find in a string data object's display or stored value.
+    std::string query;
+    /// Last-modified event timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable data-object identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum number of matching rows to return.
+    std::size_t limit{};
+};
+
+/// Carries the bounded string fields needed to render one Global Search result.
+struct ProjectModelStringTextSearchMatch final {
+    /// Stable identity of the typed-data string object.
+    std::string entity_id;
+    /// Bounded user-facing display text, falling back to the stored string value.
+    std::string name;
+    /// Address-space name containing the string object.
+    std::string address_space;
+    /// Start address of the string object in its address space.
+    std::uint64_t address{};
+    /// Latest persisted event timestamp used for stable ordering and cursors.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds an exact total and one bounded page selected from a pinned SQLite revision.
+struct ProjectModelStringTextSearchPage final {
+    /// Exact number of current string-valued data objects matching the query.
+    std::size_t total_count{};
+    /// Newest-first selected rows after the optional keyset cursor.
+    std::vector<ProjectModelStringTextSearchMatch> matches;
+};
+
+/// Validates the cursor, address, identity, and page-size contract for string search.
+/// @param request Query text, optional continuation cursor, and result limit.
+/// @param page Exact match count and SQL-selected rows for the same project revision.
+/// @return Success for a complete bounded page; otherwise an argument or projection-integrity diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_string_text_search_page(
+    const ProjectModelStringTextSearchRequest& request, const ProjectModelStringTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model string text search is outside its supported bounds"));
+    if (page.matches.size() > request.limit)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model string text-search page exceeds its row limit"));
+
+    std::set<std::string_view> seen;
+    for (const auto& match : page.matches) {
+        if (match.entity_id.empty() || match.name.empty() || match.address_space.empty() ||
+            !seen.emplace(match.entity_id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model string search contains an invalid result row"));
+        if (request.cursor_last_modified_at &&
+            (match.last_modified_at > *request.cursor_last_modified_at ||
+             (match.last_modified_at == *request.cursor_last_modified_at &&
+              match.entity_id <= request.cursor_entity_id)))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Project-model string search violated its keyset cursor"));
+    }
+    if (page.total_count < page.matches.size())
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model string search page exceeds its exact match count"));
+    return {};
+}
+
+/// Maps one current type identity to a generated header that contains it.
+struct ProjectModelTypeFilePath final {
+    /// Stable identity of the type included by a generated source file.
+    std::string type_id;
+    /// Canonical project-relative header path bound to the type.
+    std::string relative_path;
+};
+
+/// Validates the bounded row, category, and descriptor-reference contract for a type text-search page.
+/// @param request Search text, group selection, cursor, and per-group page limit.
+/// @param page Provider result whose exact counts and hydrated rows are checked.
+/// @return Success for a bounded, unique, fully hydrated page; otherwise an argument or integrity diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_type_text_search_page(
+    const ProjectModelTypeTextSearchRequest& request, const ProjectModelTypeTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.filter != "all" && request.filter != "types" && request.filter != "fields") ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+        (request.cursor_last_modified_at && request.page_category.empty()) ||
+        (request.filter != "types" && request.category_filter != "all"))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model type text search is outside its supported bounds"));
+    if (page.matches.size() > request.limit * std::max<std::size_t>(1U, page.category_counts.size()))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Type text-search page exceeds its per-category row bound"));
+
+    static constexpr std::array<std::string_view, 9> known_categories{
+        "primitive", "struct", "union", "enum", "typedef", "pointer", "array", "function-signature", "field"};
+    for (const auto& [category, count] : page.category_counts) {
+        static_cast<void>(count);
+        const bool known = request.filter == "types"
+                               ? std::ranges::find(known_categories, category) != known_categories.end()
+                               : request.filter == "fields" ? category == "fields"
+                                                             : category == "types" || category == "fields";
+        if (!known)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search page contains an unknown result category"));
+    }
+    std::unordered_map<std::string_view, const DataTypeDescriptor*> types_by_id;
+    types_by_id.reserve(page.types.size());
+    for (const auto& type : page.types)
+        if (type.id.empty() || !types_by_id.emplace(type.id, &type).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search page contains a duplicate or empty type identity"));
+
+    std::set<std::pair<std::string_view, std::string_view>> seen;
+    std::map<std::string, std::size_t> rows_per_category;
+    for (const auto& match : page.matches) {
+        const auto type = types_by_id.find(match.type_id);
+        if (match.entity_id.empty() || match.type_id.empty() || match.relative_path.empty() ||
+            type == types_by_id.end() ||
+            std::ranges::find(known_categories, match.category) == known_categories.end() ||
+            !seen.emplace(match.category, match.entity_id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search page contains an invalid or duplicate result row"));
+        if (match.category == "field" &&
+            std::ranges::none_of(type->second->fields,
+                                 [&](const auto& field) { return field.id == match.entity_id; }))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search field row is missing from its hydrated parent"));
+        if (match.category != "field" && match.entity_id != match.type_id)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search descriptor row does not match its stable identity"));
+        ++rows_per_category[match.category];
+    }
+    for (const auto& [category, count] : rows_per_category) {
+        static_cast<void>(category);
+        if (count > request.limit)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Type text-search category exceeds its requested page limit"));
+    }
+    return {};
+}
+
+/// Validates the keyset and row-order contract for a function substring-search page.
+/// @param request Search query, cursor, and row limit issued by the caller.
+/// @param page Provider result whose count, row bounds, and order are checked.
+/// @return Success when the result is bounded, unique, and correctly ordered; otherwise a validation diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_function_text_search_page(
+    const ProjectModelFunctionTextSearchRequest& request, const ProjectModelFunctionTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model function text search is outside its supported bounds"));
+    if (page.rows.size() > request.limit || page.rows.size() > page.total_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Function text-search page exceeds its stable match count or limit"));
+
+    std::unordered_set<std::string> seen;
+    seen.reserve(page.rows.size());
+    const ProjectModelFunctionTextSearchRow* previous{};
+    for (const auto& row : page.rows) {
+        const auto& id = row.function.key.entity.value();
+        if (id.empty() || !seen.insert(id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Function text-search page contains an empty or duplicate identity"));
+        if (request.cursor_last_modified_at &&
+            (row.last_modified_at > *request.cursor_last_modified_at ||
+             (row.last_modified_at == *request.cursor_last_modified_at && id <= request.cursor_entity_id)))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Function text-search page did not advance beyond its keyset cursor"));
+        if (previous &&
+            (row.last_modified_at > previous->last_modified_at ||
+             (row.last_modified_at == previous->last_modified_at &&
+              id <= previous->function.key.entity.value())))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Function text-search page is not in stable newest-first order"));
+        previous = &row;
+    }
+    return {};
+}
+
+/// Validates page identity, typed row family, and exact match coverage.
+/// @param page Provider result whose identity and row count are checked.
+/// @param expected_kind Search family requested by the caller.
+/// @param expected_offset Zero-based position requested from the provider.
+/// @param requested_limit Maximum rows requested, capped by the shared page size.
+/// @param expected_total Optional stable count returned by an earlier page from the same snapshot.
+/// @return Success for a complete bounded page, or an argument/corruption diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_name_search_page(
+    const ProjectModelNameSearchPage& page, ProjectModelNameSearchKind expected_kind, std::size_t expected_offset,
+    std::size_t requested_limit, std::optional<std::size_t> expected_total = std::nullopt) {
+    if (requested_limit == 0U || requested_limit > maximum_project_model_enumeration_page_size)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "A project-model name-search page limit must be from 1 through 64"));
+    if (page.kind != expected_kind || page.offset != expected_offset || page.offset > page.total_count ||
+        (expected_total && page.total_count != *expected_total))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model name-search page identity or total is inconsistent"));
+    const auto row_count = std::visit(
+        [&](const auto& values) -> std::optional<std::size_t> {
+            using Rows = std::remove_cvref_t<decltype(values)>;
+            const bool matches = expected_kind == ProjectModelNameSearchKind::functions
+                                     ? std::is_same_v<Rows, std::vector<FunctionSnapshot>>
+                                     : std::is_same_v<Rows, std::vector<Symbol>>;
+            return matches ? std::optional<std::size_t>{values.size()} : std::nullopt;
+        },
+        page.rows);
+    if (!row_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model name-search page returned the wrong row family"));
+    if (*row_count != std::min(requested_limit, page.total_count - page.offset))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Project-model name-search page is incomplete or exceeds its limit"));
+    return {};
+}
+
+/// Maximum number of instruction candidates a lazy listing query may return in one page.
+inline constexpr std::size_t maximum_listing_query_page_size{512U};
+
+/// Selects the traversal order for lazy instruction-candidate pages.
+enum class ListingQueryDirection : std::uint8_t {
+    /// Visit candidates in ascending address, publication, and candidate order.
+    forward,
+    /// Visit candidates in descending address, publication, and candidate order.
+    reverse
+};
+
+/// Selects the cache priority for a listing read so bulk scans preserve interactive cache capacity.
+enum class QueryAccessPattern : std::uint8_t {
+    /// User-facing reads may populate caches and use the complete interactive budget.
+    interactive,
+    /// One-off sequential reads avoid cache promotion and preserve a resident share for interactive work.
+    sequential_scan
+};
+
+/// Retains the publication identity needed to distinguish alternative decodes at one address.
+struct ListingQueryRecord final {
+    /// Complete decoded compatibility value for this one candidate boundary.
+    Instruction instruction;
+    /// Module whose bytes were decoded for this candidate.
+    std::string module_id;
+    /// Producer that owns the candidate's logical scope.
+    std::string producer_id;
+    /// Stable candidate identity retained when multiple decodes share one address.
+    std::string candidate_identity;
+    /// Immutable publication identity that supplied this candidate's chunk object.
+    std::string publication_identity;
+    /// Event sequence at which this candidate publication became visible.
+    std::uint64_t publication_sequence{};
+    /// Immutable candidate identity that the active user overlay was based on.
+    std::string base_candidate_identity;
+    /// Immutable publication identity required to preserve edit preconditions across alternatives.
+    std::string base_publication_identity;
+    /// Latest active user override that changed this effective candidate, when one exists.
+    std::string override_identity;
+    /// Producer owning the immutable candidate publication used as the edit precondition.
+    std::string base_producer_identity;
+    /// Processor context layered on this candidate for subsequent decode operations.
+    ProcessorContext processor_context;
+};
+
+/// Holds one bounded positional page from the chunk-backed instruction-candidate stream.
+struct ListingQueryPage final {
+    /// Zero-based candidate offset represented by the first returned row in forward order.
+    std::size_t offset{};
+    /// Total active candidate boundaries in the pinned query revision.
+    std::size_t total_count{};
+    /// Traversal direction used to select and order this page.
+    ListingQueryDirection direction{ListingQueryDirection::forward};
+    /// Owned candidate rows, always capped by `maximum_listing_query_page_size`.
+    std::vector<ListingQueryRecord> records;
+    /// True when another candidate exists in the requested traversal direction.
+    bool has_more{};
+};
+
+/// Holds all instruction boundaries overlapping one point and an exact undecoded gap when the point is uncovered.
+struct ListingAddressLookup final {
+    /// Address whose instruction coverage was inspected.
+    Address address;
+    /// Every active candidate whose byte interval contains `address`, including alternatives.
+    std::vector<ListingQueryRecord> candidates;
+    /// Gap bounds when the address lies in a known chunk scope but no candidate covers it.
+    std::optional<AddressRange> undecoded_gap;
+};
+
+/// Validates the exact shape and bounded row count of a lazy listing query page.
+/// @param page Provider result to validate.
+/// @param requested_offset Zero-based candidate offset passed to the provider.
+/// @param requested_limit Maximum candidate count passed to the provider.
+/// @param expected_total Optional total established by an earlier page from the same snapshot.
+/// @return Success for a complete bounded page, or a diagnostic for an invalid page identity or shape.
+[[nodiscard]] inline Result<void> validate_listing_query_page(const ListingQueryPage& page,
+                                                              std::size_t requested_offset,
+                                                              std::size_t requested_limit,
+                                                              std::optional<std::size_t> expected_total = std::nullopt) {
+    if (requested_limit == 0U || requested_limit > maximum_listing_query_page_size)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "A lazy listing page limit must be from 1 through 512"));
+    if (page.offset != requested_offset || (expected_total && page.total_count != *expected_total) ||
+        requested_offset > page.total_count || page.records.size() > requested_limit ||
+        page.records.size() > page.total_count - requested_offset ||
+        page.has_more != (requested_offset + page.records.size() < page.total_count))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Lazy listing page identity, total, or continuation state is inconsistent"));
+    return {};
+}
+
+/// Documents a bounded listing read by address space and inclusive byte interval.
+struct ListingQueryRange final {
+    /// Exact address space selected for this read.
+    AddressSpaceId address_space;
+    /// Inclusive lowest byte address to include.
+    std::uint64_t start_offset{};
+    /// Inclusive highest byte address to include.
+    std::uint64_t end_offset_inclusive{};
+    /// Zero-based offset into the sorted matching candidate boundaries.
+    std::size_t offset{};
+    /// Maximum candidates to return, bounded by `maximum_listing_query_page_size`.
+    std::size_t limit{};
+    /// Direction that controls page selection and result ordering.
+    ListingQueryDirection direction{ListingQueryDirection::forward};
+};
 
 /// Holds one bounded page from an exact range or source-address project-model query.
 struct ProjectModelPartitionPage final {
@@ -133,6 +698,11 @@ validate_project_model_partition_page(const ProjectModelPartitionPage& page, Pro
 
 /// Holds one bounded, identity-ordered page from a complete project-model enumeration.
 struct ProjectModelEnumerationPage final {
+    /// One typed collection-family page; keyset reads reuse this exact row representation.
+    using Rows = std::variant<std::vector<FunctionSnapshot>, std::vector<Instruction>, std::vector<DataObject>,
+                              std::vector<Symbol>, std::vector<MemoryRegion>, std::vector<DataTypeDescriptor>,
+                              std::vector<DataTypeFileBinding>>;
+
     /// Collection family whose rows are returned by this page.
     ProjectModelEnumerationKind kind{ProjectModelEnumerationKind::functions};
     /// Zero-based position of the first row in the complete stable collection.
@@ -140,9 +710,27 @@ struct ProjectModelEnumerationPage final {
     /// Total rows reported for the pinned collection; every page must agree on this value.
     std::size_t total_count{};
     /// Owned rows for exactly one collection family, selected by `kind`.
-    std::variant<std::vector<FunctionSnapshot>, std::vector<Instruction>, std::vector<DataObject>, std::vector<Symbol>,
-                 std::vector<MemoryRegion>, std::vector<DataTypeDescriptor>, std::vector<DataTypeFileBinding>>
-        rows{std::vector<FunctionSnapshot>{}};
+    Rows rows{std::vector<FunctionSnapshot>{}};
+};
+
+/// Holds one typed, bounded project-model page read from a stable migration identity cursor.
+struct ProjectModelMigrationEnumerationPage final {
+    /// Import identity which owns this immutable migration snapshot.
+    std::string import_id;
+    /// Provider-neutral migration format identity recorded for this import.
+    std::string format_id;
+    /// Collection family whose rows are returned by this page.
+    ProjectModelEnumerationKind kind{ProjectModelEnumerationKind::functions};
+    /// Number of rows before this keyset page in the stable collection order.
+    std::size_t offset{};
+    /// Total rows reported for the pinned imported collection.
+    std::size_t total_count{};
+    /// Exclusive source-identity cursor supplied by the caller.
+    std::string after_source_id;
+    /// Exclusive source-identity cursor to use for the next page.
+    std::string next_source_id;
+    /// Owned rows for exactly one collection family, selected by `kind`.
+    ProjectModelEnumerationPage::Rows rows{std::vector<FunctionSnapshot>{}};
 };
 
 /// Validates the shape and exact coverage of one project-model enumeration page.
@@ -154,10 +742,11 @@ struct ProjectModelEnumerationPage final {
 /// @return Success for a correctly shaped complete page, or a corruption/argument diagnostic.
 [[nodiscard]] inline Result<void> validate_project_model_enumeration_page(
     const ProjectModelEnumerationPage& page, ProjectModelEnumerationKind expected_kind, std::size_t expected_offset,
-    std::size_t requested_limit, std::optional<std::size_t> expected_total = std::nullopt) {
-    if (requested_limit == 0U || requested_limit > maximum_project_model_enumeration_page_size)
+    std::size_t requested_limit, std::optional<std::size_t> expected_total = std::nullopt,
+    std::size_t maximum_page_size = maximum_project_model_enumeration_page_size) {
+    if (requested_limit == 0U || requested_limit > maximum_page_size)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "A project-model enumeration page limit must be from 1 through 64"));
+                                           "A project-model enumeration page limit is outside its supported bounds"));
     if (page.kind != expected_kind || page.offset != expected_offset ||
         (expected_total && page.total_count != *expected_total) || page.offset > page.total_count)
         return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
@@ -203,6 +792,37 @@ struct ProjectModelEnumerationPage final {
     if (*row_count != expected_count)
         return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                            "Project-model enumeration page is incomplete or exceeds its limit"));
+    return {};
+}
+
+/// Validates the stable cursor and exact coverage of one typed migration-model page.
+/// @param page Provider result whose family, cursor, total, and row count are checked.
+/// @param expected_kind Collection family requested by the caller.
+/// @param expected_offset Number of rows already consumed from this pinned collection.
+/// @param expected_cursor Exclusive source identity passed to the provider.
+/// @param requested_limit Maximum row count passed to the provider.
+/// @param expected_total Optional total returned by an earlier page from the same import.
+/// @return Success for a complete page with a progressing cursor, or an integrity diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_migration_enumeration_page(
+    const ProjectModelMigrationEnumerationPage& page, ProjectModelEnumerationKind expected_kind,
+    std::size_t expected_offset, std::string_view expected_cursor, std::size_t requested_limit,
+    std::optional<std::size_t> expected_total = std::nullopt) {
+    if (page.import_id.empty() || page.format_id.empty() || page.kind != expected_kind ||
+        page.offset != expected_offset || page.after_source_id != expected_cursor ||
+        (expected_total && page.total_count != *expected_total) || page.offset > page.total_count)
+        return std::unexpected(Error::make(
+            DiagnosticCode::event_corrupt, "Project-model migration page identity, cursor, or total is inconsistent"));
+    ProjectModelEnumerationPage typed_page{page.kind, page.offset, page.total_count, page.rows};
+    if (auto valid = validate_project_model_enumeration_page(
+            typed_page, expected_kind, expected_offset, requested_limit, expected_total,
+            maximum_migration_entity_page_size);
+        !valid)
+        return valid;
+    const auto row_count = std::visit([](const auto& values) { return values.size(); }, page.rows);
+    if ((row_count == 0U && (page.next_source_id != expected_cursor || page.offset < page.total_count)) ||
+        (row_count != 0U && (page.next_source_id.empty() || page.next_source_id == expected_cursor)))
+        return std::unexpected(Error::make(
+            DiagnosticCode::event_corrupt, "Project-model migration page cursor did not advance with its rows"));
     return {};
 }
 
@@ -472,285 +1092,6 @@ encode_project_model_enumeration_key(const ProjectModelEnumeration& enumeration)
     return decoded;
 }
 
-/// Names every supported or unsupported direct target interpretation for one callsite inside one exact scope.
-struct CallTargetQueryPartition final {
-    /// Candidate subject shared by target-body alternatives for one exact caller call operation.
-    SubjectRef subject;
-    /// Applicability scope that must match the callsite, caller graph, and target bodies.
-    ScopeRef scope;
-};
-
-/// Encodes one call-target candidate-set query as a bounded canonical partition key.
-/// @param partition Exact call-target subject and non-empty applicability scope read by an analyzer.
-/// @return Canonical versioned key, or a diagnostic for an empty or oversized query identity.
-[[nodiscard]] inline Result<std::string>
-encode_call_target_query_partition_key(const CallTargetQueryPartition& partition) {
-    constexpr std::size_t maximum_key_bytes{4096U};
-    if (partition.subject.empty() || partition.scope.empty())
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Call-target partition needs a stable subject and exact non-empty scope"));
-
-    std::string key{"call-target-query-partition.v1"};
-    // Length framing permits punctuation in stable IDs while enforcing one aggregate key-size budget.
-    const auto append_component = [&key](std::string_view value) {
-        const auto digits = std::to_string(value.size());
-        const auto remaining = maximum_key_bytes - key.size();
-        if (digits.size() + 1U > remaining || value.size() > remaining - digits.size() - 1U)
-            return false;
-        key += digits;
-        key.push_back(':');
-        key.append(value);
-        return true;
-    };
-    if (!append_component(partition.subject.value()) || !append_component(partition.scope.value()))
-        return std::unexpected(
-            Error::make(DiagnosticCode::resource_unavailable, "Call-target partition key exceeds the 4096-byte limit"));
-    return key;
-}
-
-/// Decodes and re-encodes a call-target key so non-canonical aliases cannot select a different candidate set.
-/// @param key Versioned stable key supplied by an analyzer read declaration.
-/// @return Exact subject and scope, or a diagnostic for malformed, non-canonical, or unsupported keys.
-[[nodiscard]] inline Result<CallTargetQueryPartition> decode_call_target_query_partition_key(std::string_view key) {
-    constexpr std::string_view prefix{"call-target-query-partition.v1"};
-    constexpr std::size_t maximum_key_bytes{4096U};
-    const std::string original_key{key};
-    if (key.size() > maximum_key_bytes || !key.starts_with(prefix))
-        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Call-target partition key has an unknown version or exceeds its limit"));
-    key.remove_prefix(prefix.size());
-    // Length framing permits separator bytes inside either identity without ambiguous string splitting.
-    const auto read_component = [&key]() -> std::optional<std::string_view> {
-        const auto separator = key.find(':');
-        if (separator == std::string_view::npos || separator == 0U)
-            return std::nullopt;
-        const auto digits = key.substr(0U, separator);
-        std::size_t length{};
-        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), length);
-        if (error != std::errc{} || end != digits.data() + digits.size() ||
-            (digits.size() > 1U && digits.front() == '0'))
-            return std::nullopt;
-        key.remove_prefix(separator + 1U);
-        if (length > key.size())
-            return std::nullopt;
-        const auto component = key.substr(0U, length);
-        key.remove_prefix(length);
-        return component;
-    };
-    const auto subject = read_component();
-    const auto scope = read_component();
-    if (!subject || subject->empty() || !scope || scope->empty() || !key.empty())
-        return std::unexpected(
-            Error::make(DiagnosticCode::invalid_argument, "Call-target partition subject or scope is malformed"));
-
-    CallTargetQueryPartition decoded{SubjectRef{std::string{*subject}}, ScopeRef{std::string{*scope}}};
-    const auto canonical_key = encode_call_target_query_partition_key(decoded);
-    if (!canonical_key || *canonical_key != original_key)
-        return std::unexpected(
-            Error::make(DiagnosticCode::invalid_argument, "Call-target partition key is not canonical"));
-    return decoded;
-}
-
-/// Names one independently migrated category of recovered program knowledge.
-enum class SemanticKind : std::uint8_t {
-    /// Function entry, body ranges, decode boundaries, and control-flow membership.
-    function_body,
-    /// Human-readable function names attached to a stable function subject.
-    function_name,
-    /// Return, parameter, calling-convention, and effect interpretations.
-    function_prototype,
-    /// Recovered data-type, field, and layout interpretations.
-    data_type
-};
-
-/// Identifies which representation is allowed to define the current compatibility value for one semantic kind.
-enum class SemanticAuthority : std::uint8_t {
-    /// The established legacy state events remain the current compatibility source.
-    legacy,
-    /// Eligible hypothesis candidates and their selected resolution define the compatibility value.
-    hypothesis
-};
-
-/// Describes one semantic kind's durable write and read authority for a resource.
-/// @param kind Semantic category whose authority is being recorded.
-/// @return Stable event-key spelling, or an empty view for an invalid enum value.
-[[nodiscard]] inline std::string_view semantic_kind_key(SemanticKind kind) noexcept {
-    switch (kind) {
-        case SemanticKind::function_body:
-            return "function_body";
-        case SemanticKind::function_name:
-            return "function_name";
-        case SemanticKind::function_prototype:
-            return "function_prototype";
-        case SemanticKind::data_type:
-            return "data_type";
-    }
-    return {};
-}
-
-/// Describes the durable user preference for one function-entry candidate partition.
-struct FunctionBodySelection final {
-    /// Candidate chosen only when exactly one eligible preference exists for this entry.
-    std::optional<HypothesisId> selected_candidate;
-    /// Distinct eligible candidate IDs retained when incompatible user preferences create a hole.
-    std::vector<HypothesisId> conflicting_candidates;
-    /// Eligible preference hypotheses that explain either the selection or its conflict.
-    std::vector<HypothesisId> preference_hypotheses;
-
-    /// Supports stable comparisons of a pinned preference view and its conflict explanations.
-    friend bool operator==(const FunctionBodySelection&, const FunctionBodySelection&) = default;
-};
-
-/// Describes one body-owned name proposition visible to a candidate-aware caller.
-struct FunctionNameCandidate final {
-    /// Durable identity of the immutable name proposition.
-    HypothesisId id;
-    /// Name value asserted for exactly one body candidate.
-    std::string name;
-    /// Whether this name proposition has grounded support in the captured revision.
-    bool eligible{};
-};
-
-/// Describes one immutable body interpretation and only names that require this exact body.
-struct FunctionBodyCandidate final {
-    /// Durable identity used to decompile, select, or cite this body interpretation.
-    HypothesisId id;
-    /// Canonical half-open ranges and exact decoder-byte evidence carried by the hypothesis.
-    FunctionBodyHypothesisPayload body;
-    /// Whether the body proposition has grounded support in the captured revision.
-    bool eligible{};
-    /// Names whose mandatory owner reference is this candidate, in stable ID order.
-    std::vector<FunctionNameCandidate> names;
-};
-
-/// Groups all body interpretations with their selection state at one pinned project revision.
-struct FunctionBodyCandidateListing final {
-    /// Revision captured with this candidate set and its preference state.
-    Revision revision;
-    /// Durable selected candidate or explicit conflicting preference candidates for the same entry.
-    FunctionBodySelection selection;
-    /// All immutable candidates, including unsupported history, ordered by hypothesis ID.
-    std::vector<FunctionBodyCandidate> candidates;
-};
-
-/// Provides a pinned read-only hypothesis and support view from one committed project revision.
-class IHypothesisQuery {
-public:
-    /// Releases a pinned hypothesis view through its contract.
-    virtual ~IHypothesisQuery() = default;
-
-    /// Returns the project revision captured by this immutable hypothesis view.
-    [[nodiscard]] virtual Revision revision() const = 0;
-
-    /// Returns one immutable proposition by its stable semantic identity.
-    /// @param id Stable proposition identity to look up.
-    [[nodiscard]] virtual std::optional<HypothesisRecord> hypothesis(const HypothesisId& id) const = 0;
-
-    /// Copies one bounded byte range without copying the complete potentially large hypothesis payload.
-    /// @param id Stable proposition identity whose payload is being read.
-    /// @param byte_offset First payload byte represented by the returned slice.
-    /// @param max_bytes Maximum payload bytes to copy; callers must provide a positive bounded value.
-    /// @return Identity metadata and the requested byte range, or no value when the identity/range is unavailable.
-    [[nodiscard]] virtual std::optional<HypothesisPayloadSlice>
-    hypothesis_payload_slice(const HypothesisId& id, std::size_t byte_offset, std::size_t max_bytes) const = 0;
-
-    /// Returns one sufficient derivation recipe by its stable identity.
-    /// @param id Stable recipe identity to look up.
-    [[nodiscard]] virtual std::optional<DerivationRecord> derivation(const DerivationId& id) const = 0;
-
-    /// Returns one bounded page of proof alternatives for a hypothesis in stable identity order.
-    /// @param conclusion Proposition whose sufficient alternative recipes are requested.
-    /// @param offset Zero-based position in the conclusion's stable derivation index.
-    /// @param limit Positive maximum number of recipe identities to copy.
-    /// @return Pinned recipe IDs and total count, or a diagnostic for invalid bounds.
-    [[nodiscard]] virtual Result<SupportingDerivationPage>
-    supporting_derivations(const HypothesisId& conclusion, std::size_t offset, std::size_t limit) const = 0;
-
-    /// Returns one bounded direct owner/evidence dependency page from the captured registry epoch.
-    /// @param id Owner, conclusion, or evidence premise whose direct relation is queried.
-    /// @param mode Selects owned children, premise recipes for a conclusion, or recipes depending on a premise.
-    /// @param offset Zero-based stable position in the selected relation index.
-    /// @param limit Maximum references copied; must be between 1 and 64.
-    /// @return Typed stable references, or a diagnostic for invalid bounds or a missing indexed dependency.
-    [[nodiscard]] virtual Result<HypothesisDependencyPage> hypothesis_dependencies(const HypothesisId& id,
-                                                                                   HypothesisDependencyMode mode,
-                                                                                   std::size_t offset,
-                                                                                   std::size_t limit) const = 0;
-
-    /// Returns one bounded page of proposition alternatives for an exact semantic subject.
-    /// @param subject Stable question anchor whose alternatives are requested.
-    /// @param kind Optional versioned proposition-kind filter; absent includes every kind at the subject.
-    /// @param scope Optional exact applicability-scope filter; absent includes every scope at the subject.
-    /// @param offset Zero-based position in the stable filtered hypothesis-ID order.
-    /// @param limit Maximum summaries copied; implementations must reject zero and cap the value at 64.
-    /// @return Identity/support summaries without payload bytes, or a diagnostic for invalid page bounds.
-    [[nodiscard]] virtual Result<HypothesisCandidatePage>
-    hypothesis_candidates(const SubjectRef& subject, const std::optional<std::string>& kind,
-                          const std::optional<ScopeRef>& scope, std::size_t offset, std::size_t limit) const = 0;
-
-    /// Returns candidate proposition IDs for one stable subject in deterministic order.
-    /// @param subject Stable question anchor whose candidate propositions are requested.
-    [[nodiscard]] virtual std::vector<HypothesisId> for_subject(const SubjectRef& subject) const = 0;
-
-    /// Returns every body interpretation asserted at one exact resource entry, including currently unsupported history.
-    /// @param resource_identity Stable artifact/resource key used when body subjects were created.
-    /// @param entry Space-aware entry address shared by the competing function-body candidates.
-    /// @return Candidate IDs in stable order; eligibility is queried separately and no candidate is silently selected.
-    [[nodiscard]] virtual std::vector<HypothesisId> function_body_candidates_at(std::string_view resource_identity,
-                                                                                const Address& entry) const = 0;
-
-    /// Returns candidate payloads, grounded status, exact body-owned names, and durable selection from one revision.
-    /// @param resource_identity Stable artifact/resource key used when candidate subjects were created.
-    /// @param entry Space-aware entry whose complete candidate alternatives are requested.
-    /// @return Deterministically ordered alternatives, including unsupported history, with one pinned preference view.
-    [[nodiscard]] virtual FunctionBodyCandidateListing
-    function_body_candidate_listing(std::string_view resource_identity, const Address& entry) const = 0;
-
-    /// Returns every body interpretation whose half-open intervals contain one address in a resource.
-    /// @param resource_identity Stable artifact/resource key used when body subjects were created.
-    /// @param address Space-aware program address tested against candidate body claims.
-    /// @return Candidate IDs in stable order, including unsupported history; callers query eligibility separately.
-    [[nodiscard]] virtual std::vector<HypothesisId>
-    function_body_candidates_containing(std::string_view resource_identity, const Address& address) const = 0;
-
-    /// Returns every name interpretation asserted at one exact resource entry.
-    /// @param resource_identity Stable artifact/resource key used when name subjects were created.
-    /// @param entry Space-aware entry address whose alternative names are being inspected.
-    /// @return Name-hypothesis IDs in stable order; callers use required references to associate a name with its body.
-    [[nodiscard]] virtual std::vector<HypothesisId> function_name_candidates_at(std::string_view resource_identity,
-                                                                                const Address& entry) const = 0;
-
-    /// Returns the currently supported user body choice or an explicit conflict for one function entry.
-    /// @param resource_identity Stable resource key used by the body's canonical subject.
-    /// @param entry Space-aware function entry whose durable selection is requested.
-    /// @return One selected candidate, no preference, or the distinct conflicting candidates with their preference IDs.
-    [[nodiscard]] virtual FunctionBodySelection function_body_selection_at(std::string_view resource_identity,
-                                                                           const Address& entry) const = 0;
-
-    /// Returns propositions that have active grounded support and eligible mandatory owners.
-    [[nodiscard]] virtual std::vector<HypothesisId> eligible_hypotheses() const = 0;
-
-    /// Returns active sufficient recipes whose evidence and mandatory owners are all eligible.
-    [[nodiscard]] virtual std::vector<DerivationId> eligible_derivations() const = 0;
-
-    /// Returns live assertion tags for one recipe within this pinned revision.
-    /// @param id Stable recipe identity whose active support tags are requested.
-    [[nodiscard]] virtual std::vector<SupportActivationId> active_activations_of(const DerivationId& id) const = 0;
-
-    /// Returns live output tags in the last completed publication for one producer and exact scope.
-    /// @param producer_id Stable producer namespace recorded by the completed publication event.
-    /// @param scope Exact resource partition whose prior output is being reconciled.
-    /// @return Active derivation/tag pairs in deterministic derivation order; withdrawn historical tags are excluded.
-    [[nodiscard]] virtual std::vector<std::pair<DerivationId, SupportActivationId>>
-    producer_publication_activations(std::string_view producer_id, const ScopeRef& scope) const = 0;
-
-    /// Resolves one observed assertion tag to the immutable recipe it activates.
-    /// @param id Durable support tag named by an activation or withdrawal event.
-    /// @return The recipe that owns the tag, or no value when the tag is unknown in this snapshot.
-    [[nodiscard]] virtual std::optional<DerivationRecord>
-    derivation_for_activation(const SupportActivationId& id) const = 0;
-};
-
 /// Provides a revision-stamped read-only view over the current projection.
 class IProjectQuery {
 public:
@@ -758,15 +1099,14 @@ public:
     virtual ~IProjectQuery() = default;
 
     /// Returns the revision represented by this query view.
+    /// @return Revision whose complete entity state and query results this provider exposes.
     [[nodiscard]] virtual Revision current_revision() const = 0;
 
-    /// Captures an immutable query view whose project rows and hypothesis registry share one revision.
+    /// Captures an immutable query view whose revision and every project row come from one published boundary.
     /// @return Shared query snapshot that remains unchanged after later projection commits.
+    /// @pre Implementations capture revision and model rows under one publication boundary and never expose a batch
+    /// while it is being reduced or rolled back.
     [[nodiscard]] virtual std::shared_ptr<const IProjectQuery> pinned_snapshot() const = 0;
-
-    /// Captures one immutable hypothesis query at the current project revision.
-    /// @return Shared snapshot that remains stable after later commits publish new project state.
-    [[nodiscard]] virtual std::shared_ptr<const IHypothesisQuery> hypothesis_query() const = 0;
 
     /// Recomputes one exact row or complete scoped project-model token, including stable empty-query tokens.
     /// @param partition Exact function/instruction row, normalized instruction range, or reference source read.
@@ -827,35 +1167,284 @@ public:
                         "Implement stable provider-backed paging before using whole-collection currentness."));
     }
 
-    /// Returns which representation owns one semantic kind for a stable resource identity.
-    /// @param resource_identity Stable artifact identity used by the relevant hypothesis subjects.
-    /// @param kind Semantic kind whose current migration authority is requested.
-    /// @return The recorded authority, defaulting to legacy before that kind is explicitly switched.
-    [[nodiscard]] virtual SemanticAuthority semantic_authority(std::string_view resource_identity,
-                                                               SemanticKind kind) const {
-        static_cast<void>(resource_identity);
+    /// Reads a bounded, keyset-paged typed model view from the latest normalized migration import.
+    /// @param enumeration Collection family requested by the source-tree metadata consumer.
+    /// @param after_source_id Exclusive stable source-identity cursor; empty starts at the first entity.
+    /// @param offset Number of typed rows already consumed, used to validate complete coverage.
+    /// @param limit Maximum entities requested, capped by the migration-record page limit.
+    /// @return Import identity, typed rows, and the next cursor, or unsupported when this query is not migration-backed.
+    [[nodiscard]] virtual Result<ProjectModelMigrationEnumerationPage>
+    project_model_migration_enumeration_page_after_source_id(
+        const ProjectModelEnumeration& enumeration, std::string_view after_source_id, std::size_t offset,
+        std::size_t limit) const {
+        static_cast<void>(enumeration);
+        static_cast<void>(after_source_id);
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot return keyset-paged typed migration model rows"));
+    }
+
+    /// Returns one bounded page of preserved normalized entities from the latest migration import.
+    /// @param kind Stable normalized source entity family, such as `function` or `memory_chunk`.
+    /// @param offset Zero-based source-identity position requested from the provider.
+    /// @param limit Maximum entity count; implementations must cap it at the migration-record page limit.
+    /// @return Import identity, exact family total, and bounded common-format entities, or a storage diagnostic.
+    [[nodiscard]] virtual Result<MigrationEntityPage>
+    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const {
         static_cast<void>(kind);
-        return SemanticAuthority::legacy;
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot read normalized migration entities"));
+    }
+
+    /// Returns the next bounded migration page after a stable source identity.
+    /// @param kind Stable normalized source entity family, such as `function` or `instruction`.
+    /// @param after_source_id Exclusive source identity cursor; an empty value selects the first page.
+    /// @param limit Maximum entity count; implementations must cap it at the migration-record page limit.
+    /// @return Import identity, exact family total, and bounded common-format entities, or a storage diagnostic.
+    [[nodiscard]] virtual Result<MigrationEntityKeysetPage>
+    migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
+                                          std::size_t limit) const {
+        static_cast<void>(kind);
+        static_cast<void>(after_source_id);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot read keyset-paged normalized migration entities"));
+    }
+
+    /// Returns one bounded page from an exact function or symbol name-and-namespace search.
+    /// @param search Exact case-sensitive name and namespace selection.
+    /// @param offset Zero-based position in stable entity-ID order.
+    /// @param limit Maximum result count, capped by the shared 64-row page limit.
+    /// @return Stable total and typed matching rows from this query revision, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelNameSearchPage>
+    project_model_name_search_page(const ProjectModelNameSearch& search, std::size_t offset,
+                                   std::size_t limit) const {
+        static_cast<void>(search);
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page exact-name searches"));
+    }
+
+    /// Returns a bounded, newest-first page of current functions matching a literal substring.
+    /// @param request Search text, optional last-modified/entity-ID cursor, and maximum page size.
+    /// @return Stable total match count and bounded typed rows, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelFunctionTextSearchPage>
+    project_model_function_text_search_page(const ProjectModelFunctionTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current function names with bounded text pages"));
+    }
+
+    /// Returns exact category totals and bounded current-symbol rows from an indexed text search.
+    /// @param request Search text, symbol family/category, optional page cursor, and per-group row limit.
+    /// @return Stable counts and bounded address/name rows from this query revision, or an unsupported/storage error.
+    [[nodiscard]] virtual Result<ProjectModelSymbolTextSearchPage>
+    project_model_symbol_text_search_page(const ProjectModelSymbolTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current symbols with bounded text pages"));
+    }
+
+    /// Returns a bounded SQLite-backed page of current type and field text matches.
+    /// @param request Literal search text, category/group selection, continuation cursor, and per-group limit.
+    /// @return Exact group counts and selected matches with only their unique parent descriptors hydrated.
+    [[nodiscard]] virtual Result<ProjectModelTypeTextSearchPage>
+    project_model_type_text_search_page(const ProjectModelTypeTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current type and field names with bounded text pages"));
+    }
+
+    /// Returns an exact count and a bounded page of current string-valued typed-data objects.
+    /// @param request Literal search text, optional continuation cursor, and page size.
+    /// @return Exact match count and bounded rows, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelStringTextSearchPage>
+    project_model_string_text_search_page(const ProjectModelStringTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current string data with bounded text pages"));
+    }
+
+    /// Resolves one generated type-file binding by its exact relative path without enumerating the project catalog.
+    /// @param relative_path Canonical project-relative header path selected by an indexed type or field result.
+    /// @return The matching binding, no value when the path is not generated, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::optional<DataTypeFileBinding>>
+    data_type_file_by_path(std::string_view relative_path) const {
+        static_cast<void>(relative_path);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve one generated type file by indexed path"));
+    }
+
+    /// Resolves generated header paths for a bounded set of type identities through the membership index.
+    /// @param type_ids Distinct or repeated canonical type identities whose header dependencies are needed.
+    /// @return Existing type-to-header memberships in stable order, or an argument, storage, or unsupported error.
+    [[nodiscard]] virtual Result<std::vector<ProjectModelTypeFilePath>>
+    data_type_file_paths_for_types(std::span<const std::string> type_ids) const {
+        static_cast<void>(type_ids);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve generated type headers by indexed membership"));
     }
 
     /// Returns the latest persisted event timestamp for an entity, in Unix milliseconds.
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] virtual std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const = 0;
 
+    /// Returns latest persisted timestamps for a bounded ordered set of one aggregate kind.
+    /// @param entity_ids Entity identities in the order expected in the result.
+    /// @param aggregate_kind Stable project-event kind used to seek the target index.
+    /// @return One timestamp per input identity, with zero for identities without durable history.
+    [[nodiscard]] virtual Result<std::vector<std::uint64_t>>
+    last_modified_at_batch(std::span<const std::string> entity_ids, std::string_view aggregate_kind) const {
+        if (entity_ids.size() > maximum_entity_last_modified_batch_size || aggregate_kind.empty() ||
+            aggregate_kind.size() > 64U)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Project-model last-modified batch is outside its supported identity or aggregate-kind limits"));
+        std::vector<std::uint64_t> timestamps;
+        timestamps.reserve(entity_ids.size());
+        for (const auto& entity_id : entity_ids)
+            timestamps.push_back(last_modified_at(entity_id).value_or(0U));
+        return timestamps;
+    }
+
     /// Returns one instruction at an exact address.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] virtual std::optional<Instruction> instruction_at(Address address) const = 0;
 
-    /// Returns one function at an entry address.
+    /// Returns one instruction only when the pinned project already owns reusable p-code for that address.
+    /// Providers with compact listings can override this method to avoid decoding full snapshots when p-code is absent.
+    /// @param address Exact code address whose persisted p-code may be reused by a decompiler provider.
+    /// @return Instruction with nonempty p-code, or no value when decoding must fall back to the memory provider.
+    [[nodiscard]] virtual std::optional<Instruction> instruction_with_pcode_at(Address address) const {
+        auto instruction = instruction_at(address);
+        if (!instruction || instruction->pcode.operations.empty())
+            return std::nullopt;
+        return instruction;
+    }
+
+    /// Returns a bounded page from the immutable chunk-backed candidate listing.
+    /// @param offset Zero-based candidate offset in the complete address-ordered listing.
+    /// @param limit Maximum candidate count; must be from 1 through 512.
+    /// @param direction Ascending or descending address/candidate traversal.
+    /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
+    /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
+    /// @return Stable total and bounded alternatives, or unsupported, cancellation, or storage diagnostics.
+    [[nodiscard]] virtual Result<ListingQueryPage> listing_page(std::size_t offset, std::size_t limit,
+                                                                 ListingQueryDirection direction,
+                                                                 std::stop_token cancellation = {},
+                                                                 QueryAccessPattern access = QueryAccessPattern::interactive) const {
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        static_cast<void>(direction);
+        static_cast<void>(cancellation);
+        static_cast<void>(access);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page chunk-backed listing candidates"));
+    }
+
+    /// Reads a bounded address-space-specific interval without collapsing alternative boundaries.
+    /// @param range Inclusive address and page selection contract; `start_offset` must not exceed its end.
+    /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
+    /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
+    /// @return Stable matching count and bounded candidates, or unsupported, cancellation, or storage diagnostics.
+    [[nodiscard]] virtual Result<ListingQueryPage> listing_range_page(const ListingQueryRange& range,
+                                                                       std::stop_token cancellation = {},
+                                                                       QueryAccessPattern access = QueryAccessPattern::interactive) const {
+        static_cast<void>(range);
+        static_cast<void>(cancellation);
+        static_cast<void>(access);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page chunk-backed address ranges"));
+    }
+
+    /// Finds every active instruction candidate covering one byte or reports its known undecoded gap.
+    /// @param address Exact address to inspect, including its address-space identity.
+    /// @param cancellation Cooperative stop request checked before object reads and while inspecting records.
+    /// @param access Interactive reads may be retained; sequential scans should avoid displacing hot pages.
+    /// @return All overlapping candidate boundaries or a gap within a known scope, or a storage diagnostic.
+    [[nodiscard]] virtual Result<ListingAddressLookup> lookup_listing_address(Address address,
+                                                                                std::stop_token cancellation = {},
+                                                                                QueryAccessPattern access = QueryAccessPattern::interactive) const {
+        static_cast<void>(address);
+        static_cast<void>(cancellation);
+        static_cast<void>(access);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot resolve chunk-backed listing addresses"));
+    }
+
+    /// Returns every active function candidate at one exact entry in stable entity-ID order.
+    /// @param address Entry address whose candidates are requested.
+    /// @return All supported candidates, or an unsupported/storage/resource diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionSnapshot>> function_candidates_at(Address address) const {
+        static_cast<void>(address);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot enumerate entry candidates"));
+    }
+
+    /// Returns every active function candidate whose indexed body contains an address.
+    /// @param address Address whose overlapping function bodies are requested.
+    /// @return Up to 4,096 candidates in stable entry/entity order, or a storage/resource diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionSnapshot>>
+    function_candidates_containing(Address address) const {
+        static_cast<void>(address);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot enumerate body candidates"));
+    }
+
+    /// Returns one deterministic function selection at an entry address; paged enumeration preserves distinct candidates.
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] virtual std::optional<FunctionSnapshot> function_at(Address address) const = 0;
 
-    /// Returns stored function identity metadata without selecting a derived body overlay.
-    /// This supports exact symbol recovery when multiple semantic resources make a current body ambiguous; callers
-    /// must use `function_at` before relying on the returned snapshot's body or ABI.
-    /// @param address Exact function entry whose durable name and namespace are requested.
-    /// @return Raw function identity from the project row, or no value when the exact entry has no function row.
-    [[nodiscard]] virtual std::optional<FunctionSnapshot> legacy_function_at(Address address) const = 0;
+    /// Returns one current function snapshot by its stable project entity identity.
+    /// @param entity_id Stable function entity ID stored by durable runtime tasks and dependency edges.
+    /// @return The current snapshot or an error when the query provider cannot resolve it by identity.
+    [[nodiscard]] virtual Result<std::optional<FunctionSnapshot>> function_by_identity(std::string_view entity_id) const {
+        static_cast<void>(entity_id);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot resolve functions by identity"));
+    }
+
+    /// Resolves a bounded set of function identities into navigation metadata without retaining function bodies.
+    /// @param entity_ids Stable identities selected by a bounded caller page; repeated identities are collapsed.
+    /// @return Existing functions in stable identity order, or an argument/storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionIdentityMetadata>>
+    function_metadata_by_identity(std::span<const std::string> entity_ids) const {
+        if (entity_ids.size() > maximum_function_identity_metadata_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function metadata request exceeds its 500-identity limit"));
+        std::unordered_set<std::string> seen;
+        seen.reserve(entity_ids.size());
+        std::vector<FunctionIdentityMetadata> result;
+        result.reserve(entity_ids.size());
+        for (const auto& entity_id : entity_ids) {
+            if (entity_id.empty())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Function metadata request contains an empty identity"));
+            if (!seen.insert(entity_id).second)
+                continue;
+            const auto function = function_by_identity(entity_id);
+            if (!function)
+                return std::unexpected(function.error());
+            if (function->has_value())
+                result.push_back(FunctionIdentityMetadata{function->value().key.entity, function->value().name,
+                                                          function->value().key.entry});
+        }
+        std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
+        return result;
+    }
 
     /// Returns the function containing an address, if known.
     /// @param address Address to locate inside a function body.
@@ -875,12 +1464,111 @@ public:
     /// Returns all current data objects.
     [[nodiscard]] virtual std::vector<DataObject> data_objects() const = 0;
 
+    /// Resolves selected typed-data objects whose roots start on one bounded Listing page.
+    /// @param addresses Distinct or repeated canonical addresses from one image and address-space page.
+    /// @return Unique selected, present data objects at requested root addresses, or a storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<DataObject>>
+    data_objects_starting_at(std::span<const Address> addresses) const {
+        static_cast<void>(addresses);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve typed-data roots by a bounded address batch"));
+    }
+
     /// Returns references originating at an address.
     /// @param address Source address whose outgoing references are requested.
+    /// @return Owned rows in deterministic projection insertion order.
     [[nodiscard]] virtual std::vector<Reference> references_from(Address address) const = 0;
+
+    /// Returns references targeting an address.
+    /// @param address Exact target address whose incoming references are requested.
+    /// @return Owned rows in deterministic projection insertion order.
+    [[nodiscard]] virtual std::vector<Reference> references_to(Address address) const = 0;
+
+    /// Returns the number of outgoing references without copying their rows.
+    /// @param address Exact source address whose outgoing reference count is requested.
+    /// @return Number of indexed rows at the source address.
+    [[nodiscard]] virtual std::size_t reference_count_from(Address address) const = 0;
+
+    /// Returns the number of incoming references without copying their rows.
+    /// @param address Exact destination address whose incoming reference count is requested.
+    /// @return Number of indexed rows at the destination address.
+    [[nodiscard]] virtual std::size_t reference_count_to(Address address) const = 0;
+
+    /// Returns one bounded page from the outgoing reference index.
+    /// @param address Exact source address whose outgoing references are requested.
+    /// @param offset Zero-based row offset in deterministic projection insertion order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Total row count and the requested bounded source-indexed copies.
+    [[nodiscard]] virtual ReferencePage references_from_page(Address address, std::size_t offset,
+                                                              std::size_t limit) const = 0;
+
+    /// Returns one bounded page from the incoming reference index.
+    /// @param address Exact destination address whose incoming references are requested.
+    /// @param offset Zero-based row offset in deterministic projection insertion order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Total row count and the requested bounded target-indexed copies.
+    [[nodiscard]] virtual ReferencePage references_to_page(Address address, std::size_t offset,
+                                                            std::size_t limit) const = 0;
+
+    /// Reads a checked source-indexed reference page without hiding SQLite or projection failures.
+    /// @param address Exact source address whose outgoing references are requested.
+    /// @param offset Zero-based page offset in deterministic event order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Stable total and bounded page, or the underlying storage or validation error.
+    [[nodiscard]] virtual Result<ReferencePage> references_from_page_checked(Address address, std::size_t offset,
+                                                                             std::size_t limit) const = 0;
+
+    /// Reads a checked destination-indexed reference page without hiding SQLite or projection failures.
+    /// @param address Exact target address whose incoming references are requested.
+    /// @param offset Zero-based page offset in deterministic event order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Stable total and bounded page, or the underlying storage or validation error.
+    [[nodiscard]] virtual Result<ReferencePage> references_to_page_checked(Address address, std::size_t offset,
+                                                                           std::size_t limit) const = 0;
+
+    /// Reads one incoming-reference page for each target through a single indexed batch query.
+    /// @param addresses Target addresses in the exact output order; duplicate addresses are permitted.
+    /// @param offset Zero-based page offset shared by every target.
+    /// @param limit Maximum number of references copied for each target, capped at 64.
+    /// @return Aligned pages with stable totals, or the storage, argument, or decoding error.
+    [[nodiscard]] virtual Result<std::vector<ReferencePage>>
+    references_to_pages(std::span<const Address> addresses, std::size_t offset, std::size_t limit) const = 0;
+
+    /// Reads one outgoing-reference page for each source through a single indexed batch query.
+    /// @param addresses Source addresses in the exact output order; duplicate addresses are permitted.
+    /// @param offset Zero-based page offset shared by every source.
+    /// @param limit Maximum number of references copied for each source, capped at 64.
+    /// @return Aligned pages with stable totals, or the storage, argument, or decoding error.
+    [[nodiscard]] virtual Result<std::vector<ReferencePage>>
+    references_from_pages(std::span<const Address> addresses, std::size_t offset, std::size_t limit) const = 0;
+
+    /// Reads every source reference with storage failures exposed to the caller.
+    /// @param address Exact source address whose complete outgoing set is requested.
+    /// @return Owned rows in deterministic event order, or the underlying storage or row-decoding error.
+    [[nodiscard]] virtual Result<std::vector<Reference>> references_from_checked(Address address) const = 0;
+
+    /// Counts outgoing references through SQLite without copying their payloads.
+    /// @param address Exact source address whose outgoing row count is requested.
+    /// @return Number of active references, or the underlying storage error.
+    [[nodiscard]] virtual Result<std::size_t> reference_count_from_checked(Address address) const = 0;
+
+    /// Counts incoming references through SQLite without copying their payloads.
+    /// @param address Exact destination address whose incoming row count is requested.
+    /// @return Number of active references, or the underlying storage error.
+    [[nodiscard]] virtual Result<std::size_t> reference_count_to_checked(Address address) const = 0;
 
     /// Returns current symbols.
     [[nodiscard]] virtual std::vector<Symbol> symbols() const = 0;
+
+    /// Resolves one symbol by stable identity without requiring callers to enumerate the project symbol catalog.
+    /// @param id Stable symbol entity identity carried by a reference or mutation.
+    /// @return The current symbol row, or no value when the identity is absent.
+    [[nodiscard]] virtual std::optional<Symbol> symbol_by_identity(std::string_view id) const {
+        const auto current = symbols();
+        const auto found = std::ranges::find(current, id, [](const auto& symbol) { return symbol.id.value(); });
+        return found == current.end() ? std::nullopt : std::optional<Symbol>{*found};
+    }
 
     /// Returns current mapped memory regions.
     [[nodiscard]] virtual std::vector<MemoryRegion> memory_regions() const = 0;
@@ -894,6 +1582,16 @@ public:
 
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] virtual std::vector<DataTypeFileBinding> data_type_files() const = 0;
+
+    /// Returns one generated type-file binding by its stable identity without enumerating the project catalog.
+    /// @param id Stable identity of the generated header binding stored on the selected type.
+    /// @return The matching binding, no value when it is absent, or a storage/unsupported diagnostic.
+    [[nodiscard]] virtual Result<std::optional<DataTypeFileBinding>> data_type_file(std::string_view id) const {
+        static_cast<void>(id);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot resolve one generated type file by stable identity"));
+    }
 };
 
 } // namespace recode::core::contracts

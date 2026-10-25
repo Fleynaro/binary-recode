@@ -98,7 +98,7 @@ should be closed before claiming universal PDB type coverage.
 - [`GHIDRA_PORT.md`](GHIDRA_PORT.md) records the ported Ghidra behavior, deliberate differences, and current compatibility limits.
 - [`../../../runtime/project/tests/project_tests.cppm`](../../../runtime/project/tests/project_tests.cppm) unit-tests canonical type conversion and unsupported-type handling.
 - [`../../../runtime/rpc/backend_service.cppm`](../../../runtime/rpc/backend_service.cppm) consumes identity-matched PDB procedure and member signatures when analyzed function records are absent.
-- [`../../../runtime/rpc/tests/backend_service_snapshot_tests.cppm`](../../../runtime/rpc/tests/backend_service_snapshot_tests.cppm) verifies PDB-only callback and virtual member targets retain checked explicit arguments and receiver values.
+- [`../../test_snapshots/tests/integration/backend_service_snapshot_tests.cppm`](../../test_snapshots/tests/integration/backend_service_snapshot_tests.cppm) verifies PDB-only callback and virtual member targets retain checked explicit arguments and receiver values.
 - [`tests/data/`](tests/data/) contains the PE/PDB fixture, source, and checked-in behavior report.
 - [`CMakeLists.txt`](CMakeLists.txt) defines the `analyzer_pdb_universal` library and CTest target.
 - [`build.bat`](build.bat) selects the focused build from `build.bat`.

@@ -10,10 +10,10 @@ export namespace recode::runtime::projections::software_model::query {
 
 namespace core = recode::core;
 
-/// Borrows the canonical software-model rows while preserving the projection's shared read lock.
-/// Every reference remains valid for the complete query call; mutations stay owned by the projection reducer.
+/// Borrows canonical non-reference software-model rows while preserving the projection's shared read lock.
+/// Reference reads use the SQLite projection so this context never retains reference payloads or address indexes.
 struct QueryContext final {
-    /// Lock protecting the associated revision, maps, and reference sequence.
+    /// Lock protecting the associated revision and in-memory model maps.
     std::shared_mutex& mutex;
     /// Current applied-event revision, read only while `mutex` is shared-locked.
     const core::Revision& revision;
@@ -21,16 +21,16 @@ struct QueryContext final {
     const std::map<std::string, std::uint64_t>& last_modified_at;
     /// Instructions indexed by their canonical address.
     const std::map<core::Address, core::Instruction>& instructions;
-    /// Functions indexed by their canonical entry address.
-    const std::map<core::Address, core::FunctionSnapshot>& functions;
+    /// Function candidates indexed by stable identity so overlapping candidates can share one entry address.
+    const std::map<core::EntityId, core::FunctionSnapshot>& functions;
+    /// Typed data candidates indexed by stable entity identity so overlaps remain independently queryable.
+    const std::map<core::EntityId, core::DataObject>& data_objects;
     /// Mapped memory regions indexed by stable entity identity.
     const std::map<core::EntityId, core::MemoryRegion>& regions;
     /// Symbols indexed by stable entity identity.
     const std::map<core::EntityId, core::Symbol>& symbols;
-    /// References in durable insertion order.
-    const std::vector<core::Reference>& references;
-    /// Data types indexed by stable type identity.
-    const std::map<std::string, core::DataTypeDescriptor>& types;
+    /// Immutable data descriptors shared by projection snapshots and indexed by stable type identity.
+    const std::map<std::string, std::shared_ptr<const core::DataTypeDescriptor>>& types;
     /// Data-type file bindings indexed by stable binding identity.
     const std::map<std::string, core::DataTypeFileBinding>& type_files;
 };
@@ -65,14 +65,64 @@ public:
         return iterator == context.instructions.end() ? std::nullopt : std::optional{iterator->second};
     }
 
-    /// Returns a copy of one function at its entry address.
+    /// Returns the first stable-identity function candidate at an entry address.
     /// @param context Read-only project query context for the requested software-model lookup.
     /// @param address Entry address of the function to retrieve.
+    /// @return The lowest-ID candidate at that address, or no value when there is no entry match.
     [[nodiscard]] static std::optional<core::FunctionSnapshot> function_at(const QueryContext& context,
                                                                            core::Address address) {
         const std::shared_lock lock(context.mutex);
-        const auto iterator = context.functions.find(address);
+        const auto iterator = std::ranges::find_if(context.functions, [&](const auto& row) {
+            return row.second.key.entry == address;
+        });
         return iterator == context.functions.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
+    /// Returns a copy of one function by stable identity for non-SQLite fallback providers.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param entity_id Stable function entity identity to resolve.
+    /// @return The canonical function snapshot, or no value when the identity is absent.
+    [[nodiscard]] static std::optional<core::FunctionSnapshot> function_by_identity(const QueryContext& context,
+                                                                                     std::string_view entity_id) {
+        const std::shared_lock lock(context.mutex);
+        const auto iterator = context.functions.find(core::EntityId{std::string(entity_id)});
+        return iterator == context.functions.end() ? std::nullopt : std::optional{iterator->second};
+    }
+
+    /// Returns all in-memory candidates at one entry for providers that do not have a SQLite entity index.
+    /// @param context Read-only project query context for the requested fallback lookup.
+    /// @param address Entry address whose candidates are requested.
+    /// @return Every current candidate at the requested address, ordered by stable function identity.
+    [[nodiscard]] static core::Result<std::vector<core::FunctionSnapshot>>
+    function_candidates_at(const QueryContext& context, core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::FunctionSnapshot> result;
+        for (const auto& [unused, function] : context.functions)
+            if (function.key.entry == address)
+                result.push_back(function);
+        return result;
+    }
+
+    /// Returns every in-memory function whose body contains the address for non-SQLite fallback providers.
+    /// @param context Read-only project query context for the requested fallback lookup.
+    /// @param address Address whose overlapping function bodies are requested.
+    /// @return Up to 4,096 identity-ordered candidates, or a resource diagnostic for an unusually ambiguous address.
+    [[nodiscard]] static core::Result<std::vector<core::FunctionSnapshot>>
+    function_candidates_containing(const QueryContext& context, core::Address address) {
+        constexpr std::size_t maximum_candidates{4096U};
+        const std::shared_lock lock(context.mutex);
+        std::vector<core::FunctionSnapshot> result;
+        for (const auto& [unused, function] : context.functions) {
+            if (!function.body.contains(address))
+                continue;
+            // A fixed ambiguity cap prevents the fallback path from turning one query into an unbounded copy.
+            if (result.size() == maximum_candidates)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "In-memory function containment query exceeds its 4,096-candidate safety limit"));
+            result.push_back(function);
+        }
+        return result;
     }
 
     /// Returns a copy of the function whose body contains the requested address.
@@ -87,8 +137,9 @@ public:
         return std::nullopt;
     }
 
-    /// Returns all functions in canonical entry-address order.
+    /// Returns all functions in stable identity order.
     /// @param context Read-only project query context for the requested software-model lookup.
+    /// @return An owned snapshot of every current function candidate.
     [[nodiscard]] static std::vector<core::FunctionSnapshot> functions(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
         std::vector<core::FunctionSnapshot> result;
@@ -127,28 +178,21 @@ public:
         return result;
     }
 
-    /// Returns current data objects; this model has no persisted data-object event family yet.
-    [[nodiscard]] static std::vector<core::DataObject> data_objects(
-        const QueryContext& /* Query context accepted for API consistency; no data-object projection exists yet. */) {
-        return {};
-    }
-
-    /// Returns copies of references originating at one address in durable insertion order.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    /// @param address Source address whose outgoing references are requested.
-    [[nodiscard]] static std::vector<core::Reference> references_from(const QueryContext& context,
-                                                                      core::Address address) {
+    /// Returns all current typed-data candidates in stable entity-identity order.
+    /// @param context Read-only project query context for the requested data-object listing.
+    /// @return Every current candidate, including overlapping and explicitly selected interpretations.
+    [[nodiscard]] static std::vector<core::DataObject> data_objects(const QueryContext& context) {
         const std::shared_lock lock(context.mutex);
-        std::vector<core::Reference> result;
-        for (const auto& reference : context.references)
-            if (reference.source == address)
-                result.push_back(reference);
+        std::vector<core::DataObject> result;
+        result.reserve(context.data_objects.size());
+        for (const auto& [unused, data] : context.data_objects)
+            result.push_back(data);
         return result;
     }
 
-    /// Returns a bounded page in the same order as the corresponding public range/source query.
+    /// Returns a bounded page in the same order as the corresponding public instruction-range query.
     /// @param context Read-only project query context held under the projection's shared lock.
-    /// @param partition Exact normalized instruction range or reference source selected by the analyzer.
+    /// @param partition Exact normalized instruction range selected by the analyzer.
     /// @param offset Zero-based result position requested from the provider.
     /// @param limit Maximum number of rows to copy, from one through the shared page-size cap.
     /// @return Stable total and one exact page, or a diagnostic for invalid or over-budget scope.
@@ -201,31 +245,8 @@ public:
             }
             return page;
         }
-        if (partition.kind == Kind::references_from) {
-            // Preserve the public query's durable insertion order because analyzers may consume that ordering.
-            std::size_t total{};
-            for (const auto& reference : context.references)
-                if (reference.source == partition.address && ++total > maximum_project_model_partition_rows)
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                          "Reference-source currentness exceeds its 4,096-row limit"));
-            if (offset > total)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Reference-source page offset exceeds its stable total"));
-            Page page{Kind::references_from, offset, total, std::vector<core::Reference>{}};
-            auto& rows = std::get<std::vector<core::Reference>>(page.rows);
-            rows.reserve(std::min(limit, total - offset));
-            std::size_t position{};
-            for (const auto& reference : context.references)
-                if (reference.source == partition.address) {
-                    if (position >= offset && rows.size() < limit)
-                        rows.push_back(reference);
-                    ++position;
-                }
-            return page;
-        }
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                 "Scoped pages support instruction ranges and reference sources only"));
+                                                 "In-memory scoped pages support instruction ranges only"));
     }
 
     /// Returns symbols in stable entity identity order.
@@ -257,7 +278,7 @@ public:
         std::vector<core::DataTypeDescriptor> result;
         result.reserve(context.types.size());
         for (const auto& [unused, type] : context.types)
-            result.push_back(type);
+            result.push_back(*type);
         return result;
     }
 
@@ -268,7 +289,7 @@ public:
                                                                            std::string_view id) {
         const std::shared_lock lock(context.mutex);
         const auto iterator = context.types.find(std::string{id});
-        return iterator == context.types.end() ? std::nullopt : std::optional{iterator->second};
+        return iterator == context.types.end() ? std::nullopt : std::optional{*iterator->second};
     }
 
     /// Returns data-type bindings in deterministic path order rather than map identity order.

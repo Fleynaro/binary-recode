@@ -95,7 +95,9 @@ an offcut load through that mapped data object.
 `QueryPrototypeProvider` adapter directly. It verifies root-signature behavior without requiring a project query,
 ordered split parameter and return storage, scalar parameter storage, calling convention, no-return, inline and
 variadic and indirect-storage flags, and an explicit miss for a different function address; a native datatest verifies that the indirect-storage flag reaches native parameter modeling. The shared `decompiler_tests` target links
-[`ReCode::DecompilerService`](../CMakeLists.txt) for this service-boundary coverage.
+[`ReCode::DecompilerService`](../CMakeLists.txt) for this service-boundary coverage. It also links
+[`ReCode::Runtime`](../../runtime/CMakeLists.txt) so a live software-model projection can verify that one
+decompilation reuses a single pinned query while its symbol and type providers run.
 
 The same provider adapter tests prove that an indirect unconditional jump resolves only when its `BRANCHIND` operand
 matches a project symbol classified as an imported external. They also verify `CALLIND <- COPY(IAT slot)` matching

@@ -6,7 +6,6 @@ export module recode.service.decompiler;
 import std;
 import recode.core;
 import recode.observability.telemetry;
-import recode.runtime.workers.pool;
 import decompiler;
 import recode.decompiler;
 
@@ -14,7 +13,6 @@ export namespace recode::services::decompiler {
 
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
-namespace runtime = recode::runtime;
 
 /// Supplies the processor mode required by the x86-64 SLA for provider reads.
 [[nodiscard]] core::ProcessorContext x86_64_processor_context() {
@@ -46,6 +44,230 @@ struct MemoryProviderStatistics final {
     return text.str();
 }
 
+/// Reads the active instruction view through bounded chunk-backed listing pages.
+/// @param query Revision-pinned project query whose instruction and candidate rows must agree.
+/// @param ranges Exact normalized function ranges that bound this listing scan.
+/// @param access Cache policy appropriate for the decompiler's one-pass body inspection.
+/// @return Address-ordered instructions with the latest published candidate selected per boundary, or a diagnostic.
+[[nodiscard]] core::Result<std::vector<core::Instruction>>
+query_instructions_in(const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                      const core::AddressRangeSet& ranges,
+                      core::contracts::QueryAccessPattern access =
+                          core::contracts::QueryAccessPattern::sequential_scan) {
+    if (!query)
+        return std::vector<core::Instruction>{};
+
+    std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
+    for (const auto& range : ranges.ranges()) {
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        for (;;) {
+            const core::contracts::ListingQueryRange request{
+                .address_space = range.start.space,
+                .start_offset = range.start.offset,
+                .end_offset_inclusive = range.end.offset,
+                .offset = offset,
+                .limit = core::contracts::maximum_listing_query_page_size,
+                .direction = core::contracts::ListingQueryDirection::forward,
+            };
+            const auto page = query->listing_range_page(request, {}, access);
+            if (!page)
+                return std::unexpected(page.error());
+            const auto valid_page = core::contracts::validate_listing_query_page(
+                *page, offset, request.limit, expected_total);
+            if (!valid_page)
+                return std::unexpected(valid_page.error());
+            expected_total = page->total_count;
+
+            // Alternative publications share a boundary; the latest sequence is the effective active decode.
+            for (const auto& candidate : page->records) {
+                auto& current = selected[candidate.instruction.key.address];
+                if (candidate.publication_sequence >= current.first)
+                    current = {candidate.publication_sequence, candidate.instruction};
+            }
+            if (!page->has_more || page->records.empty())
+                break;
+            offset += page->records.size();
+        }
+    }
+
+    std::vector<core::Instruction> result;
+    result.reserve(selected.size());
+    for (auto& [address, value] : selected) {
+        static_cast<void>(address);
+        result.push_back(std::move(value.second));
+    }
+    return result;
+}
+
+/// Records the retained instruction evidence for one synchronous decompilation request.
+struct InstructionSnapshotCacheStatistics final {
+    /// Successful lookups served from the request-local snapshot map.
+    std::uint64_t hit_count{};
+    /// Listing queries issued because no retained snapshot existed.
+    std::uint64_t query_count{};
+    /// Number of bodies retained within the per-request working-set budget.
+    std::uint64_t retained_body_count{};
+    /// Conservative estimated bytes retained by the request-local cache.
+    std::size_t retained_bytes{};
+    /// Bodies returned to the current caller but not retained because the budget was full.
+    std::uint64_t budget_bypass_count{};
+};
+
+/// Reuses root and direct-child listing pages across symbol, function, and flow providers for one task.
+/// The cache retains at most 1 MiB of estimated instruction data per active decompilation and drops all entries when
+/// the synchronous request returns. Oversize bodies remain usable by the caller but are not retained, so memory use
+/// does not grow with project size or the number of functions in the project.
+class QueryInstructionSnapshotCache final {
+public:
+    /// Captures the pinned project query used by this task's instruction evidence providers.
+    /// @param query Immutable project query that owns the revision-bound listing pages.
+    explicit QueryInstructionSnapshotCache(std::shared_ptr<const core::contracts::IProjectQuery> query)
+        : query_(std::move(query)) {}
+
+    /// Returns a cached listing snapshot or reads the exact function body once for this request.
+    /// @param function Revision-pinned function whose body ranges bound the listing query.
+    /// @return Shared immutable instruction records, or the original listing-query diagnostic.
+    [[nodiscard]] core::Result<std::shared_ptr<const std::vector<core::Instruction>>>
+    instructions_for(const core::FunctionSnapshot& function) {
+        const auto cached = instructions_by_entry_.find(function.key.entry);
+        if (cached != instructions_by_entry_.end()) {
+            ++statistics_.hit_count;
+            return cached->second;
+        }
+
+        ++statistics_.query_count;
+        auto queried = query_instructions_in(query_, function.body);
+        if (!queried)
+            return std::unexpected(queried.error());
+        auto snapshot = std::make_shared<const std::vector<core::Instruction>>(std::move(*queried));
+        const std::size_t estimated_bytes = estimate_snapshot_bytes(*snapshot);
+        if (estimated_bytes <= maximum_retained_bytes - statistics_.retained_bytes) {
+            instructions_by_entry_.emplace(function.key.entry, snapshot);
+            statistics_.retained_bytes += estimated_bytes;
+            ++statistics_.retained_body_count;
+        } else {
+            ++statistics_.budget_bypass_count;
+        }
+        return snapshot;
+    }
+
+    /// Returns bounded counters used to verify that providers share listing reads without retaining project data.
+    /// @return Per-request hit, query, retained-body, and budget-bypass totals.
+    [[nodiscard]] InstructionSnapshotCacheStatistics statistics() const noexcept {
+        return statistics_;
+    }
+
+private:
+    /// Adds a dynamic allocation size while saturating on overflow.
+    /// @param total Current estimated snapshot size.
+    /// @param amount Additional allocation capacity in bytes.
+    static void add_size(std::size_t& total, std::size_t amount) noexcept {
+        total = amount > std::numeric_limits<std::size_t>::max() - total
+                    ? std::numeric_limits<std::size_t>::max()
+                    : total + amount;
+    }
+
+    /// Estimates owned vector and string capacity so retained listing DTOs stay inside a concrete RAM budget.
+    /// @param instructions Immutable listing records whose dynamic fields contribute to the request cache.
+    /// @return Conservative byte estimate including object and map-node overhead.
+    [[nodiscard]] static std::size_t estimate_snapshot_bytes(
+        const std::vector<core::Instruction>& instructions) noexcept {
+        std::size_t bytes = sizeof(std::vector<core::Instruction>) + 512U;
+        const auto add_string = [&](const std::string& value) { add_size(bytes, value.capacity()); };
+        const auto add_storage = [&](const core::StorageLocation& storage) { add_string(storage.space.name()); };
+        const auto add_address = [&](const core::Address& address) { add_string(address.space.name()); };
+        const auto add_vector = [&](std::size_t count, std::size_t element_size) {
+            if (count > std::numeric_limits<std::size_t>::max() / element_size)
+                bytes = std::numeric_limits<std::size_t>::max();
+            else
+                add_size(bytes, count * element_size);
+        };
+
+        add_vector(instructions.capacity(), sizeof(core::Instruction));
+        for (const core::Instruction& instruction : instructions) {
+            add_string(instruction.key.entity.value());
+            add_address(instruction.key.address);
+            add_vector(instruction.bytes.values().capacity(), sizeof(core::Byte));
+            add_string(instruction.mnemonic);
+            add_string(instruction.assembly);
+            add_vector(instruction.operands.capacity(), sizeof(core::InstructionOperand));
+            add_vector(instruction.instruction_mask.capacity(), sizeof(std::uint8_t));
+            add_string(instruction.architecture);
+            if (instruction.flow.target)
+                add_address(*instruction.flow.target);
+            if (instruction.flow.indirect_target)
+                add_storage(*instruction.flow.indirect_target);
+            add_string(instruction.pcode.instruction.space.name());
+            add_vector(instruction.pcode.operations.capacity(), sizeof(core::PcodeOp));
+            add_string(instruction.provenance);
+
+            for (const core::InstructionOperand& operand : instruction.operands) {
+                add_string(operand.text);
+                add_vector(operand.value_mask.capacity(), sizeof(std::uint8_t));
+                add_vector(operand.objects.capacity(), sizeof(core::OperandObject));
+                if (operand.address)
+                    add_address(*operand.address);
+                if (operand.register_value) {
+                    add_string(operand.register_value->name);
+                    add_storage(operand.register_value->storage);
+                    add_string(operand.register_value->display_name);
+                    if (operand.register_value->parent)
+                        add_string(*operand.register_value->parent);
+                }
+            }
+
+            for (const core::PcodeOp& operation : instruction.pcode.operations) {
+                if (operation.output)
+                    add_storage(*operation.output);
+                add_vector(operation.inputs.capacity(), sizeof(core::StorageLocation));
+                for (const core::StorageLocation& input : operation.inputs)
+                    add_storage(input);
+                if (operation.memory_space)
+                    add_string(operation.memory_space->name());
+            }
+        }
+        return bytes;
+    }
+
+    /// Immutable query pinned to the task's project revision.
+    std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    /// Request-local listing bodies keyed by their unique project function entry.
+    std::map<core::Address, std::shared_ptr<const std::vector<core::Instruction>>> instructions_by_entry_;
+    /// Hard ceiling for instruction-vector capacity retained across providers in one request.
+    static constexpr std::size_t maximum_retained_bytes = 1U * 1024U * 1024U;
+    /// Aggregate request-local cache telemetry updated only by the worker executing this request.
+    InstructionSnapshotCacheStatistics statistics_;
+};
+
+/// Identifies cache-admission failures that allow bounded providers to omit optional listing-derived evidence.
+/// @param error Diagnostic returned by the project listing query.
+/// @return True when the shared listing cache could not admit the requested scope.
+[[nodiscard]] bool is_listing_cache_pressure(const core::Error& error) noexcept {
+    return error.code == core::DiagnosticCode::resource_unavailable;
+}
+
+/// Converts an unexpected listing-query failure into the service exception path with operation context.
+/// @param operation Short provider operation name used to localize the failed query.
+/// @param error Diagnostic returned by the project listing query.
+/// @throws std::runtime_error with the operation and query diagnostic.
+[[noreturn]] void throw_listing_query_error(std::string_view operation, const core::Error& error) {
+    throw std::runtime_error(std::string{operation} + ": " + error.message);
+}
+
+/// Returns a short entry range length that is cheap to verify directly from immutable memory.
+/// @param function Function snapshot whose range must begin at its entry address.
+/// @return Inclusive range length no greater than the x86 instruction limit, or no value for a broader body.
+[[nodiscard]] std::optional<std::size_t>
+small_function_body_length(const core::FunctionSnapshot& function) noexcept {
+    const auto& ranges = function.body.ranges();
+    if (ranges.size() != 1U || ranges.front().start != function.key.entry ||
+        ranges.front().end.offset < ranges.front().start.offset ||
+        ranges.front().end.offset - ranges.front().start.offset >= 15U)
+        return std::nullopt;
+    return static_cast<std::size_t>(ranges.front().end.offset - ranges.front().start.offset + 1U);
+}
+
 /// Bridges canonical memory reads to the native decompiler LoadImage contract.
 class LegacyMemoryProvider final : public recode::decompiler::MemoryProvider {
 public:
@@ -54,11 +276,13 @@ public:
     /// @param address_space Address space shared by the function body and mapped image.
     /// @param dynamic_pointer_slots Import or indirect-branch cells whose contents must remain symbolic.
     /// @param pointer_size Width of each dynamic cell in bytes.
+    /// @param dynamic_branch_slots_complete Whether the function listing scan completed without cache pressure.
     LegacyMemoryProvider(std::shared_ptr<const core::contracts::IMemoryProvider> memory,
                          core::AddressSpaceId address_space, std::vector<std::uint64_t> dynamic_pointer_slots,
-                         std::uint32_t pointer_size)
+                         std::uint32_t pointer_size, bool dynamic_branch_slots_complete = true)
         : memory_(std::move(memory)), address_space_(std::move(address_space)),
-          dynamic_pointer_slots_(std::move(dynamic_pointer_slots)), pointer_size_(pointer_size) {
+          dynamic_pointer_slots_(std::move(dynamic_pointer_slots)), pointer_size_(pointer_size),
+          dynamic_branch_slots_complete_(dynamic_branch_slots_complete) {
         std::ranges::sort(dynamic_pointer_slots_);
         dynamic_pointer_slots_.erase(std::unique(dynamic_pointer_slots_.begin(), dynamic_pointer_slots_.end()),
                                      dynamic_pointer_slots_.end());
@@ -101,6 +325,9 @@ public:
     /// @return Read-only mapped ranges with exact dynamic control-flow pointer cells excluded.
     [[nodiscard]] std::vector<recode::decompiler::MemoryRangeDescription> readonly_ranges() const override {
         std::vector<recode::decompiler::MemoryRangeDescription> result;
+        // Unknown branch cells make readonly propagation unsafe, so skip the optional fold when listing admission fails.
+        if (!dynamic_branch_slots_complete_)
+            return result;
         const auto append_range = [&](std::uint64_t first, std::uint64_t last) {
             if (last < first || last - first == std::numeric_limits<std::uint64_t>::max())
                 return;
@@ -170,6 +397,8 @@ private:
     std::vector<std::uint64_t> dynamic_pointer_slots_;
     /// Native pointer width used to exclude each exact control-flow pointer cell.
     std::uint32_t pointer_size_{};
+    /// Whether all listing ranges were read before this provider exposed immutable memory to native analysis.
+    bool dynamic_branch_slots_complete_{true};
     /// Aggregate immutable memory reads observed during this request.
     mutable std::atomic<std::uint64_t> read_count_{};
     /// Requested bytes are counted without inspecting or exporting their values.
@@ -192,8 +421,6 @@ struct PcodeProviderStatistics final {
     std::uint64_t project_snapshot_hit_count{};
     /// Number of project instructions that were missing or had no p-code.
     std::uint64_t project_snapshot_miss_count{};
-    /// Number of requests rejected because candidate evidence did not include the address.
-    std::uint64_t candidate_evidence_rejected_count{};
     /// Number of fallback memory reads attempted for decoder input.
     std::uint64_t memory_read_count{};
     /// Number of fallback memory reads that failed.
@@ -204,27 +431,28 @@ struct PcodeProviderStatistics final {
     std::uint64_t decoder_success_count{};
     /// Number of decoder fallbacks that returned a failure.
     std::uint64_t decoder_failure_count{};
+    /// Number of successful fallback decodes reused from this request's bounded address cache.
+    std::uint64_t decoder_cache_hit_count{};
+    /// Number of successful fallback decodes retained when the native pass completed.
+    std::uint64_t decoder_cache_entry_count{};
+    /// Estimated bytes retained by the request-local fallback cache.
+    std::uint64_t decoder_cache_bytes{};
 };
 
-/// Adapts the core decoder contract to the native decompiler p-code provider.
+/// Adapts the core decoder contract to the native decompiler p-code provider and bounds repeated fallback decoding.
 class ContractPcodeProvider final : public recode::decompiler::PcodeProvider {
 public:
-    /// Retains canonical decoder, memory, and optional exact candidate-body evidence for one native task.
+    /// Retains canonical providers and the address space used by one native task.
     /// @param decoder Canonical instruction decoder used for missing project instructions.
     /// @param memory Immutable bytes used by decoder fallbacks and native memory reads.
     /// @param query Project snapshot used to reuse already decoded instructions.
     /// @param address_space Code address space interpreted by this provider.
-    /// @param candidate_body_ranges Exact candidate intervals guarded against unrecorded instruction starts.
-    /// @param candidate_instruction_starts Starts whose immutable decode evidence belongs to the candidate.
     ContractPcodeProvider(std::shared_ptr<const core::contracts::IPCodeDecoder> decoder,
                           std::shared_ptr<const core::contracts::IMemoryProvider> memory,
                           std::shared_ptr<const core::contracts::IProjectQuery> query,
-                          core::AddressSpaceId address_space,
-                          std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges = {},
-                          std::vector<std::uint64_t> candidate_instruction_starts = {})
+                          core::AddressSpaceId address_space)
         : decoder_(std::move(decoder)), memory_(std::move(memory)), query_(std::move(query)),
-          address_space_(std::move(address_space)), candidate_body_ranges_(std::move(candidate_body_ranges)),
-          candidate_instruction_starts_(std::move(candidate_instruction_starts)) {}
+          address_space_(std::move(address_space)) {}
 
     /// Reuses analyzed p-code and falls back to the shared Sleigh decoder for missing instructions.
     /// `address` is a code-space offset; a provider error is returned when memory access or decoding fails.
@@ -233,16 +461,15 @@ public:
     [[nodiscard]] std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError>
     decode(std::uint64_t address) const override {
         decode_request_count_.fetch_add(1U, std::memory_order_relaxed);
-        for (const auto& range : candidate_body_ranges_)
-            if (range.start <= address && address < range.end_exclusive &&
-                !std::ranges::binary_search(candidate_instruction_starts_, address)) {
-                candidate_evidence_rejected_count_.fetch_add(1U, std::memory_order_relaxed);
-                return std::unexpected(recode::decompiler::ProviderError{
-                    "Candidate decompilation requested an instruction without captured body evidence"});
-            }
+        // The first failed legacy-P-code lookup is followed by an immutable memory/SLEIGH fallback cached by address.
+        // Reuse that result before probing SQLite again; the query is revision-pinned for this complete request.
+        if (auto cached = cached_decoder_instruction(address))
+            return std::move(*cached);
         if (query_) {
-            if (auto instruction = query_->instruction_at(core::Address{address_space_, address});
-                instruction && !instruction->pcode.operations.empty()) {
+            // Compact listing chunks do not persist p-code, so ask the provider for a p-code-bearing legacy row
+            // directly instead of reconstructing a full listing Instruction before the normal memory fallback.
+            if (auto instruction = query_->instruction_with_pcode_at(core::Address{address_space_, address});
+                instruction) {
                 project_snapshot_hit_count_.fetch_add(1U, std::memory_order_relaxed);
                 core::DecodedInstruction decoded;
                 decoded.address = address;
@@ -257,6 +484,141 @@ public:
             }
             project_snapshot_miss_count_.fetch_add(1U, std::memory_order_relaxed);
         }
+        return decode_memory(address);
+    }
+
+    /// Decodes directly from immutable project memory without querying an optional project instruction snapshot.
+    /// @param address Code-space byte offset whose instruction is requested.
+    /// @return Decoded instruction or provider error when memory or the shared decoder cannot supply it.
+    [[nodiscard]] std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError>
+    decode_from_memory(std::uint64_t address) const {
+        decode_request_count_.fetch_add(1U, std::memory_order_relaxed);
+        return decode_memory(address);
+    }
+
+    /// Preserves the language selector table when project p-code crosses into the private native architecture.
+    /// @return User-op names supplied by the canonical decoder, or an empty table when unavailable.
+    [[nodiscard]] std::vector<std::string> user_operation_names() const override {
+        return decoder_ ? decoder_->user_operation_names() : std::vector<std::string>{};
+    }
+
+    /// Returns aggregate source and fallback counts after native body decoding completes.
+    /// @return A snapshot of project reuse, evidence rejection, memory read, and decoder outcomes.
+    [[nodiscard]] PcodeProviderStatistics statistics() const noexcept {
+        return PcodeProviderStatistics{
+            decode_request_count_.load(std::memory_order_relaxed),
+            project_snapshot_hit_count_.load(std::memory_order_relaxed),
+            project_snapshot_miss_count_.load(std::memory_order_relaxed),
+            memory_read_count_.load(std::memory_order_relaxed),
+            memory_read_failure_count_.load(std::memory_order_relaxed),
+            decoder_fallback_count_.load(std::memory_order_relaxed),
+            decoder_success_count_.load(std::memory_order_relaxed),
+            decoder_failure_count_.load(std::memory_order_relaxed),
+            decoder_cache_hit_count_.load(std::memory_order_relaxed),
+            decoder_cache_entry_count_.load(std::memory_order_relaxed),
+            decoder_cache_bytes_snapshot_.load(std::memory_order_relaxed),
+        };
+    }
+
+private:
+    /// Stores one decoded fallback together with its conservative heap charge for FIFO eviction.
+    struct CachedDecoderInstruction final {
+        /// Owned decoded instruction reused by later native provider passes.
+        recode::decompiler::Instruction instruction;
+        /// Estimated dynamic and container storage retained by the decoded value.
+        std::size_t estimated_bytes{};
+    };
+
+    /// Estimates nested decoder allocations before admitting one address to the fixed request-local cache.
+    /// @param decoded Successful decoder output whose dynamic storage will be retained.
+    /// @return Conservative byte estimate including container and map-node overhead.
+    [[nodiscard]] static std::size_t estimate_decoded_instruction_bytes(
+        const recode::decompiler::Instruction& decoded) noexcept {
+        std::size_t bytes = sizeof(decoded) + 128U;
+        const auto add = [&bytes](std::size_t amount) {
+            bytes = amount > std::numeric_limits<std::size_t>::max() - bytes
+                        ? std::numeric_limits<std::size_t>::max()
+                        : bytes + amount;
+        };
+        const auto add_location = [&add](const core::StorageLocation& location) {
+            add(location.space.name().capacity() + 1U);
+        };
+        add(decoded.bytes.capacity());
+        add(decoded.mnemonic.capacity() + 1U);
+        add(decoded.assembly.capacity() + 1U);
+        add(decoded.operands.capacity() * sizeof(core::DecodedOperand));
+        for (const auto& operand : decoded.operands) {
+            add(operand.text.capacity() + 1U);
+            add(operand.value_mask.capacity());
+            add(operand.objects.capacity() * sizeof(core::OperandObject));
+        }
+        add(decoded.instruction_mask.capacity());
+        add(decoded.pcode.capacity() * sizeof(core::PcodeOp));
+        for (const auto& operation : decoded.pcode) {
+            add(operation.inputs.capacity() * sizeof(core::StorageLocation));
+            for (const auto& input : operation.inputs)
+                add_location(input);
+            if (operation.output)
+                add_location(*operation.output);
+            if (operation.memory_space)
+                add(operation.memory_space->name().capacity() + 1U);
+        }
+        if (decoded.flow.target)
+            add_location(*decoded.flow.target);
+        return bytes;
+    }
+
+    /// Returns a retained fallback instruction without repeating its immutable memory read or Sleigh decode.
+    /// @param address Code-space byte offset whose successful fallback may already be cached.
+    /// @return A copied decoded instruction on a cache hit, or no value when the address was not retained.
+    [[nodiscard]] std::optional<recode::decompiler::Instruction> cached_decoder_instruction(
+        std::uint64_t address) const {
+        std::scoped_lock lock{decoder_cache_mutex_};
+        const auto found = decoder_cache_.find(address);
+        if (found == decoder_cache_.end())
+            return std::nullopt;
+        decoder_cache_hit_count_.fetch_add(1U, std::memory_order_relaxed);
+        return found->second.instruction;
+    }
+
+    /// Retains one successful fallback while keeping this provider below its explicit one-megabyte cache budget.
+    /// @param address Code-space byte offset identifying the decoded machine instruction.
+    /// @param decoded Successful decoder output normalized for the private native architecture.
+    void remember_decoder_instruction(std::uint64_t address,
+                                     const recode::decompiler::Instruction& decoded) const {
+        constexpr std::size_t maximum_cache_bytes{1U * 1024U * 1024U};
+        constexpr std::size_t maximum_cache_entries{512U};
+        const auto estimated_bytes = estimate_decoded_instruction_bytes(decoded);
+        if (estimated_bytes > maximum_cache_bytes)
+            return;
+        std::scoped_lock lock{decoder_cache_mutex_};
+        if (decoder_cache_.contains(address))
+            return;
+        while (!decoder_cache_order_.empty() &&
+               (decoder_cache_.size() >= maximum_cache_entries ||
+                decoder_cache_bytes_ > maximum_cache_bytes - estimated_bytes)) {
+            const auto oldest = decoder_cache_order_.front();
+            decoder_cache_order_.pop_front();
+            const auto found = decoder_cache_.find(oldest);
+            if (found == decoder_cache_.end())
+                continue;
+            decoder_cache_bytes_ -= found->second.estimated_bytes;
+            decoder_cache_.erase(found);
+        }
+        decoder_cache_order_.push_back(address);
+        decoder_cache_.emplace(address, CachedDecoderInstruction{decoded, estimated_bytes});
+        decoder_cache_bytes_ += estimated_bytes;
+        decoder_cache_entry_count_.fetch_add(1U, std::memory_order_relaxed);
+        decoder_cache_bytes_snapshot_.store(decoder_cache_bytes_, std::memory_order_relaxed);
+    }
+
+    /// Reads bytes and invokes the shared decoder after a project-row lookup was skipped or missed.
+    /// @param address Code-space byte offset whose instruction is requested.
+    /// @return Decoded instruction or provider error when memory or the shared decoder cannot supply it.
+    [[nodiscard]] std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError>
+    decode_memory(std::uint64_t address) const {
+        if (auto cached = cached_decoder_instruction(address))
+            return std::move(*cached);
         memory_read_count_.fetch_add(1U, std::memory_order_relaxed);
         auto bytes = memory_->read(core::Address{address_space_, address}, 16);
         if (!bytes) {
@@ -275,32 +637,9 @@ public:
         }
         decoder_success_count_.fetch_add(1U, std::memory_order_relaxed);
         normalize_memory_selectors(*decoded);
+        remember_decoder_instruction(address, *decoded);
         return *decoded;
     }
-
-    /// Preserves the language selector table when project p-code crosses into the private native architecture.
-    /// @return User-op names supplied by the canonical decoder, or an empty table when unavailable.
-    [[nodiscard]] std::vector<std::string> user_operation_names() const override {
-        return decoder_ ? decoder_->user_operation_names() : std::vector<std::string>{};
-    }
-
-    /// Returns aggregate source and fallback counts after native body decoding completes.
-    /// @return A snapshot of project reuse, evidence rejection, memory read, and decoder outcomes.
-    [[nodiscard]] PcodeProviderStatistics statistics() const noexcept {
-        return PcodeProviderStatistics{
-            decode_request_count_.load(std::memory_order_relaxed),
-            project_snapshot_hit_count_.load(std::memory_order_relaxed),
-            project_snapshot_miss_count_.load(std::memory_order_relaxed),
-            candidate_evidence_rejected_count_.load(std::memory_order_relaxed),
-            memory_read_count_.load(std::memory_order_relaxed),
-            memory_read_failure_count_.load(std::memory_order_relaxed),
-            decoder_fallback_count_.load(std::memory_order_relaxed),
-            decoder_success_count_.load(std::memory_order_relaxed),
-            decoder_failure_count_.load(std::memory_order_relaxed),
-        };
-    }
-
-private:
     /// Removes a selector tied to the shared Sleigh runtime before importing operations into a private architecture.
     static void normalize_memory_selectors(core::DecodedInstruction& decoded) {
         // The Sleigh adapter records LOAD/STORE's legacy address-space selector
@@ -316,18 +655,12 @@ private:
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::AddressSpaceId address_space_;
-    /// Exact candidate intervals containing no unrecorded instruction addresses.
-    std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges_;
-    /// Sorted instruction starts captured as immutable evidence for the candidate body.
-    std::vector<std::uint64_t> candidate_instruction_starts_;
     /// Number of p-code requests observed at this provider boundary.
     mutable std::atomic<std::uint64_t> decode_request_count_{};
     /// Number of project p-code snapshots reused without a decoder fallback.
     mutable std::atomic<std::uint64_t> project_snapshot_hit_count_{};
     /// Number of absent or p-code-empty project snapshots.
     mutable std::atomic<std::uint64_t> project_snapshot_miss_count_{};
-    /// Number of requests blocked by exact candidate instruction evidence.
-    mutable std::atomic<std::uint64_t> candidate_evidence_rejected_count_{};
     /// Number of memory reads used to seed shared-decoder fallbacks.
     mutable std::atomic<std::uint64_t> memory_read_count_{};
     /// Number of memory reads that could not provide decoder bytes.
@@ -338,7 +671,86 @@ private:
     mutable std::atomic<std::uint64_t> decoder_success_count_{};
     /// Number of shared-decoder fallbacks that failed.
     mutable std::atomic<std::uint64_t> decoder_failure_count_{};
+    /// Successful memory fallback values retained only for the lifetime of this native request.
+    mutable std::mutex decoder_cache_mutex_;
+    /// Address-indexed values bounded by both byte and entry caps below.
+    mutable std::unordered_map<std::uint64_t, CachedDecoderInstruction> decoder_cache_;
+    /// Insertion order used to release old values without turning the cache into an unbounded hot set.
+    mutable std::deque<std::uint64_t> decoder_cache_order_;
+    /// Current conservative cache charge protected by `decoder_cache_mutex_`.
+    mutable std::size_t decoder_cache_bytes_{};
+    /// Aggregate cache hits observed by this request.
+    mutable std::atomic<std::uint64_t> decoder_cache_hit_count_{};
+    /// Aggregate successful insertions observed by this request.
+    mutable std::atomic<std::uint64_t> decoder_cache_entry_count_{};
+    /// Last byte count published outside the cache lock for telemetry snapshots.
+    mutable std::atomic<std::uint64_t> decoder_cache_bytes_snapshot_{};
 };
+
+/// Bounds and retains only decoded control-transfer instructions from a function body without listing-cache rows.
+struct FunctionTransferCandidateScan final {
+    /// Decoded branch and call instructions needed by project-derived decompiler providers.
+    std::vector<core::Instruction> candidates;
+    /// Total body instructions decoded before completion or a safety bound stopped the scan.
+    std::size_t decoded_instruction_count{};
+    /// Whether every byte in every function range was decoded successfully within the configured limits.
+    bool complete{};
+};
+
+/// Decodes a bounded function body to recover only branch/call candidates when its listing query returned no rows.
+/// @param function Function snapshot whose inclusive ranges bound the fallback scan.
+/// @param pcode Provider used for direct immutable-memory decoding without project listing queries.
+/// @return Transfer candidates, total successful decodes, and whether the complete body was scanned.
+[[nodiscard]] FunctionTransferCandidateScan
+decode_function_transfer_candidates(const core::FunctionSnapshot& function,
+                                    const std::shared_ptr<ContractPcodeProvider>& pcode) {
+    FunctionTransferCandidateScan result;
+    if (!pcode || function.body.empty())
+        return result;
+
+    constexpr std::uint64_t maximum_fallback_body_bytes{2ULL * 1024ULL * 1024ULL};
+    constexpr std::size_t maximum_fallback_instructions{200'000U};
+    std::uint64_t scanned_bytes{};
+    result.complete = true;
+    for (const auto& range : function.body.ranges()) {
+        std::uint64_t address = range.start.offset;
+        for (;;) {
+            if (result.decoded_instruction_count >= maximum_fallback_instructions ||
+                scanned_bytes >= maximum_fallback_body_bytes) {
+                result.complete = false;
+                return result;
+            }
+            const auto remaining_bytes = range.end.offset - address + 1U;
+            const auto decoded = pcode->decode_from_memory(address);
+            if (!decoded || decoded->length == 0U || decoded->length > remaining_bytes) {
+                // Stop this range at the first unknown boundary, then keep independent ranges eligible for recovery.
+                result.complete = false;
+                break;
+            }
+            ++result.decoded_instruction_count;
+            scanned_bytes += decoded->length;
+            const bool has_indirect_transfer = std::ranges::any_of(decoded->pcode, [](const core::PcodeOp& operation) {
+                return operation.opcode == core::PcodeOpcode::branch_ind ||
+                       operation.opcode == core::PcodeOpcode::call_ind;
+            });
+            // Conditional direct edges must reach function discovery too: migrated snapshots may lack listing rows,
+            // and a Jcc into a known local tail helper needs that exact body available to the native flow builder.
+            const bool has_direct_transfer = decoded->flow.kind == core::FlowKind::branch ||
+                                             decoded->flow.kind == core::FlowKind::conditional_branch ||
+                                             decoded->flow.kind == core::FlowKind::call ||
+                                             decoded->flow.kind == core::FlowKind::conditional_call;
+            if (has_indirect_transfer || has_direct_transfer) {
+                const core::Address instruction_address{range.start.space, address};
+                result.candidates.push_back(
+                    core::materialize_decoded_instruction(*decoded, instruction_address));
+            }
+            if (decoded->length == remaining_bytes)
+                break;
+            address += decoded->length;
+        }
+    }
+    return result;
+}
 
 /// Counts the safety filters applied while discovering direct child bodies.
 struct FunctionDiscoveryStatistics final {
@@ -352,6 +764,8 @@ struct FunctionDiscoveryStatistics final {
     std::uint64_t child_function_missing_count{};
     /// Number of child functions with no usable body.
     std::uint64_t child_body_empty_count{};
+    /// Number of one-byte migrated children whose entry decode cannot fit the authoritative body.
+    std::uint64_t child_without_complete_instruction_count{};
     /// Number of child bodies rejected because they conflict with candidate instruction evidence.
     std::uint64_t conflicting_evidence_skipped_count{};
     /// Number of child bodies containing an indirect branch and therefore excluded.
@@ -363,6 +777,39 @@ struct FunctionDiscoveryStatistics final {
     /// Number of accepted snapshots later rejected because native half-open ranges cannot be represented.
     std::uint64_t unsafe_range_skipped_count{};
 };
+
+/// Determines whether a persisted instruction spelling names an unconditional x86 jump.
+/// The later implementation is shared with imported tail-call handling, where its full diagnostics are documented.
+[[nodiscard]] bool is_unconditional_jump_mnemonic(std::string_view mnemonic);
+
+/// Reads exact project-computed destinations for one indirect branch without guessing from instruction bytes.
+/// @param query Pinned project view that owns the persisted reference index.
+/// @param instruction Instruction whose flow metadata identifies an indirect branch.
+/// @param code_space Address space containing valid executable targets for the requesting image.
+/// @return Sorted unique in-space computed-jump targets, or the reference-query diagnostic.
+[[nodiscard]] core::Result<std::vector<core::Address>> project_computed_branch_targets(
+    const core::contracts::IProjectQuery& query, const core::Instruction& instruction,
+    const core::AddressSpaceId& code_space) {
+    std::vector<core::Address> targets;
+    // Older compact imports may preserve the `JMP` spelling and computed edges while omitting flow classification.
+    if (instruction.flow.kind != core::FlowKind::indirect_branch &&
+        !is_unconditional_jump_mnemonic(instruction.mnemonic))
+        return targets;
+    const auto references = query.references_from_checked(instruction.key.address);
+    if (!references)
+        return std::unexpected(references.error());
+    for (const auto& reference : *references) {
+        if (reference.source != instruction.key.address || !reference.target ||
+            (reference.kind != core::ReferenceKind::computed_jump &&
+             reference.kind != core::ReferenceKind::conditional_computed_jump) ||
+            reference.target->space != code_space)
+            continue;
+        targets.push_back(*reference.target);
+    }
+    std::ranges::sort(targets);
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    return targets;
+}
 
 /// Counts project-flow override decisions without emitting an event for each instruction.
 struct FlowProviderStatistics final {
@@ -378,71 +825,145 @@ struct FlowProviderStatistics final {
     std::uint64_t root_recursion_skipped_count{};
     /// Direct targets that did not resolve to a project function.
     std::uint64_t unknown_function_target_count{};
+    /// Persisted Windows CFG dispatcher edges converted into call-fixup calls.
+    std::uint64_t guard_dispatch_noop_callreturn_count{};
 };
 
-/// Supplies directly called function bodies while keeping indirect child dispatchers opaque.
+/// Supplies directly reached function bodies while keeping indirect child dispatchers opaque.
 class QueryFunctionProvider final : public recode::decompiler::FunctionProvider {
 public:
-    /// Captures the immutable query and exact root body used for bounded function discovery.
+    /// Captures immutable project facts and the decoder used when migrated instructions are not native listing rows.
     /// @param query Project view used to resolve child functions and instructions.
+    /// @param pcode Provider that decodes bounded function bytes when the query has no native listing rows.
     /// @param root Function snapshot whose body defines this decompilation's call-discovery boundary.
-    QueryFunctionProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, core::FunctionSnapshot root)
-        : query_(std::move(query)), root_(std::move(root)) {}
-
-    /// Returns direct child bodies whose bounded code can be decoded independently.
+    /// @param instruction_cache Request-local listing snapshots shared with symbol and flow providers.
+    QueryFunctionProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
+                          std::shared_ptr<ContractPcodeProvider> pcode, core::FunctionSnapshot root,
+                          std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache = {})
+        : query_(std::move(query)), pcode_(std::move(pcode)), root_(std::move(root)),
+          instruction_cache_(instruction_cache ? std::move(instruction_cache)
+                                               : std::make_shared<QueryInstructionSnapshotCache>(query_)) {}
+    /// Returns directly reached and explicitly referenced computed-branch child bodies with bounded code evidence.
+    /// @return Verified child bodies in deterministic function-entry order.
     [[nodiscard]] std::vector<recode::decompiler::FunctionDescription> functions() const override {
         if (!query_ || root_.body.empty())
             return {};
         std::map<core::Address, core::FunctionSnapshot> callees;
-        for (const auto& instruction : query_->instructions_in(root_.body)) {
+        const auto root_instructions = instruction_cache_->instructions_for(root_);
+        if (!root_instructions) {
+            // Child discovery is optional; the native body decoder can proceed without a cache-resident listing scope.
+            if (is_listing_cache_pressure(root_instructions.error()))
+                return {};
+            throw_listing_query_error("Unable to query decompiler root instructions", root_instructions.error());
+        }
+        std::vector<core::Instruction> fallback_instructions;
+        const auto& cached_root_instructions = **root_instructions;
+        const std::vector<core::Instruction>* instructions = std::addressof(cached_root_instructions);
+        if (pcode_ &&
+            (cached_root_instructions.empty() ||
+             (root_.analysis_status == "migrated" && root_.instruction_starts.empty()))) {
+            // Migrated records can preserve a body without native instruction rows; recover only bounded transfer facts.
+            fallback_instructions = decode_function_transfer_candidates(root_, pcode_).candidates;
+            if (!fallback_instructions.empty())
+                instructions = std::addressof(fallback_instructions);
+        }
+        for (const auto& instruction : *instructions) {
             if (!root_.instruction_starts.empty() &&
                 std::ranges::find(root_.instruction_starts, instruction.key.address.offset) ==
                     root_.instruction_starts.end()) {
                 instruction_evidence_excluded_count_.fetch_add(1U, std::memory_order_relaxed);
                 continue;
             }
-            if (!instruction.flow.target || instruction.flow.kind == core::FlowKind::indirect_branch ||
-                instruction.flow.kind == core::FlowKind::indirect_call || *instruction.flow.target == root_.key.entry) {
-                if (instruction.flow.kind == core::FlowKind::indirect_branch ||
-                    instruction.flow.kind == core::FlowKind::indirect_call)
+            std::vector<core::Address> targets;
+            if (instruction.flow.kind == core::FlowKind::indirect_branch ||
+                (!instruction.flow.target && is_unconditional_jump_mnemonic(instruction.mnemonic))) {
+                const auto computed_targets = project_computed_branch_targets(*query_, instruction,
+                                                                               root_.key.entry.space);
+                if (!computed_targets)
+                    throw_listing_query_error("Unable to query computed branch targets", computed_targets.error());
+                targets = std::move(*computed_targets);
+                if (targets.empty()) {
                     indirect_target_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                else if (instruction.flow.target && *instruction.flow.target == root_.key.entry)
+                    continue;
+                }
+            } else if (instruction.flow.kind == core::FlowKind::indirect_call) {
+                indirect_target_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                continue;
+            } else if (instruction.flow.target) {
+                targets.push_back(*instruction.flow.target);
+            } else {
+                continue;
+            }
+            for (const auto& target : targets) {
+                if (target == root_.key.entry) {
                     root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
+                    continue;
+                }
+                auto child = query_->function_at(target);
+                if (!child) {
+                    child_function_missing_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                if (child->body.empty()) {
+                    child_body_empty_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto child_instructions = instruction_cache_->instructions_for(*child);
+                if (!child_instructions) {
+                    // Without child evidence, no body can be safely added to the root-scoped native function database.
+                    if (is_listing_cache_pressure(child_instructions.error()))
+                        continue;
+                    throw_listing_query_error("Unable to query decompiler child instructions", child_instructions.error());
+                }
+                const auto child_ranges = child->body.ranges();
+                const bool child_is_one_byte_migrated_record =
+                    child->analysis_status == "migrated" && child_ranges.size() == 1U &&
+                    child_ranges.front().start == child->key.entry &&
+                    child_ranges.front().end == child->key.entry;
+                bool child_instruction_fits_body{};
+                if (child_is_one_byte_migrated_record && (**child_instructions).empty() && pcode_) {
+                    // A compact migration may omit a listing row while preserving executable bytes. Accept a complete
+                    // one-byte instruction, but never use the next function's bytes to complete a truncated opcode.
+                    const auto decoded_entry = pcode_->decode_from_memory(child->key.entry.offset);
+                    child_instruction_fits_body = decoded_entry && decoded_entry->length == 1U;
+                }
+                if (child_is_one_byte_migrated_record && (**child_instructions).empty() &&
+                    !child_instruction_fits_body) {
+                    child_without_complete_instruction_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                // A legacy child body that claims a different instruction inside the pinned root range cannot safely be
+                // combined with the candidate; leave that call unresolved instead of borrowing the conflicting bytes.
+                if (!root_.instruction_starts.empty() &&
+                    std::ranges::any_of(**child_instructions, [&](const auto& child_instruction) {
+                        return root_.body.contains(child_instruction.key.address) &&
+                               std::ranges::find(root_.instruction_starts, child_instruction.key.address.offset) ==
+                                   root_.instruction_starts.end();
+                    })) {
+                    conflicting_evidence_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                auto child_transfer_candidates = std::vector<core::Instruction>{};
+                if ((**child_instructions).empty() && pcode_)
+                    child_transfer_candidates = decode_function_transfer_candidates(*child, pcode_).candidates;
+                const bool child_has_indirect_dispatch =
+                    std::ranges::any_of(**child_instructions, [](const auto& candidate) {
+                        return candidate.flow.kind == core::FlowKind::indirect_branch;
+                    }) ||
+                    std::ranges::any_of(child_transfer_candidates, [](const auto& candidate) {
+                        return candidate.flow.kind == core::FlowKind::indirect_branch;
+                    });
+                if (child_has_indirect_dispatch) {
+                    indirect_dispatcher_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto [unused, inserted] = callees.try_emplace(child->key.entry, std::move(*child));
+                static_cast<void>(unused);
+                if (!inserted)
+                    duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
+                else
+                    child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
             }
-            auto child = query_->function_at(*instruction.flow.target);
-            if (!child) {
-                child_function_missing_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
-            }
-            if (child->body.empty()) {
-                child_body_empty_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
-            }
-            const auto child_instructions = query_->instructions_in(child->body);
-            // A legacy child body that claims a different instruction inside the pinned root range cannot safely be
-            // combined with the candidate; leave that call unresolved instead of borrowing the conflicting bytes.
-            if (!root_.instruction_starts.empty() &&
-                std::ranges::any_of(child_instructions, [&](const auto& child_instruction) {
-                    return root_.body.contains(child_instruction.key.address) &&
-                           std::ranges::find(root_.instruction_starts, child_instruction.key.address.offset) ==
-                               root_.instruction_starts.end();
-                })) {
-                conflicting_evidence_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
-            }
-            if (std::ranges::any_of(child_instructions, [](const auto& candidate) {
-                    return candidate.flow.kind == core::FlowKind::indirect_branch;
-                })) {
-                indirect_dispatcher_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                continue;
-            }
-            const auto [unused, inserted] = callees.try_emplace(child->key.entry, std::move(*child));
-            static_cast<void>(unused);
-            if (!inserted)
-                duplicate_target_count_.fetch_add(1U, std::memory_order_relaxed);
-            else
-                child_body_accepted_count_.fetch_add(1U, std::memory_order_relaxed);
         }
         std::vector<recode::decompiler::FunctionDescription> result;
         result.reserve(callees.size());
@@ -486,6 +1007,7 @@ public:
             root_recursion_skipped_count_.load(std::memory_order_relaxed),
             child_function_missing_count_.load(std::memory_order_relaxed),
             child_body_empty_count_.load(std::memory_order_relaxed),
+            child_without_complete_instruction_count_.load(std::memory_order_relaxed),
             conflicting_evidence_skipped_count_.load(std::memory_order_relaxed),
             indirect_dispatcher_skipped_count_.load(std::memory_order_relaxed),
             duplicate_target_count_.load(std::memory_order_relaxed),
@@ -496,7 +1018,10 @@ public:
 
 private:
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
+    std::shared_ptr<ContractPcodeProvider> pcode_;
     core::FunctionSnapshot root_;
+    /// Request-local cache that shares chunk-backed listing evidence across providers.
+    std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache_;
     /// Number of project instructions outside exact candidate instruction evidence.
     mutable std::atomic<std::uint64_t> instruction_evidence_excluded_count_{};
     /// Number of indirect call or branch targets withheld from body discovery.
@@ -507,6 +1032,8 @@ private:
     mutable std::atomic<std::uint64_t> child_function_missing_count_{};
     /// Number of child function snapshots without a non-empty body.
     mutable std::atomic<std::uint64_t> child_body_empty_count_{};
+    /// Number of unverified one-byte GZF child bodies withheld from native range recovery.
+    mutable std::atomic<std::uint64_t> child_without_complete_instruction_count_{};
     /// Number of child bodies conflicting with exact candidate evidence.
     mutable std::atomic<std::uint64_t> conflicting_evidence_skipped_count_{};
     /// Number of child bodies with unsupported indirect dispatcher branches.
@@ -531,8 +1058,12 @@ struct ImportedTailCallTarget {
 
 /// Records bounded aggregate evidence used to resolve imported tail branches for one decompilation request.
 struct ImportedTailCallEvidence final {
-    /// Recorded root instruction starts that lie within the function's exact body bounds.
+    /// Root instructions examined by the listing or bounded memory fallback.
     std::size_t root_instruction_count{};
+    /// Whether import recovery had to decode immutable bytes because the listing query supplied no usable rows.
+    bool fallback_scan_used{};
+    /// Whether the bounded fallback decoded every byte in the root body successfully.
+    bool fallback_scan_complete{};
     /// Root instructions that are indirect unconditional jumps and need target resolution.
     std::size_t candidate_jump_count{};
     /// Candidate jumps successfully decoded through the shared p-code provider.
@@ -886,14 +1417,19 @@ identify_imported_branch_calls(std::span<const core::Instruction* const> instruc
 
 /// Resolves an indirect call only when its CALLIND input is a COPY of an exact imported IAT cell.
 /// @param instruction Decoded indirect-call instruction with its ordered p-code operations.
+/// @param query Optional pinned project view used to resolve GZF references from an IAT cell to an opaque external key.
 /// @param symbols Project symbols whose imported external entries identify PE IAT slots.
 /// @param code_space Address space shared by executable code and PE import slots.
 /// @return The exact imported slot and symbol, or no value when the call target is not a direct IAT load.
 [[nodiscard]] std::optional<ImportedTailCallTarget>
 identify_imported_indirect_call(const core::DecodedInstruction& instruction,
                                 std::span<const core::Symbol> symbols,
-                                const core::AddressSpaceId& code_space) {
-    if (instruction.flow.kind != core::FlowKind::indirect_call)
+                                const core::AddressSpaceId& code_space,
+                                const core::contracts::IProjectQuery* query = nullptr) {
+    const bool has_indirect_call = std::ranges::any_of(instruction.pcode, [](const core::PcodeOp& operation) {
+        return operation.opcode == core::PcodeOpcode::call_ind;
+    });
+    if (!has_indirect_call)
         return std::nullopt;
 
     // CALLIND consumes the pointer value, not the IAT cell address. Follow only an in-instruction COPY
@@ -917,6 +1453,38 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
         });
         if (imported_symbol != symbols.end())
             return ImportedTailCallTarget{instruction.address, *imported_symbol, false};
+
+        if (query == nullptr)
+            continue;
+        // GZF keeps the import name as an opaque external symbol and may attach that identity to the call site or
+        // the loaded IAT cell. Probe both exact source rows; the retained external key must match the symbol identity.
+        const std::array reference_sources{core::Address{code_space, instruction.address},
+                                           core::Address{code_space, source->second.offset}};
+        for (const auto& reference_source : reference_sources) {
+            const auto references = query->references_from_checked(reference_source);
+            if (!references)
+                throw std::runtime_error("Unable to query imported call references: " + references.error().message);
+            for (const auto& reference : *references) {
+                // GZF external references retain an address-space key rather than a native entity id or label.
+                // Reconstruct its canonical text form so the imported symbol can supply the real API name.
+                const std::string external_identity =
+                    reference.target && reference.external
+                        ? "ghidra-key:" + hex_offset(reference.target->offset)
+                        : std::string{};
+                const auto external_symbol = std::ranges::find_if(symbols, [&](const core::Symbol& symbol) {
+                    return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
+                           !symbol.name.empty() && !symbol.external_identity.empty() &&
+                           (symbol.external_identity == reference.location_name ||
+                            symbol.external_identity == external_identity ||
+                            (reference.target_entity && *reference.target_entity == symbol.id));
+                });
+                if (external_symbol == symbols.end())
+                    continue;
+                auto resolved_symbol = *external_symbol;
+                resolved_symbol.address = core::Address{code_space, source->second.offset};
+                return ImportedTailCallTarget{instruction.address, std::move(resolved_symbol), false};
+            }
+        }
     }
     return std::nullopt;
 }
@@ -957,12 +1525,15 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
 /// @param function_no_return Whether the owning function has an authoritative no-return fact.
 /// @param terminal_instruction Optional final instruction address in the owning function body.
 /// @return True for an exact `call_return` reference or a terminal import call in a no-return function.
+/// @throws std::runtime_error If the SQLite-backed reference query fails, allowing request setup to report failure.
 [[nodiscard]] bool imported_call_is_non_returning(const core::contracts::IProjectQuery& query,
                                                   std::uint64_t call_address, std::uint64_t imported_slot,
                                                   const core::AddressSpaceId& code_space, bool function_no_return,
                                                   std::optional<std::uint64_t> terminal_instruction) {
-    const auto references = query.references_from(core::Address{code_space, call_address});
-    return imported_call_is_non_returning(references, call_address, imported_slot, code_space, function_no_return,
+    const auto references = query.references_from_checked(core::Address{code_space, call_address});
+    if (!references)
+        throw std::runtime_error("Unable to query imported call references: " + references.error().message);
+    return imported_call_is_non_returning(*references, call_address, imported_slot, code_space, function_no_return,
                                           terminal_instruction);
 }
 
@@ -978,6 +1549,52 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
     });
 }
 
+/// Owns one revision's type descriptors and direct lookup indexes shared by project decompilers.
+struct ProjectTypeSnapshot final {
+    std::map<std::string, core::DataTypeDescriptor> by_id;
+    std::map<std::string, std::string> id_by_name;
+};
+
+/// Retains the compact project symbol view needed by native decompilation for one project revision.
+struct ProjectSymbolCatalogSnapshot final {
+    /// Project-model revision that produced this immutable catalog.
+    std::uint64_t revision{};
+    /// Native code/data address space used to select relevant symbols.
+    std::string address_space;
+    /// Relevant function, global-data, and imported symbol rows from the pinned project snapshot.
+    std::vector<core::Symbol> symbols;
+    /// Import-address cells that must remain volatile even when the loader has no display name for a symbol.
+    std::vector<std::uint64_t> import_slot_addresses;
+    /// Deterministic native global descriptions precomputed from the same revision's type and data facts.
+    std::vector<recode::decompiler::SymbolDescription> named_data_symbols;
+    /// Monotonic maximum end address at each matching data-symbol index for overlap lookup.
+    std::vector<std::uint64_t> named_data_symbol_prefix_max_end;
+    /// Indices into `symbols`, sorted by function address with the strongest project name first per address.
+    std::vector<std::size_t> named_function_symbol_indices_by_address;
+    /// Exact Windows CFG dispatcher entries from function symbols.
+    std::set<std::uint64_t> guard_dispatch_function_entries;
+    /// Full project symbol count retained for aggregate telemetry.
+    std::uint64_t project_symbol_count{};
+    /// Import-provenance symbols in the full project symbol catalog.
+    std::uint64_t import_source_symbol_count{};
+    /// External-kind symbols in the full project symbol catalog.
+    std::uint64_t external_kind_symbol_count{};
+    /// External symbols whose source is the import loader.
+    std::uint64_t imported_symbol_count{};
+    /// Named imported external symbols in the selected native address space.
+    std::uint64_t same_space_import_count{};
+    /// Conservative estimated resident size used by the shared cache budget.
+    std::size_t estimated_heap_bytes{};
+};
+
+/// Identifies whether a decompiler request reused or rebuilt the shared symbol catalog.
+struct ProjectSymbolCatalogAccess final {
+    /// Immutable catalog retained for the duration of provider construction.
+    std::shared_ptr<const ProjectSymbolCatalogSnapshot> snapshot;
+    /// True only when the matching revision and address space were already cached.
+    bool cache_hit{};
+};
+
 /// Converts named project data symbols into native global symbols without assigning unsupported type identities.
 /// @param symbols Revision-pinned project symbols to consider for C output.
 /// @param data_types Canonical type descriptors used to supply declared global type and extent.
@@ -985,10 +1602,15 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
 /// @param address_space Address space used by the native decompiler for this image's global storage.
 /// @return One deterministic native data symbol per address, preferring the strongest primary project name.
 [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> project_data_symbol_descriptions(
-    std::span<const core::Symbol> symbols, std::span<const core::DataTypeDescriptor> data_types,
+    std::span<const core::Symbol> symbols, const ProjectTypeSnapshot& data_types,
     std::span<const core::DataObject> data_objects,
     const core::AddressSpaceId& address_space) {
     std::map<std::uint64_t, std::tuple<bool, std::int32_t, recode::decompiler::SymbolDescription>> selected;
+    std::map<core::Address, const core::DataObject*> data_objects_by_start;
+    for (const auto& data_object : data_objects)
+        if (data_object.range.end.space == address_space &&
+            data_object.range.end.offset >= data_object.range.start.offset)
+            data_objects_by_start.try_emplace(data_object.range.start, std::addressof(data_object));
     for (const auto& symbol : symbols) {
         // PE exports can have source `default_name` while still carrying their real export spelling; discard only
         // address-derived DAT labels so those semantic names survive into native global resolution.
@@ -1006,22 +1628,18 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
         // A typed PDB symbol carries its whole declared extent, allowing the native symbol table to map array slots.
         if (symbol.data_type) {
             description.type_name = symbol.data_type->value();
-            const auto type = std::ranges::find_if(data_types, [&](const core::DataTypeDescriptor& candidate) {
-                return candidate.id == symbol.data_type->value();
-            });
-            if (type != data_types.end())
-                description.size = type->size;
+            const auto type = data_types.by_id.find(symbol.data_type->value());
+            if (type != data_types.by_id.end())
+                description.size = type->second.size;
         }
         // Legacy project symbol events may omit type identity; reuse only an exact data object in that case.
-        const auto data_object = std::ranges::find_if(data_objects, [&](const core::DataObject& candidate) {
-            return candidate.range.start == *symbol.address && candidate.range.end.space == address_space &&
-                   candidate.range.end.offset >= candidate.range.start.offset;
-        });
-        if (data_object != data_objects.end() && description.type_name.empty()) {
-            const std::uint64_t extent = data_object->range.end.offset - data_object->range.start.offset;
+        const auto data_object = data_objects_by_start.find(*symbol.address);
+        if (data_object != data_objects_by_start.end() && description.type_name.empty()) {
+            const std::uint64_t extent =
+                data_object->second->range.end.offset - data_object->second->range.start.offset;
             if (extent < std::numeric_limits<std::uint32_t>::max())
                 description.size = static_cast<std::uint32_t>(extent + 1U);
-            description.type_name = data_object->type.value();
+            description.type_name = data_object->second->type.value();
         }
 
         // Prefer the project's primary label, then its source priority; lexical fallback keeps equal aliases deterministic.
@@ -1048,10 +1666,17 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
     return result;
 }
 
+/// Recognizes only the Windows CFG dispatcher entry and its one-byte native no-op target.
+/// @param name Project function identity recovered from the pinned symbol or function snapshot.
+/// @return True for `_guard_dispatch_icall` or `_guard_dispatch_icall_nop`, with no fuzzy matching.
+[[nodiscard]] bool is_guard_dispatch_function_name(std::string_view name) noexcept {
+    return name == "_guard_dispatch_icall" || name == "_guard_dispatch_icall_nop";
+}
+
 /// Resolves exact function entries carrying the compiler-spec CFG dispatcher identity.
 /// @param symbols Current project symbol projection used to recover compiler-spec target names.
 /// @param address_space Code address space whose exact dispatcher entries may receive the fixup.
-/// @return Sorted entry offsets whose function symbol is named `_guard_dispatch_icall`.
+/// @return Sorted entry offsets named `_guard_dispatch_icall` or `_guard_dispatch_icall_nop`.
 [[nodiscard]] std::set<std::uint64_t>
 guard_dispatch_function_entries(std::span<const core::Symbol> symbols, const core::AddressSpaceId& address_space);
 
@@ -1060,44 +1685,90 @@ class QueryImportedTailCallProvider final : public recode::decompiler::SymbolPro
 public:
     /// Captures named data and direct callees, then resolves root indirect transfers against one pinned query.
     /// @param query Project view that owns the root's instructions and PE import symbols.
-    /// @param pcode Provider that supplies persisted p-code or decodes missing evidence from the root instruction.
+    /// @param project_catalog Revision-cached symbol, data, and import facts for this native address space.
+    /// @param pcode Provider that reuses project p-code or decodes root bytes from immutable project memory.
     /// @param address_space Code/data address space used by this native x86-64 image.
     /// @param root Function snapshot whose exact body bounds restrict import resolution.
     /// @param exception_stage Bounded request-stage label updated before each project query or recovery phase.
+    /// @param instruction_cache Request-local listing snapshots shared with the function and flow providers.
     QueryImportedTailCallProvider(std::shared_ptr<const core::contracts::IProjectQuery> query,
-                                  std::shared_ptr<recode::decompiler::PcodeProvider> pcode,
+                                  std::shared_ptr<const ProjectSymbolCatalogSnapshot> project_catalog,
+                                  std::shared_ptr<ContractPcodeProvider> pcode,
                                   core::AddressSpaceId address_space, core::FunctionSnapshot root,
-                                  std::string& exception_stage)
-        : address_space_(std::move(address_space)) {
-        if (!query)
+                                  std::string& exception_stage,
+                                  std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache = {})
+        : address_space_(std::move(address_space)),
+          instruction_cache_(instruction_cache ? std::move(instruction_cache)
+                                               : std::make_shared<QueryInstructionSnapshotCache>(query)) {
+        if (!query || !project_catalog)
             return;
-        // Global names remain available even when this request has no p-code body to inspect for imports.
-        exception_stage = "imported_symbol_query";
-        const auto project_symbols = query->symbols();
-        exception_stage = "imported_cfg_symbol_selection";
-        guard_dispatch_function_entries_ = guard_dispatch_function_entries(project_symbols, address_space_);
-        exception_stage = "imported_data_object_query";
-        const auto project_data_types = query->data_types();
-        const auto project_data_objects = query->data_objects();
-        exception_stage = "imported_global_symbol_projection";
-        named_data_symbols_ = project_data_symbol_descriptions(
-            project_symbols, project_data_types, project_data_objects, address_space_);
+        // Project-wide names were paged and projected once per revision, rather than copied for every function.
+        exception_stage = "imported_symbol_catalog_reuse";
+        const auto& project_symbols = project_catalog->symbols;
+        guard_dispatch_function_entries_ = project_catalog->guard_dispatch_function_entries;
+        project_catalog_ = project_catalog;
+        evidence_.project_symbol_count = project_catalog->project_symbol_count;
+        evidence_.import_source_symbol_count = project_catalog->import_source_symbol_count;
+        evidence_.external_kind_symbol_count = project_catalog->external_kind_symbol_count;
+        evidence_.imported_symbol_count = project_catalog->imported_symbol_count;
+        evidence_.same_space_import_count = project_catalog->same_space_import_count;
         // Keep this owned snapshot alive while the pointer view feeds direct-callee and import analysis below.
         // The project query returns instructions by value, so keeping its temporary inside the body query block
         // would leave every pointer dangling before either recovery pass inspects it.
-        std::vector<core::Instruction> root_body_instructions;
+        std::shared_ptr<const std::vector<core::Instruction>> root_body_instructions =
+            std::make_shared<const std::vector<core::Instruction>>();
         std::vector<const core::Instruction*> scoped_instructions;
+        std::size_t root_instruction_count{};
         if (!root.body.empty()) {
             exception_stage = "imported_root_instruction_query";
-            root_body_instructions = query->instructions_in(root.body);
-            for (const auto& instruction : root_body_instructions) {
+            const auto root_instruction_result = instruction_cache_->instructions_for(root);
+            if (root_instruction_result) {
+                root_body_instructions = *root_instruction_result;
+            } else if (!is_listing_cache_pressure(root_instruction_result.error())) {
+                throw_listing_query_error("Unable to query imported-root instructions", root_instruction_result.error());
+            }
+            for (const auto& instruction : *root_body_instructions) {
                 if (!root.instruction_starts.empty() &&
                     std::ranges::find(root.instruction_starts, instruction.key.address.offset) ==
                         root.instruction_starts.end())
                     continue;
                 scoped_instructions.push_back(std::addressof(instruction));
             }
+            root_instruction_count = scoped_instructions.size();
+            const auto short_body_length = small_function_body_length(root);
+            const bool migrated_instruction_boundaries_missing =
+                root.analysis_status == "migrated" && root.instruction_starts.empty();
+            const bool transient_starts_are_missing =
+                !root.instruction_starts.empty() &&
+                std::ranges::any_of(root.instruction_starts, [&](std::uint64_t expected_start) {
+                    return std::ranges::none_of(scoped_instructions, [&](const core::Instruction* instruction) {
+                        return instruction->key.address.offset == expected_start;
+                    });
+                });
+            const bool listing_has_control_transfer = std::ranges::any_of(
+                scoped_instructions, [](const core::Instruction* instruction) {
+                    return instruction->flow.kind != core::FlowKind::none;
+                });
+            // A short body with only an ordinary instruction can be a partial cache-backed listing; decode its bounded
+            // immutable bytes so an omitted import jump is not mistaken for a complete root.
+            if (pcode && (scoped_instructions.empty() || migrated_instruction_boundaries_missing ||
+                          transient_starts_are_missing ||
+                          (short_body_length && !listing_has_control_transfer))) {
+                exception_stage = "imported_root_transfer_scan_fallback";
+                auto transfer_scan = decode_function_transfer_candidates(root, pcode);
+                evidence_.fallback_scan_used = true;
+                evidence_.fallback_scan_complete = transfer_scan.complete;
+                root_instruction_count = transfer_scan.decoded_instruction_count;
+                if (!transfer_scan.candidates.empty()) {
+                    fallback_transfer_candidates_ = std::move(transfer_scan.candidates);
+                    scoped_instructions.clear();
+                    scoped_instructions.reserve(fallback_transfer_candidates_.size());
+                    for (const auto& instruction : fallback_transfer_candidates_)
+                        scoped_instructions.push_back(std::addressof(instruction));
+                }
+            }
         }
+        evidence_.root_instruction_count = root_instruction_count;
         if (!pcode || scoped_instructions.empty()) {
             exception_stage = "imported_direct_callee_projection";
             direct_callee_symbols_ = direct_callee_symbol_descriptions(
@@ -1106,7 +1777,7 @@ public:
                 [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
                 [&](core::Address target) {
                     if (auto identity = project_function_identity_symbol_description(
-                            query->legacy_function_at(target), target))
+                            query->function_at(target), target))
                         return identity;
                     return project_function_symbol_description(project_symbols, target);
                 });
@@ -1135,16 +1806,21 @@ public:
             [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); },
             [&](core::Address target) {
                 if (auto identity =
-                        project_function_identity_symbol_description(query->legacy_function_at(target), target))
+                        project_function_identity_symbol_description(query->function_at(target), target))
                     return identity;
                 return project_function_symbol_description(project_symbols, target);
             });
-        evidence_.root_instruction_count = scoped_instructions.size();
         const std::optional<std::uint64_t> terminal_instruction =
             scoped_instructions.empty()
                 ? std::nullopt
                 : std::optional<std::uint64_t>{scoped_instructions.back()->key.address.offset};
-        if (scoped_instructions.size() == 1U) {
+        const auto short_body_length = small_function_body_length(root);
+        bool exact_single_instruction_root{};
+        if (short_body_length) {
+            const auto entry_decode = pcode->decode_from_memory(root.key.entry.offset);
+            exact_single_instruction_root = entry_decode && entry_decode->length == *short_body_length;
+        }
+        if (exact_single_instruction_root && scoped_instructions.size() == 1U) {
             const auto& instruction = *scoped_instructions.front();
             // The root signature is a valid import ABI only for a one-instruction IAT wrapper. Larger routines
             // preserve their independently recovered inputs instead of borrowing the export's prototype.
@@ -1170,35 +1846,44 @@ public:
         // Multi-instruction CRT wrappers can end one control-flow arm in a BRANCHIND to a Windows API import.
         // Their own PDB signature must not replace that target's API prototype, so keep these sites separate from
         // one-instruction wrappers whose exact function signature defines the forwarded tail-call ABI.
-        if (scoped_instructions.size() > 1U) {
+        if (!exact_single_instruction_root) {
             branch_calls_ = identify_imported_branch_calls(
                 std::span<const core::Instruction* const>{scoped_instructions}, project_symbols, address_space_,
                 [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); });
         }
 
-        // A regular CALLIND can be named without borrowing an ABI: exact CALLIND <- COPY(IAT slot) evidence
-        // identifies the export, while a persisted callreturn reference independently supplies no-return status.
+        // Some compact snapshots preserve CALL mnemonics and p-code without their flow enum, so select candidates by
+        // both exact listing flow and the assembly spelling before inspecting for a CALLIND operation.
         for (const auto* instruction : scoped_instructions) {
-            if (instruction->flow.kind != core::FlowKind::indirect_call)
+            if (instruction->flow.kind != core::FlowKind::indirect_call &&
+                !instruction->mnemonic.starts_with("CALL") && !instruction->mnemonic.starts_with("call"))
                 continue;
             exception_stage = "imported_indirect_call_decode";
             const auto* decoded = decoded_instruction_at(*instruction);
             if (decoded == nullptr)
                 continue;
-            auto target = identify_imported_indirect_call(*decoded, project_symbols, address_space_);
+            auto target = identify_imported_indirect_call(*decoded, project_symbols, address_space_, query.get());
             if (!target)
                 continue;
             exception_stage = "imported_no_return_reference_query";
-            target->no_return = imported_call_is_non_returning(
+            // Windows ExitProcess has a stable no-return contract even when GZF omitted a call-return override and
+            // the function body includes padding or an unreachable trailing instruction after its terminal call.
+            target->no_return = target->imported_symbol.name == "ExitProcess" || imported_call_is_non_returning(
                 *query, instruction->key.address.offset, target->imported_symbol.address->offset, address_space_,
                 root.no_return, terminal_instruction);
             indirect_calls_.push_back(std::move(*target));
         }
+        // The candidate scanners count only their relevant catalog view; keep the original project-wide evidence.
+        evidence_.project_symbol_count = project_catalog->project_symbol_count;
+        evidence_.import_source_symbol_count = project_catalog->import_source_symbol_count;
+        evidence_.external_kind_symbol_count = project_catalog->external_kind_symbol_count;
+        evidence_.imported_symbol_count = project_catalog->imported_symbol_count;
+        evidence_.same_space_import_count = project_catalog->same_space_import_count;
     }
 
-    /// Returns a provider-owned identity at a direct callee or verified import slot.
+    /// Returns a provider-owned identity at a direct callee, project function entry, or named global.
     /// @param address Native data-space offset queried by the function loader.
-    /// @return A named function or data symbol, or no symbol for unrelated addresses.
+    /// @return A named project function/global or verified import, or no symbol for unrelated addresses.
     [[nodiscard]] std::optional<recode::decompiler::SymbolDescription>
     symbol_at(std::uint64_t address) const override {
         const auto target = target_at(address);
@@ -1221,11 +1906,30 @@ public:
                              });
         if (direct_callee != direct_callee_symbols_.end() && direct_callee->address == address)
             return *direct_callee;
-        const auto data_symbol = std::lower_bound(named_data_symbols_.begin(), named_data_symbols_.end(), address,
+        if (!project_catalog_)
+            return std::nullopt;
+        const auto& function_indices = project_catalog_->named_function_symbol_indices_by_address;
+        const auto& project_symbols = project_catalog_->symbols;
+        const auto project_function = std::lower_bound(
+            function_indices.begin(), function_indices.end(), address,
+            [&](std::size_t symbol_index, std::uint64_t requested_address) {
+                return project_symbols[symbol_index].address->offset < requested_address;
+            });
+        if (project_function != function_indices.end()) {
+            const core::Symbol& symbol = project_symbols[*project_function];
+            if (symbol.address->offset == address)
+                return recode::decompiler::SymbolDescription{.address = address,
+                                                              .name = symbol.name,
+                                                              .namespace_name = symbol.namespace_name,
+                                                              .kind = recode::decompiler::SymbolKind::function,
+                                                              .space = address_space_.name()};
+        }
+        const auto& named_data_symbols = project_catalog_->named_data_symbols;
+        const auto data_symbol = std::lower_bound(named_data_symbols.begin(), named_data_symbols.end(), address,
                                                   [](const auto& candidate, std::uint64_t requested_address) {
                                                       return candidate.address < requested_address;
                                                   });
-        return data_symbol == named_data_symbols_.end() || data_symbol->address != address
+        return data_symbol == named_data_symbols.end() || data_symbol->address != address
                    ? std::nullopt
                    : std::optional{*data_symbol};
     }
@@ -1233,34 +1937,102 @@ public:
     /// Returns names for project data, direct callees, and verified import targets.
     /// @return Address-ordered native symbols captured from the pinned project query and root call edges.
     [[nodiscard]] std::vector<recode::decompiler::SymbolDescription> symbols() const override {
-        std::vector<recode::decompiler::SymbolDescription> result = named_data_symbols_;
-        std::set<std::uint64_t> seen_slots;
-        for (const auto& direct_callee : direct_callee_symbols_) {
-            seen_slots.insert(direct_callee.address);
-            result.push_back(direct_callee);
-        }
-        for (const auto& target : targets_) {
-            if (!target.imported_symbol.address ||
-                !seen_slots.insert(target.imported_symbol.address->offset).second)
-                continue;
-            result.push_back(function_symbol(target));
-        }
-        for (const auto& target : indirect_calls_) {
-            if (!target.imported_symbol.address ||
-                !seen_slots.insert(target.imported_symbol.address->offset).second)
-                continue;
-            result.push_back(function_symbol(target));
-        }
-        for (const auto& target : branch_calls_) {
-            if (!target.imported_symbol.address ||
-                !seen_slots.insert(target.imported_symbol.address->offset).second)
-                continue;
-            result.push_back(function_symbol(target));
-        }
+        std::vector<recode::decompiler::SymbolDescription> result;
+        if (project_catalog_)
+            result = project_catalog_->named_data_symbols;
+        append_function_symbols(result);
         std::ranges::sort(result, [](const auto& left, const auto& right) {
             return std::tie(left.address, left.kind, left.name) < std::tie(right.address, right.kind, right.name);
         });
         return result;
+    }
+
+    /// Selects project globals by P-code storage and address-constant evidence for one native request.
+    /// @param accesses Inclusive accesses plus constants whose final memory space is computed indirectly.
+    /// @return Relevant data symbols and all direct/imported function symbols in stable address order.
+    [[nodiscard]] std::vector<recode::decompiler::SymbolDescription>
+    symbols_for_data_accesses(std::span<const recode::decompiler::DataAccessDescription> accesses) const override {
+        using Access = recode::decompiler::DataAccessDescription;
+        std::vector<Access> sorted_accesses;
+        sorted_accesses.reserve(accesses.size());
+        for (const Access& access : accesses) {
+            if ((!access.space.empty() || access.address_space_unresolved) && access.last >= access.first)
+                sorted_accesses.push_back(access);
+        }
+        std::ranges::sort(sorted_accesses, [](const Access& left, const Access& right) {
+            return std::tie(left.address_space_unresolved, left.space, left.first, left.last) <
+                   std::tie(right.address_space_unresolved, right.space, right.first, right.last);
+        });
+
+        // Merging adjacent P-code ranges prevents repeated index probes when adjacent varnodes touch one object.
+        std::vector<Access> normalized_accesses;
+        normalized_accesses.reserve(sorted_accesses.size());
+        for (const Access& access : sorted_accesses) {
+            if (!normalized_accesses.empty()) {
+                Access& previous = normalized_accesses.back();
+                const bool adjacent_or_overlapping =
+                    previous.last == std::numeric_limits<std::uint64_t>::max() || access.first <= previous.last + 1U;
+                if (previous.address_space_unresolved == access.address_space_unresolved &&
+                    previous.space == access.space && adjacent_or_overlapping) {
+                    previous.last = std::max(previous.last, access.last);
+                    continue;
+                }
+            }
+            normalized_accesses.push_back(access);
+        }
+
+        static const std::vector<recode::decompiler::SymbolDescription> empty_symbols;
+        static const std::vector<std::uint64_t> empty_prefix;
+        const auto& data_symbols = project_catalog_ ? project_catalog_->named_data_symbols : empty_symbols;
+        const auto& prefix_max_end = project_catalog_ ? project_catalog_->named_data_symbol_prefix_max_end : empty_prefix;
+        std::vector<std::size_t> matching_data_indices;
+        for (const Access& access : normalized_accesses) {
+            if (data_symbols.empty())
+                break;
+            const auto first_candidate = prefix_max_end.size() == data_symbols.size()
+                                             ? static_cast<std::size_t>(std::distance(
+                                                   prefix_max_end.begin(),
+                                                   std::lower_bound(prefix_max_end.begin(), prefix_max_end.end(),
+                                                                    access.first)))
+                                             : 0U;
+            for (std::size_t index = first_candidate; index < data_symbols.size(); ++index) {
+                const auto& symbol = data_symbols[index];
+                if (symbol.address > access.last)
+                    break;
+                const bool matching_space = access.address_space_unresolved
+                                                ? symbol.space == address_space_.name()
+                                                : symbol.space == access.space;
+                if (!matching_space)
+                    continue;
+                const std::uint64_t extent =
+                    symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
+                const std::uint64_t symbol_last = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
+                                                      ? std::numeric_limits<std::uint64_t>::max()
+                                                      : symbol.address + extent;
+                if (symbol_last >= access.first)
+                    matching_data_indices.push_back(index);
+            }
+        }
+        std::ranges::sort(matching_data_indices);
+        matching_data_indices.erase(std::unique(matching_data_indices.begin(), matching_data_indices.end()),
+                                    matching_data_indices.end());
+
+        std::vector<recode::decompiler::SymbolDescription> result;
+        result.reserve(matching_data_indices.size() + direct_callee_symbols_.size() + targets_.size() +
+                       indirect_calls_.size() + branch_calls_.size());
+        for (const std::size_t index : matching_data_indices)
+            result.push_back(data_symbols[index]);
+        append_function_symbols(result);
+        std::ranges::sort(result, [](const auto& left, const auto& right) {
+            return std::tie(left.address, left.kind, left.name) < std::tie(right.address, right.kind, right.name);
+        });
+        return result;
+    }
+
+    /// Returns how many semantic globals are retained by the shared project revision catalog.
+    /// @return Number of named data symbols available to access-scoped lookup.
+    [[nodiscard]] std::size_t named_data_symbol_count() const noexcept {
+        return project_catalog_ ? project_catalog_->named_data_symbols.size() : 0U;
     }
 
     /// Returns how many distinct named direct callees were captured from the root body.
@@ -1269,20 +2041,14 @@ public:
         return direct_callee_symbols_.size();
     }
 
-    /// Returns the bounded number of named project globals supplied to this native decompilation.
-    /// @return Count of address-resolved semantic data symbols captured from the query.
-    [[nodiscard]] std::size_t named_data_symbol_count() const noexcept {
-        return named_data_symbols_.size();
-    }
-
     /// Checks the request's pinned symbol snapshot for one exact Windows CFG dispatcher entry.
     /// @param address Native code-space offset queried by the prototype provider.
-    /// @return True only when the project symbol snapshot names this exact function `_guard_dispatch_icall`.
+    /// @return True only for an exact CFG dispatcher or its named one-byte no-op target.
     [[nodiscard]] bool is_guard_dispatch_target(std::uint64_t address) const noexcept {
         return guard_dispatch_function_entries_.contains(address) ||
                std::ranges::any_of(direct_callee_symbols_, [&](const auto& symbol) {
                    return symbol.address == address && symbol.space == address_space_.name() &&
-                          symbol.name == "_guard_dispatch_icall";
+                          is_guard_dispatch_function_name(symbol.name);
                });
     }
 
@@ -1361,7 +2127,33 @@ public:
         return evidence_;
     }
 
+    /// Returns branch and call instructions recovered from immutable bytes when listing evidence was unavailable.
+    /// @return Stable root-scoped candidates that can also prove direct tail-call flow overrides.
+    [[nodiscard]] std::span<const core::Instruction> fallback_transfer_candidates() const noexcept {
+        return fallback_transfer_candidates_;
+    }
 private:
+    /// Appends direct and imported function identities while suppressing duplicate import slots.
+    /// @param result Output vector receiving all request-owned function symbols.
+    void append_function_symbols(std::vector<recode::decompiler::SymbolDescription>& result) const {
+        std::set<std::uint64_t> seen_slots;
+        for (const auto& direct_callee : direct_callee_symbols_) {
+            seen_slots.insert(direct_callee.address);
+            result.push_back(direct_callee);
+        }
+        const auto append_import = [&](const ImportedTailCallTarget& target) {
+            if (!target.imported_symbol.address || !seen_slots.insert(target.imported_symbol.address->offset).second)
+                return;
+            result.push_back(function_symbol(target));
+        };
+        for (const auto& target : targets_)
+            append_import(target);
+        for (const auto& target : indirect_calls_)
+            append_import(target);
+        for (const auto& target : branch_calls_)
+            append_import(target);
+    }
+
     /// Converts a PE import identity into the unqualified external function name expected in C output.
     /// @param target Verified call-site/IAT relation supplying the imported symbol name and slot.
     /// @return Native function symbol description keyed by the IAT slot address.
@@ -1383,20 +2175,18 @@ private:
     std::vector<ImportedTailCallTarget> indirect_calls_;
     /// Internal imported BRANCHIND transfers whose call ABI must come from the API, not the root function.
     std::vector<ImportedTailCallTarget> branch_calls_;
+    /// Decoded root transfer candidates retained for flow-provider direct-tail resolution.
+    std::vector<core::Instruction> fallback_transfer_candidates_;
+    /// Pins request-local listing pages reused by the function and flow providers.
+    std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache_;
     /// Named project functions reached through direct calls, even when their bodies are excluded from native flow.
     std::vector<recode::decompiler::SymbolDescription> direct_callee_symbols_;
-    /// Selected named project globals retained so native C output can use PDB, analysis, and user names.
-    std::vector<recode::decompiler::SymbolDescription> named_data_symbols_;
+    /// Pins the shared global symbol index for the same SQLite revision used by the rest of this request.
+    std::shared_ptr<const ProjectSymbolCatalogSnapshot> project_catalog_;
     /// Exact CFG dispatcher identities derived from the same pinned project symbol query, avoiding another full copy.
     std::set<std::uint64_t> guard_dispatch_function_entries_;
     /// Aggregate evidence retained to make failed import matches diagnosable without logging binary contents.
     ImportedTailCallEvidence evidence_;
-};
-
-/// Owns one revision's type descriptors and direct lookup indexes, built once and shared read-only by requests.
-struct ProjectTypeSnapshot final {
-    std::map<std::string, core::DataTypeDescriptor> by_id;
-    std::map<std::string, std::string> id_by_name;
 };
 
 /// Converts projected canonical data types into the provider descriptions used by native decompilation.
@@ -1507,9 +2297,11 @@ private:
         result.element_type = source.element_type;
         result.element_count = source.element_count;
         result.declaration = source.declaration;
-        // CodeView records carry authoritative member offsets and sizeof values, including packed layouts that do
-        // not match this host compiler's natural tail padding.
-        result.explicit_layout = source.source_archive == "PDB Universal" &&
+        // CodeView and Ghidra migration records both carry authoritative member offsets and sizeof values, including
+        // packed layouts that do not match this host compiler's natural member or tail padding.
+        const bool has_authoritative_member_layout = source.source_archive == "PDB Universal" ||
+                                                     source.source_archive == "ghidra.gzf";
+        result.explicit_layout = has_authoritative_member_layout &&
                                  source.kind == core::DataTypeKind::structure;
         // PDB flattening can expose anonymous-union alternatives as overlapping structure members; native TypeStruct
         // cannot represent that shape without inventing a false field identity for the shared storage.
@@ -1543,7 +2335,17 @@ private:
         }
         std::uint32_t ordinary_field_count = 0;
         if (!has_unrepresentable_overlay) {
-            for (const auto& field : source.fields) {
+            for (std::size_t field_index = 0U; field_index < source.fields.size(); ++field_index) {
+                const auto& field = source.fields[field_index];
+                // Ghidra uses a final zero-length array at sizeof(struct) for variable-length records such as
+                // RTTI TypeDescriptor::name. It has no bytes inside the descriptor itself, so omit only this exact
+                // flexible-member shape from the native provider while retaining the original field in the project.
+                const bool gzf_flexible_tail = source.source_archive == "ghidra.gzf" &&
+                                               source.kind == core::DataTypeKind::structure &&
+                                               field.length == 0U && field.bit_size == 0U &&
+                                               field.offset == source.size && field_index + 1U == source.fields.size();
+                if (gzf_flexible_tail)
+                    continue;
                 if (field.bit_size != 0) {
                     result.explicit_bitfield_layout = true;
                     result.bitfields.push_back({field.name, field.type_id, field.bit_size, ordinary_field_count,
@@ -1607,15 +2409,16 @@ private:
     recode::decompiler::CallFixupDescription fixup_;
 };
 
-/// Selects exact code entries named by the Windows CFG dispatcher symbol, including labels absent from function rows.
+/// Selects exact Windows CFG dispatcher entries, including the one-byte no-op target and labels without function rows.
 /// @param symbols Current project symbol projection used to recover compiler-spec target names.
 /// @param address_space Code address space whose exact dispatcher entries may receive the fixup.
-/// @return Sorted entry offsets whose function symbol is named `_guard_dispatch_icall`.
+/// @return Sorted entry offsets named `_guard_dispatch_icall` or `_guard_dispatch_icall_nop`.
 [[nodiscard]] std::set<std::uint64_t>
 guard_dispatch_function_entries(std::span<const core::Symbol> symbols, const core::AddressSpaceId& address_space) {
     std::set<std::uint64_t> entries;
     for (const auto& symbol : symbols) {
-        if (symbol.kind != core::SymbolKind::function || symbol.name != "_guard_dispatch_icall" || !symbol.address ||
+        if (symbol.kind != core::SymbolKind::function || !is_guard_dispatch_function_name(symbol.name) ||
+            !symbol.address ||
             symbol.address->space != address_space)
             continue;
         entries.insert(symbol.address->offset);
@@ -1781,7 +2584,7 @@ public:
         // the native external placeholder in that case, while keeping its inferred forwarded arguments variadic.
         const bool is_guard_dispatch_target =
             guard_dispatch_fixup_enabled_ &&
-            ((found && found->name == "_guard_dispatch_icall") ||
+            ((found && is_guard_dispatch_function_name(found->name)) ||
              (imported_tail_calls_ && imported_tail_calls_->is_guard_dispatch_target(address)));
         const core::Symbol* imported_symbol = imported_call ? std::addressof(imported_call->imported_symbol)
                                       : imported_branch_call ? std::addressof(imported_branch_call->imported_symbol)
@@ -2144,6 +2947,8 @@ struct IndexedTailDispatchEvidence {
     std::size_t target_function_count{};
     /// Whether every unique target passed the returning-function and ABI checks.
     bool complete_compatible_targets{};
+    /// Exact slot order, including repeated destinations, used to restore selector arms in the second native pass.
+    std::optional<recode::decompiler::JumpTableDescription> verified_table;
 };
 
 /// Finds the reaching p-code definition of a value and checks whether it depends on one exact source varnode.
@@ -2284,6 +3089,7 @@ struct IndexedTailDispatchEvidence {
 /// @param root Function whose first pass emitted the table-consuming indirect jump.
 /// @param instructions First-pass root instructions used to establish table base, index mask, and data flow.
 /// @param code_space Address space containing both the table destinations and function bodies.
+/// @param fallback_transfer_candidates Bounded decoded transfers used when migrated snapshots have no listing rows.
 /// @param pointer_size Pointer width in bytes; table decoding rejects widths unsupported by this reader.
 /// @param evidence Bounded recognition and resolution stages recorded for request telemetry.
 /// @return Complete compatible target functions, or an empty set when any table fact is incomplete or unsafe.
@@ -2291,7 +3097,8 @@ struct IndexedTailDispatchEvidence {
     const std::shared_ptr<const core::contracts::IProjectQuery>& query,
     const std::shared_ptr<const recode::decompiler::MemoryProvider>& memory, const core::FunctionSnapshot& root,
     std::span<const recode::decompiler::Instruction> instructions, const core::AddressSpaceId& code_space,
-    std::uint32_t pointer_size, IndexedTailDispatchEvidence& evidence) {
+    std::span<const core::Instruction> fallback_transfer_candidates, std::uint32_t pointer_size,
+    IndexedTailDispatchEvidence& evidence) {
     std::vector<core::FunctionSnapshot> result;
     if (!query || !memory || pointer_size == 0U || pointer_size > sizeof(std::uint64_t))
         return result;
@@ -2312,6 +3119,14 @@ struct IndexedTailDispatchEvidence {
 
     const core::Address branch_address{code_space, table->branch_address};
     auto instruction = query->instruction_at(branch_address);
+    if (!instruction) {
+        const auto fallback_instruction = std::ranges::find(
+            fallback_transfer_candidates, branch_address, [](const core::Instruction& candidate) {
+                return candidate.key.address;
+            });
+        if (fallback_instruction != fallback_transfer_candidates.end())
+            instruction = *fallback_instruction;
+    }
     if (!instruction)
         return result;
     evidence.branch_instruction_found = true;
@@ -2322,10 +3137,15 @@ struct IndexedTailDispatchEvidence {
         instruction->mnemonic = table->branch_mnemonic;
     std::vector<core::Reference> references;
     std::set<std::uint64_t> target_entries;
+    std::vector<std::uint64_t> ordered_target_entries;
+    ordered_target_entries.reserve(table->entry_count);
     for (std::size_t index = 0; index < table->entry_count; ++index) {
         std::uint64_t target_entry{};
         for (std::size_t byte = 0; byte < pointer_size; ++byte)
             target_entry |= static_cast<std::uint64_t>((*bytes)[index * pointer_size + byte]) << (byte * 8U);
+        // Keep every selector slot in the override; duplicate destinations are distinct cases even though function
+        // validation and child-body expansion operate on the unique destination set below.
+        ordered_target_entries.push_back(target_entry);
         if (!target_entries.insert(target_entry).second)
             continue;
         core::Reference reference;
@@ -2339,8 +3159,12 @@ struct IndexedTailDispatchEvidence {
     evidence.target_function_count = result.size();
     evidence.complete_compatible_targets =
         has_compatible_indirect_tail_targets(root, *instruction, references, result, code_space);
-    if (!evidence.complete_compatible_targets)
+    if (!evidence.complete_compatible_targets) {
         result.clear();
+    } else {
+        evidence.verified_table = recode::decompiler::JumpTableDescription{
+            table->branch_address, std::move(ordered_target_entries), std::nullopt, 0U, 0U};
+    }
     return result;
 }
 
@@ -2349,6 +3173,23 @@ struct IndexedTailDispatchEvidence {
 /// @return True only for an unconditional direct branch, which is the sole direct transfer treated as a tail call.
 [[nodiscard]] bool can_apply_direct_tail_call_override(core::FlowKind kind) noexcept {
     return kind == core::FlowKind::branch;
+}
+
+/// Identifies the CFG no-op thunk whose computed branch should use the registered Windows call-fixup.
+/// @param function Project function snapshot reached by one persisted computed-jump edge.
+/// @return True only for the exact `_guard_dispatch_icall_nop` target identity.
+[[nodiscard]] bool is_guard_dispatch_noop_function(const core::FunctionSnapshot& function) noexcept {
+    return function.name == "_guard_dispatch_icall_nop";
+}
+
+/// Checks whether an indirect JMP is the CFG no-op thunk's computed transfer.
+/// @param instruction Persisted transfer whose native flow is considered for conversion.
+/// @param target Function snapshot resolved at the exact computed destination.
+/// @return True only for an unconditional indirect JMP to `_guard_dispatch_icall_nop`.
+[[nodiscard]] bool is_guard_dispatch_noop_transfer(const core::Instruction& instruction,
+                                                   const core::FunctionSnapshot& target) noexcept {
+    return instruction.flow.kind == core::FlowKind::indirect_branch &&
+           is_unconditional_jump_mnemonic(instruction.mnemonic) && is_guard_dispatch_noop_function(target);
 }
 
 /// Supplies root-scoped CALL_RETURN overrides for exact unconditional tail transfers and verified IAT tail jumps.
@@ -2361,13 +3202,26 @@ public:
     /// @param address_space Code address space interpreted by native decompiler providers.
     /// @param root Function snapshot whose body determines the in-scope flow overrides.
     /// @param imported_tail_calls Root-bounded mappings from indirect jump sites to exact PE import slots.
+    /// @param instruction_cache Request-local listing snapshots shared with the symbol and function providers.
+    /// @param guard_dispatch_fixup_enabled Whether this request registered the Windows x64 dispatcher call-fixup.
     QueryFlowProvider(std::shared_ptr<const core::contracts::IProjectQuery> query, core::AddressSpaceId address_space,
                       core::FunctionSnapshot root,
-                      std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls = {})
+                      std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls = {},
+                      std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache = {},
+                      bool guard_dispatch_fixup_enabled = false)
         : query_(std::move(query)), address_space_(std::move(address_space)), root_(std::move(root)),
-          imported_tail_calls_(std::move(imported_tail_calls)) {}
+          imported_tail_calls_(std::move(imported_tail_calls)),
+          instruction_cache_(instruction_cache ? std::move(instruction_cache)
+                                               : std::make_shared<QueryInstructionSnapshotCache>(query_)),
+          guard_dispatch_fixup_enabled_(guard_dispatch_fixup_enabled) {}
 
-    /// Returns call flow corrections for unconditional direct tails and exact imported tail-jump targets.
+    /// Replaces a deduplicated imported-reference table with a complete, bounds-checked selector slot sequence.
+    /// @param table Verified table recovered from bounded p-code and project memory for the captured root.
+    void set_verified_jump_table(recode::decompiler::JumpTableDescription table) {
+        verified_jump_table_ = std::move(table);
+    }
+
+    /// Returns call corrections and persisted computed-jump tables for one exact function body.
     /// @param address Function entry queried by the native flow loader.
     /// @return Root-scoped call targets and CALL_RETURN overrides, or no value when none apply.
     [[nodiscard]] std::optional<recode::decompiler::FlowDescription> flow_at(std::uint64_t address) const override {
@@ -2379,23 +3233,26 @@ public:
             return std::nullopt;
         recode::decompiler::FlowDescription description;
         if (query_) {
-            for (const auto& instruction : query_->instructions_in(root->body)) {
+            const auto root_instructions = instruction_cache_->instructions_for(*root);
+            if (!root_instructions && !is_listing_cache_pressure(root_instructions.error()))
+                throw_listing_query_error("Unable to query decompiler flow instructions", root_instructions.error());
+            const auto consider_direct_tail = [&](const core::Instruction& instruction) {
                 if (instruction.flow.kind == core::FlowKind::indirect_branch ||
                     instruction.flow.kind == core::FlowKind::indirect_call) {
                     indirect_transfer_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                    continue;
+                    return;
                 }
                 // Preserve Jcc as a conditional edge even when its destination is another function entry.
                 if (!can_apply_direct_tail_call_override(instruction.flow.kind))
-                    continue;
+                    return;
                 direct_jump_candidate_count_.fetch_add(1U, std::memory_order_relaxed);
                 if (!instruction.flow.target) {
                     missing_target_count_.fetch_add(1U, std::memory_order_relaxed);
-                    continue;
+                    return;
                 }
                 if (*instruction.flow.target == root->key.entry) {
                     root_recursion_skipped_count_.fetch_add(1U, std::memory_order_relaxed);
-                    continue;
+                    return;
                 }
                 if (query_->function_at(*instruction.flow.target)) {
                     description.flow_overrides.push_back(
@@ -2403,6 +3260,61 @@ public:
                     accepted_override_count_.fetch_add(1U, std::memory_order_relaxed);
                 } else {
                     unknown_function_target_count_.fetch_add(1U, std::memory_order_relaxed);
+                }
+            };
+            const auto append_computed_branch = [&](const core::Instruction& instruction,
+                                                    const std::vector<core::Address>& targets) {
+                if (guard_dispatch_fixup_enabled_ && targets.size() == 1U) {
+                    const auto target = query_->function_at(targets.front());
+                    if (target && is_guard_dispatch_noop_transfer(instruction, *target)) {
+                        // Ghidra's x86-64 Windows callfixup models this dispatcher JMP as a returning indirect call;
+                        // treating the named one-byte no-op target as a jump-table arm creates false out-of-bounds flow.
+                        description.indirect_call_targets.push_back(recode::decompiler::IndirectCallTargetDescription{
+                            instruction.key.address.offset, targets.front().offset});
+                        description.flow_overrides.push_back(recode::decompiler::FlowOverrideDescription{
+                            instruction.key.address.offset, "callreturn"});
+                        guard_dispatch_noop_callreturn_count_.fetch_add(1U, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                std::vector<std::uint64_t> target_offsets;
+                target_offsets.reserve(targets.size());
+                for (const auto& target : targets)
+                    target_offsets.push_back(target.offset);
+                description.jump_tables.push_back(recode::decompiler::JumpTableDescription{
+                    instruction.key.address.offset, std::move(target_offsets), std::nullopt, 0U, 0U});
+            };
+            if (root_instructions && !(*root_instructions)->empty()) {
+                for (const auto& instruction : **root_instructions) {
+                    if (!root->instruction_starts.empty() &&
+                        std::ranges::find(root->instruction_starts, instruction.key.address.offset) ==
+                            root->instruction_starts.end())
+                        continue;                    consider_direct_tail(instruction);
+                    if (instruction.flow.kind != core::FlowKind::indirect_branch &&
+                        (instruction.flow.target || !is_unconditional_jump_mnemonic(instruction.mnemonic)))
+                        continue;
+                    const auto targets = project_computed_branch_targets(*query_, instruction, address_space_);
+                    if (!targets)
+                        throw_listing_query_error("Unable to query computed branch targets", targets.error());
+                    if (targets->empty())
+                        continue;
+                    append_computed_branch(instruction, *targets);
+                }
+            } else if (is_request_root && imported_tail_calls_) {
+                // Reuse the import provider's bounded byte scan so empty GZF listing scopes still expose exact
+                // branch addresses for persisted computed-jump edges and direct tail-call resolution.
+                for (const auto& instruction : imported_tail_calls_->fallback_transfer_candidates())
+                    consider_direct_tail(instruction);
+                for (const auto& instruction : imported_tail_calls_->fallback_transfer_candidates()) {
+                    if (instruction.flow.kind != core::FlowKind::indirect_branch &&
+                        !is_unconditional_jump_mnemonic(instruction.mnemonic))
+                        continue;
+                    const auto targets = project_computed_branch_targets(*query_, instruction, address_space_);
+                    if (!targets)
+                        throw_listing_query_error("Unable to query migrated computed branch targets", targets.error());
+                    if (targets->empty())
+                        continue;
+                    append_computed_branch(instruction, *targets);
                 }
             }
         }
@@ -2429,7 +3341,16 @@ public:
                     recode::decompiler::FlowOverrideDescription{target.call_address, "callreturn"});
             }
         }
-        return description.flow_overrides.empty() && description.indirect_call_targets.empty()
+        if (is_request_root && verified_jump_table_) {
+            // Persisted references are unique edges, while switch selectors may have repeated table slots. Replace
+            // only this branch's approximate table so the native second pass restores every proven selector arm.
+            std::erase_if(description.jump_tables, [&](const auto& table) {
+                return table.branch_address == verified_jump_table_->branch_address;
+            });
+            description.jump_tables.push_back(*verified_jump_table_);
+        }
+        return description.flow_overrides.empty() && description.indirect_call_targets.empty() &&
+                       description.jump_tables.empty()
                    ? std::nullopt
                    : std::optional{std::move(description)};
     }
@@ -2442,7 +3363,8 @@ public:
                                       indirect_transfer_skipped_count_.load(std::memory_order_relaxed),
                                       missing_target_count_.load(std::memory_order_relaxed),
                                       root_recursion_skipped_count_.load(std::memory_order_relaxed),
-                                      unknown_function_target_count_.load(std::memory_order_relaxed)};
+                                      unknown_function_target_count_.load(std::memory_order_relaxed),
+                                      guard_dispatch_noop_callreturn_count_.load(std::memory_order_relaxed)};
     }
 
 private:
@@ -2458,225 +3380,32 @@ private:
     mutable std::atomic<std::uint64_t> root_recursion_skipped_count_{};
     /// Direct targets that do not name known project functions.
     mutable std::atomic<std::uint64_t> unknown_function_target_count_{};
+    /// Exact CFG no-op branch rewrites accepted by this request.
+    mutable std::atomic<std::uint64_t> guard_dispatch_noop_callreturn_count_{};
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::AddressSpaceId address_space_;
     core::FunctionSnapshot root_;
     /// Immutable import evidence is only applied to the captured root, never another function's same query.
     std::shared_ptr<const QueryImportedTailCallProvider> imported_tail_calls_;
+    /// Request-local cache prevents repeated object-store range reads for one body across providers.
+    std::shared_ptr<QueryInstructionSnapshotCache> instruction_cache_;
+
+    /// Exact mask-bounded table slots installed between first and second native decompilation passes.
+    std::optional<recode::decompiler::JumpTableDescription> verified_jump_table_;
+    /// Gates the Windows-specific CFG rewrite on registration of the matching architecture call-fixup.
+    bool guard_dispatch_fixup_enabled_{};
 };
 
 /// Adapts project query/memory values to the native decompiler provider frontend.
 class DecompilerService final : public core::contracts::IDecompiler {
 public:
-    /// Constructs a service with an SLA resource, query provider, memory provider, and shared pool.
+    /// Constructs a synchronous native decompiler over immutable project providers.
+    /// @param sla_path Architecture specification resource required by the native frontend.
+    /// @param query Revision-pinned project facts used to resolve immutable native inputs.
+    /// @param memory Read-only image memory provider used during flow and SSA analysis.
     DecompilerService(std::filesystem::path sla_path, std::shared_ptr<const core::contracts::IProjectQuery> query,
-                      std::shared_ptr<const core::contracts::IMemoryProvider> memory,
-                      std::shared_ptr<runtime::workers::WorkerPool> pool)
-        : sla_path_(std::move(sla_path)), query_(std::move(query)), memory_(std::move(memory)), pool_(std::move(pool)) {
-    }
-
-    /// Queues one decompilation while capturing only immutable request values.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
-              core::contracts::DecompilationCompletionHandler completion_handler = {}) override {
-        return decompile(std::move(request), std::move(context), std::move(completion_handler),
-                         core::contracts::WorkPriority::interactive, false);
-    }
-
-    /// Queues one decompilation with explicit scheduling and no caller-specific completion work.
-    /// @param request Typed request containing the caller's inputs for this operation.
-    /// @param context Operation context carrying cancellation and logical identity into this work.
-    /// @param priority Scheduling priority assigned to the native pipeline.
-    /// @param wait_for_capacity Whether submission waits for bounded queue capacity.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
-              core::contracts::WorkPriority priority, bool wait_for_capacity) {
-        return decompile(std::move(request), std::move(context), {}, priority, wait_for_capacity);
-    }
-
-    /// Queues one decompilation with explicit batch scheduling and bounded-queue behavior.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
-              core::contracts::DecompilationCompletionHandler completion_handler,
-              core::contracts::WorkPriority priority, bool wait_for_capacity) {
-        const auto function_id = request.function.key.entity.value();
-        const auto function_address = static_cast<std::int64_t>(request.function.key.entry.offset);
-        const std::string function_address_hex = hex_offset(request.function.key.entry.offset);
-        telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
-        span.attribute("recode.function.id", function_id);
-        span.attribute("recode.function.address", function_address);
-        span.attribute("recode.decompiler.request_mode", request.body_hypothesis ? "candidate_body" : "ordinary");
-        span.attribute("recode.decompiler.priority", static_cast<std::int64_t>(priority));
-        span.attribute("recode.decompiler.wait_for_capacity", wait_for_capacity);
-        span.attribute("recode.decompiler.completion_handler_present", completion_handler != nullptr);
-        const auto queued_at = std::chrono::steady_clock::now();
-        const auto captured_context = telemetry::capture_context(context.operation_id);
-        auto submitted = pool_->submit(
-            context.project, priority,
-            // Queued cancellations are useful lifecycle diagnostics; native hot paths stay aggregate-only.
-            [this, request = std::move(request), completion_handler = std::move(completion_handler), function_id,
-             function_address, function_address_hex, queued_at](core::contracts::CancellationToken token) mutable {
-                telemetry::Span queue_wait_span{"decompiler.queue_wait", telemetry::current_operation_id(),
-                                                telemetry::SpanKind::internal, "decompiler"};
-                const double queue_wait_ms =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queued_at).count();
-                queue_wait_span.attribute("recode.decompiler.queue_wait_ms", queue_wait_ms);
-                queue_wait_span.attribute("recode.function.id", function_id);
-                queue_wait_span.attribute("recode.function.address", function_address);
-                queue_wait_span.attribute("recode.function.address_hex", function_address_hex);
-                if (token.stop_requested()) {
-                    queue_wait_span.result("cancelled_before_start");
-                    queue_wait_span.event("decompiler.cancelled", std::array{
-                        telemetry::Field{"recode.decompiler.stage", std::string{"queue_wait"}},
-                        telemetry::Field{"recode.decompiler.cancellation_observed", true}});
-                    telemetry::log(telemetry::Severity::debug, "decompiler",
-                                   "Decompilation cancelled before native analysis",
-                                   std::array{telemetry::Field{"recode.function.id", function_id},
-                                              telemetry::Field{"recode.function.address", function_address}});
-                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::cancelled, "Decompilation was cancelled before native analysis"))};
-                }
-                queue_wait_span.result("ready");
-                auto result = decompile_now(request);
-                if (token.stop_requested() &&
-                    !(result && completion_handler && result->status == core::DecompilationStatus::complete)) {
-                    telemetry::Span cancellation_span{"decompiler.cancellation", telemetry::current_operation_id(),
-                                                      telemetry::SpanKind::internal, "decompiler"};
-                    cancellation_span.attribute("recode.function.id", function_id);
-                    cancellation_span.attribute("recode.function.address", function_address);
-                    cancellation_span.attribute("recode.decompiler.stage", "after_native_execution");
-                    cancellation_span.attribute("recode.decompiler.native_result_available", static_cast<bool>(result));
-                    cancellation_span.event("decompiler.cancelled", std::array{
-                        telemetry::Field{"recode.decompiler.stage", std::string{"after_native_execution"}},
-                        telemetry::Field{"recode.decompiler.cancellation_observed", true},
-                        telemetry::Field{"recode.decompiler.result_preserved", true}});
-                    cancellation_span.result(result ? "observed_after_result_preserved" : "observed_after_native_error");
-                    telemetry::log(telemetry::Severity::debug, "decompiler",
-                                   "Cancellation arrived after native decompilation completed",
-                                   std::array{telemetry::Field{"recode.function.id", function_id},
-                                              telemetry::Field{"recode.function.address", function_address},
-                                              telemetry::Field{"recode.decompiler.stage",
-                                                               std::string{"after_native_execution"}},
-                                              telemetry::Field{"recode.decompiler.result_preserved", true}});
-                }
-                if (!result || !completion_handler || result->status != core::DecompilationStatus::complete)
-                    return result;
-
-                // This callback runs on the existing bounded decompiler worker so durable publication is part of the
-                // same task and cannot race a detached continuation against project shutdown.
-                telemetry::Span completion_span{"decompiler.completion", telemetry::current_operation_id(),
-                                                telemetry::SpanKind::internal, "decompiler"};
-                completion_span.attribute("recode.hypothesis.candidate_decompile", request.body_hypothesis.has_value());
-                completion_span.attribute("recode.decompiler.result_status", "complete");
-                if (token.stop_requested()) {
-                    completion_span.event("decompiler.cancelled", std::array{
-                        telemetry::Field{"recode.decompiler.stage", std::string{"completion_publication"}},
-                        telemetry::Field{"recode.decompiler.cancellation_observed", true}});
-                    completion_span.result("cancelled");
-                    return core::Result<core::Decompilation>{std::unexpected(
-                        core::Error::make(core::DiagnosticCode::cancelled,
-                                          "Candidate decompilation was cancelled before graph publication"))};
-                }
-                const auto publication_started_at = std::chrono::steady_clock::now();
-                try {
-                    const auto published = completion_handler(*result);
-                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
-                                                              std::chrono::steady_clock::now() - publication_started_at)
-                                                              .count();
-                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
-                    if (!published) {
-                        completion_span.attribute("recode.decompiler.publication_result", "rejected");
-                        completion_span.fail("Decompilation completion handler rejected the native result");
-                        const std::array fields{
-                            telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_failed"}},
-                            telemetry::Field{"recode.diagnostic.message",
-                                             std::string{"Decompilation completion handler rejected the native result"}},
-                            telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
-                            telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
-                            telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                            telemetry::Field{"recode.error.code",
-                                             std::string{core::diagnostic_code_name(published.error().code)}},
-                            telemetry::Field{"recode.function.id", function_id},
-                            telemetry::Field{"recode.function.address", function_address},
-                            telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
-                        };
-                        completion_span.event("decompiler.diagnostic", fields);
-                        telemetry::log_required(telemetry::Severity::error, "decompiler",
-                                                "Decompilation completion handler rejected the native result", fields);
-                        return core::Result<core::Decompilation>{std::unexpected(published.error())};
-                    }
-                } catch (const std::exception&) {
-                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
-                                                              std::chrono::steady_clock::now() - publication_started_at)
-                                                              .count();
-                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
-                    completion_span.attribute("recode.decompiler.publication_result", "exception");
-                    const std::array fields{
-                        telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_exception"}},
-                        telemetry::Field{"recode.diagnostic.message",
-                                         std::string{"Decompilation completion handler raised an exception"}},
-                        telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
-                        telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
-                        telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                        telemetry::Field{"recode.error.exception_class", std::string{"std::exception"}},
-                        telemetry::Field{"recode.function.id", function_id},
-                        telemetry::Field{"recode.function.address", function_address},
-                        telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
-                    };
-                    completion_span.event("decompiler.diagnostic", fields);
-                    completion_span.fail("Decompilation completion handler raised an exception");
-                    telemetry::log_required(telemetry::Severity::error, "decompiler",
-                                            "Decompilation completion handler raised an exception", fields);
-                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Decompilation completion handler raised an exception"))};
-                } catch (...) {
-                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
-                                                              std::chrono::steady_clock::now() - publication_started_at)
-                                                              .count();
-                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
-                    completion_span.attribute("recode.decompiler.publication_result", "unknown_exception");
-                    const std::array fields{
-                        telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_exception"}},
-                        telemetry::Field{"recode.diagnostic.message",
-                                         std::string{"Decompilation completion handler raised an unknown exception"}},
-                        telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
-                        telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
-                        telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                        telemetry::Field{"recode.error.exception_class", std::string{"unknown"}},
-                        telemetry::Field{"recode.function.id", function_id},
-                        telemetry::Field{"recode.function.address", function_address},
-                        telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
-                    };
-                    completion_span.event("decompiler.diagnostic", fields);
-                    completion_span.fail("Decompilation completion handler raised an unknown exception");
-                    telemetry::log_required(telemetry::Severity::error, "decompiler",
-                                            "Decompilation completion handler raised an unknown exception", fields);
-                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Decompilation completion handler raised an unknown exception"))};
-                }
-                completion_span.attribute("recode.decompiler.publication_result", "published");
-                completion_span.result("completed");
-                return result;
-            },
-            captured_context, wait_for_capacity);
-        if (!submitted) {
-            span.fail("Decompiler worker queue rejected the request");
-            telemetry::log_required(
-                telemetry::Severity::error, "decompiler", "Decompiler worker queue rejected the request",
-                std::array{telemetry::Field{"recode.diagnostic.code", std::string{"worker_queue_rejected"}},
-                           telemetry::Field{"recode.diagnostic.message",
-                                            std::string{"Decompiler worker queue rejected the request"}},
-                           telemetry::Field{"recode.diagnostic.scope", std::string{"request_queue"}},
-                           telemetry::Field{"recode.diagnostic.origin", std::string{"worker_pool"}},
-                           telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                           telemetry::Field{"recode.function.id", function_id},
-                           telemetry::Field{"recode.function.address_hex", function_address_hex}});
-            throw std::runtime_error(submitted.error().message);
-        }
-        span.result("queued");
-        return std::move(*submitted);
+                      std::shared_ptr<const core::contracts::IMemoryProvider> memory)
+        : sla_path_(std::move(sla_path)), query_(std::move(query)), memory_(std::move(memory)) {
     }
 
     /// Runs the existing native flow/SSA/C printer pipeline synchronously.
@@ -2693,13 +3422,11 @@ public:
         span.attribute("recode.function.address_hex", hex_offset(request.function.key.entry.offset));
         span.attribute("recode.function.address_readable",
                        request.function.key.entry.space.name() + ":" + hex_offset(request.function.key.entry.offset));
-        span.attribute("recode.decompiler.request_mode", request.body_hypothesis ? "candidate_body" : "ordinary");
         span.attribute("recode.decompiler.requested_text", request.include_text);
         span.attribute("recode.decompiler.requested_control_flow", request.include_control_flow);
         span.attribute("recode.decompiler.requested_provenance", true);
         span.attribute("recode.decompiler.requested_markup", true);
         span.attribute("recode.decompiler.requested_signature", false);
-        span.attribute("recode.decompiler.requested_candidate_hypothesis", request.body_hypothesis.has_value());
         span.attribute("recode.decompiler.body_range_count",
                        static_cast<std::int64_t>(request.function.body.ranges().size()));
         span.attribute("recode.decompiler.instruction_start_count",
@@ -2725,7 +3452,6 @@ public:
         span.attribute("recode.decompiler.body_byte_count", static_cast<std::int64_t>(bounded_body_bytes));
         span.attribute("recode.decompiler.body_byte_count_saturated",
                        requested_body_bytes_overflow || bounded_body_bytes != requested_body_bytes);
-        span.attribute("recode.decompiler.exact_candidate_evidence", request.body_hypothesis.has_value());
         span.attribute("recode.decompiler.provider.memory_present",
                        request.providers.memory != nullptr || memory_ != nullptr);
         span.attribute("recode.decompiler.provider.pcode_present", request.providers.pcode != nullptr);
@@ -2776,9 +3502,10 @@ public:
         };
         // A returned listing fallback is a degraded domain result, distinct from a failed RPC request.
         std::string exception_stage{"request_setup"};
+        std::shared_ptr<const core::contracts::IProjectQuery> provider_project;
         const auto fallback_after_native_failure = [&](std::string diagnostic, std::string_view failure_stage,
                                                        std::string_view exception_class) {
-            auto result = fallback(request, std::move(diagnostic));
+            auto result = fallback(request, provider_project, std::move(diagnostic));
             const bool fallback_returned = static_cast<bool>(result);
             span.event("native_decompiler_failed");
             span.attribute("recode.decompiler.failure_stage", failure_stage);
@@ -2838,50 +3565,132 @@ public:
                                                          "Decompiler requires an IMemoryProvider contract"));
             }
             const auto address_space = request.function.key.entry.space;
-            const auto provider_project = request.providers.project ? request.providers.project : query_;
+            const auto source_project = request.providers.project ? request.providers.project : query_;
+            // Decompiler helpers issue many semantic queries; sharing one pinned view prevents each lookup from
+            // reopening SQLite and ensures symbols, types, functions, and instructions describe one revision.
+            provider_project = source_project ? source_project->pinned_snapshot() : nullptr;
+            if (source_project && !provider_project) {
+                const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project query could not pin an immutable decompiler view");
+                span.fail(error, "provider_project_snapshot");
+                log_failure("project_query_snapshot_unavailable");
+                return std::unexpected(error);
+            }
+            auto instruction_snapshot_cache = std::make_shared<QueryInstructionSnapshotCache>(provider_project);
+            if (provider_project)
+                span.attribute("recode.decompiler.provider.project_revision",
+                               static_cast<std::int64_t>(provider_project->current_revision().value));
             const auto architecture =
                 request.providers.architecture && !request.providers.architecture->registers.empty()
                     ? make_native_architecture(*request.providers.architecture)
                     : default_native_architecture();
-            std::vector<std::uint64_t> import_slots;
+            // The symbol catalog is revision-cached and page-backed. Reuse its import rows here instead of asking
+            // the project query to materialize the complete symbol table independently for every active worker.
+            exception_stage = "project_type_snapshot";
+            const auto project_types = project_type_snapshot(provider_project);
+            exception_stage = "imported_symbol_recovery";
+            const auto symbol_catalog =
+                project_symbol_catalog(provider_project, project_types, address_space, exception_stage);
+            span.attribute("recode.decompiler.provider.symbols.cache_hit", symbol_catalog.cache_hit);
+            if (symbol_catalog.snapshot) {
+                span.attribute("recode.decompiler.provider.symbols.revision",
+                               static_cast<std::int64_t>(symbol_catalog.snapshot->revision));
+                span.attribute("recode.decompiler.provider.symbols.retained_count",
+                               static_cast<std::int64_t>(symbol_catalog.snapshot->symbols.size()));
+                span.attribute("recode.decompiler.provider.symbols.named_data_count",
+                               static_cast<std::int64_t>(symbol_catalog.snapshot->named_data_symbols.size()));
+            }
+            std::shared_ptr<ContractPcodeProvider> legacy_pcode;
+            if (request.providers.pcode)
+                legacy_pcode = std::make_shared<ContractPcodeProvider>(
+                    request.providers.pcode, provider_memory, provider_project, address_space);
+            std::vector<std::uint64_t> import_slots =
+                symbol_catalog.snapshot ? symbol_catalog.snapshot->import_slot_addresses
+                                        : std::vector<std::uint64_t>{};
             std::vector<std::uint64_t> indirect_branch_slots;
-            if (provider_project) {
-                for (const auto& symbol : provider_project->symbols()) {
-                    if (symbol.source == core::SymbolSource::import && symbol.kind == core::SymbolKind::external &&
-                        symbol.address && symbol.address->space == address_space)
-                        import_slots.push_back(symbol.address->offset);
+            bool dynamic_branch_slots_complete{true};
+            bool dynamic_branch_slot_fallback_scan_used{};
+            std::vector<core::Instruction> scoped_instructions;
+            const auto recover_dynamic_branch_slots_from_memory = [&] {
+                if (!legacy_pcode) {
+                    dynamic_branch_slots_complete = false;
+                    return;
                 }
+                // Sequential memory decoding recovers exact transfer cells when the bounded cache cannot admit rows.
+                dynamic_branch_slot_fallback_scan_used = true;
+                const auto fallback_scan = decode_function_transfer_candidates(request.function, legacy_pcode);
+                dynamic_branch_slots_complete = fallback_scan.complete;
+                scoped_instructions.insert(scoped_instructions.end(), fallback_scan.candidates.begin(),
+                                           fallback_scan.candidates.end());
+            };
+            if (provider_project) {
                 if (!request.function.body.empty()) {
-                    const auto body_instructions = provider_project->instructions_in(request.function.body);
-                    std::vector<core::Instruction> scoped_instructions;
-                    scoped_instructions.reserve(body_instructions.size());
-                    for (const auto& instruction : body_instructions) {
-                        if (!request.function.instruction_starts.empty() &&
-                            std::ranges::find(request.function.instruction_starts,
-                                              instruction.key.address.offset) ==
-                                request.function.instruction_starts.end())
-                            continue;
-                        scoped_instructions.push_back(instruction);
-                        // Durable listing events keep the indirect-branch kind but omit its exact operand and p-code.
-                        // Decode only those already-classified sites to recover the slot without re-decoding the body.
-                        if (instruction.flow.kind == core::FlowKind::indirect_branch &&
-                            !instruction.flow.indirect_target && instruction.pcode.operations.empty() &&
-                            request.providers.pcode && !instruction.bytes.values().empty()) {
-                            core::contracts::DecodeRequest decode_request;
-                            decode_request.address = instruction.key.address;
-                            decode_request.bytes = instruction.bytes;
-                            decode_request.context = x86_64_processor_context();
-                            auto decoded = request.providers.pcode->decode(decode_request);
-                            if (decoded) {
-                                decoded->address = instruction.key.address.offset;
-                                scoped_instructions.push_back(
-                                    core::materialize_decoded_instruction(*decoded, instruction.key.address));
+                    exception_stage = "provider_instruction_snapshot";
+                    const auto body_instructions = instruction_snapshot_cache->instructions_for(request.function);
+                    if (!body_instructions && is_listing_cache_pressure(body_instructions.error())) {
+                        // Recover exact transfer cells from bytes before disabling immutable-memory folding.
+                        recover_dynamic_branch_slots_from_memory();
+                    } else if (!body_instructions) {
+                        throw_listing_query_error("Unable to query decompiler memory-provider instructions",
+                                                  body_instructions.error());
+                    } else {
+                        scoped_instructions.reserve((*body_instructions)->size());
+                        for (const auto& instruction : **body_instructions) {
+                            if (!request.function.instruction_starts.empty() &&
+                                std::ranges::find(request.function.instruction_starts,
+                                                  instruction.key.address.offset) ==
+                                    request.function.instruction_starts.end())
+                                continue;
+                            scoped_instructions.push_back(instruction);
+                            // Durable listing events keep the indirect-branch kind but omit its exact operand and p-code.
+                            // Decode only those already-classified sites to recover the slot without re-decoding the body.
+                            if (instruction.flow.kind == core::FlowKind::indirect_branch &&
+                                !instruction.flow.indirect_target && instruction.pcode.operations.empty() &&
+                                request.providers.pcode && !instruction.bytes.values().empty()) {
+                                core::contracts::DecodeRequest decode_request;
+                                decode_request.address = instruction.key.address;
+                                decode_request.bytes = instruction.bytes;
+                                decode_request.context = x86_64_processor_context();
+                                auto decoded = request.providers.pcode->decode(decode_request);
+                                if (decoded) {
+                                    decoded->address = instruction.key.address.offset;
+                                    scoped_instructions.push_back(
+                                        core::materialize_decoded_instruction(*decoded, instruction.key.address));
+                                }
                             }
                         }
+                        const auto short_body_length = small_function_body_length(request.function);
+                        const bool transient_starts_are_missing =
+                            !request.function.instruction_starts.empty() &&
+                            std::ranges::any_of(request.function.instruction_starts, [&](std::uint64_t expected_start) {
+                                return std::ranges::none_of(scoped_instructions, [&](const core::Instruction& instruction) {
+                                    return instruction.key.address.offset == expected_start;
+                                });
+                            });
+                        const bool has_no_transfer_or_unresolved_short_indirect =
+                            short_body_length &&
+                            (std::ranges::none_of(scoped_instructions, [](const core::Instruction& instruction) {
+                                 return instruction.flow.kind != core::FlowKind::none;
+                             }) ||
+                             std::ranges::any_of(scoped_instructions, [](const core::Instruction& instruction) {
+                                 return instruction.flow.kind == core::FlowKind::indirect_branch;
+                             }));
+                        indirect_branch_slots =
+                            identify_indirect_branch_storage_slots(scoped_instructions, address_space);
+                        if (scoped_instructions.empty() || transient_starts_are_missing ||
+                            (has_no_transfer_or_unresolved_short_indirect && indirect_branch_slots.empty()))
+                            recover_dynamic_branch_slots_from_memory();
+                        else
+                            dynamic_branch_slots_complete = true;
                     }
-                    indirect_branch_slots = identify_indirect_branch_storage_slots(scoped_instructions, address_space);
                 }
+            } else if (!request.function.body.empty()) {
+                recover_dynamic_branch_slots_from_memory();
             }
+            indirect_branch_slots = identify_indirect_branch_storage_slots(scoped_instructions, address_space);
+            span.attribute("recode.decompiler.dynamic_branch_slot_scan_complete", dynamic_branch_slots_complete);
+            span.attribute("recode.decompiler.dynamic_branch_slot_fallback_scan_used",
+                           dynamic_branch_slot_fallback_scan_used);
             // Exact indirect-jump operands are mutable control-flow inputs even when their PE section is read-only.
             // Leaving them symbolic prevents one stored code pointer from becoming a false in-function branch.
             import_slots.insert(import_slots.end(), indirect_branch_slots.begin(), indirect_branch_slots.end());
@@ -2891,37 +3700,18 @@ public:
                            static_cast<std::int64_t>(indirect_branch_slots.size()));
             auto legacy_memory = std::make_shared<LegacyMemoryProvider>(provider_memory, address_space,
                                                                         std::move(import_slots),
-                                                                        architecture.pointer_size);
-            if (!request.providers.pcode) {
+                                                                        architecture.pointer_size,
+                                                                        dynamic_branch_slots_complete);
+            if (!legacy_pcode) {
                 span.fail("Decompiler p-code provider is unavailable");
                 log_failure("pcode_provider_unavailable");
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IPCodeDecoder contract"));
             }
-            std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges;
-            std::vector<std::uint64_t> candidate_instruction_starts;
-            if (request.body_hypothesis) {
-                candidate_body_ranges.reserve(request.function.body.ranges().size());
-                for (const auto& range : request.function.body.ranges()) {
-                    if (range.end.offset == std::numeric_limits<std::uint64_t>::max()) {
-                        span.fail("Candidate body range exceeds the native exclusive address bound");
-                        log_failure("candidate_body_address_overflow");
-                        return std::unexpected(
-                            core::Error::make(core::DiagnosticCode::invalid_argument,
-                                              "Candidate body range is too close to the native address-space limit"));
-                    }
-                    candidate_body_ranges.push_back(
-                        recode::decompiler::FunctionCodeRange{range.start.offset, range.end.offset + 1U});
-                }
-                candidate_instruction_starts.reserve(request.function.instruction_starts.size());
-                for (const auto start : request.function.instruction_starts)
-                    candidate_instruction_starts.push_back(start);
-            }
-            auto legacy_pcode = std::make_shared<ContractPcodeProvider>(
-                request.providers.pcode, provider_memory, provider_project, address_space, candidate_body_ranges,
-                candidate_instruction_starts);
             const bool provider_architecture_selected =
                 request.providers.architecture && !request.providers.architecture->registers.empty();
+            // Keep architecture selection separate from project-backed provider queries; the latter can read many
+            // reference events and must not be misreported as loading the compiled SLEIGH language specification.
             telemetry::Span architecture_prepare_span{"decompiler.architecture.prepare",
                                                       telemetry::current_operation_id(),
                                                       telemetry::SpanKind::internal, "decompiler"};
@@ -2940,10 +3730,24 @@ public:
                                                   static_cast<std::int64_t>(architecture.spaces.size()));
             architecture_prepare_span.attribute("recode.decompiler.architecture.register_count",
                                                   static_cast<std::int64_t>(architecture.registers.size()));
-            architecture_prepare_span.result(provider_architecture_selected ? "provider_selected" : "default_selected");
-            exception_stage = "imported_symbol_recovery";
+            architecture_prepare_span.result(provider_architecture_selected ? "provider_selected"
+                                                                             : "default_selected");
+            architecture_prepare_span.end();
+            recode::decompiler::ProviderContext native_context;
+            std::shared_ptr<QueryPrototypeProvider> prototype_provider;
+            std::shared_ptr<QueryFunctionProvider> function_provider;
+            std::shared_ptr<QueryFlowProvider> flow_provider;
+            // The project context stage owns only project-backed symbol, type, prototype, function, and flow reads;
+            // ending it here keeps native decompilation and result materialization in their own measured stages.
+            telemetry::Span project_context_prepare_span{"decompiler.project_context.prepare",
+                                                         telemetry::current_operation_id(),
+                                                         telemetry::SpanKind::internal, "decompiler"};
+            project_context_prepare_span.attribute("recode.function.address_hex",
+                                                   hex_offset(request.function.key.entry.offset));
+            exception_stage = "imported_tail_call_provider_setup";
             const auto imported_tail_calls = std::make_shared<QueryImportedTailCallProvider>(
-                provider_project, legacy_pcode, address_space, request.function, exception_stage);
+                provider_project, symbol_catalog.snapshot, legacy_pcode, address_space, request.function,
+                exception_stage, instruction_snapshot_cache);
             exception_stage = "imported_symbol_evidence_accounting";
             span.attribute("recode.decompiler.named_project_data_symbol_count",
                            static_cast<std::int64_t>(imported_tail_calls->named_data_symbol_count()));
@@ -2966,6 +3770,10 @@ public:
             const auto& imported_tail_evidence = imported_tail_calls->evidence();
             span.attribute("recode.decompiler.imported_tail_root_instruction_count",
                            static_cast<std::int64_t>(imported_tail_evidence.root_instruction_count));
+            span.attribute("recode.decompiler.imported_tail_fallback_scan_used",
+                           imported_tail_evidence.fallback_scan_used);
+            span.attribute("recode.decompiler.imported_tail_fallback_scan_complete",
+                           imported_tail_evidence.fallback_scan_complete);
             span.attribute("recode.decompiler.imported_tail_candidate_jump_count",
                            static_cast<std::int64_t>(imported_tail_evidence.candidate_jump_count));
             span.attribute("recode.decompiler.imported_tail_decoded_jump_count",
@@ -2986,7 +3794,6 @@ public:
                            static_cast<std::int64_t>(imported_tail_evidence.branch_indirect_count));
             span.attribute("recode.decompiler.imported_tail_matching_slot_count",
                            static_cast<std::int64_t>(imported_tail_evidence.matching_import_slot_count));
-            recode::decompiler::ProviderContext native_context;
             native_context.pcode = legacy_pcode;
             native_context.memory = legacy_memory;
             const auto readonly_ranges = legacy_memory->readonly_ranges();
@@ -2994,14 +3801,12 @@ public:
             span.attribute("recode.decompiler.readonly_range_count", static_cast<std::int64_t>(readonly_ranges.size()));
             span.attribute("recode.decompiler.readonly_propagate", native_context.analysis_options.readonly_propagate);
             native_context.symbols = imported_tail_calls;
-            exception_stage = "project_type_snapshot";
-            const auto project_types = project_type_snapshot();
             native_context.types = std::make_shared<QueryTypeProvider>(project_types);
             auto guard_dispatch_fixup = make_guard_dispatch_call_fixup(request.providers.architecture.get(), architecture);
             const bool guard_dispatch_fixup_enabled = guard_dispatch_fixup.has_value();
             span.attribute("recode.decompiler.guard_dispatch_callfixup_enabled", guard_dispatch_fixup_enabled);
             native_context.variables = std::make_shared<QueryVariableProvider>(request.function);
-            const auto prototype_provider = std::make_shared<QueryPrototypeProvider>(
+            prototype_provider = std::make_shared<QueryPrototypeProvider>(
                 provider_project, address_space, request.function, imported_tail_calls, architecture, project_types,
                 guard_dispatch_fixup_enabled);
             native_context.prototypes = prototype_provider;
@@ -3009,13 +3814,15 @@ public:
                 native_context.injections = std::make_shared<GuardDispatchInjectionProvider>(
                     std::move(*guard_dispatch_fixup));
             exception_stage = "function_and_flow_provider_setup";
-            const auto function_provider =
-                std::make_shared<QueryFunctionProvider>(provider_project, request.function);
+            function_provider = std::make_shared<QueryFunctionProvider>(
+                provider_project, legacy_pcode, request.function, instruction_snapshot_cache);
             native_context.functions = function_provider;
-            const auto flow_provider =
-                std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function,
-                                                    imported_tail_calls);
+            flow_provider = std::make_shared<QueryFlowProvider>(provider_project, address_space, request.function,
+                                                                imported_tail_calls, instruction_snapshot_cache,
+                                                                guard_dispatch_fixup_enabled);
             native_context.flow = flow_provider;
+            project_context_prepare_span.result("providers_ready");
+            project_context_prepare_span.end();
             // Each request owns its Architecture and Funcdata; mutable identifier registries use call_once and
             // rendering counters are thread-local, so independent native pipelines need no process-wide lock.
             exception_stage = "native_architecture_initialization";
@@ -3027,6 +3834,7 @@ public:
                                                    provider_architecture_selected ? "provider" : "default_x86_64");
             recode::decompiler::Decompiler native{architecture, native_context};
             architecture_initialize_span.result("initialized");
+            architecture_initialize_span.end();
             exception_stage = "native_function_range_setup";
             const auto ranges = request.function.body.ranges();
             if (ranges.empty()) {
@@ -3048,12 +3856,6 @@ public:
             const auto native_end = body_end->end.offset + 1U;
             recode::decompiler::FunctionDescription native_function{
                 request.function.name, request.function.key.entry.offset, native_end, true};
-            if (request.body_hypothesis) {
-                // Candidate output must stay inside its exact typed intervals and decoder evidence; the outer end is
-                // retained only for the native symbol's upper bound.
-                native_function.body_ranges = candidate_body_ranges;
-                native_function.instruction_starts = candidate_instruction_starts;
-            }
             exception_stage = "native_function_decompilation";
             auto result = native.decompile(native_function);
             exception_stage = "post_decompilation_recovery";
@@ -3061,10 +3863,34 @@ public:
             IndexedTailDispatchEvidence indexed_tail_evidence;
             tail_dispatch_functions = recovered_tail_dispatch_functions(
                 provider_project, request.function, result.recovered_jump_tables, address_space);
-            if (tail_dispatch_functions.empty())
-                tail_dispatch_functions = indexed_tail_dispatch_functions(
+            const bool migrated_without_instruction_boundaries =
+                request.function.analysis_status == "migrated" && request.function.instruction_starts.empty();
+            if (tail_dispatch_functions.empty() || migrated_without_instruction_boundaries) {
+                const std::span<const core::Instruction> fallback_transfers =
+                    imported_tail_calls ? imported_tail_calls->fallback_transfer_candidates()
+                                        : std::span<const core::Instruction>{};
+                auto indexed_targets = indexed_tail_dispatch_functions(
                     provider_project, legacy_memory, request.function, result.raw_instructions, address_space,
-                    architecture.pointer_size, indexed_tail_evidence);
+                    fallback_transfers, architecture.pointer_size, indexed_tail_evidence);
+                if (indexed_tail_evidence.verified_table)
+                    flow_provider->set_verified_jump_table(*indexed_tail_evidence.verified_table);
+                if (!indexed_targets.empty()) {
+                    // The native table may already expose unique child functions, while the indexed reader proves
+                    // additional targets or repeated selector slots; merge child bodies without duplicating entries.
+                    tail_dispatch_functions.insert(tail_dispatch_functions.end(),
+                                                   std::make_move_iterator(indexed_targets.begin()),
+                                                   std::make_move_iterator(indexed_targets.end()));
+                    std::ranges::sort(tail_dispatch_functions, {}, [](const core::FunctionSnapshot& function) {
+                        return function.key.entry;
+                    });
+                    tail_dispatch_functions.erase(
+                        std::unique(tail_dispatch_functions.begin(), tail_dispatch_functions.end(),
+                                    [](const auto& left, const auto& right) {
+                                        return left.key.entry == right.key.entry;
+                                    }),
+                        tail_dispatch_functions.end());
+                }
+            }
             span.attribute("recode.decompiler.recovered_tail_dispatch_target_count",
                            static_cast<std::int64_t>(tail_dispatch_functions.size()));
             span.attribute("recode.decompiler.indexed_tail_indirect_branch_count",
@@ -3149,14 +3975,24 @@ public:
             const FunctionDiscoveryStatistics function_statistics = function_provider->statistics();
             const FlowProviderStatistics flow_statistics = flow_provider->statistics();
             const MemoryProviderStatistics memory_statistics = legacy_memory->statistics();
+            const InstructionSnapshotCacheStatistics instruction_cache_statistics =
+                instruction_snapshot_cache->statistics();
+            span.attribute("recode.decompiler.provider.instruction_snapshot.hit_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.hit_count));
+            span.attribute("recode.decompiler.provider.instruction_snapshot.query_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.query_count));
+            span.attribute("recode.decompiler.provider.instruction_snapshot.retained_body_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.retained_body_count));
+            span.attribute("recode.decompiler.provider.instruction_snapshot.retained_bytes",
+                           static_cast<std::int64_t>(instruction_cache_statistics.retained_bytes));
+            span.attribute("recode.decompiler.provider.instruction_snapshot.budget_bypass_count",
+                           static_cast<std::int64_t>(instruction_cache_statistics.budget_bypass_count));
             span.attribute("recode.decompiler.provider.decode_request_count",
                            static_cast<std::int64_t>(pcode_statistics.decode_request_count));
             span.attribute("recode.decompiler.provider.project_snapshot_hit_count",
                            static_cast<std::int64_t>(pcode_statistics.project_snapshot_hit_count));
             span.attribute("recode.decompiler.provider.project_snapshot_miss_count",
                            static_cast<std::int64_t>(pcode_statistics.project_snapshot_miss_count));
-            span.attribute("recode.decompiler.provider.candidate_evidence_rejected_count",
-                           static_cast<std::int64_t>(pcode_statistics.candidate_evidence_rejected_count));
             span.attribute("recode.decompiler.provider.memory_read_count",
                            static_cast<std::int64_t>(pcode_statistics.memory_read_count));
             span.attribute("recode.decompiler.provider.memory_read_failure_count",
@@ -3167,6 +4003,12 @@ public:
                            static_cast<std::int64_t>(pcode_statistics.decoder_success_count));
             span.attribute("recode.decompiler.provider.decoder_failure_count",
                            static_cast<std::int64_t>(pcode_statistics.decoder_failure_count));
+            span.attribute("recode.decompiler.provider.decoder_cache_hit_count",
+                           static_cast<std::int64_t>(pcode_statistics.decoder_cache_hit_count));
+            span.attribute("recode.decompiler.provider.decoder_cache_entry_count",
+                           static_cast<std::int64_t>(pcode_statistics.decoder_cache_entry_count));
+            span.attribute("recode.decompiler.provider.decoder_cache_bytes",
+                           static_cast<std::int64_t>(pcode_statistics.decoder_cache_bytes));
             span.attribute("recode.decompiler.provider.child_instruction_evidence_excluded_count",
                            static_cast<std::int64_t>(function_statistics.instruction_evidence_excluded_count));
             span.attribute("recode.decompiler.provider.indirect_target_skipped_count",
@@ -3177,6 +4019,8 @@ public:
                            static_cast<std::int64_t>(function_statistics.child_function_missing_count));
             span.attribute("recode.decompiler.provider.child_body_empty_count",
                            static_cast<std::int64_t>(function_statistics.child_body_empty_count));
+            span.attribute("recode.decompiler.provider.child_without_complete_instruction_count",
+                           static_cast<std::int64_t>(function_statistics.child_without_complete_instruction_count));
             span.attribute("recode.decompiler.provider.conflicting_evidence_skipped_count",
                            static_cast<std::int64_t>(function_statistics.conflicting_evidence_skipped_count));
             span.attribute("recode.decompiler.provider.indirect_dispatcher_skipped_count",
@@ -3199,6 +4043,8 @@ public:
                            static_cast<std::int64_t>(flow_statistics.root_recursion_skipped_count));
             span.attribute("recode.decompiler.provider.flow.unknown_function_target_count",
                            static_cast<std::int64_t>(flow_statistics.unknown_function_target_count));
+            span.attribute("recode.decompiler.provider.flow.guard_dispatch_noop_callreturn_count",
+                           static_cast<std::int64_t>(flow_statistics.guard_dispatch_noop_callreturn_count));
             span.attribute("recode.decompiler.provider.memory.read_count",
                            static_cast<std::int64_t>(memory_statistics.read_count));
             span.attribute("recode.decompiler.provider.memory.requested_byte_count",
@@ -3289,7 +4135,6 @@ public:
             materialize_span.attribute("recode.decompiler.native_instruction_count",
                                        static_cast<std::int64_t>(result.raw_instructions.size()));
             decompilation.function = request.function.key;
-            decompilation.body_hypothesis = request.body_hypothesis;
             decompilation.prototype_assumptions = *prototype_assumptions;
             decompilation.read_revision = request.read_revision;
             decompilation.status = core::DecompilationStatus::complete;
@@ -3580,19 +4425,276 @@ public:
     }
 
 private:
-    /// Builds or reuses the immutable type index matching the current project revision.
-    [[nodiscard]] std::shared_ptr<const ProjectTypeSnapshot> project_type_snapshot() const {
+    /// Builds or reuses a compact symbol catalog so concurrent functions do not replay project-wide SQLite pages.
+    /// @param project_query Revision-pinned project view supplying symbols and exact typed-data extents.
+    /// @param types Revision-cached type index used to size typed global symbols.
+    /// @param address_space Native code/data space whose symbol aliases can affect this decompilation.
+    /// @param exception_stage Bounded stage label updated before each storage phase for failure diagnostics.
+    /// @return Shared catalog plus a hit marker; catalogs above 64 MiB remain request-scoped rather than retained.
+    [[nodiscard]] ProjectSymbolCatalogAccess project_symbol_catalog(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query,
+        const std::shared_ptr<const ProjectTypeSnapshot>& types, const core::AddressSpaceId& address_space,
+        std::string& exception_stage) const {
+        constexpr std::size_t maximum_shared_catalog_bytes{64U * 1024U * 1024U};
+        telemetry::Span span{"decompiler.provider.symbols.snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompiler"};
+        if (!project_query) {
+            span.result("provider_unavailable");
+            return {};
+        }
+        const auto revision = project_query->current_revision().value;
+        const auto address_name = address_space.name();
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision));
+        std::scoped_lock cache_lock{project_symbol_catalog_mutex_};
+        if (project_symbol_catalog_ && project_symbol_catalog_->revision == revision &&
+            project_symbol_catalog_->address_space == address_name) {
+            span.attribute("recode.decompiler.provider.symbols.cache_hit", true);
+            span.attribute("recode.decompiler.provider.symbols.count",
+                           static_cast<std::int64_t>(project_symbol_catalog_->project_symbol_count));
+            span.attribute("recode.decompiler.provider.symbols.retained_bytes",
+                           static_cast<std::int64_t>(project_symbol_catalog_->estimated_heap_bytes));
+            span.result("cache_hit");
+            return ProjectSymbolCatalogAccess{project_symbol_catalog_, true};
+        }
+
+        project_symbol_catalog_.reset();
+        auto catalog = std::make_shared<ProjectSymbolCatalogSnapshot>();
+        catalog->revision = revision;
+        catalog->address_space = address_name;
+        // Serialize the cold page walk across workers. Keeping only relevant identities bounds both SQLite decoding
+        // work and the revision cache; type descriptors remain in the existing shared ProjectTypeSnapshot.
+        const auto append_symbol = [&](core::Symbol symbol) {
+            catalog->import_source_symbol_count += static_cast<std::uint64_t>(symbol.source == core::SymbolSource::import);
+            catalog->external_kind_symbol_count += static_cast<std::uint64_t>(symbol.kind == core::SymbolKind::external);
+            const bool imported = symbol.kind == core::SymbolKind::external &&
+                                  symbol.source == core::SymbolSource::import && !symbol.name.empty();
+            catalog->imported_symbol_count += static_cast<std::uint64_t>(imported);
+            catalog->same_space_import_count += static_cast<std::uint64_t>(
+                imported && symbol.address && symbol.address->space == address_space);
+            if (symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import &&
+                symbol.address && symbol.address->space == address_space)
+                catalog->import_slot_addresses.push_back(symbol.address->offset);
+            // GZF references point from an IAT cell to an external program key. Keep those named API identities
+            // even though the external endpoint is not a RAM address; the callsite resolver assigns the exact IAT
+            // slot only after following that saved reference.
+            const bool opaque_import_identity = imported && !symbol.external_identity.empty();
+            const bool local_address = symbol.address && symbol.address->space == address_space;
+            if ((!local_address && !opaque_import_identity) || symbol.name.empty())
+                return;
+            const bool needed = symbol.kind == core::SymbolKind::function || symbol.kind == core::SymbolKind::data ||
+                                (symbol.kind == core::SymbolKind::external &&
+                                 symbol.source == core::SymbolSource::import);
+            if (needed)
+                catalog->symbols.push_back(std::move(symbol));
+        };
+        using EnumerationKind = core::contracts::ProjectModelEnumerationKind;
+        constexpr auto page_size = core::contracts::maximum_project_model_enumeration_page_size;
+        exception_stage = "imported_symbol_query";
+        std::size_t symbol_offset{};
+        std::optional<std::size_t> symbol_total;
+        bool symbol_paging_unsupported{};
+        while (!symbol_total || symbol_offset < *symbol_total) {
+            const auto page = project_query->project_model_enumeration_page(
+                {EnumerationKind::symbols}, symbol_offset, page_size);
+            if (!page) {
+                if (page.error().code == core::DiagnosticCode::unsupported && symbol_offset == 0U) {
+                    symbol_paging_unsupported = true;
+                    break;
+                }
+                span.fail(page.error(), "read_symbol_page");
+                throw std::runtime_error("Unable to read project symbol page: " + page.error().message);
+            }
+            if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                    *page, EnumerationKind::symbols, symbol_offset, page_size, symbol_total);
+                !valid) {
+                span.fail(valid.error(), "validate_symbol_page");
+                throw std::runtime_error("Invalid project symbol page: " + valid.error().message);
+            }
+            const auto* rows = std::get_if<std::vector<core::Symbol>>(&page->rows);
+            if (rows == nullptr)
+                throw std::runtime_error("Project symbol page returned a different row family");
+            symbol_total = page->total_count;
+            for (const auto& row : *rows)
+                append_symbol(row);
+            if (rows->empty())
+                break;
+            symbol_offset += rows->size();
+        }
+        if (symbol_paging_unsupported) {
+            exception_stage = "imported_symbol_query_fallback";
+            const auto all_symbols = project_query->symbols();
+            for (const auto& symbol : all_symbols)
+                append_symbol(symbol);
+            symbol_total = all_symbols.size();
+        }
+        catalog->project_symbol_count = symbol_total.value_or(0U);
+        std::ranges::sort(catalog->import_slot_addresses);
+        catalog->import_slot_addresses.erase(
+            std::unique(catalog->import_slot_addresses.begin(), catalog->import_slot_addresses.end()),
+            catalog->import_slot_addresses.end());
+
+        // Native child bodies can discover direct calls beyond the root's captured edges. Keep a compact index into
+        // the retained catalog so those lookups stay logarithmic without duplicating every function name in RAM.
+        catalog->named_function_symbol_indices_by_address.reserve(catalog->symbols.size());
+        for (std::size_t index = 0U; index < catalog->symbols.size(); ++index) {
+            const auto& symbol = catalog->symbols[index];
+            if (symbol.kind == core::SymbolKind::function && symbol.address &&
+                symbol.address->space == address_space && !symbol.name.empty())
+                catalog->named_function_symbol_indices_by_address.push_back(index);
+        }
+        std::ranges::sort(catalog->named_function_symbol_indices_by_address,
+                          [&](std::size_t left_index, std::size_t right_index) {
+                              const auto& left = catalog->symbols[left_index];
+                              const auto& right = catalog->symbols[right_index];
+                              if (left.address->offset != right.address->offset)
+                                  return left.address->offset < right.address->offset;
+                              if (left.primary != right.primary)
+                                  return left.primary;
+                              if (left.source_priority != right.source_priority)
+                                  return left.source_priority > right.source_priority;
+                              return std::tie(left.namespace_name, left.name) <
+                                     std::tie(right.namespace_name, right.name);
+                          });
+        catalog->named_function_symbol_indices_by_address.erase(
+            std::unique(catalog->named_function_symbol_indices_by_address.begin(),
+                        catalog->named_function_symbol_indices_by_address.end(),
+                        [&](std::size_t left_index, std::size_t right_index) {
+                            return catalog->symbols[left_index].address->offset ==
+                                   catalog->symbols[right_index].address->offset;
+                        }),
+            catalog->named_function_symbol_indices_by_address.end());
+
+        std::vector<core::DataObject> exact_data_objects;
+        std::set<core::Address> untyped_symbol_addresses;
+        for (const auto& symbol : catalog->symbols)
+            if (symbol.kind == core::SymbolKind::data && !symbol.data_type && symbol.address)
+                untyped_symbol_addresses.insert(*symbol.address);
+        if (!untyped_symbol_addresses.empty()) {
+            std::vector<core::Address> addresses(untyped_symbol_addresses.begin(), untyped_symbol_addresses.end());
+            exact_data_objects.reserve(addresses.size());
+            bool address_lookup_unsupported{};
+            for (std::size_t offset = 0; offset < addresses.size(); offset += page_size) {
+                const auto count = std::min(page_size, addresses.size() - offset);
+                exception_stage = "imported_data_object_query";
+                const auto page = project_query->data_objects_starting_at(
+                    std::span<const core::Address>{addresses}.subspan(offset, count));
+                if (!page) {
+                    if (page.error().code == core::DiagnosticCode::unsupported) {
+                        address_lookup_unsupported = true;
+                        break;
+                    }
+                    span.fail(page.error(), "read_exact_data_objects");
+                    throw std::runtime_error("Unable to read exact typed-data roots: " + page.error().message);
+                }
+                exact_data_objects.insert(exact_data_objects.end(), page->begin(), page->end());
+            }
+            if (address_lookup_unsupported) {
+                exception_stage = "imported_data_object_page_fallback";
+                std::size_t offset{};
+                std::optional<std::size_t> total;
+                while (!total || offset < *total) {
+                    const auto page = project_query->project_model_enumeration_page(
+                        {EnumerationKind::data_objects}, offset, page_size);
+                    if (!page)
+                        throw std::runtime_error("Unable to read project data-object page: " + page.error().message);
+                    if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                            *page, EnumerationKind::data_objects, offset, page_size, total);
+                        !valid)
+                        throw std::runtime_error("Invalid project data-object page: " + valid.error().message);
+                    const auto* rows = std::get_if<std::vector<core::DataObject>>(&page->rows);
+                    if (rows == nullptr)
+                        throw std::runtime_error("Project data-object page returned a different row family");
+                    total = page->total_count;
+                    for (const auto& row : *rows)
+                        if (untyped_symbol_addresses.contains(row.range.start))
+                            exact_data_objects.push_back(row);
+                    if (rows->empty())
+                        break;
+                    offset += rows->size();
+                }
+            }
+        }
+
+        exception_stage = "imported_global_symbol_projection";
+        if (types)
+            catalog->named_data_symbols = project_data_symbol_descriptions(
+                catalog->symbols, *types, exact_data_objects, address_space);
+        catalog->named_data_symbol_prefix_max_end.reserve(catalog->named_data_symbols.size());
+        std::uint64_t prefix_max_end{};
+        bool first_data_symbol = true;
+        for (const auto& symbol : catalog->named_data_symbols) {
+            const std::uint64_t extent = symbol.size == 0U ? 0U : static_cast<std::uint64_t>(symbol.size - 1U);
+            const std::uint64_t symbol_end = extent > std::numeric_limits<std::uint64_t>::max() - symbol.address
+                                                 ? std::numeric_limits<std::uint64_t>::max()
+                                                 : symbol.address + extent;
+            prefix_max_end = first_data_symbol ? symbol_end : std::max(prefix_max_end, symbol_end);
+            first_data_symbol = false;
+            catalog->named_data_symbol_prefix_max_end.push_back(prefix_max_end);
+        }
+        catalog->guard_dispatch_function_entries =
+            guard_dispatch_function_entries(catalog->symbols, address_space);
+
+        // Estimate every retained dynamic name plus the native map/vector structures before shared-cache admission.
+        std::size_t estimated_bytes = sizeof(ProjectSymbolCatalogSnapshot) +
+                                      catalog->symbols.capacity() * sizeof(core::Symbol) +
+                                      catalog->import_slot_addresses.capacity() * sizeof(std::uint64_t) +
+                                      catalog->named_data_symbols.capacity() *
+                                          sizeof(recode::decompiler::SymbolDescription) +
+                                      catalog->named_data_symbol_prefix_max_end.capacity() * sizeof(std::uint64_t) +
+                                      catalog->named_function_symbol_indices_by_address.capacity() *
+                                          sizeof(std::size_t);
+        const auto add_estimate = [&estimated_bytes](std::size_t amount) {
+            estimated_bytes = amount > std::numeric_limits<std::size_t>::max() - estimated_bytes
+                                   ? std::numeric_limits<std::size_t>::max()
+                                   : estimated_bytes + amount;
+        };
+        for (const auto& symbol : catalog->symbols) {
+            add_estimate(symbol.id.value().capacity() + symbol.external_identity.capacity() + symbol.name.capacity() +
+                         symbol.namespace_name.capacity() + 4U * sizeof(void*));
+            if (symbol.data_type)
+                add_estimate(symbol.data_type->value().capacity());
+        }
+        for (const auto& symbol : catalog->named_data_symbols)
+            add_estimate(symbol.name.capacity() + symbol.namespace_name.capacity() + symbol.space.capacity() +
+                         3U * sizeof(void*));
+        add_estimate(catalog->guard_dispatch_function_entries.size() * (sizeof(std::uint64_t) + 48U));
+        catalog->estimated_heap_bytes = estimated_bytes;
+        span.attribute("recode.decompiler.provider.symbols.cache_hit", false);
+        span.attribute("recode.decompiler.provider.symbols.count",
+                       static_cast<std::int64_t>(catalog->project_symbol_count));
+        span.attribute("recode.decompiler.provider.symbols.retained_count",
+                       static_cast<std::int64_t>(catalog->symbols.size()));
+        span.attribute("recode.decompiler.provider.symbols.named_data_count",
+                       static_cast<std::int64_t>(catalog->named_data_symbols.size()));
+        span.attribute("recode.decompiler.provider.symbols.estimated_bytes",
+                       static_cast<std::int64_t>(std::min<std::size_t>(
+                           estimated_bytes, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
+        if (estimated_bytes <= maximum_shared_catalog_bytes) {
+            project_symbol_catalog_ = catalog;
+            span.result("revision_snapshot_cached");
+        } else {
+            span.result("request_snapshot_over_budget");
+        }
+        return ProjectSymbolCatalogAccess{std::move(catalog), false};
+    }
+
+    /// Builds or reuses the immutable type index matching the supplied pinned project revision.
+    /// @param project_query Immutable project view shared by all queries in this decompilation, or null when no
+    /// project metadata provider is available.
+    /// @return Immutable type index for the pinned revision, or an empty pointer when project metadata is unavailable.
+    [[nodiscard]] std::shared_ptr<const ProjectTypeSnapshot> project_type_snapshot(
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query) const {
         telemetry::Span snapshot_span{"decompiler.provider.types.snapshot", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "decompiler"};
-        snapshot_span.attribute("recode.decompiler.provider.types.available", query_ != nullptr);
-        if (!query_) {
+        snapshot_span.attribute("recode.decompiler.provider.types.available", project_query != nullptr);
+        if (!project_query) {
             snapshot_span.result("provider_unavailable");
             return {};
         }
         std::scoped_lock lock(type_snapshot_mutex_);
         std::uint64_t revision_retry_count{};
         for (;;) {
-            const auto revision = query_->current_revision().value;
+            const auto revision = project_query->current_revision().value;
             if (type_snapshot_ && type_snapshot_revision_ == revision) {
                 snapshot_span.attribute("recode.decompiler.provider.types.source", "revision_cache");
                 snapshot_span.attribute("recode.decompiler.provider.types.type_count",
@@ -3602,8 +4704,8 @@ private:
                 snapshot_span.result("cache_hit");
                 return type_snapshot_;
             }
-            const auto descriptors = query_->data_types();
-            if (query_->current_revision().value != revision) {
+            const auto descriptors = project_query->data_types();
+            if (project_query->current_revision().value != revision) {
                 ++revision_retry_count;
                 continue;
             }
@@ -3663,18 +4765,21 @@ private:
 
     /// Produces a revision-stamped listing-backed C artifact when native flow discovers an unbounded target.
     /// This preserves a usable decompilation result for loader entry stubs while retaining the native diagnostic.
-    [[nodiscard]] core::Result<core::Decompilation> fallback(const core::contracts::DecompileRequest& request,
-                                                             std::string diagnostic) const {
+    /// @param request Exact function snapshot and revision captured for the decompilation.
+    /// @param project_query Immutable query view shared by the failed native path, or null when no project view exists.
+    /// @param diagnostic User-facing explanation retained with the listing fallback.
+    /// @return A failed-status decompilation containing bounded listing text and the diagnostic.
+    [[nodiscard]] core::Result<core::Decompilation> fallback(
+        const core::contracts::DecompileRequest& request,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& project_query, std::string diagnostic) const {
         core::Decompilation result;
         result.function = request.function.key;
-        result.body_hypothesis = request.body_hypothesis;
         result.read_revision = request.read_revision;
         result.status = core::DecompilationStatus::failed;
         result.c_source =
             "void " + (request.function.name.empty() ? std::string("entry") : request.function.name) + "() {\n";
-        const auto provider_project = request.providers.project ? request.providers.project : query_;
-        if (provider_project) {
-            for (const auto& instruction : provider_project->instructions()) {
+        if (project_query) {
+            for (const auto& instruction : project_query->instructions()) {
                 const auto ranges = request.function.body.ranges();
                 if (ranges.empty() || instruction.key.address.offset < request.function.key.entry.offset ||
                     instruction.key.address.offset > ranges.front().end.offset)
@@ -3693,10 +4798,13 @@ private:
     std::filesystem::path sla_path_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
-    std::shared_ptr<runtime::workers::WorkerPool> pool_;
     mutable std::mutex type_snapshot_mutex_;
     mutable std::optional<std::uint64_t> type_snapshot_revision_;
     mutable std::shared_ptr<const ProjectTypeSnapshot> type_snapshot_;
+    /// Serializes the bounded cold symbol-page walk and protects the single-revision native global catalog.
+    mutable std::mutex project_symbol_catalog_mutex_;
+    /// At most one address-space-specific symbol snapshot is retained, capped at 64 MiB.
+    mutable std::shared_ptr<const ProjectSymbolCatalogSnapshot> project_symbol_catalog_;
 };
 
 } // namespace recode::services::decompiler

@@ -18,7 +18,7 @@ struct BasicBlock {
     EntityId id;
     /// Address ranges covered by the instructions in this block.
     AddressRangeSet ranges;
-    /// Instruction addresses used to delimit the decoded function body.
+    /// Optional transient instruction membership cache; durable ownership comes from `ranges`.
     std::vector<std::uint64_t> instruction_starts;
     /// Block identities reached by outgoing control-flow edges.
     std::vector<EntityId> successors;

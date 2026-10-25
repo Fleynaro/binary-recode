@@ -33,8 +33,9 @@ public:
             // Keep telemetry emission outside the registry lock so exporter work cannot delay subscription changes.
             std::scoped_lock lock(mutex_);
             id = next_id_++;
-            subscribers_.emplace(id, Subscriber{project, std::move(callback)});
-            subscriber_count = subscribers_.size();
+            subscriptions_.emplace(id, project);
+            project_subscribers_[project].emplace(id, std::move(callback));
+            subscriber_count = subscriptions_.size();
         }
         span.attribute("recode.event_bus.subscription_id", static_cast<std::int64_t>(id));
         span.attribute("recode.event_bus.subscriber_count", static_cast<std::int64_t>(subscriber_count));
@@ -56,8 +57,19 @@ public:
         bool removed{};
         {
             std::scoped_lock lock(mutex_);
-            removed = subscribers_.erase(subscription) != 0U;
-            remaining = subscribers_.size();
+            const auto indexed = subscriptions_.find(subscription);
+            if (indexed != subscriptions_.end()) {
+                const auto project = indexed->second;
+                subscriptions_.erase(indexed);
+                const auto project_callbacks = project_subscribers_.find(project);
+                if (project_callbacks != project_subscribers_.end()) {
+                    project_callbacks->second.erase(subscription);
+                    if (project_callbacks->second.empty())
+                        project_subscribers_.erase(project_callbacks);
+                }
+                removed = true;
+            }
+            remaining = subscriptions_.size();
         }
         span.attribute("recode.event_bus.subscription_id", static_cast<std::int64_t>(subscription));
         span.attribute("recode.event_bus.subscriber_count", static_cast<std::int64_t>(remaining));
@@ -91,13 +103,20 @@ public:
                 span.attribute("recode.project.id", event.project.value());
             std::vector<std::function<void(const core::events::EventEnvelope&)>> callbacks;
             {
+                // The project index avoids scanning unrelated subscriptions; taking a fresh snapshot per envelope
+                // lets unsubscribe inside a callback take effect before the next event in the same batch.
                 std::scoped_lock lock(mutex_);
-                for (const auto& [unused, subscriber] : subscribers_)
-                    if (subscriber.project == event.project)
-                        callbacks.push_back(subscriber.callback);
+                const auto indexed = project_subscribers_.find(event.project);
+                if (indexed != project_subscribers_.end()) {
+                    callbacks.reserve(indexed->second.size());
+                    for (const auto& [unused, callback] : indexed->second)
+                        callbacks.push_back(callback);
+                }
             }
+            if (callbacks.empty())
+                continue;
             delivery_attempts += callbacks.size();
-            for (auto& callback : callbacks) {
+            for (const auto& callback : callbacks) {
                 try {
                     callback(event);
                 } catch (const std::exception&) {
@@ -159,18 +178,14 @@ public:
     }
 
 private:
-    /// Groups a callback with the project whose event stream it observes.
-    struct Subscriber {
-        /// Project identity that scopes this value or operation.
-        core::ProjectId project;
-        /// Callback invoked with each committed event envelope delivered to the subscriber.
-        std::function<void(const core::events::EventEnvelope&)> callback;
-    };
-
     /// Mutex that protects the associated mutable state from concurrent access.
     std::mutex mutex_;
-    /// Callbacks registered to receive event batches.
-    std::map<core::contracts::SubscriptionId, Subscriber> subscribers_;
+    /// Project-scoped callback groups let publication visit only subscribers that can receive the current batch.
+    std::map<core::ProjectId, std::map<core::contracts::SubscriptionId,
+                                       std::function<void(const core::events::EventEnvelope&)>>>
+        project_subscribers_;
+    /// Reverse subscription index used to remove a callback from its project group in logarithmic time.
+    std::map<core::contracts::SubscriptionId, core::ProjectId> subscriptions_;
     /// Sequence value used to allocate the next subscription identity.
     core::contracts::SubscriptionId next_id_{1};
 };

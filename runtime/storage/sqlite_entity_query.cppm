@@ -1,0 +1,2260 @@
+// Module purpose: This module reads revision-pinned current-entity indices from SQLite and resolves only the selected
+// authoritative events needed to construct typed project-query pages. It keeps query callers independent from SQL
+// and avoids cloning every projected function, symbol, region, and type into each immutable read snapshot.
+export module recode.runtime.storage.sqlite_entity_query;
+
+import std;
+import recode.core;
+import recode.core.contracts.event_store;
+import recode.core.contracts.project_query;
+import recode.runtime.storage.sqlite_connection;
+import recode.observability.telemetry;
+
+export namespace recode::runtime::storage {
+
+namespace core = recode::core;
+namespace contracts = recode::core::contracts;
+namespace telemetry = recode::observability::telemetry;
+
+/// Carries a bounded SQL-selected page of authoritative entity events at one immutable project revision.
+struct SqliteEntityEventPage final {
+    /// Collection family whose current entity events were selected.
+    contracts::ProjectModelEnumerationKind kind{contracts::ProjectModelEnumerationKind::functions};
+    /// Zero-based row offset in the deterministic SQLite index order.
+    std::size_t offset{};
+    /// Number of current entities in the selected family at the pinned revision.
+    std::size_t total_count{};
+    /// Fully verified authoritative event envelopes for the selected current entities.
+    std::vector<core::events::EventEnvelope> events;
+};
+
+/// Identifies one bounded SQL-selected type or field result before its parent event is hydrated.
+struct SqliteTypeTextSearchMatch final {
+    /// Stable identity of the selected type or field result.
+    std::string entity_id;
+    /// Stable identity of the parent type event used to materialize this result.
+    std::string type_id;
+    /// Global Search category that groups and pages this result.
+    std::string category;
+    /// Current generated header path resolved from the SQL type-file membership index.
+    std::string relative_path;
+    /// Latest parent-type event timestamp used for stable result ordering.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds SQL category totals, bounded type/field matches, and their unique verified parent events.
+struct SqliteTypeTextSearchPage final {
+    /// Exact match counts by Global Search result group, independent of page selection.
+    std::map<std::string, std::size_t> category_counts;
+    /// Selected type or field matches after category and keyset paging.
+    std::vector<SqliteTypeTextSearchMatch> matches;
+    /// Unique authoritative type events needed to hydrate the selected parent descriptors.
+    std::vector<core::events::EventEnvelope> type_events;
+};
+
+/// Holds the exact category counts and bounded current-symbol rows selected by one SQLite search.
+struct SqliteSymbolTextSearchPage final {
+    /// Matching totals by the visible Global Search bucket.
+    std::map<std::string, std::size_t> category_counts;
+    /// Projected symbol values needed to render only the selected search rows.
+    std::vector<contracts::ProjectModelSymbolTextSearchMatch> rows;
+};
+
+/// Carries a bounded compact-migration keyset page without inventing an ordinal offset for source IDs.
+struct SqliteMigrationEntityKeysetPage final {
+    /// Import event whose normalized rows are being traversed.
+    std::string event_id;
+    /// Provider format needed to decode the normalized payloads.
+    std::string format_id;
+    /// Exact family count persisted in the import manifest.
+    std::size_t total_count{};
+    /// Rows strictly after the requested source-ID cursor.
+    std::vector<contracts::MigrationEntity> entities;
+};
+
+/// Holds imported-function fallback rows selected for one bounded identity batch.
+struct SqliteMigrationEntityBatch final {
+    /// Provider format needed to decode every selected entity payload.
+    std::string format_id;
+    /// Matching imported entities ordered by stable source identity.
+    std::vector<contracts::MigrationEntity> entities;
+};
+
+/// Serves indexed current-entity pages from one SQLite read transaction and hydrates selected rows from the event log.
+/// The connection must already be pinned to the same committed projection revision as the owning query snapshot.
+class SqliteEntityQuery final {
+public:
+    /// Opens a provider over one transaction-pinned database connection.
+    /// @param connection Read-only SQLite connection whose transaction owns the exact projection revision.
+    /// @param event_store Authoritative event reader used to hydrate selected current entity rows.
+    /// @param project Project identity whose current rows and history are queried.
+    /// @param revision Projection revision represented by the connection.
+    SqliteEntityQuery(std::shared_ptr<SqliteConnection> connection,
+                      std::shared_ptr<core::contracts::IEventStore> event_store,
+                      core::ProjectId project, core::Revision revision)
+        : connection_(std::move(connection)), event_store_(std::move(event_store)), project_(std::move(project)),
+          revision_(revision) {}
+
+    /// Resolves one normalized migration model by its stable ID without scanning its entity family.
+    /// @param kind Normalized source family containing the model record, such as `data_type`.
+    /// @param model_id Stable common-model identity stored at `payload.model.id`.
+    /// @return One bounded common-format entity, no value when absent, or a query/storage-integrity error.
+    [[nodiscard]] core::Result<std::optional<contracts::MigrationEntity>>
+    migration_entity_by_model_id(std::string_view kind, std::string_view model_id) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entity_by_model_id",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        if (!connection_ || kind.empty() || kind.size() > 128U || model_id.empty() || model_id.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration model identity is outside its supported bounds");
+            span.fail(error, "validate_model_identity");
+            return std::unexpected(error);
+        }
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::vector<std::string>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return std::optional<contracts::MigrationEntity>{};
+        }
+        if (imports->size() != 1U || imports->front().size() != 1U || imports->front().front().empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> values{project_.value(), imports->front().front(), std::string{kind},
+                                              std::string{model_id}};
+        // The large-import partial index intentionally contains only type descriptors and file bindings, the two
+        // model families resolved by current callers. Keep that predicate visible to SQLite's partial-index planner;
+        // less common future kinds retain the generic query semantics through the fallback statement.
+        const bool indexed_model_family = kind == "data_type" || kind == "data_type_file";
+        const auto rows = connection_->query_text_rows_without_span(
+            indexed_model_family
+                ? "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+                  "AND kind IN ('data_type','data_type_file') AND json_extract(payload_json,'$.model.id') IS NOT NULL "
+                  "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;"
+                : "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+                  "AND json_extract(payload_json,'$.model.id') IS NOT NULL "
+                  "AND json_extract(payload_json,'$.model.id')=? ORDER BY source_id LIMIT 2;",
+            values);
+        if (!rows) {
+            span.fail(rows.error(), "select_migration_model");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("not_found");
+            return std::optional<contracts::MigrationEntity>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[0].empty() || rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration model identity is duplicated or has an invalid payload row");
+            span.fail(error, "validate_migration_model");
+            return std::unexpected(error);
+        }
+        span.result("found");
+        return std::optional<contracts::MigrationEntity>{contracts::MigrationEntity{
+            std::string{kind}, rows->front()[0], rows->front()[1]}};
+    }
+
+    /// Resolves one compact migrated entity by its durable source identity without scanning the family.
+    /// @param kind Normalized source family containing the record, such as `function`.
+    /// @param source_id Stable identity used by migration tasks and the shared function model.
+    /// @return Provider format plus the exact entity row, no value when absent, or a query/integrity error.
+    [[nodiscard]] core::Result<std::optional<std::pair<std::string, contracts::MigrationEntity>>>
+    migration_entity_by_source_id(std::string_view kind, std::string_view source_id) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entity_by_source_id",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        if (!connection_ || kind.empty() || kind.size() > 128U || source_id.empty() || source_id.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration source identity is outside its supported bounds");
+            span.fail(error, "validate_source_identity");
+            return std::unexpected(error);
+        }
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::array<std::string, 1>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return std::optional<std::pair<std::string, contracts::MigrationEntity>>{};
+        }
+        if (imports->size() != 1U || imports->front().size() != 2U || imports->front()[0].empty() ||
+            imports->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "AND source_id=? LIMIT 2;",
+            std::array<std::string, 4>{project_.value(), imports->front()[0], std::string{kind},
+                                       std::string{source_id}});
+        if (!rows) {
+            span.fail(rows.error(), "select_migration_source");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("not_found");
+            return std::optional<std::pair<std::string, contracts::MigrationEntity>>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[0] != source_id ||
+            rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration source identity is duplicated or has an invalid payload");
+            span.fail(error, "validate_migration_source");
+            return std::unexpected(error);
+        }
+        span.result("found");
+        return std::optional<std::pair<std::string, contracts::MigrationEntity>>{
+            std::pair{imports->front()[1], contracts::MigrationEntity{std::string{kind}, rows->front()[0],
+                                                                       rows->front()[1]}}};
+    }
+
+    /// Resolves a bounded set of imported entities with one indexed source-ID query.
+    /// @param kind Normalized source family containing the records, such as `function`.
+    /// @param source_ids Stable source identities used by the bounded caller page.
+    /// @return Import format and matching entities, or an argument/index/storage diagnostic.
+    [[nodiscard]] core::Result<SqliteMigrationEntityBatch>
+    migration_entities_by_source_ids(std::string_view kind, std::span<const std::string> source_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entities_by_source_ids",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        span.attribute("recode.migration.requested_count", static_cast<std::int64_t>(source_ids.size()));
+        if (!connection_ || kind.empty() || kind.size() > 128U ||
+            source_ids.size() > contracts::function_identity_metadata_read_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration source-ID batch exceeds its supported bounds");
+            span.fail(error, "validate_source_batch");
+            return std::unexpected(error);
+        }
+        SqliteMigrationEntityBatch batch;
+        if (source_ids.empty()) {
+            span.result("empty_batch");
+            return batch;
+        }
+
+        std::vector<std::string> unique_ids;
+        unique_ids.reserve(source_ids.size());
+        std::unordered_set<std::string> requested_ids;
+        requested_ids.reserve(source_ids.size());
+        for (const auto& source_id : source_ids) {
+            if (source_id.empty() || source_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migration source identity is outside its supported bounds");
+                span.fail(error, "validate_source_identity");
+                return std::unexpected(error);
+            }
+            if (requested_ids.insert(source_id).second)
+                unique_ids.push_back(source_id);
+        }
+        if (unique_ids.empty()) {
+            span.result("empty_batch");
+            return batch;
+        }
+
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::array<std::string, 1>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return batch;
+        }
+        if (imports->size() != 1U || imports->front().size() != 2U || imports->front()[0].empty() ||
+            imports->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+
+        std::string sql{"SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? "
+                        "AND kind=? AND source_id IN ("};
+        std::vector<std::string> parameters;
+        parameters.reserve(unique_ids.size() + 3U);
+        parameters.push_back(project_.value());
+        parameters.push_back(imports->front()[0]);
+        parameters.emplace_back(kind);
+        for (std::size_t index{}; index < unique_ids.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(unique_ids[index]);
+        }
+        sql += ") ORDER BY source_id;";
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_source_batch");
+            return std::unexpected(rows.error());
+        }
+        batch.format_id = imports->front()[1];
+        batch.entities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || !requested_ids.contains(row[0]) || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Migration source-ID query returned an invalid row");
+                span.fail(error, "validate_source_batch_rows");
+                return std::unexpected(error);
+            }
+            batch.entities.push_back(contracts::MigrationEntity{std::string{kind}, row[0], row[1]});
+        }
+        span.attribute("recode.migration.returned_count", static_cast<std::int64_t>(batch.entities.size()));
+        span.result(batch.entities.empty() ? "not_found" : "loaded_batch");
+        return batch;
+    }
+    /// Reads a stable page of provider-neutral records from the latest committed migration snapshot.
+    /// @param kind Normalized entity family selected by the caller.
+    /// @param offset Zero-based row position in stable source-identity order.
+    /// @param limit Requested row count, bounded by the project-model page contract.
+    /// @return Import metadata and a complete bounded page, or an argument, integrity, or storage error.
+    [[nodiscard]] core::Result<contracts::MigrationEntityPage>
+    migration_entity_page(std::string_view kind, std::size_t offset, std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entities", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || kind.empty() || kind.size() > 128U || limit == 0U ||
+            limit > contracts::maximum_migration_entity_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration entity page is outside its supported bounds");
+            span.fail(error, "validate_migration_page");
+            return std::unexpected(error);
+        }
+        const std::vector<std::string> project_values{project_.value()};
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            project_values);
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            // The projection file is project-local; an unfiltered identity read distinguishes an empty import from
+            // a stale or misbound reader without returning another project's normalized records.
+            const auto latest_import = connection_->query_text_rows_without_span(
+                "SELECT project_id,format_id FROM migration_imports ORDER BY sequence DESC LIMIT 1;", {});
+            if (!latest_import) {
+                span.fail(latest_import.error(), "inspect_unmatched_migration_identity");
+                return std::unexpected(latest_import.error());
+            }
+            if (!latest_import->empty() && latest_import->front().size() == 2U &&
+                latest_import->front()[0] != project_.value()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Migration import project identity does not match its query reader (reader=" + project_.value() +
+                        ", import=" + latest_import->front()[0] + ").");
+                span.fail(error, "validate_unmatched_migration_identity");
+                return std::unexpected(error);
+            }
+            if (offset != 0U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migration entity offset exceeds the empty import collection");
+                span.fail(error, "validate_empty_migration_page");
+                return std::unexpected(error);
+            }
+            span.result("no_migration_import");
+            return contracts::MigrationEntityPage{{}, {}, std::string{kind}, 0U, 0U, {}};
+        }
+        if (imports->size() != 1U || imports->front().size() != 2U || imports->front()[0].empty() ||
+            imports->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const auto& import_id = imports->front()[0];
+        const auto count_rows = connection_->query_text_rows_without_span(
+            "SELECT COUNT(*) FROM migration_entities WHERE project_id=? AND event_id=? AND kind=?;",
+            std::array<std::string, 3>{project_.value(), import_id, std::string{kind}});
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_migration_entities");
+            return std::unexpected(count_rows.error());
+        }
+        std::size_t total{};
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Migration entity count query returned an invalid row shape");
+            span.fail(error, "validate_migration_entity_count");
+            return std::unexpected(error);
+        }
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] = std::from_chars(
+            count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size() || offset > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration entity count or requested offset is invalid");
+            span.fail(error, "validate_migration_entity_offset");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "ORDER BY source_id LIMIT ? OFFSET ?;",
+            std::array<std::string, 5>{project_.value(), import_id, std::string{kind}, std::to_string(limit),
+                                       std::to_string(offset)});
+        if (!rows) {
+            span.fail(rows.error(), "read_migration_entities");
+            return std::unexpected(rows.error());
+        }
+        const auto expected = std::min(limit, total - offset);
+        if (rows->size() != expected) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration entity page does not cover its declared count");
+            span.fail(error, "validate_migration_entity_page");
+            return std::unexpected(error);
+        }
+        contracts::MigrationEntityPage result{import_id, imports->front()[1], std::string{kind}, offset, total, {}};
+        result.entities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Migration entity projection contains an invalid record row");
+                span.fail(error, "validate_migration_entity_row");
+                return std::unexpected(error);
+            }
+            result.entities.push_back({result.kind, row[0], row[1]});
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.entities.size()));
+        span.result("migration_entities_loaded");
+        return result;
+    }
+
+    /// Reads imported entities after a stable source ID so large family scans stay linear instead of revisiting offsets.
+    /// @param kind Normalized source family selected by the caller.
+    /// @param after_source_id Exclusive keyset cursor, or empty to begin at the first source identity.
+    /// @param limit Requested row count, bounded by the migration entity page contract.
+    /// @return Manifest family count and bounded rows, or an integrity/storage error.
+    [[nodiscard]] core::Result<contracts::MigrationEntityKeysetPage>
+    migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
+                                          std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entities.keyset", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        const auto valid_kind = !kind.empty() && kind.size() <= 128U && std::ranges::all_of(
+            kind, [](char value) {
+                const auto character = static_cast<unsigned char>(value);
+                return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') ||
+                       character == '_';
+            });
+        if (!connection_ || !valid_kind || after_source_id.size() > 4096U || limit == 0U ||
+            limit > contracts::maximum_migration_entity_page_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Keyset migration page is outside its supported bounds");
+            span.fail(error, "validate_migration_keyset");
+            return std::unexpected(error);
+        }
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id,json_extract(entity_counts_json,?) FROM migration_imports "
+            "WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::array<std::string, 2>{"$." + std::string{kind}, project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return contracts::MigrationEntityKeysetPage{{}, {}, std::string{kind}, 0U,
+                                                         std::string{after_source_id}, {}};
+        }
+        if (imports->size() != 1U || imports->front().size() != 3U || imports->front()[0].empty() ||
+            imports->front()[1].empty() || imports->front()[2].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import keyset metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+        const auto& event_id = imports->front()[0];
+        std::size_t total{};
+        const auto& count_text = imports->front()[2];
+        const auto [count_end, count_error] =
+            std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Migration import family count is missing or malformed");
+            span.fail(error, "parse_migration_family_count");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? AND kind=? "
+            "AND source_id>? ORDER BY source_id LIMIT ?;",
+            std::array<std::string, 5>{project_.value(), event_id, std::string{kind}, std::string{after_source_id},
+                                       std::to_string(limit)});
+        if (!rows) {
+            span.fail(rows.error(), "read_migration_keyset_page");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > limit || rows->size() > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Migration keyset page exceeds its declared family count");
+            span.fail(error, "validate_migration_keyset_page");
+            return std::unexpected(error);
+        }
+        contracts::MigrationEntityKeysetPage result{event_id, imports->front()[1], std::string{kind}, total,
+                                                     std::string{after_source_id}, {}};
+        result.entities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Migration entity projection contains an invalid record row");
+                span.fail(error, "validate_migration_keyset_row");
+                return std::unexpected(error);
+            }
+            result.entities.push_back({std::string{kind}, row[0], row[1]});
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.entities.size()));
+        span.result("migration_keyset_page_loaded");
+        return result;
+    }
+
+    /// Returns one deterministic page of current function, instruction, symbol, region, type, or type-file events.
+    /// @param kind Collection family whose current entity rows are requested.
+    /// @param offset Zero-based row position in the family order.
+    /// @param limit Number of events requested, capped by the project-query contract.
+    /// @return Stable total and hydrated event envelopes, or an argument, integrity, or storage error.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    page(contracts::ProjectModelEnumerationKind kind, std::size_t offset, std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project.model_enumeration.kind", static_cast<std::int64_t>(kind));
+        span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || !event_store_) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Indexed project queries require a pinned SQLite reader and authoritative event store");
+            span.fail(error, "validate_provider");
+            return std::unexpected(error);
+        }
+        if (limit == 0U || limit > contracts::maximum_project_model_enumeration_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed project query page is outside its supported bounds");
+            span.fail(error, "validate_page");
+            return std::unexpected(error);
+        }
+        if (kind == contracts::ProjectModelEnumerationKind::data_objects) {
+            if (offset != 0U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Data-object page offset exceeds the empty active collection");
+                span.fail(error, "validate_empty_data_object_page");
+                return std::unexpected(error);
+            }
+            span.attribute("recode.storage.sqlite.page.total_rows", std::int64_t{0});
+            span.attribute("recode.storage.sqlite.page.returned_rows", std::int64_t{0});
+            span.result("empty_collection");
+            return SqliteEntityEventPage{kind, offset, 0U, {}};
+        }
+
+        const auto query = page_query(kind);
+        if (!query) {
+            span.fail(query.error(), "select_page_query");
+            return std::unexpected(query.error());
+        }
+        const auto current_count = cached_count(kind, query->count_sql);
+        if (!current_count) {
+            span.fail(current_count.error(), "count_current_rows");
+            return std::unexpected(current_count.error());
+        }
+        const auto total = *current_count;
+        if (offset > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed project query offset exceeds its pinned row count");
+            span.fail(error, "validate_offset");
+            return std::unexpected(error);
+        }
+
+        const std::vector<std::string> page_parameters{project_.value(), std::to_string(limit),
+                                                       std::to_string(offset)};
+        const auto rows = connection_->query_text_rows_without_span(query->page_sql, page_parameters);
+        if (!rows) {
+            span.fail(rows.error(), "read_current_rows");
+            return std::unexpected(rows.error());
+        }
+        const auto expected_count = std::min(limit, total - offset);
+        if (rows->size() != expected_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Indexed project query page is incomplete for its pinned count");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+            span.fail(error, "validate_page_coverage");
+            return std::unexpected(error);
+        }
+
+        SqliteEntityEventPage result{kind, offset, total, {}};
+        const auto selected = read_verified_events(*rows, query->aggregate_kind, query->event_type);
+        if (!selected) {
+            span.fail(selected.error(), "hydrate_current_events");
+            return std::unexpected(selected.error());
+        }
+        result.events.reserve(selected->size());
+        for (auto& event : *selected) {
+            if (kind == contracts::ProjectModelEnumerationKind::data_type_files) {
+                auto effective = effective_type_file_event(std::move(event));
+                if (!effective) {
+                    span.fail(effective.error(), "resolve_type_file_members");
+                    return std::unexpected(effective.error());
+                }
+                result.events.push_back(std::move(*effective));
+            } else {
+                result.events.push_back(std::move(event));
+            }
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.events.size()));
+        span.result("indexed_page_loaded");
+        return result;
+    }
+
+    /// Reads one exact-name page from the function or symbol composite index without scanning unrelated entities.
+    /// @param search Exact case-sensitive entity name and namespace request.
+    /// @param offset Zero-based position in stable entity-ID order.
+    /// @param limit Maximum event count copied into the page.
+    /// @return Stable total and verified event envelopes, or an argument, integrity, or storage diagnostic.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    named_search_page(const contracts::ProjectModelNameSearch& search, std::size_t offset,
+                      std::size_t limit) const {
+        telemetry::Span span{"storage.sqlite_entity_query.name_search", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.project.model_name_search.kind", static_cast<std::int64_t>(search.kind));
+        span.attribute("recode.storage.sqlite.page.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
+        if (!connection_ || !event_store_ || search.name.empty() || search.name.size() > 4096U ||
+            search.namespace_name.size() > 4096U || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size ||
+            offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed project name-search request is outside its supported bounds");
+            span.fail(error, "validate_name_search");
+            return std::unexpected(error);
+        }
+
+        std::string_view count_sql;
+        std::string_view page_sql;
+        std::string_view aggregate_kind;
+        std::string_view event_type;
+        switch (search.kind) {
+            case contracts::ProjectModelNameSearchKind::functions:
+                count_sql = "SELECT COUNT(*) FROM function_current_by_name WHERE project_id=? AND name=? AND namespace=?;";
+                page_sql = "SELECT event_id,entity_id FROM function_current_by_name WHERE project_id=? AND name=? "
+                           "AND namespace=? ORDER BY entity_id LIMIT ? OFFSET ?;";
+                aggregate_kind = "function";
+                event_type = "FunctionStateChanged";
+                break;
+            case contracts::ProjectModelNameSearchKind::symbols:
+                count_sql = "SELECT COUNT(*) FROM symbols s JOIN current_entity_events c ON "
+                            "c.project_id=? AND c.aggregate_kind='symbol' AND c.entity_id=s.entity_id "
+                            "WHERE s.name=? AND s.namespace=?;";
+                page_sql = "SELECT c.event_id,s.entity_id FROM symbols s JOIN current_entity_events c ON "
+                           "c.project_id=? AND c.aggregate_kind='symbol' AND c.entity_id=s.entity_id "
+                           "WHERE s.name=? AND s.namespace=? ORDER BY s.entity_id LIMIT ? OFFSET ?;";
+                aggregate_kind = "symbol";
+                event_type = "SymbolStateChanged";
+                break;
+            default: {
+                const auto error = core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "SQLite does not support this project-model name-search family");
+                span.fail(error, "select_name_search");
+                return std::unexpected(error);
+            }
+        }
+        const std::vector<std::string> values{project_.value(), search.name, search.namespace_name};
+        const auto count_rows = connection_->query_text_rows_without_span(count_sql, values);
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_name_search_matches");
+            return std::unexpected(count_rows.error());
+        }
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite name-search count returned an unexpected row shape");
+            span.fail(error, "validate_name_search_count");
+            return std::unexpected(error);
+        }
+        std::size_t total{};
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] = std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size() || offset > total) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "SQLite name-search count or requested offset is invalid");
+            span.fail(error, "validate_name_search_offset");
+            return std::unexpected(error);
+        }
+        auto page_values = values;
+        page_values.push_back(std::to_string(limit));
+        page_values.push_back(std::to_string(offset));
+        const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
+        if (!rows) {
+            span.fail(rows.error(), "read_name_search_page");
+            return std::unexpected(rows.error());
+        }
+        const auto expected_count = std::min(limit, total - offset);
+        if (rows->size() != expected_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite name-search page is incomplete for its pinned match count");
+            span.fail(error, "validate_name_search_coverage");
+            return std::unexpected(error);
+        }
+        SqliteEntityEventPage result{
+            search.kind == contracts::ProjectModelNameSearchKind::functions
+                ? contracts::ProjectModelEnumerationKind::functions
+                : contracts::ProjectModelEnumerationKind::symbols,
+            offset, total, {}};
+        const auto selected = read_verified_events(*rows, aggregate_kind, event_type);
+        if (!selected) {
+            span.fail(selected.error(), "hydrate_name_search_matches");
+            return std::unexpected(selected.error());
+        }
+        result.events = std::move(*selected);
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.events.size()));
+        span.result("indexed_name_search_loaded");
+        return result;
+    }
+
+    /// Searches current function names in SQLite and hydrates only the bounded page selected by its indexes.
+    /// @param request Literal substring, optional stable keyset cursor, and page-size limit.
+    /// @return Total matches and newest-first verified function events, or an argument, index, or storage diagnostic.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    function_text_search_page(const contracts::ProjectModelFunctionTextSearchRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.function_text_search", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.search.query_length", static_cast<std::int64_t>(request.query.size()));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        if (!connection_ || !event_store_ || request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed function text search is outside its supported bounds");
+            span.fail(error, "validate_function_text_search");
+            return std::unexpected(error);
+        }
+
+        std::string pattern{"%"};
+        pattern.reserve(request.query.size() + 2U);
+        for (const auto character : request.query) {
+            // LIKE wildcard characters are user text here, so quote them before adding substring wildcards.
+            if (character == '%' || character == '_' || character == '\\')
+                pattern.push_back('\\');
+            pattern.push_back(character);
+        }
+        pattern.push_back('%');
+        // FTS only narrows candidates, so keep wildcard characters active there; the exact SQL predicate below
+        // applies the escaped literal and removes any false-positive candidates.
+        const auto fts_pattern = "%" + request.query + "%";
+        const bool query_all = request.query.empty();
+        const bool use_trigram_index = request.query.size() >= 3U && request.query.find("::") == std::string::npos;
+        // Empty queries can walk the recency index directly; qualified-name searches need one SQL predicate because
+        // the event-history text projection stores namespace and basename as separate fields.
+        const std::string from = query_all
+                                     ? " FROM current_entity_events c "
+                                     : use_trigram_index
+                                           ? " FROM event_history_fts_v2 f JOIN function_current_by_name n ON "
+                                             "n.project_id=f.project_id AND n.event_id=f.event_id JOIN current_entity_events c "
+                                             "ON c.project_id=n.project_id AND c.aggregate_kind='function' AND "
+                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id "
+                                           : " FROM function_current_by_name n JOIN current_entity_events c ON "
+                                             "c.project_id=n.project_id AND c.aggregate_kind='function' AND "
+                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id ";
+        std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'"
+                                          : " WHERE n.project_id=?";
+        if (!query_all) {
+            predicate += " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
+                         "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
+                         "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
+                         "LIKE ? ESCAPE '\\')";
+            if (use_trigram_index)
+                predicate += " AND (f.search_text LIKE ? OR n.name='')";
+        }
+        const auto make_values = [&]() {
+            std::vector<std::string> values{project_.value()};
+            if (!query_all) {
+                values.push_back(pattern);
+                values.push_back(pattern);
+                if (use_trigram_index)
+                    values.push_back(fts_pattern);
+            }
+            return values;
+        };
+        const auto count_sql = "SELECT COUNT(*)" + from + predicate + ";";
+        const auto count_rows = connection_->query_text_rows_without_span(count_sql, make_values());
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_function_text_matches");
+            return std::unexpected(count_rows.error());
+        }
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite function text-search count returned an unexpected row shape");
+            span.fail(error, "validate_function_text_match_count");
+            return std::unexpected(error);
+        }
+        std::size_t total{};
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] =
+            std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite function text-search count is malformed");
+            span.fail(error, "parse_function_text_match_count");
+            return std::unexpected(error);
+        }
+
+        const auto selected_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
+        auto page_sql = "SELECT c.event_id," + std::string{selected_entity_id} + from + predicate;
+        auto page_values = make_values();
+        const auto ordered_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
+        if (request.cursor_last_modified_at) {
+            page_sql += " AND (c.created_key<? OR (c.created_key=? AND " + std::string{ordered_entity_id} + ">?))";
+            const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
+            page_values.push_back(timestamp);
+            page_values.push_back(timestamp);
+            page_values.push_back(request.cursor_entity_id);
+        }
+        page_sql += " ORDER BY c.created_key DESC," + std::string{ordered_entity_id} + " ASC LIMIT ?;";
+        page_values.push_back(std::to_string(request.limit));
+        const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
+        if (!rows) {
+            span.fail(rows.error(), "read_function_text_search_page");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > request.limit) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite function text-search page exceeded its requested limit");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+            span.fail(error, "validate_function_text_search_page");
+            return std::unexpected(error);
+        }
+        const auto selected = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!selected) {
+            span.fail(selected.error(), "hydrate_function_text_search_page");
+            return std::unexpected(selected.error());
+        }
+        SqliteEntityEventPage result{contracts::ProjectModelEnumerationKind::functions, 0U, total,
+                                     std::move(*selected)};
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.events.size()));
+        span.result("indexed_function_text_search_loaded");
+        return result;
+    }
+
+    /// Searches indexed symbol text and copies only the visible rows from the pinned SQLite revision.
+    /// @param request Search text, visible filter/category, optional keyset cursor, and per-group limit.
+    /// @return Exact visible category totals and bounded symbol display rows, or a validation/storage diagnostic.
+    [[nodiscard]] core::Result<SqliteSymbolTextSearchPage>
+    symbol_text_search_page(const contracts::ProjectModelSymbolTextSearchRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.symbol_text_search", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.search.query_length", static_cast<std::int64_t>(request.query.size()));
+        span.attribute("recode.search.filter", request.filter);
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        if (!connection_ || request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            (request.filter != "all" && request.filter != "functions" && request.filter != "globals") ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()) ||
+            (request.cursor_last_modified_at && request.page_category.empty())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed symbol text search is outside its supported bounds");
+            span.fail(error, "validate_symbol_text_search");
+            return std::unexpected(error);
+        }
+
+        std::string exact_pattern{"%"};
+        exact_pattern.reserve(request.query.size() + 2U);
+        for (const auto character : request.query) {
+            // SQL wildcard characters remain literal user text in the final predicate.
+            if (character == '%' || character == '_' || character == '\\')
+                exact_pattern.push_back('\\');
+            exact_pattern.push_back(character);
+        }
+        exact_pattern.push_back('%');
+        const auto fts_pattern = "%" + request.query + "%";
+        // FTS5 trigram matching needs at least three characters; shorter text still stays inside SQLite.
+        const bool use_trigram_index = request.query.size() >= 3U;
+        // Preserve the current classifier, including PDB provenance for rows with a weak kind discriminator.
+        const std::string global_predicate =
+            "(s.kind='data' OR s.source='pdb' OR s.entity_id LIKE 'pdb-%')";
+        const std::string import_predicate = "(s.kind='external' OR s.entity_id LIKE 'import-%')";
+        const std::string category_expression = "CASE WHEN " + global_predicate +
+                                                " THEN 'global' WHEN " + import_predicate +
+                                                " THEN 'import' ELSE 'export' END";
+        const std::string bucket_expression = request.filter == "all"
+                                                  ? "CASE WHEN " + global_predicate +
+                                                        " THEN 'globals' ELSE 'functions' END"
+                                              : request.filter == "functions" ? category_expression
+                                                                                : "'globals'";
+        const std::string from =
+            " FROM symbols s JOIN current_entity_events c ON c.project_id=? AND c.aggregate_kind='symbol' "
+            "AND c.entity_id=s.entity_id " +
+            (use_trigram_index ? "JOIN symbol_search_fts f ON f.rowid=s.rowid " : std::string{});
+        std::string match_predicate;
+        if (!request.query.empty()) {
+            if (use_trigram_index)
+                match_predicate = " AND ((" + global_predicate + " AND f.global_text LIKE ? AND " +
+                                  "s.global_search_text LIKE ? ESCAPE '\\') OR (NOT " + global_predicate +
+                                  " AND f.name LIKE ? AND s.name LIKE ? ESCAPE '\\'))";
+            else
+                match_predicate = " AND ((" + global_predicate +
+                                  " AND s.global_search_text LIKE ? ESCAPE '\\') OR (NOT " + global_predicate +
+                                  " AND s.name LIKE ? ESCAPE '\\'))";
+        }
+        std::string eligible_predicate;
+        if (request.filter == "functions")
+            eligible_predicate = " AND NOT " + global_predicate;
+        else if (request.filter == "globals")
+            eligible_predicate = " AND " + global_predicate +
+                                 " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''";
+        else
+            eligible_predicate = " AND (NOT " + global_predicate + " OR "
+                                 "(s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''))";
+        const auto base_values = [&]() {
+            std::vector<std::string> values{project_.value()};
+            if (!request.query.empty()) {
+                if (use_trigram_index) {
+                    values.push_back(fts_pattern);
+                    values.push_back(exact_pattern);
+                    values.push_back(fts_pattern);
+                    values.push_back(exact_pattern);
+                } else {
+                    values.push_back(exact_pattern);
+                    values.push_back(exact_pattern);
+                }
+            }
+            return values;
+        };
+        const std::string count_identity =
+            "CASE WHEN " + global_predicate +
+            " THEN COALESCE(s.space,'')||':'||CAST(s.address AS TEXT) ELSE s.entity_id END";
+        const auto count_rows = connection_->query_text_rows_without_span(
+            "SELECT " + bucket_expression + ",COUNT(DISTINCT " + count_identity + ")" + from + "WHERE 1=1" +
+                match_predicate + eligible_predicate + " GROUP BY " + bucket_expression + ";",
+            base_values());
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_symbol_text_matches");
+            return std::unexpected(count_rows.error());
+        }
+
+        SqliteSymbolTextSearchPage result;
+        for (const auto& row : *count_rows) {
+            if (row.size() != 2U || row[0].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite symbol-search count returned an unexpected row shape");
+                span.fail(error, "validate_symbol_text_match_count");
+                return std::unexpected(error);
+            }
+            std::size_t count{};
+            const auto [end, parse_error] = std::from_chars(row[1].data(), row[1].data() + row[1].size(), count);
+            if (parse_error != std::errc{} || end != row[1].data() + row[1].size()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite symbol-search count is malformed");
+                span.fail(error, "parse_symbol_text_match_count");
+                return std::unexpected(error);
+            }
+            result.category_counts.emplace(row[0], count);
+        }
+
+        std::vector<std::pair<std::string, std::string>> page_groups;
+        const auto add_page_group = [&](std::string group, std::string category_predicate) {
+            if (!request.page_category.empty() && group != request.page_category)
+                return;
+            if (request.filter == "functions" && request.category_filter != "all" &&
+                request.category_filter != "internal" && request.category_filter != group)
+                return;
+            if (request.filter == "functions" && request.category_filter == "internal")
+                return;
+            page_groups.emplace_back(std::move(group), std::move(category_predicate));
+        };
+        if (request.filter == "all") {
+            add_page_group("functions", "NOT " + global_predicate);
+            add_page_group("globals", global_predicate +
+                                           " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''");
+        } else if (request.filter == "functions") {
+            add_page_group("import", "NOT " + global_predicate + " AND " + import_predicate);
+            add_page_group("export", "NOT " + global_predicate + " AND NOT " + import_predicate);
+        } else {
+            add_page_group("globals", global_predicate +
+                                           " AND s.address IS NOT NULL AND CAST(s.address AS TEXT)<>''");
+        }
+
+        for (const auto& [group, category_predicate] : page_groups) {
+            auto values = base_values();
+            std::string page_sql = "SELECT s.entity_id,s.name,s.space,CAST(s.address AS TEXT)," +
+                                   category_expression + ",c.created_key" + from + "WHERE 1=1" + match_predicate +
+                                   eligible_predicate + " AND " + category_predicate;
+            if (request.cursor_last_modified_at) {
+                // Current-event timestamps are zero-padded decimal keys, so lexical comparison preserves numeric order.
+                page_sql += " AND (c.created_key<? OR (c.created_key=? AND s.entity_id>?))";
+                const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
+                values.push_back(timestamp);
+                values.push_back(timestamp);
+                values.push_back(request.cursor_entity_id);
+            }
+            page_sql += " ORDER BY c.created_key DESC,s.entity_id ASC LIMIT CAST(? AS INTEGER);";
+            values.push_back(std::to_string(request.limit));
+            const auto rows = connection_->query_text_rows_without_span(page_sql, values);
+            if (!rows) {
+                span.fail(rows.error(), "read_symbol_text_search_page");
+                return std::unexpected(rows.error());
+            }
+            if (rows->size() > request.limit) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite symbol-search page exceeded its per-group row bound");
+                span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+                span.fail(error, "validate_symbol_text_search_page");
+                return std::unexpected(error);
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 6U || row[0].empty() || row[4].empty() || row[5].empty()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "SQLite symbol-search page contains an incomplete result row");
+                    span.fail(error, "validate_symbol_text_search_row");
+                    return std::unexpected(error);
+                }
+                std::uint64_t timestamp{};
+                const auto [end, parse_error] = std::from_chars(row[5].data(), row[5].data() + row[5].size(), timestamp);
+                if (parse_error != std::errc{} || end != row[5].data() + row[5].size()) {
+                    const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "SQLite symbol-search row has an invalid event timestamp");
+                    span.fail(error, "parse_symbol_text_search_timestamp");
+                    return std::unexpected(error);
+                }
+                std::optional<core::Address> address;
+                if (!row[3].empty()) {
+                    if (row[2].empty()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "SQLite symbol-search address has no address space");
+                        span.fail(error, "validate_symbol_text_search_address");
+                        return std::unexpected(error);
+                    }
+                    std::uint64_t offset{};
+                    const auto [address_end, address_error] =
+                        std::from_chars(row[3].data(), row[3].data() + row[3].size(), offset);
+                    if (address_error != std::errc{} || address_end != row[3].data() + row[3].size()) {
+                        const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "SQLite symbol-search row has an invalid address");
+                        span.fail(error, "parse_symbol_text_search_address");
+                        return std::unexpected(error);
+                    }
+                    address.emplace(core::Address{core::AddressSpaceId{row[2]}, offset});
+                }
+                result.rows.push_back({row[0], row[1], std::move(address), row[4], group, timestamp});
+            }
+        }
+
+        std::size_t total_matches{};
+        for (const auto& [category, count] : result.category_counts) {
+            static_cast<void>(category);
+            total_matches += count;
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total_matches));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.rows.size()));
+        span.result("indexed_symbol_text_search_loaded");
+        return result;
+    }
+
+    /// Searches current type and field documents in SQLite and hydrates only the parent types on the result pages.
+    /// @param request Literal search text, category/group selection, optional keyset cursor, and page limit.
+    /// @return Exact category totals and bounded matches with unique verified type events, or a query diagnostic.
+    [[nodiscard]] core::Result<SqliteTypeTextSearchPage>
+    type_text_search_page(const contracts::ProjectModelTypeTextSearchRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.type_text_search", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.search.query_length", static_cast<std::int64_t>(request.query.size()));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        if (!connection_ || !event_store_ || request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            (request.filter != "all" && request.filter != "types" && request.filter != "fields") ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed type text search is outside its supported bounds");
+            span.fail(error, "validate_type_text_search");
+            return std::unexpected(error);
+        }
+
+        std::string exact_pattern{"%"};
+        exact_pattern.reserve(request.query.size() + 2U);
+        for (const auto character : request.query) {
+            // Escape SQL LIKE metacharacters so a user-entered percent or underscore remains literal search text.
+            if (character == '%' || character == '_' || character == '\\')
+                exact_pattern.push_back('\\');
+            exact_pattern.push_back(character);
+        }
+        exact_pattern.push_back('%');
+        const auto fts_pattern = "%" + request.query + "%";
+        const std::string result_group = request.filter == "types"
+                                             ? "d.category"
+                                             : "CASE WHEN d.category='field' THEN 'fields' ELSE 'types' END";
+        const std::string relative_path =
+            "COALESCE((SELECT file.relative_path FROM current_type_file_members member "
+            "JOIN data_type_files file ON file.entity_id=member.file_id "
+            "WHERE member.project_id=d.project_id AND member.type_id=d.type_id "
+            "ORDER BY file.relative_path DESC LIMIT 1),"
+            "'types/'||CASE WHEN d.category='field' THEN d.parent_name ELSE d.name END||'.h')";
+        std::string predicate = " WHERE d.project_id=? AND current.aggregate_kind='type' "
+                                "AND current.entity_id=d.type_id AND current.event_id=d.event_id";
+        if (request.filter == "fields")
+            predicate += " AND d.category='field'";
+        if (!request.query.empty()) {
+            predicate += " AND ((search.search_text LIKE ? AND d.search_text LIKE ? ESCAPE '\\') OR " +
+                          relative_path + " LIKE ? ESCAPE '\\' OR (d.field_type_id<>'' AND EXISTS("
+                          "SELECT 1 FROM data_types target WHERE target.entity_id=d.field_type_id "
+                          "AND target.name LIKE ? ESCAPE '\\')))";
+        }
+        const auto search_parameters = [&]() {
+            std::vector<std::string> values{project_.value()};
+            if (!request.query.empty()) {
+                values.push_back(fts_pattern);
+                values.push_back(exact_pattern);
+                values.push_back(exact_pattern);
+                values.push_back(exact_pattern);
+            }
+            return values;
+        };
+        // Empty-query category counts do not need the text index; skipping its join avoids scanning and joining every
+        // FTS row just to populate the initial Types tab. Nonempty searches retain trigram candidate pruning.
+        const std::string source = " FROM data_type_search_documents d "
+                                   "JOIN current_entity_events current ON current.project_id=d.project_id " +
+                                   (request.query.empty()
+                                        ? std::string{}
+                                        : "JOIN data_type_search_fts search ON search.rowid=d.rowid ");
+
+        const auto count_rows = connection_->query_text_rows_without_span(
+            "SELECT " + result_group + ",COUNT(*)" + source + predicate + " GROUP BY " + result_group + ";",
+            search_parameters());
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_type_text_matches");
+            return std::unexpected(count_rows.error());
+        }
+        SqliteTypeTextSearchPage result;
+        for (const auto& row : *count_rows) {
+            if (row.size() != 2U || row[0].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite type-search count returned an unexpected row shape");
+                span.fail(error, "validate_type_text_match_count");
+                return std::unexpected(error);
+            }
+            std::size_t count{};
+            const auto [end, parse_error] = std::from_chars(row[1].data(), row[1].data() + row[1].size(), count);
+            if (parse_error != std::errc{} || end != row[1].data() + row[1].size()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite type-search count is malformed");
+                span.fail(error, "parse_type_text_match_count");
+                return std::unexpected(error);
+            }
+            result.category_counts.emplace(row[0], count);
+        }
+
+        std::string page_predicate = predicate + " AND (?='' OR " + result_group + "=?)";
+        page_predicate += " AND (?='all' OR d.category=?)";
+        if (request.cursor_last_modified_at)
+            page_predicate += " AND (current.created_key<? OR (current.created_key=? AND d.result_id>?))";
+        const std::string page_sql =
+            "WITH matching AS (SELECT current.event_id,d.type_id,d.result_id,d.category," + relative_path +
+            " AS relative_path,current.created_key," + result_group + " AS result_group" + source + page_predicate +
+            "), ranked AS (SELECT event_id,type_id,result_id,category,relative_path,created_key,result_group,"
+            "ROW_NUMBER() OVER(PARTITION BY result_group ORDER BY created_key DESC,result_id ASC) AS page_number "
+            "FROM matching) SELECT event_id,type_id,result_id,category,relative_path,created_key FROM ranked "
+            // Query parameters are bound as text; explicitly cast the limit because a window-expression value has no
+            // column affinity to coerce the parameter, otherwise SQLite may compare integer page numbers as types.
+            "WHERE page_number<=CAST(? AS INTEGER) ORDER BY result_group,page_number;";
+        auto page_values = search_parameters();
+        page_values.push_back(request.page_category);
+        page_values.push_back(request.page_category);
+        const bool category_filter_applies = request.filter == "types";
+        page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
+        page_values.push_back(category_filter_applies ? request.category_filter : std::string{"all"});
+        if (request.cursor_last_modified_at) {
+            const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
+            page_values.push_back(timestamp);
+            page_values.push_back(timestamp);
+            page_values.push_back(request.cursor_entity_id);
+        }
+        page_values.push_back(std::to_string(request.limit));
+        const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
+        if (!rows) {
+            span.fail(rows.error(), "read_type_text_search_page");
+            return std::unexpected(rows.error());
+        }
+        const auto maximum_page_rows = request.limit * std::max<std::size_t>(1U, result.category_counts.size());
+        if (rows->size() > maximum_page_rows) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite type-search page exceeded its category-derived row bound " +
+                                                     std::to_string(maximum_page_rows) + " (received " +
+                                                     std::to_string(rows->size()) + " rows for " +
+                                                     std::to_string(result.category_counts.size()) + " groups)");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+            span.fail(error, "validate_type_text_search_page");
+            return std::unexpected(error);
+        }
+
+        std::vector<std::vector<std::string>> type_event_rows;
+        std::unordered_set<std::string> selected_type_ids;
+        type_event_rows.reserve(rows->size());
+        result.matches.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 6U || row[0].empty() || row[1].empty() || row[2].empty() || row[3].empty() ||
+                row[4].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite type-search page contains an incomplete result row");
+                span.fail(error, "validate_type_text_search_row");
+                return std::unexpected(error);
+            }
+            std::uint64_t timestamp{};
+            const auto [end, parse_error] =
+                std::from_chars(row[5].data(), row[5].data() + row[5].size(), timestamp);
+            if (parse_error != std::errc{} || end != row[5].data() + row[5].size()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite type-search row has an invalid event timestamp");
+                span.fail(error, "parse_type_text_search_timestamp");
+                return std::unexpected(error);
+            }
+            result.matches.push_back({row[2], row[1], row[3], row[4], timestamp});
+            if (selected_type_ids.emplace(row[1]).second)
+                type_event_rows.push_back({row[0], row[1]});
+        }
+        auto selected_events = read_verified_events(type_event_rows, "type", "TypeStateChanged");
+        if (!selected_events) {
+            span.fail(selected_events.error(), "hydrate_type_text_search_page");
+            return std::unexpected(selected_events.error());
+        }
+        result.type_events = std::move(*selected_events);
+        std::size_t total_matches{};
+        for (const auto& [category, count] : result.category_counts) {
+            static_cast<void>(category);
+            total_matches += count;
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total_matches));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.matches.size()));
+        span.attribute("recode.storage.sqlite.type_search.parent_event_count",
+                       static_cast<std::int64_t>(result.type_events.size()));
+        span.result("indexed_type_text_search_loaded");
+        return result;
+    }
+
+    /// Selects string search counts and a bounded recent page from the string FTS index.
+    /// @param request Literal query, optional last-modified/entity cursor, and maximum row count.
+    /// @return Exact count and bounded address/display rows, or an argument, storage, or integrity error.
+    [[nodiscard]] core::Result<contracts::ProjectModelStringTextSearchPage>
+    string_text_search_page(const contracts::ProjectModelStringTextSearchRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.string_text_search", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.search.query_length", static_cast<std::int64_t>(request.query.size()));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        if (!connection_ || request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed string text search is outside its supported bounds");
+            span.fail(error, "validate_string_text_search");
+            return std::unexpected(error);
+        }
+
+        std::string exact_pattern{"%"};
+        exact_pattern.reserve(request.query.size() + 2U);
+        for (const auto character : request.query) {
+            // Escaping keeps user-entered percent, underscore, and backslash bytes literal in the exact SQL check.
+            if (character == '%' || character == '_' || character == '\\')
+                exact_pattern.push_back('\\');
+            exact_pattern.push_back(character);
+        }
+        exact_pattern.push_back('%');
+        const bool use_trigram_index = request.query.size() >= 3U;
+        // Empty and very short searches remain SQL-only; longer substrings use the external-content FTS5 index.
+        const std::string from =
+            " FROM data_objects d JOIN current_entity_events current ON current.project_id=? "
+            "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id " +
+            (request.query.empty() || !use_trigram_index
+                 ? std::string{}
+                 : "JOIN data_object_string_search_fts search ON search.rowid=d.rowid ");
+        std::string predicate =
+            " WHERE d.string_value=1 AND COALESCE(NULLIF(d.display,''),d.value)<>''";
+        if (!request.query.empty()) {
+            if (use_trigram_index)
+                predicate += " AND ((search.display LIKE ? OR search.value LIKE ?) AND ";
+            else
+                predicate += " AND (";
+            predicate += "(d.display LIKE ? ESCAPE '\\' OR d.value LIKE ? ESCAPE '\\'))";
+        }
+        const auto search_parameters = [&]() {
+            std::vector<std::string> values{project_.value()};
+            if (!request.query.empty()) {
+                const auto fts_pattern = "%" + request.query + "%";
+                if (use_trigram_index) {
+                    values.push_back(fts_pattern);
+                    values.push_back(fts_pattern);
+                }
+                values.push_back(exact_pattern);
+                values.push_back(exact_pattern);
+            }
+            return values;
+        };
+        const auto count_rows = connection_->query_text_rows_without_span(
+            "SELECT COUNT(*)" + from + predicate + ";", search_parameters());
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_string_text_matches");
+            return std::unexpected(count_rows.error());
+        }
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite string-search count returned an unexpected row shape");
+            span.fail(error, "validate_string_text_match_count");
+            return std::unexpected(error);
+        }
+        std::size_t total_count{};
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] =
+            std::from_chars(count_text.data(), count_text.data() + count_text.size(), total_count);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite string-search count is malformed");
+            span.fail(error, "parse_string_text_match_count");
+            return std::unexpected(error);
+        }
+
+        std::string page_predicate = predicate;
+        auto page_values = search_parameters();
+        if (request.cursor_last_modified_at) {
+            // Padded decimal timestamp keys retain numeric newest-first ordering under SQLite text comparison.
+            page_predicate += " AND (current.created_key<? OR (current.created_key=? AND d.entity_id>?))";
+            const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
+            page_values.push_back(timestamp);
+            page_values.push_back(timestamp);
+            page_values.push_back(request.cursor_entity_id);
+        }
+        page_values.push_back(std::to_string(request.limit));
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT d.entity_id,substr(COALESCE(NULLIF(d.display,''),d.value),1,512),d.space,d.start_address,"
+            "current.created_key" + from + page_predicate +
+                " ORDER BY current.created_key DESC,d.entity_id ASC LIMIT CAST(? AS INTEGER);",
+            page_values);
+        if (!rows) {
+            span.fail(rows.error(), "read_string_text_search_page");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > request.limit) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite string-search page exceeded its row bound");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+            span.fail(error, "validate_string_text_search_page");
+            return std::unexpected(error);
+        }
+
+        contracts::ProjectModelStringTextSearchPage result;
+        result.total_count = total_count;
+        result.matches.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 5U || row[0].empty() || row[1].empty() || row[2].empty() || row[3].empty() ||
+                row[4].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite string-search page contains an incomplete result row");
+                span.fail(error, "validate_string_text_search_row");
+                return std::unexpected(error);
+            }
+            std::uint64_t address{};
+            const auto [address_end, address_error] = std::from_chars(row[3].data(), row[3].data() + row[3].size(),
+                                                                      address);
+            if (address_error != std::errc{} || address_end != row[3].data() + row[3].size()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite string-search row has an invalid start address");
+                span.fail(error, "parse_string_text_search_address");
+                return std::unexpected(error);
+            }
+            std::uint64_t timestamp{};
+            const auto [timestamp_end, timestamp_error] =
+                std::from_chars(row[4].data(), row[4].data() + row[4].size(), timestamp);
+            if (timestamp_error != std::errc{} || timestamp_end != row[4].data() + row[4].size()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite string-search row has an invalid event timestamp");
+                span.fail(error, "parse_string_text_search_timestamp");
+                return std::unexpected(error);
+            }
+            result.matches.push_back({row[0], row[1], row[2], address, timestamp});
+        }
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total_count));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.matches.size()));
+        span.result("indexed_string_text_search_loaded");
+        return result;
+    }
+
+    /// Resolves one generated type-file event from its exact indexed project-relative path.
+    /// @param relative_path Canonical type header path returned by the bounded type-search page.
+    /// @return The verified current binding, no value for an unbound fallback path, or an index/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    type_file_by_path(std::string_view relative_path) const {
+        telemetry::Span span{"storage.sqlite_entity_query.type_file_by_path", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        if (!connection_ || !event_store_ || relative_path.empty() || relative_path.size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "SQLite type-file path lookup is outside its supported bounds");
+            span.fail(error, "validate_type_file_path");
+            return std::unexpected(error);
+        }
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT current.event_id,file.entity_id FROM data_type_files file "
+            "JOIN current_entity_events current ON current.project_id=? AND current.aggregate_kind='type_file' "
+            "AND current.entity_id=file.entity_id WHERE file.relative_path=? ORDER BY file.entity_id LIMIT 2;",
+            std::array<std::string, 2>{project_.value(), std::string{relative_path}});
+        if (!rows) {
+            span.fail(rows.error(), "read_type_file_path");
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty()) {
+            span.result("type_file_not_found");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Type-file path index returned an ambiguous or malformed row");
+            span.fail(error, "validate_type_file_path_row");
+            return std::unexpected(error);
+        }
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], "type_file", "TypeFileStateChanged");
+        if (!event) {
+            span.fail(event.error(), "hydrate_type_file_path");
+            return std::unexpected(event.error());
+        }
+        span.result("indexed_type_file_loaded");
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
+    /// Resolves only the generated-header memberships needed by one rendered type file.
+    /// @param type_ids Type identities referenced by the file's selected descriptors.
+    /// @return Stable type-to-header rows, or a validation, index, or SQLite diagnostic.
+    [[nodiscard]] core::Result<std::vector<contracts::ProjectModelTypeFilePath>>
+    type_file_paths_for_types(std::span<const std::string> type_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.type_file_paths_for_types",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.type_file_path.input_count",
+                       static_cast<std::int64_t>(type_ids.size()));
+        if (!connection_ || type_ids.size() > contracts::maximum_project_model_type_file_path_lookup_count) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Generated type-header lookup exceeds its supported bounds");
+            span.fail(error, "validate_type_file_path_lookup");
+            return std::unexpected(error);
+        }
+
+        std::vector<std::string> unique_type_ids;
+        unique_type_ids.reserve(type_ids.size());
+        std::unordered_set<std::string> seen_type_ids;
+        for (const auto& type_id : type_ids) {
+            if (type_id.empty() || type_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Generated type-header lookup contains an invalid type identity");
+                span.fail(error, "validate_type_file_path_identity");
+                return std::unexpected(error);
+            }
+            if (seen_type_ids.emplace(type_id).second)
+                unique_type_ids.push_back(type_id);
+        }
+        if (unique_type_ids.empty()) {
+            span.attribute("recode.storage.sqlite.type_file_path.result_count", std::int64_t{0});
+            span.result("no_type_dependencies");
+            return std::vector<contracts::ProjectModelTypeFilePath>{};
+        }
+
+        // A conservative chunk stays below SQLite builds with the older 999-variable limit while keeping the
+        // selected dependency set inside SQL rather than materializing the project's full type-file catalog.
+        constexpr std::size_t parameter_chunk_size{400U};
+        std::vector<contracts::ProjectModelTypeFilePath> paths;
+        for (std::size_t offset = 0U; offset < unique_type_ids.size(); offset += parameter_chunk_size) {
+            const auto count = std::min(parameter_chunk_size, unique_type_ids.size() - offset);
+            std::string sql =
+                "SELECT DISTINCT member.type_id,file.relative_path FROM current_type_file_members member "
+                "JOIN data_type_files file ON file.entity_id=member.file_id "
+                "WHERE member.project_id=? AND member.type_id IN (";
+            for (std::size_t index = 0U; index < count; ++index) {
+                if (index != 0U)
+                    sql.push_back(',');
+                sql.push_back('?');
+            }
+            sql += ") ORDER BY member.type_id,file.relative_path LIMIT CAST(? AS INTEGER);";
+            std::vector<std::string> parameters;
+            parameters.reserve(count + 2U);
+            parameters.push_back(project_.value());
+            parameters.insert(parameters.end(), unique_type_ids.begin() + static_cast<std::ptrdiff_t>(offset),
+                              unique_type_ids.begin() + static_cast<std::ptrdiff_t>(offset + count));
+            parameters.push_back(std::to_string(contracts::maximum_project_model_type_file_path_lookup_count + 1U));
+            const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+            if (!rows) {
+                span.fail(rows.error(), "read_type_file_path_memberships");
+                return std::unexpected(rows.error());
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 2U || row[0].empty() || row[1].empty() ||
+                    !seen_type_ids.contains(row[0]) ||
+                    paths.size() >= contracts::maximum_project_model_type_file_path_lookup_count) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Generated type-header membership index returned an invalid or oversized result");
+                    span.fail(error, "validate_type_file_path_membership");
+                    return std::unexpected(error);
+                }
+                paths.push_back({row[0], row[1]});
+            }
+        }
+        std::ranges::sort(paths, [](const auto& left, const auto& right) {
+            return left.type_id < right.type_id ||
+                   (left.type_id == right.type_id && left.relative_path < right.relative_path);
+        });
+        span.attribute("recode.storage.sqlite.type_file_path.result_count", static_cast<std::int64_t>(paths.size()));
+        span.result("indexed_type_file_memberships_loaded");
+        return paths;
+    }
+
+    /// Returns one current entity event by stable identity for symbol, region, type, or generated type-file facts.
+    /// @param kind Collection whose entity identity is selected.
+    /// @param entity_id Stable current identity in the selected collection.
+    /// @return The verified event, no value if absent, or an index/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    entity_event(contracts::ProjectModelEnumerationKind kind, std::string_view entity_id) const {
+        const auto identity = entity_identity(kind);
+        if (!identity)
+            return std::unexpected(identity.error());
+        const auto rows = connection_->query_text_rows(
+            "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? AND aggregate_kind=? "
+            "AND entity_id=?;",
+            std::array<std::string, 3>{project_.value(), std::string{identity->aggregate_kind},
+                                       std::string{entity_id}});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::events::EventEnvelope>{};
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[1] != entity_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Current entity identity index returned an ambiguous row"));
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], identity->aggregate_kind,
+                                         identity->event_type);
+        if (!event)
+            return std::unexpected(event.error());
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
+    /// Resolves selected data-object roots at exact Listing addresses through the range index.
+    /// @param addresses Distinct canonical addresses from a single image and address-space page.
+    /// @return Unique verified current root events, or an argument, SQLite, or history diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    data_objects_starting_at(std::span<const core::Address> addresses) const {
+        telemetry::Span span{"storage.sqlite_entity_query.data_objects_starting_at",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.storage.sqlite.page.requested_addresses",
+                       static_cast<std::int64_t>(addresses.size()));
+        if (!connection_ || !event_store_ || addresses.size() > contracts::maximum_listing_query_page_size) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Typed-data root lookup requires a reader and no more than one bounded Listing page");
+            span.fail(error, "validate_address_batch");
+            return std::unexpected(error);
+        }
+        if (addresses.empty()) {
+            span.result("empty_address_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+
+        // Keep the bounded request values outermost so SQLite performs exact range-index seeks instead of scanning
+        // every current data object for each Listing address.
+        std::string sql{"WITH requested(ordinal,space,start_key) AS (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(addresses.size() * 2U + 3U);
+        for (std::size_t index{}; index < addresses.size(); ++index) {
+            if (index != 0U)
+                sql += ',';
+            sql += '(' + std::to_string(index) + ",?,?)";
+            parameters.push_back(addresses[index].space.name());
+            parameters.push_back(padded_decimal(addresses[index].offset));
+        }
+        sql += "), matches AS (SELECT requested.ordinal,current.event_id,d.entity_id,"
+               "ROW_NUMBER() OVER(PARTITION BY requested.ordinal ORDER BY current.sequence_key DESC,d.entity_id) "
+               "AS selected_row "
+               "FROM requested CROSS JOIN data_objects d "
+               "JOIN current_entity_events current ON current.project_id=? "
+               "AND current.aggregate_kind='data_object' AND current.entity_id=d.entity_id "
+               "WHERE d.space=requested.space AND d.start_key=requested.start_key AND d.type_state=? "
+               "AND d.selection=?) "
+               "SELECT event_id,entity_id FROM matches WHERE selected_row=1 ORDER BY entity_id;";
+        parameters.push_back(project_.value());
+        parameters.push_back(std::to_string(std::to_underlying(core::FactState::present)));
+        parameters.push_back(std::to_string(std::to_underlying(core::CandidateSelectionState::selected)));
+        const auto rows = connection_->query_text_rows_without_span(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_root_rows");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > addresses.size()) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Typed-data root lookup returned more objects than requested Listing addresses");
+            span.fail(error, "validate_address_result_count");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "data_object", "DataObjectStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_root_rows");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(events->size()));
+        span.result("root_rows_loaded");
+        return events;
+    }
+
+    /// Selects the lowest-ID active function candidate at an exact entry using the 64-bit-safe address index.
+    /// @param address Entry address whose current function snapshot is requested.
+    /// @return The deterministically selected verified event, no value when absent, or an index/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>> function_at(core::Address address) const {
+        const auto rows = connection_->query_text_rows(
+            "SELECT event_id,entity_id FROM function_current_by_entry WHERE project_id=? AND space=? AND entry_key=? "
+            "ORDER BY entity_id LIMIT 1;",
+            std::array<std::string, 3>{project_.value(), address.space.name(), padded_decimal(address.offset)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::events::EventEnvelope>{};
+        if (rows->size() != 1U || rows->front().size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Function entry index returned an ambiguous current identity"));
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], "function", "FunctionStateChanged");
+        if (!event)
+            return std::unexpected(event.error());
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
+    /// Selects one active function event by the stable-identity index.
+    /// @param entity_id Stable project function identity stored by runtime task rows.
+    /// @return The verified current event, no value when the function was removed, or an index/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    function_by_identity(std::string_view entity_id) const {
+        if (entity_id.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function identity lookup requires a non-empty entity ID"));
+        const auto rows = connection_->query_text_rows(
+            "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? AND aggregate_kind='function' "
+            "AND entity_id=?;",
+            std::array<std::string, 2>{project_.value(), std::string(entity_id)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::events::EventEnvelope>{};
+        if (rows->size() != 1U || rows->front().size() != 2U || rows->front()[1] != entity_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Function identity index returned an ambiguous current row"));
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], "function", "FunctionStateChanged");
+        if (!event)
+            return std::unexpected(event.error());
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
+    /// Selects a bounded function identity set and loads its authoritative events in one batch.
+    /// @param entity_ids Stable function identities selected by the caller's bounded page.
+    /// @return Matching current function events in stable identity order, or a query/history diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    functions_by_identity(std::span<const std::string> entity_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.functions_by_identity", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(entity_ids.size()));
+        if (!connection_ || entity_ids.size() > contracts::function_identity_metadata_read_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function identity lookup exceeds its 64-identity batch limit");
+            span.fail(error, "validate_identity_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> parameters{project_.value()};
+        parameters.reserve(entity_ids.size() + 1U);
+        std::unordered_set<std::string> unique_ids;
+        unique_ids.reserve(entity_ids.size());
+        std::string sql{"SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                        "AND aggregate_kind='function' AND entity_id IN ("};
+        for (const auto& entity_id : entity_ids) {
+            if (entity_id.empty() || entity_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function identity is outside its supported bounds");
+                span.fail(error, "validate_function_identity");
+                return std::unexpected(error);
+            }
+            if (!unique_ids.insert(entity_id).second)
+                continue;
+            if (!parameters.empty() && parameters.size() > 1U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(entity_id);
+        }
+        if (unique_ids.empty()) {
+            span.result("empty_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+        sql += ") ORDER BY entity_id;";
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_function_rows");
+            return std::unexpected(rows.error());
+        }
+        auto events = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_function_events");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "empty" : "loaded_batch");
+        return events;
+    }
+
+    /// Loads every exact-entry function identity without collapsing distinct active candidates.
+    /// @param address Entry address whose active function candidates are requested.
+    /// @return Verified events in entity-ID order, or a resource/index/history diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    function_candidates_at(core::Address address) const {
+        const auto rows = connection_->query_text_rows(
+            "SELECT event_id,entity_id FROM function_current_by_entry WHERE project_id=? AND space=? AND entry_key=? "
+            "ORDER BY entity_id LIMIT 4097;",
+            std::array<std::string, 3>{project_.value(), address.space.name(), padded_decimal(address.offset)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() > 4096U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Function entry query exceeds its 4,096-candidate safety limit"));
+        return read_verified_events(*rows, "function", "FunctionStateChanged");
+    }
+
+    /// Finds exact body-range candidates for one address before their authoritative bodies are checked by the model decoder.
+    /// @param address Address whose containing function is requested.
+    /// @return At most 4,096 stable-identity-ordered candidate events, or a resource/integrity diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    functions_containing(core::Address address) const {
+        telemetry::Span span{"storage.sqlite_entity_query.functions_containing", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        const auto rows = connection_->query_text_rows(
+            "SELECT DISTINCT event_id,entity_id FROM function_current_by_range WHERE project_id=? AND space=? "
+            "AND start_key<=? AND end_key>=? ORDER BY entity_id LIMIT 4097;",
+            std::array<std::string, 4>{project_.value(), address.space.name(), padded_decimal(address.offset),
+                                       padded_decimal(address.offset)});
+        if (!rows) {
+            span.fail(rows.error(), "select_containment_candidates");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Function containment query exceeds its 4,096-candidate safety limit");
+            span.fail(error, "enforce_candidate_limit");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_containment_candidates");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "no_candidates" : "candidates_loaded");
+        return events;
+    }
+
+    /// Finds one direct instruction event at an address; chunk publications remain owned by the listing provider.
+    /// @param address Exact address whose direct event-backed instruction is requested.
+    /// @return The verified direct event, no value when absent, or an integrity/history diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>> instruction_at(core::Address address) const {
+        const auto rows = connection_->query_text_rows(
+            "SELECT event_id,entity_id FROM instruction_current_by_address WHERE project_id=? AND space=? "
+            "AND address_key=?;",
+            std::array<std::string, 3>{project_.value(), address.space.name(), padded_decimal(address.offset)});
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<core::events::EventEnvelope>{};
+        if (rows->size() != 1U || rows->front().size() != 2U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction address index returned an ambiguous current identity"));
+        auto event = read_verified_event(rows->front()[0], rows->front()[1], "instruction", "ListingStateChanged");
+        if (!event)
+            return std::unexpected(event.error());
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
+    }
+
+    /// Reads one address-ordered page of direct ListingStateChanged rows from an exact address-space range.
+    /// @param space Address space whose direct listing rows are queried.
+    /// @param start Inclusive lowest offset in the range.
+    /// @param end Inclusive highest offset in the range.
+    /// @param offset Zero-based result position within the matching rows.
+    /// @param limit Maximum event count copied into the page.
+    /// @return Stable total and bounded events, or an argument, integrity, or storage diagnostic.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    instruction_range_page(std::string_view space, std::uint64_t start, std::uint64_t end,
+                           std::size_t offset, std::size_t limit) const {
+        return instruction_ranges_page(
+            {core::AddressRange{core::Address{core::AddressSpaceId{std::string{space}}, start},
+                                core::Address{core::AddressSpaceId{std::string{space}}, end}}},
+            offset, limit);
+    }
+
+    /// Reads one bounded page from a normalized union of inclusive address-space ranges.
+    /// @param ranges Sorted, nonoverlapping instruction ranges selected by an exact project query.
+    /// @param offset Zero-based position in the complete address-ordered union result.
+    /// @param limit Maximum event count copied into the page.
+    /// @return Stable total and bounded events, or an argument, integrity, or storage diagnostic.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    instruction_ranges_page(const std::vector<core::AddressRange>& ranges, std::size_t offset,
+                            std::size_t limit) const {
+        if (ranges.empty() || ranges.size() > contracts::maximum_project_model_partition_rows || limit == 0U ||
+            limit > contracts::maximum_project_model_enumeration_page_size)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Direct instruction query ranges or page are invalid"));
+        std::string predicate;
+        std::vector<std::string> values{project_.value()};
+        for (const auto& range : ranges) {
+            if (range.start.space.empty() || range.end.space != range.start.space ||
+                range.start.offset > range.end.offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Direct instruction query contains an invalid address range"));
+            if (!predicate.empty())
+                predicate += " OR ";
+            predicate += "(space=? AND address_key BETWEEN ? AND ?)";
+            values.push_back(range.start.space.name());
+            values.push_back(padded_decimal(range.start.offset));
+            values.push_back(padded_decimal(range.end.offset));
+        }
+        const auto count_sql = "SELECT COUNT(*) FROM instruction_current_by_address WHERE project_id=? AND (" +
+                               predicate + ");";
+        const auto count_rows = connection_->query_text_rows(count_sql, values);
+        if (!count_rows)
+            return std::unexpected(count_rows.error());
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Direct instruction count query returned an invalid result"));
+        std::size_t total{};
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] = std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size() || offset > total)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Direct instruction count or offset is invalid"));
+        auto page_sql = "SELECT event_id,entity_id FROM instruction_current_by_address WHERE project_id=? AND (" +
+                        predicate + ") ORDER BY space,address_key,entity_id LIMIT ? OFFSET ?;";
+        values.push_back(std::to_string(limit));
+        values.push_back(std::to_string(offset));
+        const auto rows = connection_->query_text_rows(page_sql, values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != std::min(limit, total - offset))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Direct instruction page is incomplete for its pinned row count"));
+        SqliteEntityEventPage result{contracts::ProjectModelEnumerationKind::instructions, offset, total, {}};
+        const auto selected = read_verified_events(*rows, "instruction", "ListingStateChanged");
+        if (!selected)
+            return std::unexpected(selected.error());
+        result.events = std::move(*selected);
+        return result;
+    }
+
+    /// Reads the latest authoritative timestamp for an aggregate without consulting a materialized RAM map.
+    /// @param entity_id Stable aggregate identity whose timestamp is requested.
+    /// @return Unix milliseconds, no value for an unknown aggregate, or a SQL/metadata diagnostic.
+    [[nodiscard]] core::Result<std::optional<std::uint64_t>> last_modified_at(std::string_view entity_id) const {
+        const std::vector<std::string> values{project_.value(), std::string{entity_id}};
+        const auto rows = connection_->query_text_rows(
+            "SELECT created_key FROM event_history WHERE project_id=? AND aggregate_id=? "
+            "ORDER BY sequence_key DESC LIMIT 1;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->empty())
+            return std::optional<std::uint64_t>{};
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Aggregate timestamp query returned an unexpected row shape"));
+        std::uint64_t parsed{};
+        const auto& text = rows->front().front();
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (error != std::errc{} || end != text.data() + text.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Aggregate timestamp index contains an invalid value"));
+        return std::optional<std::uint64_t>{parsed};
+    }
+
+    /// Reads latest event timestamps for one bounded identity batch with a single indexed SQLite statement.
+    /// @param entity_ids Entity identities in the order expected in the result.
+    /// @param aggregate_kind Stable event kind that leads the target-history index.
+    /// @return One timestamp per input identity, with zero for identities without durable history.
+    [[nodiscard]] core::Result<std::vector<std::uint64_t>>
+    last_modified_at_batch(std::span<const std::string> entity_ids, std::string_view aggregate_kind) const {
+        telemetry::Span span{"storage.sqlite_entity_query.last_modified_at_batch",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.storage.sqlite.batch.count", static_cast<std::int64_t>(entity_ids.size()));
+        if (!connection_ || entity_ids.size() > contracts::maximum_entity_last_modified_batch_size ||
+            aggregate_kind.empty() || aggregate_kind.size() > 64U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Entity timestamp batch is outside its supported size or aggregate kind, or has no SQLite reader");
+            span.fail(error, "validate_batch");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.storage.sqlite.aggregate_kind", std::string{aggregate_kind});
+        if (entity_ids.empty()) {
+            span.result("empty");
+            return std::vector<std::uint64_t>{};
+        }
+        std::string sql{"WITH requested(ordinal,entity_id) AS (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(entity_ids.size() + 2U);
+        for (std::size_t index = 0U; index < entity_ids.size(); ++index) {
+            const auto& entity_id = entity_ids[index];
+            if (entity_id.empty() || entity_id.size() > 4096U) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Entity timestamp batch contains an identity outside its supported bounds");
+                span.fail(error, "validate_identity");
+                return std::unexpected(error);
+            }
+            if (index != 0U)
+                sql.push_back(',');
+            sql += "(" + std::to_string(index) + ",?)";
+            parameters.push_back(entity_id);
+        }
+        sql += ") SELECT COALESCE((SELECT created_key FROM event_history WHERE project_id=? AND aggregate_kind=? "
+                "AND aggregate_id=requested.entity_id ORDER BY sequence_key DESC LIMIT 1),'0') "
+                "FROM requested ORDER BY ordinal;";
+        parameters.push_back(project_.value());
+        parameters.emplace_back(aggregate_kind);
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_timestamps");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() != entity_ids.size() ||
+            std::ranges::any_of(*rows, [](const auto& row) { return row.size() != 1U; })) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Entity timestamp batch returned an invalid result shape");
+            span.fail(error, "validate_result");
+            return std::unexpected(error);
+        }
+        std::vector<std::uint64_t> timestamps;
+        timestamps.reserve(rows->size());
+        for (const auto& row : *rows) {
+            std::uint64_t parsed{};
+            const auto& text = row.front();
+            const auto [end, parse_error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+            if (parse_error != std::errc{} || end != text.data() + text.size()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Entity timestamp index contains an invalid value in a batch result");
+                span.fail(error, "decode_timestamp");
+                return std::unexpected(error);
+            }
+            timestamps.push_back(parsed);
+        }
+        span.attribute("recode.storage.sqlite.batch.returned_count", static_cast<std::int64_t>(timestamps.size()));
+        span.result("timestamps_loaded");
+        return timestamps;
+    }
+
+private:
+    /// Returns the immutable total for one pinned collection while preparing it only once per snapshot.
+    /// @param kind Project-model collection family whose row count is cached.
+    /// @param count_sql Fixed count query selected for that collection family.
+    /// @return Stable collection size, or an index, query, or decoding diagnostic.
+    [[nodiscard]] core::Result<std::size_t> cached_count(contracts::ProjectModelEnumerationKind kind,
+                                                         std::string_view count_sql) const {
+        const auto index = static_cast<std::size_t>(kind);
+        if (index >= page_counts_.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "SQLite page count cache does not support this collection"));
+        const std::scoped_lock lock{page_count_mutex_};
+        if (page_counts_[index])
+            return *page_counts_[index];
+
+        // A query snapshot pins its SQLite read transaction, so collection membership and its cached total cannot
+        // change while later pages use the same provider. One query avoids rescanning the count index per page.
+        const std::vector<std::string> parameters{project_.value()};
+        const auto rows = connection_->query_text_rows_without_span(count_sql, parameters);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite entity count query returned an unexpected row shape"));
+        const auto& count_text = rows->front().front();
+        std::size_t total{};
+        const auto [end, error] = std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
+        if (error != std::errc{} || end != count_text.data() + count_text.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite entity count is not a valid bounded row count"));
+        page_counts_[index] = total;
+        return total;
+    }
+
+    /// Holds the fixed SQL statements and authoritative envelope category for one page family.
+    struct PageQuery final {
+        /// Parameterized row-count statement for this current entity family.
+        std::string_view count_sql;
+        /// Parameterized event-reference page statement for this current entity family.
+        std::string_view page_sql;
+        /// Expected durable aggregate category used to verify loaded event references.
+        std::string_view aggregate_kind;
+        /// Expected durable event type used to verify loaded event references.
+        std::string_view event_type;
+    };
+
+    /// Holds the event identities required to validate one stable-identity collection.
+    struct EntityIdentity final {
+        /// Aggregate family that owns the selected entity row.
+        std::string_view aggregate_kind;
+        /// Event family that materializes the current complete snapshot.
+        std::string_view event_type;
+    };
+
+    /// Number of contiguous project-model enumeration families represented by the bounded page-count cache.
+    static constexpr std::size_t project_model_collection_count{
+        static_cast<std::size_t>(contracts::ProjectModelEnumerationKind::data_type_files) + 1U};
+
+    /// Selects durable event categories for entity-keyed collections.
+    /// @param kind Project-model collection family whose one row is requested.
+    /// @return Aggregate and event type, or an unsupported-family error.
+    [[nodiscard]] static core::Result<EntityIdentity>
+    entity_identity(contracts::ProjectModelEnumerationKind kind) {
+        using Kind = contracts::ProjectModelEnumerationKind;
+        switch (kind) {
+            case Kind::symbols:
+                return EntityIdentity{"symbol", "SymbolStateChanged"};
+            case Kind::memory_regions:
+                return EntityIdentity{"memory", "MemoryStateChanged"};
+            case Kind::data_types:
+                return EntityIdentity{"type", "TypeStateChanged"};
+            case Kind::data_type_files:
+                return EntityIdentity{"type_file", "TypeFileStateChanged"};
+            default:
+                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                         "This query family is not keyed by a stable entity ID"));
+        }
+    }
+
+    /// Selects fixed SQL by enum so no user-controlled table or ordering text enters a query.
+    /// @param kind Project-model collection family requested by the caller.
+    /// @return Count/page SQL and event identity requirements, or an unsupported-family error.
+    [[nodiscard]] static core::Result<PageQuery> page_query(contracts::ProjectModelEnumerationKind kind) {
+        using Kind = contracts::ProjectModelEnumerationKind;
+        switch (kind) {
+            case Kind::functions:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM function_current_by_entry WHERE project_id=?;",
+                    "SELECT event_id,entity_id FROM function_current_by_entry WHERE project_id=? "
+                    "ORDER BY space,entry_key,entity_id LIMIT ? OFFSET ?;",
+                    "function", "FunctionStateChanged"};
+            case Kind::instructions:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM instruction_current_by_address WHERE project_id=?;",
+                    "SELECT event_id,entity_id FROM instruction_current_by_address WHERE project_id=? "
+                    "ORDER BY space,address_key,entity_id LIMIT ? OFFSET ?;",
+                    "instruction", "ListingStateChanged"};
+            case Kind::data_objects:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='data_object';",
+                    "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                    "AND aggregate_kind='data_object' ORDER BY entity_id LIMIT ? OFFSET ?;",
+                    "data_object", "DataObjectStateChanged"};
+            case Kind::symbols:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='symbol';",
+                    "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                    "AND aggregate_kind='symbol' ORDER BY entity_id LIMIT ? OFFSET ?;",
+                    "symbol", "SymbolStateChanged"};
+            case Kind::memory_regions:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='memory';",
+                    "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                    "AND aggregate_kind='memory' ORDER BY entity_id LIMIT ? OFFSET ?;",
+                    "memory", "MemoryStateChanged"};
+            case Kind::data_types:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='type';",
+                    "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                    "AND aggregate_kind='type' ORDER BY entity_id LIMIT ? OFFSET ?;",
+                    "type", "TypeStateChanged"};
+            case Kind::data_type_files:
+                return PageQuery{
+                    "SELECT COUNT(*) FROM current_entity_events WHERE project_id=? AND aggregate_kind='type_file';",
+                    "SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                    "AND aggregate_kind='type_file' ORDER BY entity_id LIMIT ? OFFSET ?;",
+                    "type_file", "TypeFileStateChanged"};
+        }
+        return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                 "SQLite project query has an unknown enumeration family"));
+    }
+
+    /// Loads a bounded page in one event-store operation and verifies every reference against its indexed identity.
+    /// @param rows SQLite event-ID/entity-ID pairs selected in deterministic page order.
+    /// @param aggregate_kind Expected aggregate family for every selected current row.
+    /// @param event_type Expected full-snapshot event type for every selected current row.
+    /// @return Verified event envelopes in index order, or a missing-row, stale-index, or history diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>> read_verified_events(
+        const std::vector<std::vector<std::string>>& rows, std::string_view aggregate_kind,
+        std::string_view event_type) const {
+        std::vector<core::EventId> event_ids;
+        event_ids.reserve(rows.size());
+        for (const auto& row : rows) {
+            if (row.size() != 2U || row[0].empty() || row[1].empty())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "SQLite current-entity index contains a malformed event reference"));
+            event_ids.emplace_back(row[0]);
+        }
+
+        auto events = event_store_->read_events(project_, event_ids);
+        if (!events)
+            return std::unexpected(events.error());
+        if (events->size() != rows.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Authoritative event batch returned an incomplete page for the selected index rows"));
+        for (std::size_t index = 0U; index < events->size(); ++index) {
+            const auto& event = (*events)[index];
+            if (event.event_id != event_ids[index] || event.aggregate_kind != aggregate_kind ||
+                event.aggregate_id != rows[index][1] || event.event_type != event_type ||
+                event.global_sequence > revision_.value)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "SQLite current-entity index does not match its pinned authoritative event"));
+        }
+        return events;
+    }
+
+    /// Loads one current event and checks that the selected index row still identifies its expected aggregate.
+    /// @param event_id Stable event identity stored beside the current indexed entity row.
+    /// @param entity_id Current entity identity stored beside the event reference.
+    /// @param aggregate_kind Expected aggregate family for the selected current row.
+    /// @param event_type Expected full-snapshot event type for the selected current row.
+    /// @return Verified event envelope, or an event-store, stale-index, or corruption error.
+    [[nodiscard]] core::Result<core::events::EventEnvelope>
+    read_verified_event(std::string_view event_id, std::string_view entity_id, std::string_view aggregate_kind,
+                        std::string_view event_type) const {
+        auto loaded = event_store_->read_event(project_, core::EventId{std::string{event_id}});
+        if (!loaded)
+            return std::unexpected(loaded.error());
+        if (!*loaded)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite current-entity index points to a missing event"));
+        auto event = std::move(**loaded);
+        if (event.aggregate_kind != aggregate_kind || event.aggregate_id != entity_id || event.event_type != event_type ||
+            event.global_sequence > revision_.value)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "SQLite current-entity index does not match its pinned event"));
+        return event;
+    }
+
+    /// Applies durable type-removal membership effects to one selected type-file snapshot event.
+    /// @param event Latest authoritative TypeFileStateChanged envelope selected by the current-entity index.
+    /// @return Event copy with current ordered type members, or an index/payload integrity diagnostic.
+    [[nodiscard]] core::Result<core::events::EventEnvelope>
+    effective_type_file_event(core::events::EventEnvelope event) const {
+        const auto fields = core::events::decode_fields(event.payload);
+        const auto file_id = fields.find("id");
+        const auto count_field = fields.find("type_count");
+        if (event.event_type != "TypeFileStateChanged" || file_id == fields.end() ||
+            file_id->second != event.aggregate_id || count_field == fields.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Current type-file event has malformed identity or member count"));
+        std::size_t original_count{};
+        const auto [count_end, count_error] = std::from_chars(
+            count_field->second.data(), count_field->second.data() + count_field->second.size(), original_count);
+        if (count_error != std::errc{} || count_end != count_field->second.data() + count_field->second.size() ||
+            original_count > fields.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Current type-file event contains an invalid member count"));
+
+        const std::vector<std::string> values{project_.value(), file_id->second};
+        const auto rows = connection_->query_text_rows_without_span(
+            "SELECT ordinal,type_id FROM current_type_file_members WHERE project_id=? AND file_id=? "
+            "ORDER BY ordinal;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        std::map<std::string, std::string> effective_fields = fields;
+        for (auto current = effective_fields.begin(); current != effective_fields.end();) {
+            if (current->first.starts_with("type."))
+                current = effective_fields.erase(current);
+            else
+                ++current;
+        }
+        std::size_t effective_index{};
+        std::size_t previous_ordinal{};
+        bool has_previous{};
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || row[1].empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Current type-file membership index contains a malformed row"));
+            std::size_t ordinal{};
+            const auto [ordinal_end, ordinal_error] = std::from_chars(
+                row[0].data(), row[0].data() + row[0].size(), ordinal);
+            if (ordinal_error != std::errc{} || ordinal_end != row[0].data() + row[0].size() ||
+                ordinal >= original_count || (has_previous && ordinal <= previous_ordinal))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Current type-file membership order is invalid"));
+            const auto original_member = fields.find("type." + std::to_string(ordinal));
+            if (original_member == fields.end() || original_member->second != row[1])
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Current type-file membership index disagrees with its authoritative event"));
+            effective_fields.emplace("type." + std::to_string(effective_index++), row[1]);
+            previous_ordinal = ordinal;
+            has_previous = true;
+        }
+        effective_fields["type_count"] = std::to_string(effective_index);
+        event.payload = core::events::encode_fields(effective_fields);
+        return event;
+    }
+
+    /// Formats an unsigned address as a lexically ordered key independent of SQLite's signed-integer range.
+    /// @param value Address offset to format without narrowing.
+    /// @return Fixed-width decimal representation ordered like the unsigned value.
+    [[nodiscard]] static std::string padded_decimal(std::uint64_t value) {
+        auto result = std::to_string(value);
+        result.insert(0U, 20U - result.size(), '0');
+        return result;
+    }
+
+    /// SQLite reader shared by every operation in this exact query snapshot.
+    std::shared_ptr<SqliteConnection> connection_;
+    /// Immutable authoritative history reader used only for selected page rows.
+    std::shared_ptr<core::contracts::IEventStore> event_store_;
+    /// Project whose revision-pinned entities are visible through this provider.
+    core::ProjectId project_;
+    /// Revision matched to the SQLite transaction and checked on every hydrated event.
+    core::Revision revision_;
+    /// Serializes the first count read so many concurrent page consumers still issue one count query per collection.
+    mutable std::mutex page_count_mutex_;
+    /// Immutable collection totals scoped to the pinned project/revision connection and bounded to known families.
+    mutable std::array<std::optional<std::size_t>, project_model_collection_count> page_counts_;
+};
+
+} // namespace recode::runtime::storage

@@ -746,7 +746,7 @@ Each callback checks:
 
 Growing ranges that remain inside expected oracle coverage are shown as provisional. Some analyzers temporarily extend
 or carve a function body and a later pass can repair it, so body disagreements are recorded in real time as candidates
-without spending the error budget. In complete mode (`require_all_functions: true`), unresolved body candidates are
+without spending the error budget. In complete mode (`require_all_functions: true`), unresolved function bodies are
 confirmed at pass end and every missing oracle entry is checked. In bounded partial mode (`false`), safe body subsets
 remain provisional while out-of-coverage bodies remain errors. Unexpected entries are reported immediately. Diagnostics
 include addresses and expected/actual body ranges or `no_return` flags. No-return disagreements are also tracked during
@@ -825,7 +825,7 @@ runner creates benchmark and pass spans, then flushes providers on exit. Set `OT
 collector is not at the SDK default. The ordinary
 analyzer integration coverage remains in [analyzer_global_integration_tests.cppm](../analyzer_global_integration_tests.cppm);
 the CLI is verified as a standalone process because its primary contract includes terminal rendering, file output, and
-real-time oracle entry checks with body-candidate tracking.
+real-time oracle entry checks against direct function records.
 
 The focused manual validation command is:
 
@@ -834,7 +834,7 @@ The focused manual validation command is:
 ~~~
 
 Add `--no-oracle` to benchmark the full run independently of the checked-in oracle. The default oracle run checks
-function mutations as they occur, reports body candidates in the progress JSON, and exits non-zero when confirmed
+function mutations as they occur, reports direct function totals in progress JSON, and exits non-zero when confirmed
 mismatches exceed the configured allowance.
 
 - [analyzer_cli_config.cppm](analyzer_cli_config.cppm) validates arguments, profiles, analyzer switches, and detailed

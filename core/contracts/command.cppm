@@ -8,6 +8,7 @@ import recode.core.data_object;
 import recode.core.binary;
 import recode.core.decompilation;
 import recode.core.events.event;
+import recode.core.events.code;
 import recode.core.function;
 import recode.core.function_id;
 import recode.core.flow;
@@ -15,7 +16,7 @@ import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.reference;
 import recode.core.function_signature;
-import recode.core.contracts.operation;
+import recode.core.variable;
 import recode.core.contracts.pe_loader;
 import recode.core.contracts.pcode_decoder;
 
@@ -85,14 +86,6 @@ struct RenameFunction {
     std::string source{"user"};
 };
 
-/// Requests a durable user preference for one exact function-body hypothesis.
-struct SelectFunctionCandidate {
-    /// Function entry whose candidate partition contains the requested body interpretation.
-    FunctionKey function;
-    /// Exact supported body hypothesis that the user's selection applies to.
-    HypothesisId candidate;
-};
-
 /// Requests a complete signature replacement.
 struct AssignFunctionSignature {
     /// Function identity or snapshot to which this value applies.
@@ -105,6 +98,20 @@ struct AssignFunctionSignature {
 struct DefineData {
     /// Data object or payload defined by the command.
     DataObject data;
+};
+
+/// Assigns an explicitly committed set of local variables to a function snapshot.
+struct AssignFunctionVariables {
+    /// Function identity or snapshot whose committed locals are replaced.
+    FunctionKey function;
+    /// Complete set of user-approved variable names, types, storage, and live ranges.
+    std::vector<VariableDescription> variables;
+};
+
+/// Removes one current typed-data candidate while retaining its deletion in event history.
+struct RemoveDataObject {
+    /// Stable identity of the candidate to remove; overlapping candidates remain independent.
+    EntityId data_object;
 };
 
 /// Requests creation of a function snapshot.
@@ -125,14 +132,21 @@ struct SetFlowOverride {
     FlowOverride override_value;
 };
 
+/// Requests an address-scoped user instruction edit, candidate alternative, or history-preserving undo/redo.
+struct SetInstructionOverride {
+    /// Overlay event payload containing candidate scope, edit facts, and optional base-publication precondition.
+    events::InstructionOverride override_value;
+};
+
 /// Requests orderly project closure.
 struct CloseProject {};
 
 /// Enumerates every command accepted by the runtime dispatcher.
 using CommandPayload =
     std::variant<CreateProject, LoadPrimaryBinary, DecodeInstruction, DecodeInstructionBatch, DecompileFunction,
-                 IdentifyFunction, StartAnalysis, RenameFunction, SelectFunctionCandidate, AssignFunctionSignature,
-                 DefineData, CreateFunction, AddReference, SetFlowOverride, CloseProject>;
+                 IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature,
+                 DefineData, AssignFunctionVariables, RemoveDataObject, CreateFunction, AddReference, SetFlowOverride,
+                 SetInstructionOverride, CloseProject>;
 
 /// Adds routing and optimistic-concurrency metadata to a command payload.
 struct CommandRequest {
@@ -146,10 +160,6 @@ struct CommandRequest {
     std::optional<CausationId> causation;
     /// Project revision required before the requested state change can commit.
     std::optional<Revision> expected_revision;
-    /// Execution mode selected for the operation.
-    ExecutionMode mode{ExecutionMode::inline_mode};
-    /// Scheduling priority assigned to the operation.
-    WorkPriority priority{WorkPriority::interactive};
     /// Serialized event data needed to rebuild projected state.
     CommandPayload payload;
 };
@@ -180,18 +190,22 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
                 return "start_analysis";
             else if constexpr (std::is_same_v<Command, RenameFunction>)
                 return "rename_function";
-            else if constexpr (std::is_same_v<Command, SelectFunctionCandidate>)
-                return "select_function_candidate";
             else if constexpr (std::is_same_v<Command, AssignFunctionSignature>)
                 return "assign_function_signature";
             else if constexpr (std::is_same_v<Command, DefineData>)
                 return "define_data";
+            else if constexpr (std::is_same_v<Command, AssignFunctionVariables>)
+                return "assign_function_variables";
+            else if constexpr (std::is_same_v<Command, RemoveDataObject>)
+                return "remove_data_object";
             else if constexpr (std::is_same_v<Command, CreateFunction>)
                 return "create_function";
             else if constexpr (std::is_same_v<Command, AddReference>)
                 return "add_reference";
             else if constexpr (std::is_same_v<Command, SetFlowOverride>)
                 return "set_flow_override";
+            else if constexpr (std::is_same_v<Command, SetInstructionOverride>)
+                return "set_instruction_override";
             else
                 return "close_project";
         },
@@ -218,7 +232,7 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
 }
 
 /// Carries the non-event result of a command.
-using CommandResult = std::variant<std::monostate, Revision, Instruction, DecodeBatchResult, PeLoadResult,
+using CommandResult = std::variant<std::monostate, Revision, Instruction, DataObject, DecodeBatchResult, PeLoadResult,
                                    FunctionSnapshot, Decompilation, FunctionIdResult, std::string>;
 
 /// Returns a command result and the events committed while producing it.

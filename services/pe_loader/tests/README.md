@@ -22,3 +22,5 @@ Synthetic PE byte builders cover PE32/PE32+, SectionAlignment and FileAlignment,
 CLR `cb` bounds, strict versus partial parsing, forwarded exports, RVA/VA delay imports, certificates,
 ARM-family exception records, AMD64 chained unwind parent tuples (including alignment and truncated-chain cases),
 architecture/global-pointer directories, and resource payload extraction.
+`PeLoaderFile.MapsLargeSourceWithoutBuildingASecondFullFileBuffer` extends the parser fixture beyond the mapping
+threshold and verifies that the returned byte view remains usable from a read-only source mapping.

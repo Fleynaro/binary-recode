@@ -90,20 +90,17 @@ public:
             core::Error::make(core::DiagnosticCode::unsupported, "Decoder fixture does not decode instructions"));
     }
 
-    /// Returns a ready failed task because batch decoding is outside the currentness test contract.
+    /// Returns a failed batch result because decoding is outside the currentness test contract.
     /// @param request Address/byte pairs a native decoder would process.
-    /// @param context Parent operation that owns cancellation and worker identity.
-    /// @return Ready task containing an unsupported diagnostic.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::DecodeBatchResult>>
+    /// @param context Parent operation supplied by the runtime decoder scheduler.
+    /// @return Unsupported diagnostic.
+    [[nodiscard]] core::Result<core::contracts::DecodeBatchResult>
     decode_batch(const core::contracts::DecodeBatchRequest& request,
                  core::contracts::OperationContext context) const override {
         static_cast<void>(request);
-        auto promise = std::make_shared<std::promise<core::Result<core::contracts::DecodeBatchResult>>>();
-        auto future = promise->get_future().share();
-        promise->set_value(std::unexpected(
-            core::Error::make(core::DiagnosticCode::unsupported, "Decoder fixture does not batch decode")));
-        return core::contracts::Task<core::Result<core::contracts::DecodeBatchResult>>{
-            std::move(future), std::move(context.operation)};
+        static_cast<void>(context);
+        return std::unexpected(
+            core::Error::make(core::DiagnosticCode::unsupported, "Decoder fixture does not batch decode"));
     }
 
     /// Changes the fixture identity to represent a new loaded decoder configuration.
@@ -118,7 +115,7 @@ private:
 };
 
 /// Builds a pinned snapshot with exact resource, architecture, memory, and decoder identities for currentness cases.
-/// @param query Project query supplying the matching revision and hypothesis view.
+/// @param query Project query supplying the matching revision and immutable model rows.
 /// @param decoder Mutable test decoder retained by the caller for stale-configuration mutations.
 /// @param memory Memory fixture retained by the caller for stale-artifact-view mutations.
 /// @return Revision-consistent snapshot representing one primary PE image and x86-64 decoder.

@@ -8,6 +8,7 @@ import recode.runtime.rpc.protocol.error;
 import recode.runtime.rpc.service.source.generated_function_artifact;
 import recode.runtime.rpc.service.source.generated_global_symbol;
 import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.source.type_rendering;
 import recode.observability.telemetry;
 import std;
 
@@ -18,9 +19,10 @@ namespace telemetry = recode::observability::telemetry;
 using recode::runtime::rpc::JsonValue;
 using recode::runtime::rpc::object;
 using recode::runtime::rpc::RpcError;
-using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
-using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+using recode::runtime::rpc::service::source::GeneratedArtifactHandle;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbolsHandle;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+using recode::runtime::rpc::service::source::TypeRendering;
 
 /// Supplies canonical query values and narrow presentation/debugger callbacks to search endpoints.
 struct SearchRpcContext final {
@@ -40,16 +42,20 @@ struct SearchRpcContext final {
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Callback that formats a core address for RPC output.
     std::function<std::string(const core::Address&)> address_string;
-    /// Callback that resolves a data-type identity to its source-language name.
-    std::function<std::string(std::string_view)> type_name;
-    /// Callback that returns cached generated globals without scheduling additional decompilation.
-    std::function<const std::map<std::string, GeneratedGlobalSymbol>&()> generated_global_symbols;
+    /// Callback that pins cached generated globals without scheduling additional decompilation.
+    std::function<GeneratedGlobalSymbolsHandle()> generated_global_symbols;
     /// Callback that returns source mappings for a generated function.
     std::function<JsonValue(std::string_view)> source_map;
-    /// Callback that retrieves generated source and mappings for a function.
-    std::function<const GeneratedFunctionArtifact&(const core::FunctionSnapshot&)> generated_function_artifact;
+    /// Callback that maps source using an already pinned project revision.
+    std::function<JsonValue(std::string_view, std::string_view, std::string_view,
+                            std::shared_ptr<const core::contracts::IProjectQuery>)> source_map_with_query;
+    /// Callback that reports whether a function's generated source pair is already materialized.
+    std::function<bool(std::string_view)> function_source_materialized;
+    /// Callback that retrieves an existing generated artifact without queueing missing decompilation work.
+    std::function<GeneratedArtifactHandle(const core::FunctionSnapshot&)> generated_function_artifact;
     /// Callback that builds a source map for the generated function text.
-    std::function<JsonValue(const core::FunctionSnapshot&, std::string_view)> generated_function_source_map;
+    std::function<JsonValue(const core::FunctionSnapshot&, std::string_view, const GeneratedArtifactHandle&)>
+        generated_function_source_map;
     /// Callback that reports whether an identity names a generated global symbol.
     std::function<bool(std::string_view)> is_generated_global_symbol;
     /// Callback that returns the current live debugger sessions as JSON.
@@ -235,14 +241,27 @@ public:
         };
         std::map<std::string, std::vector<SearchCandidate>> pages;
         std::map<std::string, std::int64_t> category_counts;
-        const auto query_view = context_.query;
-        const auto entity_last_modified = [&query_view](std::string_view id) {
-            return query_view ? query_view->last_modified_at(id).value_or(0) : std::uint64_t{};
+        // Timestamp lookups otherwise open one SQLite read snapshot per matching entity. Pin one revision for the
+        // complete search so ranking and type enumeration share a single transaction and do not serialize thousands
+        // of tiny connection/snapshot setups through the RPC dispatcher.
+        const auto query_view = context_.query ? context_.query->pinned_snapshot() : nullptr;
+        std::unordered_map<std::string, std::uint64_t> modified_at_by_entity;
+        const auto entity_last_modified = [&query_view, &modified_at_by_entity](std::string_view id) {
+            if (!query_view)
+                return std::uint64_t{};
+            // Fields share their owning type's timestamp; memoizing it keeps empty-query counts from issuing one SQL
+            // history lookup per field while preserving the same stable ordering value for every field result.
+            const auto [timestamp, inserted] = modified_at_by_entity.try_emplace(std::string{id}, 0U);
+            if (inserted)
+                timestamp->second = query_view->last_modified_at(id).value_or(0);
+            return timestamp->second;
         };
-        const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {}) {
+        const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {},
+                                    bool record_category_count = true) {
             const auto& kind = result.at("kind").string();
             const auto bucket = (filter == "functions" || filter == "types") ? result.at("category").string() : kind;
-            ++category_counts[bucket];
+            if (record_category_count)
+                ++category_counts[bucket];
             if ((!page_category.empty() && page_category != bucket) ||
                 (category_filter != "all" && category_filter != bucket))
                 return;
@@ -264,6 +283,56 @@ public:
         const auto query_matches = [&lowered_query](std::string_view value) {
             return lowered_query.empty() || lower(std::string{value}).find(lowered_query) != std::string::npos;
         };
+        /// Streams a complete imported entity family while retaining only one bounded page at a time.
+        /// @param kind Normalized migration family to search, such as `string` or `bookmark`.
+        /// @param visit Consumer receiving one source identity and parsed normalized payload at a time.
+        /// @throws RpcError if a page, import identity, or payload violates the migration query contract.
+        const auto for_each_migration_entity = [&](std::string_view kind, auto&& visit) {
+            if (!query_view)
+                return;
+            std::string after_source_id;
+            std::size_t consumed{};
+            std::optional<std::size_t> expected_total;
+            std::optional<std::string> expected_import;
+            std::optional<std::string> expected_format;
+            while (!expected_total || consumed < *expected_total) {
+                const auto page = query_view->migration_entity_page_after_source_id(
+                    kind, after_source_id, core::contracts::maximum_migration_entity_page_size);
+                if (!page)
+                    throw RpcError{-32001, "Global " + std::string{kind} + " search failed: " + page.error().message};
+                if (page->kind != kind || page->after_source_id != after_source_id ||
+                    (expected_total && page->total_count != *expected_total) ||
+                    (expected_import && page->import_id != *expected_import) ||
+                    (expected_format && page->format_id != *expected_format))
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " page changed during search."};
+                expected_total = page->total_count;
+                expected_import = page->import_id;
+                expected_format = page->format_id;
+                if (page->entities.empty()) {
+                    if (consumed != *expected_total)
+                        throw RpcError{-32001, "The imported " + std::string{kind} +
+                                                   " keyset ended before its declared total."};
+                    break;
+                }
+                if (page->entities.size() > *expected_total - consumed)
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " keyset exceeds its total."};
+                for (const auto& entity : page->entities) {
+                    if (entity.kind != kind || entity.source_id.empty() || entity.source_id <= after_source_id)
+                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has invalid identity."};
+                    JsonValue payload;
+                    try {
+                        payload = JsonValue::parse(entity.payload_json);
+                    } catch (const std::exception&) {
+                        throw RpcError{-32001, "The imported " + std::string{kind} + " entity has malformed JSON."};
+                    }
+                    if (!payload.is_object())
+                        throw RpcError{-32001, "The imported " + std::string{kind} + " payload is not an object."};
+                    std::invoke(visit, entity.source_id, payload, *expected_format);
+                    after_source_id = entity.source_id;
+                }
+                consumed += page->entities.size();
+            }
+        };
         // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.
         const auto global_location_key = [this](std::string_view space, std::uint64_t offset) {
             const auto address = context_.address_string(core::Address{core::AddressSpaceId{std::string{space}}, offset});
@@ -279,13 +348,29 @@ public:
                            {"line", line},
                            {"column", column}});
         };
+        std::unordered_map<std::string, JsonValue> source_maps_by_path;
         const auto source_navigation = [&](std::string_view relative_path, std::string_view entity_id,
                                            std::string_view entity_type) {
             const auto absolute_path =
                 (std::filesystem::path(context_.project_root) / "recode" / relative_path).generic_string();
             auto navigation = source_target(relative_path, std::int64_t{0}, std::int64_t{0});
-            const auto mapping = context_.source_map(absolute_path);
-            for (const auto& entry : mapping.at("entries").array()) {
+            if (entity_type == "type" || entity_type == "field") {
+                // A search page can contain hundreds of type rows across many headers, so defer full-file mapping
+                // until the user opens one result and keep only its stable identity and indexed relative path here.
+                navigation.object()["entityId"] = std::string{entity_id};
+                navigation.object()["entityType"] = std::string{entity_type};
+                navigation.object()["typeFileRelativePath"] = std::string{relative_path};
+                return navigation;
+            }
+            // Several search results can point into one generated type file. Reuse its mapping and the search's
+            // pinned query so navigation cannot reopen a project snapshot for every result and type token.
+            auto mapping = source_maps_by_path.find(absolute_path);
+            if (mapping == source_maps_by_path.end())
+                mapping = source_maps_by_path
+                              .emplace(absolute_path,
+                                       context_.source_map_with_query(absolute_path, relative_path, request_id, query_view))
+                              .first;
+            for (const auto& entry : mapping->second.at("entries").array()) {
                 if (entry.at("entityId").string() != entity_id || entry.at("entityType").string() != entity_type)
                     continue;
                 navigation.object()["line"] = entry.at("range").at("startLine");
@@ -294,91 +379,148 @@ public:
             }
             return navigation;
         };
-        for (const auto& function : context_.functions) {
-            const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-            const auto qualified_name = function.namespace_name.empty()
-                                            ? name
-                                            : function.namespace_name + "::" + name;
-            // Keep the returned basename canonical while allowing source-level searches to include its PDB namespace.
-            if ((filter == "all" || filter == "functions") &&
-                (query_matches(name) || query_matches(qualified_name)))
-                add_result(object(
-                    {{"id", function.key.entity.value()},
-                     {"kind", "functions"},
-                     {"entityKind", "functions"},
-                     {"category", "internal"},
-                     {"name", name},
-                     {"detail", "native function"},
-                     {"lastModified", static_cast<std::int64_t>(entity_last_modified(function.key.entity.value()))},
-                     {"navigation", object({{"kind", "listing"},
-                                            {"imageId", context_.image_id},
-                                            {"address", context_.address_string(function.key.entry)}})}}));
+        if (query_view && (filter == "all" || filter == "functions")) {
+            core::contracts::ProjectModelFunctionTextSearchRequest request;
+            request.query = query;
+            request.limit = static_cast<std::size_t>(page_size);
+            const auto function_bucket = filter == "functions" ? std::string_view{"internal"}
+                                                                 : std::string_view{"functions"};
+            // The RPC cursor is scoped to one result group; pass it to SQLite only when that group is internal code.
+            if (cursor_timestamp && page_category == function_bucket) {
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+                request.cursor_entity_id = cursor_id;
+            }
+            auto selected = query_view->project_model_function_text_search_page(request);
+            if (selected) {
+                const auto total = static_cast<std::int64_t>(selected->total_count);
+                // Compact imports keep function payloads in the migration projection, outside SQLite's native-event search index.
+                if (total == 0 && !context_.functions.empty()) {
+                    for (const auto& function : context_.functions) {
+                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                        if (!query_matches(name + " " + function.key.entity.value()))
+                            continue;
+                        const auto last_modified = entity_last_modified(function.key.entity.value());
+                        // Reuse the ordinary candidate sorter so import rows retain the same result and cursor contract.
+                        add_result(object({{"id", function.key.entity.value()},
+                                           {"kind", "functions"},
+                                           {"entityKind", "functions"},
+                                           {"category", "internal"},
+                                           {"name", name},
+                                           {"detail", "native function"},
+                                           {"lastModified", static_cast<std::int64_t>(last_modified)},
+                                           {"navigation", object({{"kind", "listing"},
+                                                                  {"imageId", context_.image_id},
+                                                                  {"address", context_.address_string(function.key.entry)}})}}));
+                    }
+                } else {
+                    category_counts[std::string{function_bucket}] += total;
+                    for (const auto& match : selected->rows) {
+                        const auto& function = match.function;
+                        const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                        // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
+                        add_result(object(
+                                       {{"id", function.key.entity.value()},
+                                        {"kind", "functions"},
+                                        {"entityKind", "functions"},
+                                        {"category", "internal"},
+                                        {"name", name},
+                                        {"detail", "native function"},
+                                        {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                        {"navigation", object({{"kind", "listing"},
+                                                               {"imageId", context_.image_id},
+                                                               {"address", context_.address_string(function.key.entry)}})}}),
+                                   {}, {}, false);
+                    }
+                }
+            } else {
+                throw RpcError{-32001, "Global function search failed: " + selected.error().message};
+            }
+        } else if (filter == "all" || filter == "functions") {
+            throw RpcError{-32001, "Global function search requires a pinned SQLite project query"};
         }
         if (filter == "all" || filter == "globals") {
-            for (const auto& [id, global] : context_.generated_global_symbols()) {
-                const auto address = core::Address{core::AddressSpaceId{global.space}, global.address};
-                const auto address_text = context_.address_string(address);
-                const auto key = global_location_key(global.space, global.address);
-                if (!query_matches(global.name + " " + id + " " + address_text))
-                    continue;
-                if (!indexed_global_locations.insert(key).second)
-                    continue;
-                add_result(object({{"id", id},
-                                   {"kind", "globals"},
-                                   {"entityKind", "globals"},
-                                   {"name", global.name},
-                                   {"detail", "global variable at " + address_text},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
-                                   {"navigation", object({{"kind", "listing"},
-                                                          {"imageId", context_.image_id},
-                                                          {"address", address_text}})}}));
-            }
-        }
-        if (query_view) {
-            for (const auto& symbol : query_view->symbols()) {
-                // PDB data rows can retain a weak kind discriminator, so their source is also part of global identity.
-                const bool is_global_symbol =
-                    symbol.kind == core::SymbolKind::data || symbol.source == core::SymbolSource::pdb ||
-                    symbol.id.value().starts_with("pdb-");
-                // The legacy index can contain non-data import names without a precise function discriminator.
-                if (!is_global_symbol && (filter == "all" || filter == "functions") &&
-                    query_matches(symbol.name)) {
-                    const auto address = symbol.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0});
-                    const auto imported = symbol.kind == core::SymbolKind::external ||
-                                          symbol.id.value().starts_with("import-");
-                    add_result(object({{"id", symbol.id.value()},
-                                       {"kind", "functions"},
-                                       {"entityKind", "functions"},
-                                       {"category", imported ? "import" : "export"},
-                                       {"name", symbol.name},
-                                       {"detail", imported ? "external symbol" : "exported symbol"},
-                                       {"lastModified", static_cast<std::int64_t>(
-                                                            entity_last_modified(symbol.id.value()))},
-                                       {"navigation", object({{"kind", "listing"},
-                                                              {"imageId", context_.image_id},
-                                                              {"address", context_.address_string(address)}})}}));
-                } else if (is_global_symbol && symbol.address && (filter == "all" || filter == "globals")) {
-                    const auto address_text = context_.address_string(*symbol.address);
-                    const auto key = global_location_key(symbol.address->space.name(), symbol.address->offset);
-                    if (!query_matches(symbol.name + " " + symbol.id.value() + " " + address_text))
+            const auto generated_globals = context_.generated_global_symbols();
+            if (generated_globals) {
+                // A retained handle keeps the global-symbol map and its budget lease alive through response assembly.
+                for (const auto& [id, global] : *generated_globals) {
+                    const auto address = core::Address{core::AddressSpaceId{global.space}, global.address};
+                    const auto address_text = context_.address_string(address);
+                    const auto key = global_location_key(global.space, global.address);
+                    if (!query_matches(global.name + " " + id + " " + address_text))
                         continue;
                     if (!indexed_global_locations.insert(key).second)
                         continue;
-                    // The canonical symbol model distinguishes data from code, so keep a named global in one group.
-                    // Address-level de-duplication keeps its legacy and generated identities to one result row.
-                    add_result(object({{"id", symbol.id.value()},
+                    add_result(object({{"id", id},
                                        {"kind", "globals"},
                                        {"entityKind", "globals"},
-                                       {"name", symbol.name},
+                                       {"dependencyEntityId", "global." + global.space + "." + address_text},
+                                       {"name", global.name},
                                        {"detail", "global variable at " + address_text},
-                                       {"lastModified", static_cast<std::int64_t>(
-                                                            entity_last_modified(symbol.id.value()))},
+                                       {"lastModified", static_cast<std::int64_t>(entity_last_modified(id))},
                                        {"navigation", object({{"kind", "listing"},
                                                               {"imageId", context_.image_id},
-                                                              {"address", context_.address_string(*symbol.address)}})}}));
+                                                              {"address", address_text}})}}), {}, {}, false);
                 }
             }
-            if (filter == "all" || filter == "bookmarks") {
+        }
+        if (query_view && (filter == "all" || filter == "functions" || filter == "globals")) {
+            core::contracts::ProjectModelSymbolTextSearchRequest request;
+            request.query = query;
+            request.filter = std::string{filter};
+            request.category_filter = category_filter;
+            request.page_category = page_category;
+            if (cursor_timestamp) {
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+                request.cursor_entity_id = cursor_id;
+            }
+            request.limit = static_cast<std::size_t>(page_size);
+            const auto selected = query_view->project_model_symbol_text_search_page(request);
+            if (!selected)
+                throw RpcError{-32001, "Global symbol search failed: " + selected.error().message};
+            for (const auto& [category, count] : selected->category_counts)
+                category_counts[category] += static_cast<std::int64_t>(count);
+
+            for (const auto& match : selected->rows) {
+                if (match.category == "global") {
+                    if (!match.address)
+                        throw RpcError{-32001, "Indexed global-symbol search returned a symbol without an address"};
+                    const auto address_text = context_.address_string(*match.address);
+                    const auto key = global_location_key(match.address->space.name(), match.address->offset);
+                    if (!indexed_global_locations.insert(key).second)
+                        continue;
+                    // SQL chooses a bounded recent page; address de-dup preserves one visible identity per global.
+                    add_result(object({{"id", match.entity_id},
+                                       {"kind", "globals"},
+                                       {"entityKind", "globals"},
+                                       {"dependencyEntityId", "global." + match.address->space.name() + "." +
+                                                                  address_text},
+                                       {"name", match.name},
+                                       {"detail", "global variable at " + address_text},
+                                       {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                       {"navigation", object({{"kind", "listing"},
+                                                              {"imageId", context_.image_id},
+                                                              {"address", address_text}})}}),
+                               {}, {}, false);
+                    continue;
+                }
+                const auto address = match.address.value_or(core::Address{core::AddressSpaceId{"ram"}, 0U});
+                const bool imported = match.category == "import";
+                add_result(object({{"id", match.entity_id},
+                                   {"kind", "functions"},
+                                   {"entityKind", "functions"},
+                                   {"category", match.category},
+                                   {"name", match.name},
+                                   {"detail", imported ? "external symbol" : "exported symbol"},
+                                   {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", context_.address_string(address)}})}}),
+                           {}, {}, false);
+            }
+        } else if (filter == "all" || filter == "functions" || filter == "globals") {
+            throw RpcError{-32001, "Global symbol search requires a pinned SQLite project query"};
+        }
+        if (filter == "all" || filter == "bookmarks") {
                 for (const auto& bookmark : context_.bookmarks) {
                     if (!lowered_query.empty() &&
                         !query_matches(bookmark.at("id").string() + " " + bookmark.at("comment").string() + " " +
@@ -395,6 +537,49 @@ public:
                                                               {"imageId", context_.image_id},
                                                               {"address", bookmark.at("address")}})}}));
                 }
+            // Imported bookmarks belong to the immutable source snapshot, so expose them as read-only search results.
+            for_each_migration_entity("bookmark", [&](std::string_view source_id, const JsonValue& payload,
+                                                        std::string_view format_id) {
+                const auto string_value = [](const JsonValue& object_value, std::string_view key) {
+                    const auto* value = object_value.find(key);
+                    return value != nullptr && value->is_string() ? value->string() : std::string{};
+                };
+                std::string category = string_value(payload, "category");
+                std::string comment = string_value(payload, "comment");
+                if (const auto* fields = payload.find("fields"); fields != nullptr && fields->is_array()) {
+                    for (const auto& field : fields->array()) {
+                        if (!field.is_object())
+                            continue;
+                        const auto name = string_value(field, "name");
+                        const auto* values = field.find("value");
+                        if (values == nullptr || !values->is_array() || values->array().empty() ||
+                            !values->array().front().is_string())
+                            continue;
+                        if (name == "Category")
+                            category = values->array().front().string();
+                        else if (name == "Comment")
+                            comment = values->array().front().string();
+                    }
+                }
+                const auto address = string_value(payload, "address");
+                const std::string visible_name = !comment.empty() ? comment
+                                                : !category.empty() ? category
+                                                                    : std::string{source_id};
+                if (!query_matches(std::string{source_id} + " " + visible_name + " " + category + " " + address))
+                    return;
+                const auto id = "migration:" + std::string{format_id} + ":bookmark:" + std::string{source_id};
+                add_result(object({{"id", id},
+                                   {"kind", "bookmarks"},
+                                   {"entityKind", "bookmarks"},
+                                   {"name", visible_name},
+                                   {"detail", (category.empty() ? std::string{} : category + " | ") + address},
+                                   {"comment", comment},
+                                   {"readOnly", true},
+                                   {"lastModified", std::int64_t{0}},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", address}})}}));
+            });
             }
         if (filter == "all" || filter == "breakpoints") {
                 for (const auto& breakpoint : context_.breakpoints) {
@@ -450,79 +635,184 @@ public:
                                               telemetry::Field{"recode.error.message",
                                                                std::string{error.what()}.substr(0U, 256U)}});
                 }
+        }
+        const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
+            switch (kind) {
+                case core::DataTypeKind::pointer:
+                    return "pointer";
+                case core::DataTypeKind::array:
+                    return "array";
+                case core::DataTypeKind::structure:
+                    return "struct";
+                case core::DataTypeKind::union_type:
+                    return "union";
+                case core::DataTypeKind::enumeration:
+                    return "enum";
+                case core::DataTypeKind::typedef_type:
+                    return "typedef";
+                case core::DataTypeKind::function_definition:
+                    return "function-signature";
+                default:
+                    return "primitive";
+            }
+        };
+        if (filter == "all" || filter == "types" || filter == "fields") {
+            if (!query_view)
+                throw RpcError{-32001, "Global type search requires a pinned SQLite project query"};
+            core::contracts::ProjectModelTypeTextSearchRequest request;
+            request.query = query;
+            request.filter = std::string{filter};
+            request.category_filter = category_filter;
+            request.page_category = page_category;
+            if (cursor_timestamp)
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+            request.cursor_entity_id = cursor_id;
+            request.limit = static_cast<std::size_t>(page_size);
+            auto selected = query_view->project_model_type_text_search_page(request);
+            if (selected) {
+                for (const auto& [category, count] : selected->category_counts)
+                    category_counts[category] += static_cast<std::int64_t>(count);
+
+                std::unordered_map<std::string_view, const core::DataTypeDescriptor*> types_by_id;
+                types_by_id.reserve(selected->types.size());
+                for (const auto& type : selected->types)
+                    types_by_id.emplace(type.id, &type);
+                std::unordered_map<std::string, std::optional<core::DataTypeDescriptor>> fetched_types;
+                const auto find_type = [&](std::string_view id) -> const core::DataTypeDescriptor* {
+                    if (const auto cached = types_by_id.find(id); cached != types_by_id.end())
+                        return cached->second;
+                    const auto [type, inserted] = fetched_types.try_emplace(std::string{id});
+                    if (inserted)
+                        type->second = query_view->data_type(id);
+                    return type->second ? &*type->second : nullptr;
+                };
+                const auto render_type_name = [&](const auto& self, std::string_view id,
+                                                  std::set<std::string_view>& active) ->
+                    std::pair<std::string, core::DataTypeKind> {
+                    const auto* type = find_type(id);
+                    if (type == nullptr)
+                        return {std::string{id}, core::DataTypeKind::unknown};
+                    const auto qualified_name = [type] {
+                        return type->namespace_name.empty() ? type->name : type->namespace_name + "::" + type->name;
+                    };
+                    if (!active.emplace(type->id).second)
+                        return {qualified_name(), type->kind};
+                    std::pair<std::string, core::DataTypeKind> rendered;
+                    if (type->kind == core::DataTypeKind::pointer) {
+                        const auto target = self(self, type->element_type, active);
+                        rendered = {target.second == core::DataTypeKind::array ? "(" + target.first + ")*"
+                                                                                : target.first + "*",
+                                    type->kind};
+                    } else if (type->kind == core::DataTypeKind::array) {
+                        const auto element = self(self, type->element_type, active);
+                        const auto suffix = "[" + std::to_string(type->element_count) + "]";
+                        rendered = {element.second == core::DataTypeKind::pointer
+                                        ? "(" + element.first + ")" + suffix
+                                        : element.first + suffix,
+                                    type->kind};
+                    } else {
+                        rendered = {qualified_name(), type->kind};
+                    }
+                    active.erase(type->id);
+                    return rendered;
+                };
+                const auto field_type_name = [&](std::string_view id) {
+                    std::set<std::string_view> active;
+                    return render_type_name(render_type_name, id, active).first;
+                };
+
+                for (const auto& match : selected->matches) {
+                    const auto parent = types_by_id.find(match.type_id);
+                    if (parent == types_by_id.end())
+                        throw RpcError{-32001, "Indexed type search returned a missing parent descriptor"};
+                    const auto& type = *parent->second;
+                    const auto relative_path = match.relative_path;
+                    if (match.category == "field") {
+                        const auto field = std::ranges::find(type.fields, match.entity_id, &core::DataTypeField::id);
+                        if (field == type.fields.end())
+                            throw RpcError{-32001, "Indexed type search returned a missing field descriptor"};
+                        const auto detail = type.name + "." + field->name + " : " + field_type_name(field->type_id);
+                        add_result(object({{"id", field->id},
+                                           {"kind", "fields"},
+                                           {"entityKind", "fields"},
+                                           {"category", "field"},
+                                           {"name", field->name},
+                                           {"detail", detail},
+                                           {"comment", field->comment.empty() ? "No comment" : field->comment},
+                                           {"parentName", type.name},
+                                           {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}}),
+                                   relative_path, "field", false);
+                    } else {
+                        const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
+                                            std::to_string(type.fields.size()) + " fields";
+                        add_result(object({{"id", type.id},
+                                           {"kind", "types"},
+                                           {"entityKind", "types"},
+                                           {"category", std::string{type_category(type.kind)}},
+                                           {"name", type.name},
+                                           {"detail", detail},
+                                           {"comment", type.comment.empty() ? "No comment" : type.comment},
+                                           {"lastModified", static_cast<std::int64_t>(match.last_modified_at)}}),
+                                   relative_path, "type", false);
+                    }
+                }
+            } else {
+                throw RpcError{-32001, "Global type search failed: " + selected.error().message};
             }
         }
-        if (query_view) {
-            const auto type_category = [](core::DataTypeKind kind) -> std::string_view {
-                switch (kind) {
-                    case core::DataTypeKind::pointer:
-                        return "pointer";
-                    case core::DataTypeKind::array:
-                        return "array";
-                    case core::DataTypeKind::structure:
-                        return "struct";
-                    case core::DataTypeKind::union_type:
-                        return "union";
-                    case core::DataTypeKind::enumeration:
-                        return "enum";
-                    case core::DataTypeKind::typedef_type:
-                        return "typedef";
-                    case core::DataTypeKind::function_definition:
-                        return "function-signature";
-                    default:
-                        return "primitive";
-                }
-            };
-            std::unordered_map<std::string, std::string> type_file_paths;
-            for (const auto& binding : query_view->data_type_files())
-                for (const auto& type_id : binding.type_ids)
-                    type_file_paths[type_id] = binding.relative_path;
-            const auto type_file = [&](const core::DataTypeDescriptor& type) -> std::string {
-                if (const auto binding = type_file_paths.find(type.id); binding != type_file_paths.end())
-                    return binding->second;
-                return "types/" + type.name + ".h";
-            };
-            const auto append_type = [&](const core::DataTypeDescriptor& type) {
-                const auto relative_path = type_file(type);
-                const auto detail = relative_path + " | " + std::to_string(type.size) + " B | " +
-                                    std::to_string(type.fields.size()) + " fields";
-                if (!lowered_query.empty() &&
-                    !query_matches(type.id + " " + type.name + " " + relative_path + " " + detail + " " + type.comment))
-                    return;
-                add_result(object({{"id", type.id},
-                                   {"kind", "types"},
-                                   {"entityKind", "types"},
-                                   {"category", std::string(type_category(type.kind))},
-                                   {"name", type.name},
-                                   {"detail", detail},
-                                   {"comment", type.comment.empty() ? "No comment" : type.comment},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(type.id))}}),
-                           relative_path, "type");
-            };
-            const auto append_field = [&](const core::DataTypeDescriptor& parent, const core::DataTypeField& field) {
-                const auto relative_path = type_file(parent);
-                const auto detail = parent.name + "." + field.name + " : " + context_.type_name(field.type_id);
-                if (!lowered_query.empty() && !query_matches(field.id + " " + field.name + " " + detail + " " +
-                                                             field.comment + " " + parent.name + " " + relative_path))
-                    return;
-                add_result(object({{"id", field.id},
-                                   {"kind", "fields"},
-                                   {"entityKind", "fields"},
-                                   {"category", "field"},
-                                   {"name", field.name},
-                                   {"detail", detail},
-                                   {"comment", field.comment.empty() ? "No comment" : field.comment},
-                                   {"parentName", parent.name},
-                                   {"lastModified", static_cast<std::int64_t>(entity_last_modified(parent.id))}}),
-                           relative_path, "field");
-            };
-            for (const auto& type : query_view->data_types()) {
-                if (filter == "all" || filter == "types")
-                    append_type(type);
-                if (filter == "all" || filter == "types" || filter == "fields")
-                    for (const auto& field : type.fields)
-                        append_field(type, field);
+        if (filter == "all" || filter == "strings") {
+            if (!query_view)
+                throw RpcError{-32001, "Global string search requires a pinned SQLite project query"};
+            core::contracts::ProjectModelStringTextSearchRequest request;
+            request.query = query;
+            request.limit = static_cast<std::size_t>(page_size);
+            // A continuation token belongs to one visible group; ignore it while SQL gathers the other All groups.
+            if (cursor_timestamp && page_category == "strings") {
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+                request.cursor_entity_id = cursor_id;
             }
+            auto selected = query_view->project_model_string_text_search_page(request);
+            if (!selected)
+                throw RpcError{-32001, "Global string search failed: " + selected.error().message};
+            category_counts["strings"] += static_cast<std::int64_t>(selected->total_count);
+            for (const auto& match : selected->matches) {
+                const core::Address address{core::AddressSpaceId{match.address_space}, match.address};
+                const auto address_text = context_.address_string(address);
+                add_result(object({{"id", match.entity_id},
+                                   {"kind", "strings"},
+                                   {"entityKind", "strings"},
+                                   {"name", match.name},
+                                   {"detail", "string at " + address_text},
+                                   {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", address_text}})}}),
+                           {}, {}, false);
+            }
+            // Imported string values do not create native event-index rows, so stream them through the bounded
+            // candidate sorter while preserving source identity and listing navigation.
+            for_each_migration_entity("string", [&](std::string_view source_id, const JsonValue& payload,
+                                                      std::string_view format_id) {
+                const auto* value = payload.find("string_value");
+                const auto* address_value = payload.find("address");
+                if (value == nullptr || !value->is_string() || address_value == nullptr ||
+                    !address_value->is_string() || value->string().empty())
+                    return;
+                const auto& text = value->string();
+                const auto& address = address_value->string();
+                if (!query_matches(text + " " + address + " " + std::string{source_id}))
+                    return;
+                const auto id = "migration:" + std::string{format_id} + ":string:" + std::string{source_id};
+                add_result(object({{"id", id},
+                                   {"kind", "strings"},
+                                   {"entityKind", "strings"},
+                                   {"name", text},
+                                   {"detail", "string at " + address},
+                                   {"lastModified", std::int64_t{0}},
+                                   {"navigation", object({{"kind", "listing"},
+                                                          {"imageId", context_.image_id},
+                                                          {"address", address}})}}));
+            });
         }
         for (auto& [bucket, page] : pages) {
             static_cast<void>(bucket);
@@ -608,55 +898,112 @@ public:
     /// Returns exact generated source ranges for one stable entity and marks declaration locations.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue symbol_references(const JsonValue& params) const {
+        telemetry::Span span{"rpc.symbol.references", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "search"};
         const auto symbol_id = required_string(params, "symbolId");
-        if (!context_.query)
+        if (!context_.query) {
+            span.result("no_project");
             throw RpcError{-32001, "No project is open"};
-        // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
-        auto known_symbol = std::ranges::any_of(context_.query->symbols(),
-                                                [&](const auto& symbol) { return symbol.id.value() == symbol_id; });
-        const auto data_types = context_.query->data_types();
-        for (const auto& type : data_types) {
-            known_symbol =
-                known_symbol || type.id == symbol_id ||
-                std::ranges::any_of(type.fields, [&](const auto& field) { return field.id == symbol_id; }) ||
-                std::ranges::any_of(type.enum_values, [&](const auto& value) { return value.id == symbol_id; });
-            if (type.function_signature)
-                for (const auto& parameter : type.function_signature->parameters)
-                    known_symbol = known_symbol || parameter.id == symbol_id;
         }
+        // Stable IDs may belong to canonical type children or generated locals, not only indexed code symbols.
+        auto known_symbol = context_.query->symbol_by_identity(symbol_id).has_value();
+        const auto data_types = context_.query->data_types();
+        const auto find_type = [&data_types](std::string_view id) -> const core::DataTypeDescriptor* {
+            const auto found = std::lower_bound(
+                data_types.begin(), data_types.end(), id,
+                [](const core::DataTypeDescriptor& type, std::string_view target) { return type.id < target; });
+            return found != data_types.end() && found->id == id ? &*found : nullptr;
+        };
+        const auto contains_identity = [symbol_id](const core::DataTypeDescriptor& type) {
+            return type.id == symbol_id ||
+                   std::ranges::any_of(type.fields, [&](const auto& field) { return field.id == symbol_id; }) ||
+                   std::ranges::any_of(type.enum_values, [&](const auto& value) { return value.id == symbol_id; }) ||
+                   (type.function_signature && std::ranges::any_of(type.function_signature->parameters,
+                                                                    [&](const auto& parameter) {
+                                                                        return parameter.id == symbol_id;
+                                                                    }));
+        };
+        known_symbol = known_symbol || find_type(symbol_id) != nullptr;
+        if (!known_symbol)
+            known_symbol = std::ranges::any_of(data_types, contains_identity);
         for (const auto& function : context_.functions) {
-            known_symbol = known_symbol || function.key.entity.value() == symbol_id ||
+            if (known_symbol)
+                break;
+            known_symbol = function.key.entity.value() == symbol_id ||
                            std::ranges::any_of(function.variables,
                                                [&](const auto& variable) { return variable.id.value() == symbol_id; });
-            if (function.signature)
+            if (!known_symbol && function.signature)
                 for (std::size_t index = 0; index < function.signature->parameters.size(); ++index)
-                    known_symbol = known_symbol ||
-                                   function.key.entity.value() + ".parameter." + std::to_string(index) == symbol_id;
+                    if (function.key.entity.value() + ".parameter." + std::to_string(index) == symbol_id) {
+                        known_symbol = true;
+                        break;
+                    }
         }
         // Address-derived globals are discovered from decompiler markup, not the canonical symbol index.
         known_symbol = known_symbol || context_.is_generated_global_symbol(symbol_id);
-        if (!known_symbol)
+        if (!known_symbol) {
+            span.result("unknown_symbol");
             throw RpcError{-32602, "Unknown symbol"};
+        }
+        span.attribute("recode.rpc.symbol_references.type_count", static_cast<std::int64_t>(data_types.size()));
 
         const auto root = std::filesystem::path(context_.project_root) / "recode";
-        std::map<std::string, std::set<std::string>> type_declarations;
-        for (const auto& file : context_.query->data_type_files()) {
-            const auto path = (root / file.relative_path).generic_string();
-            auto& declarations = type_declarations[path];
-            for (const auto& type_id : file.type_ids) {
-                declarations.insert(type_id);
-                const auto type = context_.query->data_type(type_id);
-                if (!type)
-                    continue;
-                for (const auto& field : type->fields)
-                    declarations.insert(field.id);
-                for (const auto& value : type->enum_values)
-                    declarations.insert(value.id);
-                if (type->function_signature)
-                    for (const auto& parameter : type->function_signature->parameters)
-                        declarations.insert(parameter.id);
+        const auto type_files = context_.query->data_type_files();
+        span.attribute("recode.rpc.symbol_references.type_file_count", static_cast<std::int64_t>(type_files.size()));
+        span.attribute("recode.rpc.symbol_references.function_count",
+                       static_cast<std::int64_t>(context_.functions.size()));
+        // Type maps contain declarations and incoming type references. Restrict map construction to bindings whose
+        // descriptors can actually mention the requested identity; otherwise one lookup renders every type header.
+        const auto resolves_to_symbol = [&](std::string_view type_id) {
+            auto* referenced_type = find_type(type_id);
+            for (std::size_t depth = 0; referenced_type != nullptr && depth < data_types.size(); ++depth) {
+                if (referenced_type->kind != core::DataTypeKind::pointer &&
+                    referenced_type->kind != core::DataTypeKind::array)
+                    return referenced_type->id == symbol_id;
+                referenced_type = find_type(referenced_type->element_type);
             }
+            return false;
+        };
+        std::set<std::string, std::less<>> candidate_type_ids;
+        std::set<std::string, std::less<>> declaration_type_ids;
+        for (const auto& type : data_types) {
+            if (type.id == symbol_id || contains_identity(type)) {
+                candidate_type_ids.insert(type.id);
+                declaration_type_ids.insert(type.id);
+            }
+            bool references_symbol = false;
+            if (type.kind == core::DataTypeKind::typedef_type)
+                references_symbol = resolves_to_symbol(type.element_type);
+            if (!references_symbol && type.function_signature) {
+                references_symbol = resolves_to_symbol(type.function_signature->return_type) ||
+                                    std::ranges::any_of(type.function_signature->parameters, [&](const auto& parameter) {
+                                        return resolves_to_symbol(parameter.type_id);
+                                    });
+            }
+            if (!references_symbol)
+                references_symbol = std::ranges::any_of(type.fields, [&](const auto& field) {
+                    return resolves_to_symbol(field.type_id);
+                });
+            if (references_symbol)
+                candidate_type_ids.insert(type.id);
         }
+        std::set<std::string, std::less<>> candidate_type_paths;
+        std::set<std::string, std::less<>> type_declaration_paths;
+        for (const auto& file : type_files) {
+            const auto has_candidate = std::ranges::any_of(file.type_ids, [&](const auto& type_id) {
+                return candidate_type_ids.contains(type_id);
+            });
+            if (!has_candidate)
+                continue;
+            const auto path = (root / file.relative_path).generic_string();
+            candidate_type_paths.insert(path);
+            if (std::ranges::any_of(file.type_ids, [&](const auto& type_id) {
+                    return declaration_type_ids.contains(type_id);
+                }))
+                type_declaration_paths.insert(path);
+        }
+        span.attribute("recode.rpc.symbol_references.type_file_candidate_count",
+                       static_cast<std::int64_t>(candidate_type_paths.size()));
         JsonValue::Array references;
         std::set<std::tuple<std::string, std::int64_t, std::int64_t, std::int64_t, std::int64_t>> seen_ranges;
         // Processes one map at a time so references do not duplicate every function's complete source map in memory.
@@ -691,13 +1038,14 @@ public:
                     const auto* mapped_type_id = entry.find("typeId");
                     const auto referenced_type_id =
                         edit_target != nullptr && mapped_type_id != nullptr ? mapped_type_id->string() : entity_id;
-                    auto referenced_type = context_.query->data_type(referenced_type_id);
+                    const auto* referenced_type = find_type(referenced_type_id);
                     std::set<std::string> visited_type_ids;
                     while (referenced_type &&
                            (referenced_type->kind == core::DataTypeKind::pointer ||
                             referenced_type->kind == core::DataTypeKind::array) &&
-                           visited_type_ids.insert(referenced_type->id).second)
-                        referenced_type = context_.query->data_type(referenced_type->element_type);
+                           visited_type_ids.insert(referenced_type->id).second) {
+                        referenced_type = find_type(referenced_type->element_type);
+                    }
                     if (referenced_type && referenced_type->id == symbol_id) {
                         matches_referenced_type = true;
                         reference_entity_type = "type";
@@ -722,7 +1070,7 @@ public:
                     (kind == "function-header" && entity_type == "parameter") ||
                     (kind == "global-header" && edit_target != nullptr && edit_target->string() == "name") ||
                     (kind == "type-header" && edit_target == nullptr &&
-                     type_declarations[std::string{document_path}].contains(symbol_id)) ||
+                     type_declaration_paths.contains(document_path)) ||
                     ((entity_type == "local" || entity_type == "parameter") && first_variable_declaration &&
                      *first_variable_declaration ==
                          std::tuple{range.at("startLine").integer(), range.at("startCharacter").integer(),
@@ -744,22 +1092,73 @@ public:
         const auto global_path = (root / "globals" / "default.h").generic_string();
         const auto global_map = context_.source_map(global_path);
         append_document_references(global_path, "global-header", global_map.at("entries").array());
-        for (const auto& file : context_.query->data_type_files()) {
+        for (const auto& file : type_files) {
             const auto path = (root / file.relative_path).generic_string();
+            if (!candidate_type_paths.contains(path))
+                continue;
             const auto map = context_.source_map(path);
             append_document_references(path, "type-header", map.at("entries").array());
         }
+        const auto function_header_may_reference_symbol = [&](const core::FunctionSnapshot& function,
+                                                               const GeneratedArtifactHandle& artifact) {
+            const auto& function_id = function.key.entity.value();
+            if (function_id == symbol_id || symbol_id.starts_with(function_id + ".parameter."))
+                return true;
+            const auto& signature = artifact->signature ? artifact->signature : function.signature;
+            if (!signature) {
+                const auto* target_type = find_type(symbol_id);
+                const auto declaration_end = artifact->source.find('{');
+                if (target_type == nullptr || declaration_end == std::string::npos)
+                    return false;
+                const auto declaration = std::string_view{artifact->source}.substr(0, declaration_end);
+                return TypeRendering::find_identifier(declaration, TypeRendering::source_name(*target_type)).has_value();
+            }
+            if (resolves_to_symbol(signature->return_type.value()))
+                return true;
+            for (std::size_t index{}; index < signature->parameters.size(); ++index) {
+                const auto& parameter = signature->parameters[index];
+                if (symbol_id == function_id + ".parameter." + std::to_string(index) ||
+                    resolves_to_symbol(parameter.type.value()))
+                    return true;
+            }
+            return false;
+        };
+        telemetry::Span function_documents_span{"rpc.symbol.references.function_documents",
+                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                "search"};
+        function_documents_span.attribute("recode.rpc.symbol_references.function_count",
+                                          static_cast<std::int64_t>(context_.functions.size()));
+        std::size_t function_artifact_count{};
+        std::size_t function_header_map_count{};
         for (const auto& function : context_.functions) {
+            // Reference browsing must stay observational: opening the reference list cannot enqueue the project's
+            // unmaterialized functions for decompilation or wait for their generated source.
+            if (!context_.function_source_materialized(function.key.entity.value()))
+                continue;
             const auto source_path =
                 (root / GeneratedSourceRepository::function_source_relative_path(function, ".cpp")).generic_string();
             const auto header_path =
                 (root / GeneratedSourceRepository::function_source_relative_path(function, ".h")).generic_string();
-            // Direct artifact maps avoid rescanning the complete function index for each source document.
-            const auto& artifact = context_.generated_function_artifact(function);
-            append_document_references(source_path, "function-source", artifact.entries);
-            const auto header_map = context_.generated_function_source_map(function, header_path);
-            append_document_references(header_path, "function-header", header_map.at("entries").array());
+            const auto artifact = context_.generated_function_artifact(function);
+            if (!artifact)
+                continue;
+            ++function_artifact_count;
+            // Function bodies can reference globals and locals outside the function's own signature.
+            append_document_references(source_path, "function-source", artifact->entries);
+            if (function_header_may_reference_symbol(function, artifact)) {
+                // Reuse the pinned artifact: rendering the declaration must not load and deserialize it again.
+                const auto header_map = context_.generated_function_source_map(function, header_path, artifact);
+                ++function_header_map_count;
+                append_document_references(header_path, "function-header", header_map.at("entries").array());
+            }
         }
+        function_documents_span.attribute("recode.rpc.symbol_references.function_artifact_count",
+                                          static_cast<std::int64_t>(function_artifact_count));
+        function_documents_span.attribute("recode.rpc.symbol_references.function_header_map_count",
+                                          static_cast<std::int64_t>(function_header_map_count));
+        function_documents_span.result("completed");
+        span.attribute("recode.rpc.symbol_references.reference_count", static_cast<std::int64_t>(references.size()));
+        span.result("ok");
         return references;
     }
 

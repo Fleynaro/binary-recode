@@ -50,6 +50,14 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     options.stack = false;
     options.constant_propagation = false;
     options.non_returning_functions = false;
+    std::vector<std::string> candidate_decisions;
+    context.set_function_candidate_decision_handler(
+        [&](Address address, std::string_view producer, std::string_view outcome, std::string_view reason,
+            std::optional<Address> owner) {
+            candidate_decisions.push_back(std::format("address=0x{:X} producer={} outcome={} reason={} owner={}", address,
+                                                      producer, outcome, reason,
+                                                      owner ? std::format("0x{:X}", *owner) : "none"));
+        });
     AutoAnalysisManager manager(context);
     manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<FunctionStartPreAnalyzer>());
@@ -60,8 +68,10 @@ TEST(AnalyzerPipelineTest, PatternSearchCreatesPositiveCandidate) {
     const auto result = manager.analyze();
     ASSERT_TRUE(result.completed);
     // Derive marks from PE exports so adding another independently linked code section does not freeze linker order.
-    EXPECT_TRUE(context.functions().contains(first_pattern_mark));
-    EXPECT_TRUE(context.functions().contains(second_pattern_mark));
+    EXPECT_TRUE(context.functions().contains(first_pattern_mark))
+        << ::testing::PrintToString(candidate_decisions);
+    EXPECT_TRUE(context.functions().contains(second_pattern_mark))
+        << ::testing::PrintToString(candidate_decisions);
     // Disassemble Entry Points also promotes each exported byte-array base independently of Function Start marks.
     EXPECT_TRUE(context.functions().contains(first_pattern->address_va));
     EXPECT_TRUE(context.functions().contains(second_pattern->address_va));

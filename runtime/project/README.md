@@ -1,28 +1,33 @@
 # Project Runtime
 
-The project runtime owns event-backed session state, project lifecycle, command commits, analysis scheduling, and replay.
-[`project_session.cppm`](project_session.cppm) coordinates the append-only event store with the materialized software
-model and publishes pinned query views through [`../api/project_facade.cppm`](../api/project_facade.cppm). The command
-dispatcher is in [`../dispatcher/command_dispatcher.cppm`](../dispatcher/command_dispatcher.cppm), and session
-construction is owned by [`project_manager.cppm`](project_manager.cppm).
+The project runtime owns event-backed session state, project lifecycle, command commits, analysis scheduling, durable task-lane composition, and replay. [`project_session.cppm`](project_session.cppm) coordinates the append-only event store with the materialized software model and publishes pinned query views through [`../api/project_facade.cppm`](../api/project_facade.cppm). It composes [`../task_queue/README.md`](../task_queue/README.md) with the independent [`../decompilation_index/README.md`](../decompilation_index/README.md) for the current native decompilation lane. Typed application-command routing remains in [`../dispatcher/README.md`](../dispatcher/README.md); it uses the shared worker pool and is not the durable task queue. Session construction is owned by [`project_manager.cppm`](project_manager.cppm).
 
-Function body, name, and user-selection proposals remain part of the event-backed lifecycle. The generic registry also
-retains typed call-target, scalar field, and aggregate records. Producers that need persisted CFG/DFG hypothesis owners
-are disabled; native CFG and High P-Code queries continue to read native decompilation results directly through the RPC
-services.
+Project commands mutate direct function snapshots, references, symbols, and types through typed event batches. The analysis coordinator in [`analysis/analysis_coordinator.cppm`](analysis/analysis_coordinator.cppm) schedules native analyzers and validates results against current project inputs before commit. A bounded EventBus subscription coalesces relevant committed events into native refresh work after project recovery.
 
-`ProjectSession::publish_hypothesis_events` and
-[`ProjectFacade::publish_hypothesis_events`](../api/project_facade.cppm) validate ordered record, recipe, activation,
-and withdrawal batches before they enter project history. Event replay rebuilds the query projection without changing
-authoritative event payloads. The analysis coordinator lives in
-[`analysis/analysis_coordinator.cppm`](analysis/analysis_coordinator.cppm); it schedules the native analyzer registry
-and preserves optimistic project revisions around publication.
+Runtime-wide SQLite settings are resolved in [`../storage/sqlite_runtime_configuration.cppm`](../storage/sqlite_runtime_configuration.cppm) and passed through [`runtime_core.cppm`](runtime_core.cppm) and [`project_manager.cppm`](project_manager.cppm) into each session. File-backed projections use mmap by default, configurable with `RECODE_SQLITE_MMAP_ENABLED`. `RECODE_SQLITE_RAM_MODE=1` gives each project a process-local named in-memory projection; the event log and immutable objects remain on disk, and the projection is replayed at startup. This mode has no WAL durability and holds writes while revision-pinned SQLite readers remain open.
 
-After recovery, a bounded EventBus subscription coalesces relevant committed events into native refresh work. Fresh
-onboarding configurations keep that subscriber idle until the initial full analysis completes. Queue limits, worker-pool
-ownership, and retry behavior remain in the project and analysis modules rather than in core domain values.
+Primary-binary listings publish one object-backed event per populated 16 KiB address scope. The smaller scope bounds the resident working set required to materialize dense listing regions. The immutable chunk is fully written and verified before its `ListingChunkPublished` event is appended; SQLite materializes producer ownership in the same projection transaction. Re-analysis uses deterministic publication identities, replaces the producer's prior contents for each scope, and invalidates scopes omitted by a completed rerun. Function snapshots and other project facts continue through bounded event batches. If publication fails after a prefix committed, retry with the same identities so completed chunks are recognized. On project reopen, the session verifies the checkpoint against the current event-log prefix and immutable objects, reuses SQLite or applies only a missing tail when valid, and otherwise rebuilds the disposable projection. It still restores the in-memory model from event history before analyzer subscriptions are installed.
 
-Project integration coverage lives in [`tests/README.md`](tests/README.md), with target registration in
-[`tests/CMakeLists.txt`](tests/CMakeLists.txt). The parent runtime and its build workflow are documented in
-[`../README.md`](../README.md) and [`../../build.bat`](../../build.bat).
-Markdown contract reports use the shared snapshot policy described in [`../../tests/README.md`](../../tests/README.md).
+## Primary input artifacts
+
+The first successful project load captures the selected executable as a `binary-input` object under
+`.recode/runtime/objects/`, using the streaming writer and the source SHA-256 as its content address. The versioned
+[`input_manifest.cppm`](input_manifest.cppm) manifest at `.recode/runtime/input-manifest.v1` binds the logical artifact,
+informational original path, digest, size, object reference, PE loader rules, preferred base, entry RVA, relocation
+metadata, and section mappings. Section records separate file-backed bytes from PE zero-fill tails; the current offline
+loader records relocations but does not apply them, and the manifest explicitly records zero applied project patches.
+The event's locator remains provenance, while loader reads, compatibility analysis, and artifact currentness use an
+8 MiB paged materialization restored from the verified object store. A portable project can therefore reopen, analyze,
+and validate publication freshness after its original path disappears or after its folder is copied to another location.
+
+If the original path still exists after capture, it is streamed and checked against the manifest. Changed bytes at the
+same path fail with a digest conflict instead of silently changing project identity. Older projects without a manifest
+remain openable while their known binary path exists; that first load captures the actual file bytes and publishes the
+manifest. A missing old path with no manifest fails clearly because no source bytes can be inferred. There is currently
+no external-reference mode: newly loaded projects always capture a portable copy.
+
+The durable decompilation lane reserves up to three configured shared-pool workers for interactive project work and uses the remaining capacity up to a hard maximum of twelve, with a minimum of one worker. The default shared pool is logical processors minus one; on a 16-logical-processor host this allows twelve decompilers and leaves three workers for other project operations. A per-request instruction snapshot cache adds at most 1 MiB per active decompilation, so twelve active tasks retain at most 12 MiB of these copied instruction DTOs, independent of the project's function count; raising the 16-logical-processor default from eight to twelve therefore adds at most 4 MiB for this cache. Other retained project data remains subject to the existing shared cache budgets. The resumable dependency backfill scans keyset pages of 64 functions and records each page's identities and input fingerprints before advancing its cursor. It admits startup decompilation tasks only when the nonzero RECODE_AUTO_FUNCTION_GENERATION_LIMIT covers the whole project; larger projects are indexed without bulk queue rows, and opening a function queues only that function. A user mutation with indexed dependents admits one durable `dependency_fanout` row per changed dependency key; the worker queries and admits at most 500 dependent function tasks per page, persisting each continuation in the same queue transaction. Thus synchronous mutation cost depends on the edited entities, not the number of indexed dependents. If the dependency registry is not initialized, the existing revision-aware backfill handles unresolved functions without a synchronous project enumeration. Backend compositions that defer task dispatch hold the initial backfill behind an activation barrier until startup analysis has drained and the source service has published the current project type headers plus `globals/default.h` from one SQLite snapshot. Function workers are released only after that prerequisite succeeds, so their generated `.cpp` files do not precede shared include files. This also prevents an early function snapshot from creating one task generation before a second, analyzed generation. The backend releases that barrier after its synchronous initial profile or requests release after fixture-triggered analysis, which the scanner observes only after the analysis mailbox becomes idle. In the backend composition, the same `decompile_function` task persists the artifact and dependencies to SQLite, then publishes that result's `.cpp` and `.h` files before the task becomes completed. Pending requests coalesce; a request that arrives after a worker claims its row becomes a successor, even when its inputs are identical, so running work cannot absorb a late request. Missing files for an already-current SQLite generation are reconstructed synchronously and do not add publication-only queue rows. Queue history counts task generations, so retries, genuinely changed inputs, forced refreshes, and superseded successors can make the historical total exceed the project's distinct function count by a small amount. Project integration coverage lives in [`tests/README.md`](tests/README.md), with target registration in [`tests/CMakeLists.txt`](tests/CMakeLists.txt).
+
+Migration-specific initialized memory uses the provider-neutral `ProjectMemoryOverlaySegment` from [`project_config.cppm`](project_config.cppm). [`project_session.cppm`](project_session.cppm) layers those saved bytes over the reconstructed PE image while restoring native services; [`../api/project_facade.cppm`](../api/project_facade.cppm) exposes that lifecycle to RPC. Coverage is in [`tests/project_tests.cppm`](tests/project_tests.cppm) and [`../rpc/tests/integration/backend_service_project_tests.cppm`](../rpc/tests/integration/backend_service_project_tests.cppm).
+
+The parent runtime and build workflow are documented in [`../README.md`](../README.md) and [`../../build.bat`](../../build.bat). Markdown contract reports use the shared policy in [`../../tests/README.md`](../../tests/README.md).

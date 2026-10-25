@@ -154,7 +154,7 @@ struct EventHistoryField final {
 struct EventHistoryDetail final {
     /// Bounded event metadata used by the inspector header and technical provenance section.
     EventHistorySummary summary;
-    /// Canonical serialized event payload; the UI labels its encoding and never treats it as source text.
+    /// Complete canonical payload loaded on demand from authoritative storage; the UI labels its encoding and never treats it as source text.
     std::string payload;
     /// Owning event schema used to interpret payload bytes, or `opaque` when no decoder is registered.
     std::string payload_encoding;

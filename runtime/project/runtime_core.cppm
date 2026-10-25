@@ -8,14 +8,19 @@ import recode.runtime.event_bus;
 import recode.runtime.project.config;
 import recode.runtime.project.manager;
 import recode.runtime.project.session;
+import recode.runtime.storage.sqlite_runtime_configuration;
 import recode.runtime.workers.pool;
 
 export namespace recode::runtime::project {
+
+namespace storage = recode::runtime::storage;
 
 /// Configures the process-wide native runtime infrastructure.
 struct RuntimeConfig {
     /// Shared worker pool used to schedule asynchronous work.
     workers::WorkerPoolConfig worker_pool;
+    /// SQLite startup policy applied uniformly to projects opened by this runtime.
+    storage::SqliteRuntimeConfiguration sqlite;
 };
 
 /// Owns the shared worker pool, event bus, and project manager lifecycle.
@@ -25,7 +30,7 @@ public:
     /// @param config Runtime service configuration used during initialization.
     explicit RuntimeCore(RuntimeConfig config = {})
         : workers_(std::make_shared<workers::WorkerPool>(config.worker_pool)),
-          bus_(std::make_shared<event_bus::EventBus>()), manager_(workers_, bus_) {}
+          bus_(std::make_shared<event_bus::EventBus>()), manager_(workers_, bus_, std::move(config.sqlite)) {}
 
     /// Closes projects and then shuts down all worker threads.
     ~RuntimeCore() {

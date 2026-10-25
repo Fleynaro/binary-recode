@@ -11,6 +11,7 @@ import recode.core.bytes;
 import recode.core.contracts.operation;
 import recode.core.contracts.runtime_library_loader;
 import recode.core.contracts.debugger_execution;
+import recode.core.contracts.virtual_machine;
 import recode.core.diagnostics;
 
 // The contracts contain only portable values. Native DbgEng and TTD interfaces
@@ -27,6 +28,11 @@ using DebugEventSink = std::function<void(const debugger::DebugEvent&)>;
 /// Defines inspection operations meaningful for both live and recorded targets.
 class IBaseDebugSession {
 public:
+    /// Returns the optional engine-neutral operation stepping capability used by virtual-machine sessions.
+    /// @return A borrowed capability valid for this session's lifetime, or null for native/replay sessions.
+    [[nodiscard]] virtual IVirtualMachineDebugControl* virtual_machine_debug_control() noexcept {
+        return nullptr;
+    }
     /// Returns the optional activation-aware execution facet used by provider-independent snapshot capture.
     /// @return A borrowed capability valid for the lifetime of this session, or null when unsupported.
     [[nodiscard]] virtual IDebugSnapshotExecutionControl* snapshot_execution_control() noexcept {
@@ -109,33 +115,33 @@ public:
     /// Launches a target and stops at its initial event.
     /// @param request Typed request containing the caller's inputs for this operation.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::Process>> launch(debugger::LaunchRequest request,
-                                                                 OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::Process> launch(debugger::LaunchRequest request,
+                                                            OperationContext context) = 0;
     /// Attaches to an existing target process.
     /// @param request Typed request containing the caller's inputs for this operation.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::Process>> attach(debugger::AttachRequest request,
-                                                                 OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::Process> attach(debugger::AttachRequest request,
+                                                            OperationContext context) = 0;
     /// Continues live execution until the next stop.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::StopReason>> continue_execution(OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::StopReason> continue_execution(OperationContext context) = 0;
     /// Interrupts live execution.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::StopReason>> pause(OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::StopReason> pause(OperationContext context) = 0;
     /// Steps live execution into one instruction.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::StopReason>> step_into(OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::StopReason> step_into(OperationContext context) = 0;
     /// Steps live execution over one call/instruction.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::StopReason>> step_over(OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::StopReason> step_over(OperationContext context) = 0;
     /// Steps into or over one native source line using the active PDB's line table.
     /// @param step_into Whether source stepping enters the next called function.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::StopReason>> step_source_line(bool step_into,
-                                                                              OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::StopReason> step_source_line(bool step_into,
+                                                                       OperationContext context) = 0;
     /// Steps live execution out of the current frame.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<debugger::StopReason>> step_out(OperationContext context) = 0;
+    [[nodiscard]] virtual Result<debugger::StopReason> step_out(OperationContext context) = 0;
     /// Reads local or argument values from a specific stopped native stack frame.
     /// @param thread Thread whose stack contains the requested frame.
     /// @param frame_level Zero-based frame depth returned by stack_trace for that thread.

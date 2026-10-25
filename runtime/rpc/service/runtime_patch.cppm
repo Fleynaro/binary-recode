@@ -16,9 +16,12 @@ export module recode.runtime.rpc.service.runtime_patch;
 
 import recode.runtime.rpc.json;
 import recode.runtime.rpc.protocol.error;
+import recode.observability.telemetry;
 import std;
 
 export namespace recode::runtime::rpc::service {
+
+namespace telemetry = recode::observability::telemetry;
 
 /// Selects the initial implementation emitted for an editable hook replacement.
 enum class RuntimePatchImplementation {
@@ -59,6 +62,36 @@ struct RuntimePatchFunctionSource final {
 /// Creates editable function sources and isolated snapshot adapters under the active project.
 class RuntimePatchArtifactService final {
 public:
+    /// Creates or completes the project-local Patch SDK and build metadata during first project materialization.
+    /// @param project_root Active project directory that owns the generated `recode/` tree.
+    /// @param sdk_source_root Backend checkout directory containing the versioned Patch SDK assets.
+    /// @return No value; success means the SDK copy and base build file are ready for later patch commands.
+    /// @throws RpcError when SDK source assets, project paths, or filesystem operations are invalid.
+    static void initialize_project(const std::filesystem::path& project_root,
+                                   const std::filesystem::path& sdk_source_root) {
+        telemetry::Span span{"runtime_patch.project.initialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "runtime_patch"};
+        std::string_view failure_stage{"validate_sdk_source"};
+        try {
+            prepare_sdk(project_root / "recode", sdk_source_root, &failure_stage);
+            span.attribute("recode.runtime_patch.initialization.stage", "complete");
+            span.result("sdk_ready");
+            telemetry::log(telemetry::Severity::info, "runtime_patch",
+                           "Project-local Patch SDK initialized",
+                           std::array{telemetry::Field{"recode.runtime_patch.initialization.result",
+                                                       std::string{"sdk_ready"}}});
+        } catch (const std::exception&) {
+            // Keep local filesystem paths out of telemetry while retaining the stage needed to diagnose setup failures.
+            span.attribute("recode.runtime_patch.initialization.failure_stage", std::string{failure_stage});
+            span.fail("Project-local Patch SDK initialization failed");
+            telemetry::log(telemetry::Severity::error, "runtime_patch",
+                           "Project-local Patch SDK initialization failed",
+                           std::array{telemetry::Field{"recode.runtime_patch.initialization.failure_stage",
+                                                       std::string{failure_stage}}});
+            throw;
+        }
+    }
+
     /// Inspects or creates an editable function source without overwriting existing user work.
     /// @param function Backend-derived canonical source, signature, and image identity.
     /// @param project_root Active workspace root that owns the generated ReCode directory.

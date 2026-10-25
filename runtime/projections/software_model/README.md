@@ -7,8 +7,14 @@ keeping the event-backed rows and synchronization owned by the parent
 ## Modules and navigation
 
 - [`query.cppm`](query.cppm) implements the read-only `IProjectQuery` copy and
-  range operations over a borrowed `QueryContext`. It owns no canonical rows;
-  every method takes the projection's shared lock before accessing its values.
+  range operations over a borrowed `QueryContext` for in-memory providers and
+  fallback reads. It owns no canonical rows; every fallback method takes the
+  projection's shared lock before accessing its values. SQLite-backed snapshots
+  route entity pages and name searches through
+  [`../../storage/sqlite_entity_query.cppm`](../../storage/sqlite_entity_query.cppm).
+  Function candidate lookups use the entry/body interval indexes and retain
+  stable entity identities; fallback containment reads are capped at 4,096
+  matches.
 - [`model_fingerprint.cppm`](model_fingerprint.cppm) creates bounded,
   versioned content tokens for exact function-entry and instruction-address
   rows, including absent rows, plus complete function, instruction, data-object,
@@ -17,24 +23,40 @@ keeping the event-backed rows and synchronization owned by the parent
   offsets, totals, row variant, exact page length, and cross-page identity order,
   then hashes every query-visible field. Duplicate/empty identities, more than
   4,096 rows, rows over 256 KiB, or collections over 16 MiB fail closed without
-  first copying an entire collection. Function-body overlays also have a
-  4,096-item registry-work ceiling; they scan bounded entries to calculate the
-  exact total and copy only the requested output page.
+  first copying an entire collection.
 - The same provider and fingerprint module support normalized inclusive
-  instruction ranges and exact `references_from` source addresses. They use
-  stable 64-row pages, cap each logical read at 4,096 rows and 16 MiB, validate
-  every returned row's scope and ordering/identity, and include the exact query
-  key in the token. Instruction-range membership/content and unrelated-address
-  isolation have end-to-end projection tests. Listing events now materialize
-  direct call/jump and fallthrough reference rows deterministically, so edits
-  change populated source fingerprints and replay reconstructs the same token.
+  instruction ranges and exact `references_from` source addresses. The query
+  context retains no reference rows. [`../../storage/sqlite_reference_query.cppm`](../../storage/sqlite_reference_query.cppm)
+  uses composite SQLite indexes in both address directions and provides bounded
+  pages; Listing ranges fetch up to 512 target pages with one windowed query.
+  `IProjectQuery` exposes checked full and paged reads, plus a target batch
+  operation, so storage errors do not silently become empty XREFs. Reference
+  fingerprints use stable 64-row pages, cap each logical read at 4,096 rows and
+  16 MiB, validate every returned row's scope and ordering/identity, and include
+  the exact query key in the token. Listing events materialize direct call/jump
+  references into the same table as analyzer data/scalar references, while
+  ordinary sequential flow stays implicit unless a user explicitly records a
+  fallthrough relation. Live reference reads use a short read-only transaction
+  separate from the projection writer. Pinned project snapshots hold an SQLite
+  read transaction whose checkpoint matches the captured software-model revision.
+  The project query also exposes cancellation-aware lazy listing pages, reverse
+  traversal, exact address-space range pages, and overlapping point lookup.
+  [`../../storage/sqlite_listing_query.cppm`](../../storage/sqlite_listing_query.cppm)
+  reads the active schema-versioned chunk manifest and retains at most one
+  bounded scope group in its object cache. RPC consumers can use the matching
+  candidate page/range/address methods without requesting a complete chunk
+  expansion. Candidate identity and publication sequence remain visible so
+  alternative decodes at one address are not collapsed.
   Complete promoted legacy profiles also commit one scoped replacement event
   for analyzer-discovered data/scalar/stack/external references. Its producer
   fingerprint binds the loaded PE/Sleigh inputs and effective complete profile;
   an empty complete output clears only that producer/resource scope, while
   selected partial profiles cannot retire prior rows. The query-visible access
-  direction participates in fingerprints. Native scheduler-owned reference
-  producers remain future work.
+  direction participates in fingerprints. Analyzer reference event schema v2
+  also retains source class, target location subtype, offset, shift, and register
+  or external location name; schema v1 rows continue to replay with inferred
+  legacy defaults. Native scheduler-owned reference producers remain future
+  work.
 - Parent projection package: [`../README.md`](../README.md).
 - Parent runtime build and C++ module file set:
   [`../../CMakeLists.txt`](../../CMakeLists.txt).
@@ -50,16 +72,18 @@ keeping the event-backed rows and synchronization owned by the parent
 
 ## Ownership and dependencies
 
-`QueryContext` borrows a shared mutex, the current revision, and const
-references to reducer-owned maps. The caller must keep the projection alive for
-the full query call. `SoftwareModelProjection` continues to own event ordering,
-batch rollback, replay, and every mutation; the query module only returns
-immutable copies. The parent projection's `pinned_snapshot()` copies all
-query-visible rows and an independent hypothesis-registry epoch under one
-shared lock. The returned interface therefore stays at one revision across
-multiple reads even while the live projection accepts later commits. Both
-source modules use the project's `ReCode::Core` API and the C++ standard
-library; the package adds no external dependency.
+`QueryContext` borrows a shared mutex, the current revision, and reducer-owned
+non-reference maps for fallback providers. The caller must keep the projection
+alive for the full query call. `SoftwareModelProjection` continues to own event
+ordering, batch rollback, replay, and non-reference mutations; its reference
+and indexed entity reads delegate to SQLite when that provider is available.
+The parent projection's `pinned_snapshot()` captures the entity, reference, and
+listing providers from one read transaction at the same checkpoint instead of
+copying every entity map. Entity pages hydrate only selected event IDs through
+the event store's batch-read API. Without a SQLite provider, the snapshot keeps
+the existing value-owned fallback maps. Both source modules use the project's
+`ReCode::Core` API and the C++ standard library; the package adds no external
+dependency.
 
 ## Validation
 

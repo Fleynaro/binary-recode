@@ -4,9 +4,13 @@ export module recode.core.events.analysis;
 
 import std;
 import recode.core.events.event;
+import recode.core.events.schema_registry;
 import recode.core.identifiers;
 
 export namespace recode::core::events {
+
+/// Active event schema for analysis run lifecycle transitions.
+inline constexpr std::uint32_t analysis_run_event_schema_version{event_schema_versions::analysis_run_state_changed};
 
 /// Creates an analysis-run lifecycle event; progress ticks remain transient.
 /// @param project Project identity that scopes this operation.
@@ -19,7 +23,7 @@ export namespace recode::core::events {
                       "analysis_run",
                       run.value(),
                       "AnalysisRunStateChanged",
-                      1,
+                      analysis_run_event_schema_version,
                       correlation,
                       std::nullopt,
                       "runtime.analysis",

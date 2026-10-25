@@ -6,6 +6,22 @@
 - The primary objective is binary lifting: reimplementing analyzed binaries as new, readable source code while preserving their behavior.
 - Treat Ghidra compatibility as a foundation for analysis capabilities, not as the final scope. Do not optimize the project merely for patching, inspecting, or reproducing Ghidra behavior; build toward the larger end-to-end lifting and reimplementation goal.
 
+## Performance and Resource Budgets
+
+- Backend optimization must balance execution speed with RAM consumption. Do not trade an unbounded or unmeasured amount of RAM for speed by loading whole datasets, indexes, or intermediate results into memory.
+- Evaluate scalability against a large-binary planning baseline of approximately 200,000 functions, 10 million instructions, and 500,000 references, as well as any other relevant project data. These figures are practical scale checks, not hard limits; estimate how data volume, peak memory, and runtime grow, and extrapolate the design to this scale before choosing an approach.
+- Keep persistent and queryable analysis data in the SQLite projection. Design SQL for the actual access patterns: select only required columns and rows, avoid repeated per-item queries and unnecessary full scans, and add or adjust indexes that support measured query and ordering patterns without creating excessive write or disk overhead. Inspect query plans or benchmark representative workloads when query efficiency is uncertain.
+- RAM use for bounded working sets and caches is allowed when it improves performance, including chunked instruction data. For every such cache or retained working set, define and document a concrete size or memory budget, its growth behavior, and an eviction or release policy so unused data does not accumulate. Consider peak concurrent work as well as the size of a single cached item.
+- Disk space may be exchanged for speed or lower RAM use, for example through SQLite projection data or bounded on-disk intermediates, but keep the resulting storage growth reasonable and account for cleanup and lifecycle behavior.
+- Before adopting an optimization, state the expected speed benefit and its RAM and disk costs at the large-binary baseline. Prefer measured results or defensible estimates over assumptions, and include focused validation for both performance and resource bounds when the change affects them.
+
+## Responsive Backend RPC Mutations
+
+- Treat user-triggered RPC operations during reverse engineering as interactive operations. Common mutations such as renaming a symbol, changing a data type, or editing another individual analysis record must complete quickly even for a large binary; their synchronous work must be bounded by the changed records and other small, directly affected state, not by the total number of functions, instructions, or references.
+- Apply individual mutations incrementally. Update only the affected SQLite projection rows, index entries, and cache entries. Do not rebuild indexes in bulk, invalidate the entire cache, scan or reprocess the whole binary, or perform other binary-wide work to apply one user edit. Preserve correctness with targeted invalidation and appropriately scoped transactions.
+- Keep long-running work such as function decompilation, broad reanalysis, or bulk index construction out of the synchronous RPC request. Enqueue that work through the task queue/background worker and return promptly with the task or operation identifier through the existing asynchronous RPC contract; do not wait for the queued work before responding.
+- For every new or changed user-facing RPC mutation, explain its expected cost in terms of the directly affected data, identify any synchronous work that could grow with project size, and validate that ordinary mutations remain responsive at the large-binary planning baseline (approximately 200,000 functions, 10 million instructions, and 500,000 references). Use focused latency measurements or representative query-plan and workload evidence when the size independence is not clear from the implementation.
+
 ## Task Execution Reports
 
 - Every agent must create and maintain an English Markdown execution report for every non-trivial task, including investigation-only, implementation, debugging, review, and documentation tasks.
@@ -50,19 +66,25 @@ The project uses environment variables. Keep this table up to date.
 
 | Variable | Purpose |
 |---|---|
+| `CMAKE_BUILD_PARALLEL_LEVEL` | Optional limit on concurrent build jobs passed to `cmake --build` by `build.bat`; when unset, the native build tool chooses its default. |
+| `CTEST_PARALLEL_LEVEL` | Optional limit on how many registered test executables CTest runs at once through `build.bat`; when unset, CTest chooses its default. |
 | `GHIDRA_INSTALL_DIR` | Path to the installed Ghidra software. |
 | `GHIDRA_SOURCE_DIR` | Root directory of the original Ghidra source tree used for porting, behavior comparison, and source-level reference. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP Collector base endpoint; local default is `http://127.0.0.1:4318`. |
 | `OTEL_SERVICE_NAME` | Optional service identity override; backend and extension defaults are `recode-backend` and `recode-vscode`. |
 | `OTEL_RESOURCE_ATTRIBUTES` | Standard comma-separated OpenTelemetry resource attributes, including `deployment.environment`. |
+| `RECODE_DISABLE_TELEMETRY` | Optional backend telemetry kill switch (`1`/`true`/`yes`/`on` disables all backend spans, structured telemetry logs, and metrics before provider startup; defaults to enabled telemetry). Process environment takes precedence over the executable-adjacent `.env`, then the current working directory `.env`; changes take effect after backend restart. |
 | `RECODE_LOG_LEVEL` | Minimum structured log severity (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`); defaults to `INFO`. The backend reads it from the executable-adjacent `.env`, then the current working directory, when it is not set in the process environment. |
-| `RECODE_LOG_LEVELS` | Optional comma-separated component severity overrides; the backend reads it from the executable-adjacent `.env`, then the current working directory, when it is not set in the process environment. Components include `analysis`, `analyzer`, `bsim`, `debugger`, `decompiler`, `event_bus`, `event_store`, `function_id`, `hypothesis`, `pe_loader`, `project`, `rpc`, `rpc.http`, `sleigh`, `storage`, `telemetry`, and `worker_pool`; for example `hypothesis=TRACE,analysis=TRACE`. |
-| `RECODE_AUTO_FUNCTION_GENERATION_LIMIT` | Optional nonnegative decimal maximum analyzed-function count for automatic full-source generation; process environment takes precedence, then the backend executable-adjacent `.env`, then the current working directory `.env`; defaults to `500`, and changes take effect after backend restart. Invalid values fall back to `500`. |
-| `RECODE_ANALYZER_PHASE_CACHE` | Opts the analyzer CLI into cache-aware callback scheduling (`1`, `true`, or `on`); unset, `0`, `false`, or `off` keeps the legacy scheduler. |
-| `RECODE_ANALYZER_PHASE_CACHE_DIRECTORY` | Required cache root when analyzer phase caching is enabled. A fingerprinted child directory stores each completed preferred phase. |
-| `RECODE_ANALYZER_PHASE_CACHE_ANALYZERS` | Required comma-separated analyzer descriptor names selected for the preferred phase; `*` selects all and `-Name` or `!Name` excludes a name. Use exact runtime labels such as `Disassemble Entry Points`. |
+| `RECODE_LOG_LEVELS` | Optional comma-separated component severity overrides; the backend reads it from the executable-adjacent `.env`, then the current working directory, when it is not set in the process environment. Components include `analysis`, `analyzer`, `bsim`, `debugger`, `decompiler`, `event_bus`, `event_store`, `function_id`, `pe_loader`, `project`, `rpc`, `rpc.http`, `sleigh`, `source`, `storage`, `telemetry`, and `worker_pool`; for example `analysis=TRACE,decompiler=TRACE`. |
+| `RECODE_AUTO_FUNCTION_GENERATION_LIMIT` | Optional nonnegative decimal maximum analyzed-function count for automatic project-wide decompilation admission and source-tree recovery; process environment takes precedence, then the backend executable-adjacent .env, then the current working directory .env; defaults to 0 (bulk generation disabled, selected functions remain on-demand). Backend decompilation tasks publish their own .cpp/.h before completion. Changes take effect after backend restart. Invalid values fall back to 0. |
+| `RECODE_DISABLE_PDB` | Optional PDB-disable switch (`1`/`true`/`yes`/`on` disables MSVC CMake compiler and linker PDB output; `0`/`false`/`no`/`off` keeps normal output); process environment takes precedence over the repository root `.env`; defaults to `0`. Takes effect on the next CMake configure/build. The small `recode_runtime_patch_debuggee` and `recode_runtime_patch_test_dll` RPC fixtures always retain PDBs for `RuntimePatchPdbDebuggingCrossesTheInjectedModuleBoundary`; all other targets follow this switch. |
+| `RECODE_MIGRATION_SOURCE_PATH` | Optional absolute `.gzf` archive path supplied to the isolated real-migration VS Code launch; when unset, the launcher uses the bundled integration fixture. |
+| `RECODE_SQLITE_MMAP_ENABLED` | Optional SQLite mmap switch (`1`/`true`/`on` to enable, `0`/`false`/`off` to disable); process environment takes precedence, then the backend executable-adjacent `.env`, then the current working directory `.env`; defaults to enabled for file-backed projections, and changes take effect after backend restart. Invalid values retain the enabled default. |
+| `RECODE_SQLITE_RAM_MODE` | Optional SQLite projection-storage switch (`1`/`true`/`on` to enable, `0`/`false`/`off` to disable); uses a named shared `mode=memory` database for all projection tables, defaults to disabled, and changes take effect after backend restart. The authoritative event log and object files remain on disk; SQLite projection is reconstructed from history after restart. Memory mode uses SQLite's `MEMORY` journal, so it has no file/WAL durability and shared-cache writes wait until pinned readers close. Invalid values retain the disabled default. |
 | `RECODE_DECOMPILER_SLOW_STAGE_MS` | Optional process-environment threshold in milliseconds for mandatory WARN records on slow decompiler stages; unset or `0` disables threshold warnings, and values above `600000` are ignored. |
 | `RECODE_DECOMPILER_RESTART_AMPLIFICATION_WARN` | Optional process-environment ratio threshold for mandatory WARN records when action-group restarts revisit too many operations; unset or `0` disables warnings, and values above `1000` are ignored. |
+| `RECODE_GZF_DIAGNOSTIC_ARCHIVE` | Optional archive path consumed only by `GzfArchiveReaderTest.LargeArchiveStreamingExtractionDiagnostic` to run extraction-only large-GZF timing; unset during ordinary focused suites. |
+| `RECODE_GZF_DIAGNOSTIC_STOP_AFTER_KIND` | Optional `instruction` or `function` stop point for the large-GZF extraction diagnostic; the test cancels after that family completes so individual expensive stages can be timed without materializing the rest of the archive. |
 | `GRAFANA_ADMIN_PASSWORD` | Local-only Grafana administrator password used by the Compose bootstrap; provide it through an untracked `.env` file. |
 | `GRAFANA_URL` | Grafana MCP endpoint override; local default is `http://127.0.0.1:${GRAFANA_PORT}`. |
 | `GRAFANA_PORT` | Loopback Grafana host port for the local Compose stack; defaults to `3001`. |
@@ -89,6 +111,11 @@ The project uses environment variables. Keep this table up to date.
 - Whenever the user asks to create a new worktree, including for parallel work, agents **must** use [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) and must not use Kilo Code's built-in worktree or other single-repository worktree mechanisms. This repository is developed together with a frontend repository, and the custom script creates the isolated backend/frontend pair required for multi-repository tasks.
 - Run [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) with an optional name; without a name it selects the next available `worker-N` directory under `../../worktrees`. After creation, use the resulting paths and workspace metadata from the script rather than creating or reconstructing the worktree through Kilo Code.
 - When the user asks to remove a worktree for a task, agents **must** use [`scripts/remove_agent_worktree.bat`](scripts/remove_agent_worktree.bat) with the worktree name; do not remove the backend/frontend pair manually or through Kilo Code.
+
+## Frontend Change Completion
+
+- When an agent makes any changes in the frontend checkout, after implementing the feature or fix and running the relevant tests, the agent must verify that the checks pass and then launch the integrated frontend session with `pnpm run dev:extension:real:ready` from the frontend checkout. This command compiles the frontend and backend and opens the VS Code window, so the user can use the completed change without starting the session manually.
+- Treat a successful launch as part of finishing frontend work. If the command fails or cannot be left running in the environment, report the exact outcome and reason instead of claiming the launch completed.
 
 ## Runtime RPC Agent Access
 
@@ -162,6 +189,13 @@ The project uses environment variables. Keep this table up to date.
 - Place documentation comments where the reader encounters them before the related declaration or definition. Keep comments synchronized with the implementation whenever behavior changes.
 - Before finalizing a change, explicitly inspect every new or modified module, function, method, parameter, class, struct, enum, field, enumerator, test fixture, test case, helper, and non-obvious branch for a corresponding meaningful comment. Missing or superficial required comments are a validation failure.
 - Source-code comments and descriptions must be written in English and explain purpose, constraints, invariants, and non-obvious decisions rather than merely restating the implementation.
+
+## Testing
+
+- Write tests for every new feature and bug fix; do not skip testing as an optional follow-up. Start with fast, focused unit tests and maximize unit-level coverage for behavior that can be exercised in isolation.
+- Unit tests have priority during development because they give fast feedback on a narrow behavior. Do not rely only on integration tests when the same behavior can be covered by unit tests.
+- Add focused integration tests as complementary coverage for interactions across components, storage, RPC, or other real boundaries that unit tests cannot verify. Use the narrowest integration test that exercises the relevant contract.
+- When behavior cannot be tested meaningfully at unit level, state why and cover it at the appropriate integration level. Run the focused tests relevant to the change and report any that could not be run.
 
 ## Validation
 

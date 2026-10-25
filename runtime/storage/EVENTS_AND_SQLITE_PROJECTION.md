@@ -1,0 +1,357 @@
+# Project Events and the SQLite Projection
+
+This guide describes the implementation visible in the current source tree: the durable project events, where each is created, what its payload means, and how it is materialized in SQLite. It also inventories the projection tables, explains what each stores, and calls out where a relational row is only a summary of the original event.
+
+## 1. The model in brief
+
+The core event modules define 17 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
+
+The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event's applied identity and compact searchable history metadata; only event types with a reducer also produce a current-state row. Event payload bytes remain in the authoritative event log or its immutable retained-payload objects.
+
+Not every durable event creates a row in a subject table. ProjectCreated and ProjectInputsChanged are recorded in the event history but have no dedicated subject-table reducer. Typed-data candidates have snapshot and tombstone reducers and current query pages.
+
+## 2. Three different meanings of “event”
+
+| Family | Declaration | Purpose | In events.log / SQLite event history? |
+|---|---|---|---|
+| Durable project-state events | core/events/*.cppm and EventEnvelope | Record replayable facts about project state | Yes |
+| Analyzer triggers | services/analyzers/shared/src/analyzer_types.cppm, EventKind / AnalysisEvent | Schedule analyzers and pass affected addresses/change kinds | No. These are transient notifications; accepted outputs become durable project events |
+| Debug-session events | core/domain/debugger.cppm, DebugEvent | Deliver process output, stops, exceptions, thread/module changes, breakpoints, and watchpoints | No. These belong to a debugger session stream |
+
+Analysis progress and telemetry logs/spans are separate as well. Progress ticks reach observers while work is running, but they do not each become AnalysisRunStateChanged events. The durable history records run lifecycle state.
+
+## 3. From a change to SQLite
+
+~~~mermaid
+sequenceDiagram
+    autonumber
+    actor Caller as Command / loader / analyzer
+    participant Session as ProjectSession
+    participant Coordinator as ProjectionCoordinator
+    participant Log as AppendOnlyLog (events.log)
+    participant SQLite as SqliteProjectionStore
+    participant Model as SoftwareModelProjection
+    participant Bus as EventBus
+
+    Caller->>Session: Create EventDraft (type, aggregate, payload, correlation)
+    Session->>Coordinator: commit(drafts, expected_revision)
+    Coordinator->>Log: append(project, drafts)
+    Log-->>Coordinator: EventBatch with EventId and global_sequence
+    Note over Log: History is authoritative; large payloads may be stored in content-addressed blobs
+    Coordinator->>SQLite: persist_batch(batch)
+    Note over SQLite: One BEGIN IMMEDIATE / COMMIT transaction covers the batch
+    SQLite->>SQLite: Event rows + history + reducer + one batch checkpoint
+    Coordinator->>Model: apply_batch(batch)
+    Coordinator->>Bus: publish(batch)
+    Bus-->>Caller: Subscribers receive committed envelopes (at-least-once)
+~~~
+
+The order matters: the authoritative log is committed first, then SQLite, then the in-memory projection, then subscriber delivery. If SQLite fails after append, the event is already committed to history. The coordinator reports committed_projection_pending; recovery should retry with the same idempotency keys or rebuild from history. A SQLite batch transaction does not leave the checkpoint halfway through a failed batch.
+
+~~~mermaid
+flowchart LR
+    subgraph Producers[Change producers]
+        Open[Project open]
+        Loader[PE loader and Sleigh decode]
+        Commands[ProjectSession commands]
+        Analysis[AnalysisCoordinator and legacy adapter]
+    end
+    Draft[EventDraft in core/events]
+    Log[events.log: authoritative history]
+    Blob[Immutable SHA-256 payload blobs]
+    Persist[SqliteProjectionStore.persist_batch]
+    Common[Shared event rows: applied_events / event_history]
+    Reduce[Reducer selected by event_type]
+    Entity[Current-state tables]
+    Model[In-memory SoftwareModelProjection]
+    Bus[EventBus and subscribers]
+
+    Open --> Draft
+    Loader --> Draft
+    Commands --> Draft
+    Analysis --> Draft
+    Draft --> Log
+    Log -. payload above inline limit .-> Blob
+    Log --> Persist
+    Log -. selected event ID lookup .-> Persist
+    Persist --> Common
+    Persist --> Reduce --> Entity
+    Persist --> Model --> Bus
+~~~
+
+EventBus publishes already committed envelopes to subscribers, such as the automatic-analysis scheduler. SQLite is not the event bus and does not persist its transient scheduling queue.
+
+## 4. Envelope and payload
+
+Before append, an event is an EventDraft. After append, it is an EventEnvelope with store-assigned event_id, global_sequence, created_at, payload_length, and checksum. It also carries project, aggregate_kind, aggregate_id, event_type, schema_version, correlation, optional causation, source_service, and idempotency_key. The envelope identifies what changed, which aggregate it concerns, who produced it, and where it falls in order; the payload holds the values needed to rebuild state.
+
+Most built-in payloads use a deterministic compact key=value; encoding. Backslash, semicolon, and equals signs inside values are escaped. Lists and nested structures use indexed keys such as field.0.name or block.1.range.0.start. AnalyzerReferenceSet uses the same low-level field encoding but has its own schema validation and row/byte limits. The event-log envelope is separately encoded as length-delimited binary fields; it does not serialize C++ object layout.
+
+Large payloads may be referenced by SHA-256 in the log while the bytes live in an immutable retained-blob store. The payload is read and verified before reduction. SQLite event_history stores only bounded search and presentation metadata. An inspector resolves a selected event by stable event ID through the event log's recovered local identity index, verifies its containing frame and retained payload, and returns the complete canonical payload; no physical offset is persisted in SQLite. Only the decoded field sample remains bounded.
+
+correlation_id connects an event to its request or run. causation_id optionally identifies an earlier cause; they are distinct. operation_id is optional in event history: the presenter reads it from a payload field when a writer supplies one. It is not automatically the same as correlation_id.
+
+## 5. Durable event registry
+
+| Event type (schema) | Where and when it is created | Meaning | SQLite subject-state effect |
+|---|---|---|---|
+| ProjectCreated (1) | ProjectSession::open when revision is zero after replay | Start of a new project history | Shared event/history rows only; project_metadata is initialized separately |
+| ProjectInputsChanged (1) | PrimaryBinaryLoader before publishing initial PE facts | Identity and manifest of the primary binary input | Shared event/history rows only |
+| MemoryStateChanged (2) | PrimaryBinaryLoader, once per loaded MemoryRegion | Address space/range, name, permissions, initialization, header/file mapping facts, artifact range state, and provenance | Upsert memory_regions |
+| ListingStateChanged (2) | Initial Sleigh decode; also LegacyAnalysisAdapter promotion of instructions | Complete typed operand and flow snapshot plus decoder metadata | Upsert compact instructions and direct-flow rows |
+| DataObjectStateChanged (1) | ProjectSession `DefineData` | One typed-data interpretation with explicit fact and candidate-selection states | Upsert data_objects and current-entity event reference |
+| InstructionOverrideChanged (1) | ProjectSession typed instruction-edit command from `instruction/override` or `instruction/delete` | Address-scoped replacement, undefinition, mask/context, alternative, or revert/restore action with stable candidate and optional base-publication precondition | Insert or toggle one row in `listing_instruction_overlays`; update only that address's derived direct-flow reference |
+| ListingChunkPublished (1) | Listing chunk publisher after the immutable object is staged | Publish one producer/candidate scope and its object identity | Replace the active scope publication and derive direct-flow rows |
+| ListingChunkUnpublished (1) | Listing chunk publisher when a scope is invalidated | Remove the active publication for a producer/candidate scope | Clear the active scope publication and its derived direct-flow rows |
+| FunctionStateChanged (3) | Sleigh seeds, legacy-analysis promotion, and ProjectSession create/rename/signature/committed-variable commands | Compact function snapshot with exact body ranges, CFG topology, optional signature, thunk/external/stack-frame facts, and committed variables | Upsert compact functions row, exact body-range candidates, and prototype identity |
+| SymbolStateChanged (3) | PE loader imports/exports; legacy adapter PDB symbols | Current symbol snapshot, including classification and provenance | Upsert compact symbols row |
+| AnalyzerReferenceSetStateChanged (2) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
+| AnalyzerReferenceSetPart (1) | AnalysisCoordinator while publishing a complete profile | Stage one bounded row slice under a run-specific set ID | Insert hidden rows and part digest metadata; queries keep using the prior active scope |
+| AnalyzerReferenceSetManifest (1) | AnalysisCoordinator after every part commits | Activate one exact ordered part collection | Verify part order, count, metadata, and payload digests; switch the owner/scope head and remove old rows in the same event transaction |
+| TypeStateChanged (2) | ProjectSession type upsert; PDB type/signature import in legacy adapter | Complete type snapshot and child descriptions | Upsert data_types |
+| TypeFileStateChanged (1) | ProjectSession type-file commands; PDB header bindings in legacy adapter | Generated type-file binding snapshot | Upsert data_type_files |
+| TypeRemoved (1) | ProjectSession::remove_data_type | Remove the current type while retaining the history fact | Delete data_types row; event history remains |
+| TypeFileRemoved (1) | ProjectSession::remove_data_type_file | Remove the current generated-file binding | Delete data_type_files row; event history remains |
+| AnalysisRunStateChanged (1) | AnalysisCoordinator and AnalysisRunTerminalGuard | Analysis-run lifecycle state | Upsert analysis_runs |
+
+### Active persisted format versions
+
+The active versions are centralized in [`format_versions.cppm`](format_versions.cppm) and
+[`schema_registry.cppm`](../../core/events/schema_registry.cppm). `events.log` accepts physical frame version 2 only;
+retained payload references use the `EVT2` descriptor. Immutable object packs use `REOBJPK1`, major version 1, minor
+version 0, and codec revision 1. The recognized namespace payload schemas are `instruction-chunk` version 1 and
+`binary-input` version 1. The portable primary-input manifest is version 1. SQLite uses `PRAGMA user_version=10` for
+the active table/index layout and checkpoint resolver version 10. An unversioned, unsupported, corrupt, or incomplete
+SQLite projection is disposable and rebuilt from the active event log. Unsupported event, object, or manifest formats
+fail clearly and require recreating the project from its primary inputs; no old storage-format decoder, upcaster, or SQL
+row migration is provided.
+
+The active event registry requires every draft, replayed envelope, and SQLite write to use one registered event type and its exact active schema version. Unknown event types and superseded versions fail with a recreate-from-primary-inputs diagnostic; they cannot be silently recorded as a completed projection. Accepted events pass through the shared identity, payload, history, and checkpoint tables.
+
+### 5.1. ProjectCreated
+
+ProjectSession::open creates this event after opening the event log and attempting a full replay. If the resulting revision is zero, it creates ProjectCreated with aggregate_kind=project, aggregate_id=<project id>, source_service=runtime, and payload project=<project id>. It records the start of event history; it is not the command that creates the project directory or SQLite file.
+
+SqliteProjectionStore::open inserts project_metadata(project_id, state='ready') before events are reduced. There is no ProjectCreated branch in the SQLite entity reducer: this event receives the shared applied_events, event_history, FTS, and checkpoint records. The project_metadata row is therefore not the reducer effect of ProjectCreated.
+
+### 5.2. ProjectInputsChanged
+
+project_inputs_changed is called from PrimaryBinaryLoader after the PE loader resolved bytes from the project-local verified materialization and checked that the memory provider opened bytes with the same digest and size. The envelope uses aggregate_kind=project, aggregate_id=<project id>, and source_service=pe_loader; its idempotency key is based on the artifact SHA-256. The original locator remains provenance only; `.recode/runtime/input-manifest.v1` binds the artifact to its immutable object and records loader mapping facts.
+
+The payload contains artifact, name, format, locator, sha256, and size. It records the input identity, not the binary bytes. There is no project_inputs SQLite table, and this event does not update project_metadata; the checksummed file manifest and object pack live under `.recode/runtime/` outside the event projection.
+
+### 5.3. MemoryStateChanged
+
+PrimaryBinaryLoader creates one event for each MemoryRegion in the loaded image. The envelope uses aggregate_kind=memory, the region ID as aggregate_id, and source_service=pe_loader. The payload also records initialized/header/file-backed flags, explicit artifact-range knowledge state and values, and provenance.
+
+SQLite maps the complete row to `memory_regions`, including initialization, header/file mapping, artifact-range state and values, and provenance. Permission and classification flags become 0/1; a conflict on entity_id updates the same current row. There is no MemoryRemoved reducer in the current event set.
+
+### 5.4. ListingStateChanged
+
+`listing_state_changed` serializes a decoded Instruction. During initial load, PrimaryBinaryLoader creates it after Sleigh decodes the seed-function body. During analysis, LegacyAnalysisAdapter converts instruction results to the core model and publishes them. Schema 2 preserves ID/address/space, length, mnemonic/assembly, bytes and mask, architecture, explicit provenance, every operand's text/kind/scalar interpretation/address/register descriptor/value mask/object facts, and complete direct/indirect flow targets including address spaces. It records the p-code operation count; p-code operations remain derived from the pinned bytes and decoder. Its idempotency key includes producer and a content fingerprint.
+
+SQLite upserts instructions by entity_id and indexes current events by address. The relational row stores compact address/text/byte/flow summaries; typed operands and complete flow targets remain in the authoritative event payload or immutable chunk snapshot. This reducer does not itself materialize analyzer reference sets; references use their own complete-set contract.
+
+### 5.5. DataObjectStateChanged and DataObjectRemoved
+
+`DefineData` records one stable candidate identity and an inclusive address range. Different identities may overlap, so data interpretations and code/data conflicts remain available together. The command selects the submitted interpretation without deleting alternatives. The payload stores type and value `FactState`, display/value text, display flags, provenance, and candidate/selected state. Unknown, unavailable, explicitly empty, present, and deleted facts therefore have separate representations.
+
+SQLite stores typed range keys and all current fields in `data_objects`; `current_entity_events` points to the authoritative snapshot used by `IProjectQuery::data_objects()` and bounded enumeration pages. String-valued rows maintain an external-content FTS5 trigram index over `display` and `value` in the same event transaction. The FTS index stores postings while the existing `data_objects` row remains the source for result text, avoiding a second full copy of string contents. `RemoveDataObject` appends a one-ID tombstone and deletes both the candidate row and its string-search postings. Event history retains the removal, and replay applies the same index update or deletion.
+
+### 5.6. InstructionOverrideChanged
+
+`instruction_override_changed` records one user edit to a candidate from an immutable chunk publication. Its payload carries a stable override ID, operation, logical address, module, base producer/candidate/publication, resulting candidate identity, and only the fields needed by that operation. Replacement and alternative events hold one schema-two typed instruction snapshot; mask and context operations store only their sparse values; `revert` and `restore` name the prior override whose active state changes. The SQLite reducer checks the active base publication inside the event transaction and rejects stale writes with a conflict before committing projection rows. Reusing an override ID is rejected by the overlay table's primary key, while a retry of the same event is handled by event idempotency.
+
+`listing_instruction_overlays` is a sparse secondary layer over immutable `listing_chunks`. A revision-pinned candidate query merges active rows by exact address and candidate scope in global event order. It preserves overlapping alternatives and returns all interpretations in stable order. The selected flow projection is recomputed from the base chunk plus active operations for that address, so undefinition removes a stale direct edge and reverting a replacement can restore the base edge. The in-memory software model records each edit address and invalidates only function snapshots touching a 16-byte boundary neighborhood; their instruction membership and blocks are cleared, and function metadata exposes `listingStateStale` so clients can identify invalidated CFGs. The RPC also removes generated source artifacts for affected functions, while undo/redo drops all generated source artifacts because its original affected address may no longer be present in the current query view.
+
+### 5.7. FunctionStateChanged
+
+function_state_changed builds a function snapshot. Main sources are initial Sleigh seed functions (source=sleigh), functions/signatures promoted from legacy analysis, and ProjectSession commands CreateFunction, RenameFunction, and AssignFunctionSignature (typically source=user for creation and signature assignment; rename passes command.source).
+
+Schema 3 is explicitly active; unsupported versions and extra fields are rejected. The payload includes ID, space/entry/name/namespace/status/no_return, external-linkage state, thunk-target state and identity, optional stack-frame storage, exact indexed body ranges, CFG block IDs/kinds/ranges/edges, the complete optional signature and parameter storage, and a deterministic prototype ID. It also records only committed user-approved variables with name/type/storage/live-range states and values; transient inferred HighVariable metadata remains derived. Instruction starts and per-block instruction membership are derived from listing rows and ranges, so they are not repeated in each function event. `end` is a derived maximum-body endpoint used for candidate pruning, not an alternate body representation. Initial function discovery and analyzer publication stage at most 128 automatic events per commit; user edits remain separate per-entity events.
+
+SQLite reduces the snapshot to `functions(entity_id, space, entry_address, end_address, name, status, source_service)`, `function_current_by_range` rows for each exact body range, and `function_current_prototypes` for the signature ID and current event revision. `function_current_by_name` retains full namespace and name. Overlapping candidates remain separate rows, and disjoint ranges do not claim their gaps. This is a compact query index, not a second CFG/signature payload. The authoritative complete snapshot stays in event history. There is no FunctionRemoved reducer.
+
+### 5.8. SymbolStateChanged
+
+The core builder writes the active schema 3: symbol ID, optional address/space, external identity, name, namespace, kind, primary flag, source, priority, optional data_type, and supersedes. Unsupported versions and extra fields are rejected. Automatic PE symbols are published in bounded batches of 128 while preserving one event per symbol. The PE loader calls it for imports and exports; the legacy adapter publishes global PDB names. The builder sets envelope source_service=symbol. The specific provenance category is payload.source (for example import, pdb, or user), so source_service does not necessarily equal the symbol’s origin.
+
+SQLite materializes entity_id, the actual address space, address, name, namespace, and priority. Its composite namespace/space/address index supports full-scope address lookup. Namespace ownership remains the complete durable namespace string carried by each event. kind, primary, external_identity, source, data_type, and supersedes remain in the authoritative event payload rather than separate symbols columns. For provenance/address-space questions, inspect the event detail, not only the SQL summary row.
+
+### 5.9. AnalyzerReferenceSetStateChanged
+
+`AnalyzerReferenceSetStateChanged` remains a complete one-event replacement for bounded sets and keeps its 100,000-row/32 MiB envelope limit. The scalable analysis path emits nonempty `AnalyzerReferenceSetPart` payloads with at most 4,096 references and at most 4 MiB each, then a manifest containing the exact ordered SHA-256 payload digests, total row count, owner, version, and read-set fingerprint. Empty complete output uses a zero-part manifest. The current active schemas are listed in [`schema_registry.cppm`](../../core/events/schema_registry.cppm).
+
+LegacyAnalysisAdapter prepares references only when the output covers the complete declared profile (`complete_profile`). It moves the completed legacy reference vector into the commit lane, sorts it by stable source/call-site facts, and converts/encodes one bounded part at a time. The coordinator commits small part batches and publishes the manifest last. Incomplete runs and canceled multipart publications do not erase or expose a prior valid result.
+
+Each SQL row records stable entity_id, owner, scope, publication ID, producer version/input fingerprint, source/target addresses, integer address-space IDs, kind/access, optional target entity/operand, primary/source flags, flow override, stack/location offsets, shift, origin, location subtype/name, external/entry-point flags, and provenance. The active schema is created on open; an unversioned, superseded, or incomplete SQLite database is discarded and rebuilt from the event log. Address-space names live once in a project dictionary; fixed-width big-endian BLOB keys preserve unsigned offset equality and ordering. Source and target composite indexes include the space ID, packed address, event order, entity ID, and kind. The reference table uses a composite `(set_id, entity_id)` key so staged and active rows with the same semantic ID can coexist until activation. `reference_scope_heads` selects the active set, and `reference_set_parts` records manifest-verifiable metadata. Direct listing-flow rows use the empty set ID and a distinct `listing_flow_projection` producer; code replacement and overlay cleanup remove only those derived rows. The reducer validates event type/version and requires `source_service=legacy_analysis` and `aggregate_kind=analyzer_reference_set` for all analyzer-set events.
+
+### 5.10. TypeStateChanged, TypeFileStateChanged, and removals
+
+TypeStateChanged (schema 2) carries a complete DataTypeDescriptor: ID/path/name/namespace/kind/size/alignment/signedness, element type/count, source archive, declaration/comment/file ID, source priority, and DTO revision. Structure fields, enum values, and function-signature parameters are encoded under indexed keys with stable child IDs. Replay therefore does not need to call a PDB/archive service again.
+
+SQLite upserts data_types(entity_id, name, kind, size, payload, revision). name/kind/size are indexed summary fields; payload is deliberately empty because revision-pinned entity queries hydrate the authoritative event by ID, avoiding a second nested descriptor copy. The in-memory projection stores each descriptor as an immutable shared value, so detached snapshots copy its pointer rather than every nested field and parameter. Type edits still publish self-contained snapshots; the current query contract has no compact delta chain, and no measured workload justifies adding its replay and checkpoint rules. The revision column here stores global event sequence, not necessarily the DTO revision inside the payload. Child fields remain inside authoritative type events; a separate disposable search document index records only bounded searchable text and row identities for each current type and field.
+
+TypeFileStateChanged records ID, relative_path, readonly, DTO revision, type count, and type.0...type.N. SQLite stores entity_id, relative_path, an empty payload placeholder, and event sequence in data_type_files; ordered membership is normalized into current_type_file_members. Sources include ProjectSession commands and PDB type-file binding promotion by the legacy adapter.
+
+TypeRemoved and TypeFileRemoved are tombstone events: the history retains the deletion fact while the current row is removed. SQLite TypeRemoved deletes from data_types; TypeFileRemoved deletes from data_type_files. SQLite TypeRemoved deletes matching current_type_file_members rows; SoftwareModelProjection applies the matching in-memory binding update.
+
+Global type search reads `data_type_search_documents` and its FTS5 trigram companion `data_type_search_fts`. Each current type and each field has one row pointing to the owning type event; field values are indexed as searchable text without duplicating the complete descriptor. The SQLite query returns exact grouped totals and only bounded matching identities. It hydrates unique parent type events for those result pages, so search never materializes the entire type catalog or all fields in process memory. Type and file removal events update the derived index in the same projection transaction.
+
+### 5.11. AnalysisRunStateChanged
+
+AnalysisCoordinator records started before executing a run, superseded when discarding a stale snapshot, and completed after publishing results. AnalysisRunTerminalGuard attempts to record failed when a run exits incomplete, or cancelled during cooperative cancellation/project shutdown. Ordinary progress ticks are not written to event history.
+
+SQLite upserts analysis_runs(run_id, status, sequence). This row is the latest status for a run; sequence is the latest lifecycle event. The full sequence of transitions remains in event_history.
+
+## 6. Tables in projection.sqlite
+
+The tables have different roles: envelope/audit tables support recovery and event history; subject-state tables hold compact current values.
+
+### 6.1. Shared event rows and projection checkpoint
+
+| Table | Key/columns | Purpose |
+|---|---|---|
+| projection_checkpoint | PK project_id; sequence | SQLite projection sequence. Upsert takes the maximum old/new sequence |
+| applied_events | PK event_id; sequence; event_type | Records application of each envelope ID and its order/type |
+| project_metadata | PK project_id; state | Project bootstrap row; open() creates state=ready independently of ProjectCreated |
+
+applied_events records application, not payload. event_history stores searchable summary metadata without payload bytes. Event details are resolved on demand from the authoritative event log by stable event identity.
+
+### 6.2. Subject-state tables
+
+| Table | Main contents | Events that change it |
+|---|---|---|
+| memory_regions | entity_id, space, range, name, readable/writable/executable, initialized/header/file mapping facts, artifact range state/value, provenance | MemoryStateChanged upsert |
+| instructions | entity_id, address/space, length, text/bytes, mask, flow summary, p-code count, source | ListingStateChanged upsert; chunk publications do not add per-instruction rows |
+| functions | entity_id, space, entry/end, name/status/source | FunctionStateChanged upsert |
+| symbols | entity_id, address space/address, name, namespace, priority, kind/source, bounded global-search text | SymbolStateChanged upsert |
+| symbol_search_fts | FTS row identity, symbol name, and global identity/address text | Trigram-accelerated import/export/global substring search; updated atomically with the current symbol row |
+| analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
+| data_types | entity_id, name/kind/size, empty payload placeholder, sequence revision | TypeStateChanged upsert; TypeRemoved delete |
+| data_type_files | entity_id, relative_path, empty payload placeholder, sequence revision | TypeFileStateChanged upsert; TypeFileRemoved delete |
+| current_entity_events | project, aggregate family, entity identity, selected event ID and stable sequence keys | Latest full-snapshot event pointer for functions, symbols, memory regions, typed-data candidates, types, and type files; point reads resolve one type-file binding, while a partial recent-order index serves current symbol pages |
+| function_current_by_entry | project, space, exact entry, body end, entity identity, event ID and sequence | Function entry/body lookup and deterministic candidate pages; multiple entity IDs at one entry remain distinct |
+| function_current_by_range | project, space, exact start/end keys, range ordinal, entity identity, event ID and sequence | Exact containment candidates across disjoint ranges, overlapping candidates, and shared tails |
+| function_current_by_name | project, entity identity, exact name/namespace, event ID and sequence | Case-sensitive exact-name and namespace search; composite index orders by stable entity identity |
+| function_current_prototypes | project, entity identity, signature ID, event ID and sequence | Compact lookup of the current function prototype identity without duplicating signature payloads |
+| instruction_current_by_address | project, space, exact address, entity identity, event ID and sequence | Direct `ListingStateChanged` lookup and range pages; chunk-backed listing rows remain owned by the object manifest |
+| current_type_file_members | project, file identity, ordinal, member type identity | Indexed current type-file membership, including type/file removal effects |
+| data_type_search_documents | project, parent type, result identity, current event, category, and bounded searchable text | Current type/field search counts, SQL substring filtering, result grouping, and page hydration |
+| data_type_search_fts | FTS row identity and bounded type/field searchable text | Trigram-accelerated substring filtering for Global Search type and field results |
+| references_projection | entity_id, producer/scope, typed source/target facts, provenance, event ordering | AnalyzerReferenceSetStateChanged scoped replacement; ListingStateChanged direct call/jump materialization |
+| listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; object references and scope versions are validated by the active listing format |
+| listing_chunks | Publication and candidate identity, object reference, entry count, publication sequence | Immutable chunk-object metadata referenced by active publications |
+| listing_active_publications | Active publication per project/scope/candidate with address sort key | Replaced atomically by ListingChunkPublished or invalidation reducers; indexed by project, scope, address space, and start key |
+| listing_instruction_overlays | Sparse user operations keyed by project and override ID, indexed by address and candidate scope | InstructionOverrideChanged insert; revert/restore update active flag and event order without rewriting the base chunk |
+| listing_chunk_scopes | Producer/candidate scope-to-object ownership and publication identity | Publication reducers replace the indexed object reference with the active scope contents |
+| data_objects | entity identity, address space/range and sort keys, type/value knowledge states, display/value, flags, selection, provenance | DataObjectStateChanged upsert and DataObjectRemoved tombstone |
+| data_object_string_search_fts | External-content trigram postings for the display and value columns of current string-valued data objects | DataObjectStateChanged maintains postings atomically with the row; DataObjectRemoved removes them |
+
+Typed data objects are separate from instructions and functions. `DataObjectStateChanged` and `DataObjectRemoved` reducers maintain overlapping interpretations independently by entity identity, and revision-pinned `IProjectQuery` pages hydrate each candidate from its authoritative event.
+
+Chunk-backed listing publications use the schema-versioned `listing_scopes`, `listing_chunks`, and
+`listing_active_publications` manifest. `listing_chunk_scopes` indexes producer/candidate scope ownership and its
+immutable object reference; the active-publication rows select the currently visible candidate object and publication
+sequence. `listing_instruction_overlays` adds only edited candidate snapshots or sparse mask/context fields and
+preserves stable candidate IDs through history toggles. `sqlite_listing_query.cppm` pins a read-only transaction at the projection checkpoint, verifies
+objects on demand, and returns bounded forward/reverse pages, inclusive address-space range reads, or every candidate
+interval covering one point. It preserves overlapping alternatives and reports a scope-local undecoded gap. Chunk
+records do not create per-instruction `instructions` rows; `ListingStateChanged` maintains the compact address-level
+instruction projection and direct-flow references. Chunk reduction and sparse overlay changes extract, replace, or
+clear direct-flow references in the same write transaction. RPC exposes the candidate provider through
+`listing/candidatePage`, `listing/candidateRange`,
+and `listing/candidateAddress`, and writes edits through `instruction/override`.
+
+### 6.3. History, search, and payload inspection
+
+event_history has one card per (project_id,event_id). Its columns are project_id, event_id, sequence_key, created_key, aggregate_kind, aggregate_id, event_type, schema_version, correlation_id, causation_id, source_service, idempotency_key, payload_length, checksum, search_text, title, summary, description, and operation_id. It does not contain payload bytes.
+
+The event_history_recent, event_history_kind_recent, event_history_source_recent, event_history_target_recent, and event_history_operation_recent B-tree indexes support newest-first pages and exact filters. sequence_key and created_key are zero-padded decimal text, preserving exact unsigned 64-bit ordering without relying on signed SQLite INTEGER range.
+
+event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text.
+
+data_type_search_fts is a separate FTS5 trigram index because event-history search text intentionally omits nested type-field names and should not dictate current-catalog search semantics. Its rowids match data_type_search_documents rowids. Both the document rows and FTS entries are replaceable projections rebuilt from authoritative current type events.
+
+List pages do not load payload. event_history_detail reads the selected card from event_history, resolves its event ID through the authoritative event store, verifies the recovered frame and checks its envelope metadata against the card, then returns the complete payload on demand. For registered active schemas, the presenter decodes a bounded field view; for large reference sets, it shows the header and up to four examples. Unknown event types and superseded versions fail projection replay, so they cannot appear as completed opaque history cards. The SQLite projection does not keep another payload copy.
+
+Human-readable title/summary/description values are derived presentation fields, not new authoritative facts. The presenter uses facts established by the active payload schema. Type descriptions may compare a prior event for the same aggregate at a lower sequence. Replay can refresh these descriptions without changing event payloads.
+
+~~~mermaid
+flowchart TD
+    Project[project_id]
+    Project --> Metadata[project_metadata]
+    Project --> Checkpoint[projection_checkpoint]
+    Project --> History[event_history]
+    History --> Applied[applied_events]
+    History --> FTS[event_history_fts_v2]
+    FTS --> FTSKeys[event_history_fts_v2_keys]
+    Log --> Payload[complete event payload]
+    Payload --> Memory[memory_regions]
+    Payload --> Instructions[instructions]
+    Payload --> Functions[functions]
+    Payload --> Symbols[symbols]
+    Payload --> Analysis[analysis_runs]
+    Payload --> Types[data_types]
+    Payload --> TypeFiles[data_type_files]
+    Payload --> Refs[references_projection]
+    Payload --> DataObjects[data_objects]
+~~~
+
+This diagram shows logical flow, not physical SQL foreign keys. Current CREATE TABLE statements do not declare foreign keys between event history and subject tables; the write code and replay maintain consistency.
+
+### 6.4. Full reference row shape
+
+The logical references_projection columns are set_id, entity_id, producer_id, resource_scope, producer_version, read_set_fingerprint, source_space_id, source_address, source_address_key, target_space_id, target_address, target_address_key, target_entity, operand_index, kind, origin, location_kind, offset_present, reference_offset, shift_present, reference_shift, location_name, primary_reference, source_reference, flow_override_present, flow_override_space, flow_override_address, flow_override_kind, flow_override_target_present, flow_override_target_space, flow_override_target_address, stack_offset, external, entry_point, access, provenance, order_sequence, and order_index. `reference_address_spaces` maps names to integer IDs. Eight-byte big-endian BLOB keys preserve unsigned address ordering independently of SQLite's signed integer affinity; an empty BLOB denotes a missing target. Optional target/operand/offset/shift/override facts use presence flags where defined and empty text for absent values where the schema has no separate presence column. Composite source and target indexes include event ordering, in addition to the `(set_id, entity_id)` key and producer/scope replacement index. The table does not declare a foreign key to event_history.
+
+## 7. Limits that matter when reading the projection
+
+1. SQLite keeps compact searchable history and current-state indexes; complete event payloads remain in the event log or retained-payload objects. functions lacks full body ranges/CFG/signature columns; symbols lacks several classification fields; instructions does not normalize operands.
+2. ProjectCreated and ProjectInputsChanged appear in event history but have no subject reducer. Unknown kinds behave similarly until a reducer is added.
+4. references_projection contains analyzer-owned complete sets and separately owned direct call/jump references derived from listing state/chunks. Staged analyzer rows are invisible until a valid manifest switches the owner/scope head. Ordinary fallthrough is implicit and omitted unless its origin is explicitly user-defined.
+5. Type deletion removes current state but keeps applied_events and event_history; the authoritative event payload remains in the event log.
+6. project_metadata.state=ready is SQLite bootstrap state, not the ProjectCreated reducer result.
+7. Type fields, enum members, signature parameters, and file membership remain packed in payloads rather than normalized child tables.
+8. MutationCommand permits an event_type string. If a type is unknown to the SQLite presenter/reducer, the common event/history path can retain it without a specialized entity mutation.
+
+## 8. Analyzer triggers and debugger events are separate
+
+### Analyzer triggers
+
+recode::analyzer::EventKind currently includes memory_added, external_added, external_changed, external_entry_added, code_added, data_added, data_archive_added, address_table_added, embedded_media_added, symbol_added, pdb_symbol_added, pdb_type_added, reference_added, function_added, function_changed, flow_changed, and constant_added. AnalysisMutation/AnalysisEvent carry an address, sequence, removal flag, and coalesced-batch metadata. These are not the same names as durable MemoryStateChanged or ListingStateChanged: a trigger wakes an analyzer; a validated result is committed as one or more project EventDrafts.
+
+### Debug session events
+
+core::DebugEvent has separate kinds: process_output, process_created, process_exited, thread_created, thread_exited, module_loaded, module_unloaded, breakpoint_hit, watchpoint_hit, exception, and execution_stopped. They travel through the debugger RPC/session event queue and have no reducer in projection.sqlite.
+
+### Generic analyzer commands
+
+MutationCommand carries event_type, aggregate_kind, aggregate_id, source_service, and payload. AnalysisCoordinator wraps those values in an EventDraft; without inspecting a specific producer, this should not be counted as another named core event. A new command kind needs schema/decoder and the required in-memory and SQLite reducers if it should have current materialized state. Otherwise, it remains in the shared history.
+
+## 9. Replay, atomicity, and recovery
+
+When opening a project, ProjectSession opens the authoritative event log and the active SQLite projection, then calls `ProjectionCoordinator::recover`. A checkpoint records the project, exact event-history prefix (revision, final event ID, and chained SHA-256 identity), derived branch identity, projection schema and reducer versions, and active immutable-object manifest identity. Recovery verifies those values against the current log and objects. A matching head reuses SQLite without event writes; a matching earlier prefix persists only its missing tail. A missing, ahead, divergent, unsupported, or corrupt projection is cleared and rebuilt from the active event history. This replaces disposable derived rows; it does not translate another storage model. Recovery still streams all project events into the in-memory model, so checkpoint reuse reduces SQLite writes rather than eliminating RAM restoration. Batches are bounded, cancellation is reported, and each committed batch can be resumed. Recovery does not run the PE loader, analyzers, or decompiler again: event payloads must contain the values needed for reconstruction.
+
+For a regular commit, SQLite persists the whole batch in `BEGIN IMMEDIATE`, writes event/history/entity rows, advances `projection_checkpoint` once to the exact batch-end history position, and commits one transaction. The authoritative event log was flushed first. The coordinator then applies the batch to the in-memory model and publishes it to EventBus; it does not issue a redundant PASSIVE WAL checkpoint after each batch. SQLite's default 1000-page PASSIVE auto-checkpoint remains enabled, and recovery requests one final PASSIVE checkpoint after replay or rebuild.
+
+Ordinary project projections keep `journal_mode=WAL` and `synchronous=FULL`, allowing readers to proceed while a writer applies an event batch. GZF migration projections use `journal_mode=DELETE` and `synchronous=FULL` for their project lifetime so SQLite does not retain a multi-gigabyte WAL beside the already-large projection. SQLite removes each rollback journal after commit; a short write transaction may briefly serialize a reader, while the one large snapshot transaction completes before the migration window becomes interactive. The append-only event log remains authoritative and SQLite remains disposable/rebuildable; a failure after the event-log append but before SQLite commit still returns `committed_projection_pending`. FULL syncs the active rollback journal and database pages, preserving transaction durability when the VFS, operating system, filesystem, and storage hardware honor sync and locking requests. Tuning runs may select `EXTRA`, which is no weaker than FULL, but may not select NORMAL or OFF because either would weaken the commit durability contract. Page-size changes apply only when creating a new database, and the benchmark records the effective settings returned by the live writer. See [SQLite's synchronous PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_synchronous) and [WAL auto-checkpoint documentation](https://www.sqlite.org/pragma.html#pragma_wal_autocheckpoint).
+
+Practical consequences:
+
+- The source guarantee is the event log, not SQLite.
+- Deleting a current subject row does not delete its event history.
+- After an append succeeds but projection persistence fails, retry with the same batch/idempotency identity or rebuild from history; do not issue a new command for the same action.
+
+## 10. Source links and change checklist
+
+- Event types and payload builders: [core/events README](../../core/events/README.md), [events.cppm](../../core/events/events.cppm), [event.cppm](../../core/events/event.cppm), and the neighboring typed event modules.
+- Store/projection contracts: [event_store.cppm](../../core/contracts/event_store.cppm), [projection.cppm](../../core/contracts/projection.cppm), [event_bus.cppm](../../core/contracts/event_bus.cppm).
+- Event IDs, sequence, encoding, replay: [append_only_log.cppm](../event_store/append_only_log.cppm), [event_codec.cppm](../event_store/event_codec.cppm), [replay.cppm](../event_store/replay.cppm).
+- Commit, apply, and notify: [projection_coordinator.cppm](../projections/projection_coordinator.cppm), [project_session.cppm](../project/project_session.cppm), [event_bus.cppm](../event_bus/event_bus.cppm).
+- Event generators: [primary_binary_loader.cppm](../project/loading/primary_binary_loader.cppm), [analysis_coordinator.cppm](../project/analysis/analysis_coordinator.cppm), [legacy_analysis_adapter.cppm](../project/analysis/legacy_analysis_adapter.cppm).
+- SQLite schema/reducers/history presenter: [sqlite_projection_store.cppm](sqlite_projection_store.cppm) and [reference_projection.cppm](reference_projection.cppm); in-memory reducer: [software_model_projection.cppm](../projections/software_model_projection.cppm).
+- Analyzer trigger and debugger models: [analyzer_types.cppm](../../services/analyzers/shared/src/analyzer_types.cppm), [debugger.cppm](../../core/domain/debugger.cppm).
+- Focused coverage: [event_history_description_tests.cppm](../tests/event_history_description_tests.cppm), [runtime_tests.cppm](../tests/runtime_tests.cppm), [software_model_reference_tests.cppm](../project/tests/software_model_reference_tests.cppm), [project_tests.cppm](../project/tests/project_tests.cppm), [event_codec_tests.cppm](../../core/tests/event_codec_tests.cppm).
+
+When adding or changing a durable event, update the builder/schema, in-memory reducer, SQLite mapping/DDL, history field decoder and presentation, recovery behavior, and focused tests. The local [runtime/storage/AGENTS.md](AGENTS.md) specifically requires updating the history presenter and focused tests when an event kind, payload, or state effect changes.
+

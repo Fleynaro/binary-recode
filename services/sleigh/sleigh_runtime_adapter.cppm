@@ -1,6 +1,5 @@
 // Module purpose: This module adapts the legacy Sleigh implementation into the public decoder API while keeping
-// mutable parser state behind a safe shared-runtime mutex or a decoder-owned worker runtime, binding every runtime to
-// the exact compiled SLA bytes loaded.
+// mutable parser state serialized and binding each shared runtime cache entry to the exact compiled SLA bytes loaded.
 module sleigh_runtime;
 
 import std;
@@ -227,8 +226,8 @@ private:
                 return false;
             }
             const ConstTpl& operand_index = operation->getIn(0)->getOffset();
-            if (operand_index.getType() != ConstTpl::real || operand_index.getReal() >=
-                                                                    static_cast<uintb>(state->ct->getNumOperands())) {
+            if (operand_index.getType() != ConstTpl::real ||
+                operand_index.getReal() >= static_cast<uintb>(state->ct->getNumOperands())) {
                 return false;
             }
             ConstructState* const child = state->resolve[operand_index.getReal()];
@@ -324,7 +323,7 @@ private:
             if ((kind == FlowKind::conditional_call || kind == FlowKind::call) && conditional_target) {
                 // A conditional call's first p-code input is the call
                 // destination; the cbranch condition is not a reference
-                // destination.  This mirrors Sleigh's FlowType mapping rather
+                // destination. This mirrors Sleigh's FlowType mapping rather
                 // than manufacturing a second control-flow edge.
                 flow.target = operation.inputs.empty() ? conditional_target : operation.inputs.front();
             } else if (kind == FlowKind::conditional_branch && conditional_target) {
@@ -352,9 +351,8 @@ private:
     }
     if (has_conditional_branch) {
         // A cbranch without a following call or branch is itself the first
-        // control-flow effect.  Delaying this return is what lets a Sleigh
-        // conditional-call sequence retain its call destination while still
-        // preserving ordinary conditional branches.
+        // control-flow effect. Delaying this return lets conditional-call
+        // sequences retain their call destination while preserving branches.
         return {FlowKind::conditional_branch, conditional_target, true, false};
     }
     return {};
@@ -673,11 +671,6 @@ bool is_x86_translator(const sleigh_runtime::ghidra::Sleigh& translator) {
 }
 
 /// Builds the exact FunctionID instruction and operand masks from the matched Sleigh constructor tree.
-/// @param translator Loaded Sleigh language used to resolve constructor and register facts.
-/// @param parser Resolved instruction constructor tree obtained from Sleigh, or null when unavailable.
-/// @param operands Classified assembly operands to enrich with masks and resolved hash objects.
-/// @param instruction_mask Receives the instruction's Ghidra-compatible fixed-bit mask.
-/// @param materialize_operand_details False skips operand-object work while retaining the exact same instruction mask.
 // Ghidra references:
 // Ghidra/Features/FunctionID/src/main/java/ghidra/feature/fid/hash/MessageDigestFidHasher.java and
 // Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/app/plugin/processors/sleigh/SleighInstructionPrototype.java
@@ -760,10 +753,8 @@ void materialize_hash_metadata(const sleigh_runtime::ghidra::Sleigh& translator,
         for (std::size_t index = 0; index < length; ++index) {
             instruction_mask[index] &= static_cast<std::uint8_t>(~operand.value_mask[index]);
         }
-        // Shape-only clients need exactly the same hash mask, but not the register/scalar objects used by FunctionID.
-        if (!materialize_operand_details) {
+        if (!materialize_operand_details)
             continue;
-        }
         const auto* parent_state = mnemonic_state->resolve[symbol->getIndex()];
         if (parent_state == nullptr)
             continue;
@@ -920,7 +911,7 @@ std::string specification_content_fingerprint(const std::filesystem::path& path)
     if (input.bad() || bytes.size() != size)
         throw std::runtime_error("SLA file changed while its content identity was being computed");
     try {
-        return "sleigh-spec-sha256-v1-" + recode::core::hypothesis_digest_hex(bytes);
+        return "sleigh-spec-sha256-v1-" + recode::core::sha256_digest_hex(bytes);
     } catch (const std::exception& exception) {
         throw std::runtime_error(std::string{"Unable to calculate SLA content identity: "} + exception.what());
     }
@@ -956,15 +947,6 @@ std::shared_ptr<SharedSleighRuntime> shared_sleigh_runtime(const std::filesystem
     return runtime;
 }
 
-/// Loads a private translator for a worker whose decode calls must not queue on another Decoder's mutex.
-/// @param path Compiled specification path already resolved by the public Decoder constructor.
-/// @return A uniquely initialized mutable translator runtime with the exact SLA content identity attached.
-std::shared_ptr<SharedSleighRuntime> isolated_sleigh_runtime(const std::filesystem::path& path) {
-    std::string specification_fingerprint;
-    static_cast<void>(specification_cache_key(path, specification_fingerprint));
-    return std::make_shared<SharedSleighRuntime>(path, std::move(specification_fingerprint));
-}
-
 } // namespace
 
 /// Returns the module-owned directory containing checked-in compiled SLA specifications.
@@ -980,24 +962,26 @@ std::filesystem::path resolve_sla_path(std::filesystem::path sla_path) {
     return default_specification_directory() / std::move(sla_path);
 }
 
-/// Holds decoder-local input/context state and a reference to the selected shared or isolated legacy runtime.
+/// Holds decoder-local input/context state and a reference to the shared legacy runtime.
 class Decoder::Implementation {
 public:
-    /// Constructs an implementation and selects a shared or private compiled specification runtime.
-    /// @param path Compiled SLA path resolved to the module specification directory when it is a bare filename.
-    /// @param sharing_policy Shared reuses the process translator; isolated gives this decoder independent parser state.
-    /// @throws std::runtime_error When the SLA cannot be opened, initialized, or kept consistent with its fingerprint.
-    /// @sideeffects Attaches this decoder's private byte image/context to the selected translator under its mutex.
-    explicit Implementation(std::filesystem::path path, RuntimeSharingPolicy sharing_policy)
+    /// Constructs an implementation and either reuses or isolates the compiled translator runtime.
+    /// @param path Compiled specification path resolved from the public decoder argument.
+    /// @param runtime_sharing Policy controlling whether another decoder may use the same mutable translator.
+    explicit Implementation(std::filesystem::path path, DecoderRuntimeSharing runtime_sharing)
         : sla_path_(resolve_sla_path(std::move(path))), image_(),
           context_(std::make_unique<sleigh_runtime::ghidra::ContextInternal>()), runtime_() {
         if (!std::filesystem::is_regular_file(sla_path_)) {
             throw std::runtime_error("SLA file does not exist: " + sla_path_.string());
         }
         try {
-            // Worker-local parsers need independent mutable translator state; sharing would serialize their decodes.
-            runtime_ = sharing_policy == RuntimeSharingPolicy::isolated ? isolated_sleigh_runtime(sla_path_)
-                                                                         : shared_sleigh_runtime(sla_path_);
+            if (runtime_sharing == DecoderRuntimeSharing::shared) {
+                runtime_ = shared_sleigh_runtime(sla_path_);
+            } else {
+                // Migration workers need independent mutable translators; the shared cache would serialize them.
+                runtime_ = std::make_shared<SharedSleighRuntime>(
+                    sla_path_, specification_content_fingerprint(sla_path_));
+            }
             std::scoped_lock lock(runtime_->mutex);
             runtime_->translator_->attach(&image_, context_.get());
         } catch (const sleigh_runtime::ghidra::LowlevelError& error) {
@@ -1069,49 +1053,37 @@ public:
         }
     }
 
-    /// Parses one instruction's fixed-bit signature while skipping full p-code and operand construction.
-    /// @param address Preferred address of the instruction.
-    /// @param bytes Bounded byte window supplied by the caller; empty or overlong windows are rejected.
-    /// @param processor_context Context variables used to select the same constructor as full decode.
-    /// @return Instruction bytes, length, and exact full-decoder mask, or a checked decode error.
-    std::expected<sleigh_runtime::InstructionShape, DecodeError>
-    decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes,
-                 const ProcessorContext& processor_context) {
-        if (bytes.empty()) {
+    /// Decodes the matched constructor and fixed-bit mask without formatting assembly or emitting p-code.
+    std::expected<InstructionShape, DecodeError> decode_shape(std::uint64_t address,
+                                                               std::span<const std::uint8_t> bytes,
+                                                               const ProcessorContext& processor_context) {
+        if (bytes.empty())
             return std::unexpected(DecodeError{"Cannot decode an empty byte sequence"});
-        }
-        if (bytes.size() > 16) {
+        if (bytes.size() > 16)
             return std::unexpected(DecodeError{"Sleigh instruction input cannot exceed 16 bytes"});
-        }
 
         try {
             std::scoped_lock runtime_lock(runtime_->mutex);
-            sleigh_runtime::ghidra::Sleigh& translator = *runtime_->translator_;
+            auto& translator = *runtime_->translator_;
             image_.set_bytes(address, bytes);
             context_->reset();
             translator.reset(&image_, context_.get());
-            for (const auto& [name, value] : processor_context.values) {
+            for (const auto& [name, value] : processor_context.values)
                 context_->setVariableDefault(name, value);
-            }
 
             const sleigh_runtime::ghidra::Address instruction_address(translator.getDefaultCodeSpace(), address);
-            // AIF needs only the matched constructor and its byte mask. Resolving Sleigh's parser directly avoids
-            // building mnemonic/body strings and formatting operands for every byte in a large residual scan.
             auto* parser = translator.getParserContextForInstruction(instruction_address);
-            if (parser == nullptr) {
+            if (parser == nullptr)
                 return std::unexpected(DecodeError{"Sleigh did not produce an instruction parser context"});
-            }
             const int length = parser->getLength();
-            if (length <= 0 || static_cast<std::size_t>(length) > bytes.size()) {
+            if (length <= 0 || static_cast<std::size_t>(length) > bytes.size())
                 return std::unexpected(DecodeError{"Instruction bytes end before the decoded instruction"});
-            }
 
-            // The resolved parser exposes the same constructor state used by full decode without emitting p-code.
             std::vector<Operand> unused_operands;
             std::vector<std::uint8_t> instruction_mask;
             materialize_hash_metadata(translator, parser, unused_operands, instruction_mask, false);
 
-            sleigh_runtime::InstructionShape result;
+            InstructionShape result;
             result.address = address;
             result.length = static_cast<std::size_t>(length);
             result.bytes.assign(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(length));
@@ -1179,9 +1151,11 @@ private:
     std::shared_ptr<SharedSleighRuntime> runtime_;
 };
 
-/// Loads a compiled binary SLA specification.
-Decoder::Decoder(std::filesystem::path sla_path, RuntimeSharingPolicy sharing_policy)
-    : implementation_(std::make_unique<Implementation>(std::move(sla_path), sharing_policy)) {}
+/// Loads a compiled binary SLA specification using the caller-selected runtime-sharing policy.
+/// @param sla_path Compiled language specification path or filename resolved by this module.
+/// @param runtime_sharing Shared mode minimizes duplicate tables; isolated mode gives this decoder an independent lock.
+Decoder::Decoder(std::filesystem::path sla_path, DecoderRuntimeSharing runtime_sharing)
+    : implementation_(std::make_unique<Implementation>(std::move(sla_path), runtime_sharing)) {}
 
 /// Releases the owning runtime implementation.
 Decoder::~Decoder() = default;
@@ -1207,16 +1181,12 @@ std::expected<Instruction, DecodeError> Decoder::decode(std::uint64_t address, s
     return implementation_->decode(address, bytes, context);
 }
 
-/// Decodes the byte signature fields required by hash-based scans without constructing p-code.
-/// @param address Preferred address of the instruction.
-/// @param bytes Bounded instruction window; at most 16 bytes are accepted.
-/// @param context Processor context values used by the compiled SLA parser.
-/// @return Exact instruction shape, or an error when the decoder is moved from or cannot decode the input.
-std::expected<InstructionShape, DecodeError>
-Decoder::decode_shape(std::uint64_t address, std::span<const std::uint8_t> bytes, const ProcessorContext& context) {
-    if (!implementation_) {
+/// Decodes instruction identity without constructing the full p-code output.
+std::expected<InstructionShape, DecodeError> Decoder::decode_shape(std::uint64_t address,
+                                                                   std::span<const std::uint8_t> bytes,
+                                                                   const ProcessorContext& context) {
+    if (!implementation_)
         return std::unexpected(DecodeError{"Cannot decode with a moved-from Decoder"});
-    }
     return implementation_->decode_shape(address, bytes, context);
 }
 

@@ -5,6 +5,7 @@ export module recode.core.memory_region;
 
 import std;
 import recode.core.address_range;
+import recode.core.fact_state;
 import recode.core.identifiers;
 
 export namespace recode::core {
@@ -31,7 +32,7 @@ struct MemoryRegion {
     MemoryPermissions permissions;
     /// Whether the region contains initialized image data.
     bool initialized{};
-    /// Normalized HTTP header names and their values.
+    /// Whether this mapped range contains format header bytes such as PE headers.
     bool headers{};
     /// Whether the region is backed by bytes from the input file.
     bool file_backed{};
@@ -39,6 +40,8 @@ struct MemoryRegion {
     std::optional<std::pair<std::uint64_t, std::uint64_t>> artifact_range;
     /// Source addresses and operations that explain how this value was derived.
     std::string provenance;
+    /// Knowledge state for the optional file-artifact range, appended so existing loader initializers still end at provenance.
+    FactState artifact_range_state{FactState::unknown};
 };
 
 } // namespace recode::core

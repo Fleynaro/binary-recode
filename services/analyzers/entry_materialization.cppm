@@ -23,7 +23,6 @@ public:
             0,
             {"MemoryStateChanged", "ListingStateChanged", "FunctionStateChanged"},
             {},
-            core::contracts::ExecutionMode::inline_mode,
             core::contracts::AnalysisScope::project,
             core::contracts::RunPolicy::incremental,
             core::contracts::ExecutionClass::read_only,
@@ -38,9 +37,9 @@ public:
     /// Checks snapshot-visible functions/instructions for older scheduler callers.
     /// @param snapshot Revisioned query view supplied by a compatible scheduler adapter.
     /// @param events Trigger events; the invariant is project-scoped and inspects complete rows instead.
-    /// @param context Parent operation, including cancellation and lifetime control retained by the returned task.
-    /// @return Ready task containing the invariant result or a bounded unavailable-input error.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
+    /// @param context Stable operation identity and read-only cancellation observation for this invocation.
+    /// @return Invariant result or a bounded unavailable-input error.
+    [[nodiscard]] core::Result<core::contracts::AnalyzerResult>
     analyze(const core::contracts::AnalysisSnapshot& snapshot, core::events::EventBatch events,
             core::contracts::OperationContext context) override {
         static_cast<void>(events);
@@ -59,14 +58,14 @@ public:
                            function_count ? std::optional<std::size_t>{*function_count} : std::nullopt,
                            instruction_count ? std::optional<std::size_t>{*instruction_count} : std::nullopt,
                            context.cancellation.stop_requested(), result);
-        return make_task(std::move(result), std::move(context.operation));
+        return result;
     }
 
     /// Checks only scheduler-materialized collections declared by the typed input contract.
     /// @param input Owning pinned input whose function and instruction collections were captured before dispatch.
-    /// @param context Parent operation used to cancel work and retain task lifetime.
-    /// @return Ready task containing the invariant diagnostic or an input-contract error.
-    [[nodiscard]] core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
+    /// @param context Stable operation identity and read-only cancellation observation for this invocation.
+    /// @return Invariant diagnostic or an input-contract error.
+    [[nodiscard]] core::Result<core::contracts::AnalyzerResult>
     analyze(const core::contracts::AnalyzerInput& input, core::contracts::OperationContext context) override {
         telemetry::Span span{"analyzer.entry_materialization", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analyzer"};
@@ -84,14 +83,15 @@ public:
                            function_count ? std::optional<std::size_t>{*function_count} : std::nullopt,
                            instruction_count ? std::optional<std::size_t>{*instruction_count} : std::nullopt,
                            context.cancellation.stop_requested(), result);
-        return make_task(std::move(result), std::move(context.operation));
+        return result;
     }
 
 private:
-    /// Reads the stable total from one bounded page without copying the complete project collection.
+    /// Reads a bounded collection total without copying the complete project collection.
     /// @param snapshot Pinned analysis view whose project-model revision must remain fixed for this count.
-    /// @param kind Function or instruction collection inspected by the entry-materialization invariant.
-    /// @return Exact collection count, or the provider/validation diagnostic when one bounded page is unavailable.
+    /// @param kind Function or instruction collection inspected by the entry-materialization invariant; instruction
+    /// counts prefer active chunk candidates and fall back to the legacy row collection.
+    /// @return Stable collection count, or the provider/validation diagnostic when one bounded page is unavailable.
     [[nodiscard]] static core::Result<std::size_t>
     collection_count(const core::contracts::AnalysisSnapshot& snapshot,
                      core::contracts::ProjectModelEnumerationKind kind) {
@@ -101,6 +101,17 @@ private:
                 "Entry materialization requires a pinned project query",
                 "Capture a pinned project query before running entry materialization."));
         constexpr std::size_t count_page_size{1U};
+        if (kind == core::contracts::ProjectModelEnumerationKind::instructions) {
+            // Chunk-backed publications are the authoritative instruction source after row duplication is removed.
+            // This background invariant read only needs the total, so it must not promote or evict UI-hot listing groups.
+            const auto candidates = snapshot.query->listing_page(
+                0U, count_page_size, core::contracts::ListingQueryDirection::forward, {},
+                core::contracts::QueryAccessPattern::sequential_scan);
+            if (!candidates)
+                return std::unexpected(candidates.error());
+            if (candidates->total_count != 0U)
+                return candidates->total_count;
+        }
         const auto page = snapshot.query->project_model_enumeration_page({kind}, 0U, count_page_size);
         if (!page)
             return std::unexpected(page.error());
@@ -119,7 +130,7 @@ private:
     /// @return Complete diagnostic result or a cancellation/input-source error.
     [[nodiscard]] static core::Result<core::contracts::AnalyzerResult>
     evaluate(core::Revision revision, std::optional<std::size_t> function_count,
-             std::optional<std::size_t> instruction_count, core::contracts::CancellationToken cancellation) {
+             std::optional<std::size_t> instruction_count, core::contracts::CancellationQuery cancellation) {
         if (cancellation.stop_requested())
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::cancelled, "Entry materialization analysis was cancelled"));
@@ -194,19 +205,6 @@ private:
                                                    std::string{"parse_failure"}}});
     }
 
-    /// Wraps one synchronous result in the task type required by scheduler consumers.
-    /// @param result Ready analyzer value or diagnostic produced by the invariant check.
-    /// @param operation Parent control handle retained with the task for cancellation inspection.
-    /// @return A valid immediately-ready analyzer task.
-    [[nodiscard]] static core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>
-    make_task(core::Result<core::contracts::AnalyzerResult> result,
-              std::shared_ptr<core::contracts::OperationControl> operation) {
-        auto promise = std::make_shared<std::promise<core::Result<core::contracts::AnalyzerResult>>>();
-        auto future = promise->get_future().share();
-        promise->set_value(std::move(result));
-        return core::contracts::Task<core::Result<core::contracts::AnalyzerResult>>{std::move(future),
-                                                                                    std::move(operation)};
-    }
 };
 
 } // namespace recode::services::analyzers

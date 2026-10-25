@@ -135,7 +135,8 @@ public:
     }
 
     /// Processes one parsed request and returns a response without writing to the stdio transport.
-    /// @param request JSON-RPC request parameters to validate and dispatch.
+    /// @param request JSON-RPC request parameters to validate and dispatch; reserved `__recode` metadata may include
+    /// an optional client wall-clock send time used only for bounded queue diagnostics.
     /// @param transport_name Name of the RPC transport being processed.
     /// @param stdio_read_elapsed_ms Elapsed time from the beginning of stdio frame reading until the complete body
     /// arrived; absent for callers that already received a complete message through another transport.
@@ -198,6 +199,8 @@ public:
         const auto tracestate = tracestate_member != nullptr && tracestate_member->is_string()
                                     ? tracestate_member->string()
                                     : std::string{};
+        const auto* client_send_unix_ms_member =
+            telemetry_metadata == nullptr ? nullptr : telemetry_metadata->find("client_send_unix_ms");
         const auto extracted =
             telemetry::extract_context_diagnostic(traceparent, tracestate, core::OperationId{operation_text});
         const auto& context = extracted.context;
@@ -213,6 +216,36 @@ public:
             span.attribute("rpc.transport.read_elapsed_ms", *stdio_read_elapsed_ms);
         if (request_body_bytes)
             span.attribute("rpc.request.body_bytes", *request_body_bytes);
+        std::optional<std::int64_t> client_to_backend_elapsed_ms;
+        std::string_view client_timestamp_disposition = "absent";
+        if (client_send_unix_ms_member != nullptr) {
+            if (!client_send_unix_ms_member->is_integer()) {
+                client_timestamp_disposition = "invalid_type";
+            } else {
+                // Wall-clock time is required here because the client and backend run in separate process clocks;
+                // reject future or implausibly old values so a malformed timestamp cannot create false queue data.
+                constexpr std::int64_t maximum_client_age_ms{86'400'000};
+                const auto server_now_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    std::chrono::system_clock::now().time_since_epoch())
+                                                    .count();
+                const auto client_send_unix_ms = client_send_unix_ms_member->integer();
+                if (client_send_unix_ms < 0) {
+                    client_timestamp_disposition = "stale";
+                } else if (client_send_unix_ms > server_now_unix_ms) {
+                    client_timestamp_disposition = "future";
+                } else {
+                    const auto elapsed_ms = server_now_unix_ms - client_send_unix_ms;
+                    if (elapsed_ms > maximum_client_age_ms) {
+                        client_timestamp_disposition = "stale";
+                    } else {
+                        client_timestamp_disposition = "accepted";
+                        client_to_backend_elapsed_ms = static_cast<std::int64_t>(elapsed_ms);
+                        span.attribute("recode.rpc.client_to_backend_elapsed_ms", *client_to_backend_elapsed_ms);
+                    }
+                }
+            }
+        }
+        span.attribute("recode.rpc.client_timestamp.disposition", client_timestamp_disposition);
         const auto* method_metadata = protocol::find_method(method->string());
         const bool debugger_method = method->string().starts_with("debug/");
         const auto method_category = method_metadata != nullptr ? "catalogued"
@@ -251,13 +284,26 @@ public:
             return object({{"trace_id", span.trace_id()}, {"operation_id", context.operation_id().value()}});
         };
 
+        // The outer RPC span covers dispatch and response shaping; retain handler-only time for low-cost log queries.
+        const auto handler_started_at = std::chrono::steady_clock::now();
         try {
             const auto result = handler_(method->string(), actual_params);
+            const auto handler_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now() - handler_started_at)
+                                                .count();
+            span.attribute("recode.rpc.handler_elapsed_us", static_cast<std::int64_t>(handler_elapsed_us));
             span.result("ok");
             std::vector<telemetry::Field> completion_fields{
                 telemetry::Field{"rpc.method", telemetry_method_name},
                 telemetry::Field{"recode.result", std::string{"ok"}},
+                telemetry::Field{"recode.rpc.handler_elapsed_us", static_cast<std::int64_t>(handler_elapsed_us)},
             };
+            if (client_to_backend_elapsed_ms)
+                completion_fields.emplace_back(telemetry::Field{
+                    "recode.rpc.client_to_backend_elapsed_ms", *client_to_backend_elapsed_ms});
+            if (stdio_read_elapsed_ms)
+                completion_fields.emplace_back(telemetry::Field{"rpc.transport.read_elapsed_ms",
+                                                                 *stdio_read_elapsed_ms});
             const bool write_method = is_write_method(method->string());
             if (write_method) {
                 // Promote only writes to INFO and keep their outcome fields bounded and payload-free.

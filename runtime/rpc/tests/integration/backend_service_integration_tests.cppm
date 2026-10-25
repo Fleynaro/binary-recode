@@ -1,0 +1,1017 @@
+// Module purpose: Exports the shared PE-backed BackendService fixture used by native RPC integration cases.
+// It owns suite-scoped project setup, analyzer selection, cached fixture lookups, and teardown; focused test modules
+// import this interface and its re-exported test-only collaborators to exercise the production dispatcher.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+export module recode.runtime.rpc.backend_service.integration_tests;
+
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.tree;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
+import recode.core.debugger;
+import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
+import recode.test_report_snapshots;
+import std;
+
+export import recode.runtime.rpc.backend_service.integration_test_helpers;
+export import recode.runtime.rpc.backend_service.integration_debug_cleanup;
+export import recode.runtime.rpc.backend_service.integration_runtime_patch_handle;
+export import recode.runtime.rpc.backend_service.integration_runtime_patch_process;
+export import recode.runtime.rpc.backend_service.integration_runtime_patch_directory;
+export import recode.runtime.rpc.backend_service.integration_project_directory;
+export import recode.runtime.rpc.backend_service.integration_listing_breakpoint_cleanup;
+export import recode.runtime.rpc.backend_service.integration_attach_target;
+export import recode.runtime.rpc.backend_service.integration_http_rpc_client;
+
+namespace recode::runtime::rpc::tests {
+/// Provides one real PE-backed BackendService to every RPC integration test.
+export class BackendServiceIntegrationTest : public ::testing::Test {
+protected:
+    /// Creates the native service with process-resolved SQLite settings and loads the real executable once per suite.
+    static void SetUpTestSuite() {
+        fixture_path_for_general_tests_ = std::filesystem::path(RECODE_RUNTIME_RPC_FIXTURE_PATH);
+        fixture_path_ = fixture_path_for_general_tests_;
+        snapshot_fixture_path_ = std::filesystem::path(RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH);
+        suite_token_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        // Nested MSVC build logs exceed legacy Windows path limits unless the shared integration root stays short.
+        project_root_ = std::filesystem::temp_directory_path() / ("rrpc-" + suite_token_);
+        std::error_code error;
+        make_tree_writable(project_root_);
+        std::filesystem::remove_all(project_root_, error);
+        std::filesystem::create_directories(project_root_, error);
+        if (error) {
+            setup_error_ = "Unable to create integration project root: " + error.message();
+            return;
+        }
+        project_roots_.push_back(project_root_);
+        if (!std::filesystem::is_regular_file(fixture_path_) || !std::filesystem::is_regular_file(snapshot_fixture_path_)) {
+            setup_error_ = "A real RPC fixture is missing: compact='" + fixture_path_.string() + "', snapshot='" +
+                           snapshot_fixture_path_.string() + "'";
+            return;
+        }
+        service_ = std::make_unique<BackendService>(
+            recode::runtime::rpc::service::source::FunctionGenerationConfiguration{},
+            runtime_rpc_test_sqlite_configuration());
+        try {
+            const auto response =
+                service_->handle("project/create", object({{"project", object({{"id", "rpc-real-project"},
+                                                                               {"name", "RPC real integration project"},
+                                                                               {"rootPath", project_root_.string()},
+                                                                               {"binaryPath", fixture_path_.string()},
+                                                                               {"architecture", "x86-64"},
+                                                                               {"compiler", "windows-msvc"},
+                                                                               {"fixtureProfile", "test-analyzers-integration"},
+                                                                               {"analysisComplete", false}})}}));
+            if (response.at("state").string() != "open")
+                setup_error_ = "project/create did not return an open project";
+        } catch (const std::exception& error_exception) {
+            setup_error_ = "project/create failed: " + std::string(error_exception.what());
+        } catch (...) {
+            setup_error_ = "project/create failed with an unknown exception";
+        }
+    }
+
+    /// Closes the service and removes generated readonly files after the suite, naming any leftover tree on failure.
+    static void TearDownTestSuite() {
+        service_.reset();
+        std::error_code error;
+        std::filesystem::path failed_root;
+        for (const auto& root : project_roots_) {
+            constexpr std::size_t cleanup_attempt_count = 20U;
+            for (std::size_t attempt = 0U; attempt < cleanup_attempt_count; ++attempt) {
+                error.clear();
+                make_tree_writable(root);
+                std::filesystem::remove_all(root, error);
+                if (!error)
+                    break;
+                // A generated MSVC test executable can briefly keep its PDB open after CTest observes process exit.
+                // Retry the same bounded cleanup so that this transient Windows handle does not fail the RPC suite.
+                if (attempt + 1U < cleanup_attempt_count)
+                    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            }
+            if (error) {
+                failed_root = root;
+                break;
+            }
+        }
+        if (error) {
+            std::string remaining_entries;
+            std::error_code scan_error;
+            std::size_t listed_entries{};
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(failed_root, scan_error)) {
+                if (scan_error || listed_entries == 24U)
+                    break;
+                remaining_entries += (remaining_entries.empty() ? "" : ", ") +
+                                     entry.path().lexically_relative(failed_root).generic_string();
+                ++listed_entries;
+            }
+            ADD_FAILURE() << "Unable to clean integration project root '" << failed_root.string() << "': "
+                          << error.message() << "; remaining entries: " << remaining_entries;
+        }
+    }
+
+    /// Fails each scenario clearly when the one-time fixture setup did not complete.
+    void SetUp() override {
+        if (setup_error_.empty()) {
+            select_fixture_for_current_test();
+            if (setup_error_.empty())
+                reopen_after_close();
+        }
+        ASSERT_TRUE(setup_error_.empty()) << setup_error_;
+    }
+
+    /// Uses the expanded static-CRT image for dense Listing, snapshot, PDB-name, function-report, source-map, local-type,
+    /// and native source-edit regressions that require the exported entity-pointer prototype.
+    /// @return No value; the shared project is closed and reopened against the selected fixture as needed.
+    /// Failures are retained in `setup_error_` and reported by the fixture's normal setup assertion.
+    static void select_fixture_for_current_test() {
+        const auto* current_test = ::testing::UnitTest::GetInstance()->current_test_info();
+        const std::string_view test_name = current_test == nullptr ? std::string_view{} : current_test->name();
+        // These regressions need symbols and declarations present only in the expanded analyzer integration image.
+        const bool needs_expanded_fixture =
+            test_name.starts_with("SnapshotCreation") || test_name.starts_with("SnapshotLocalTypeAssignment") ||
+            test_name.starts_with("GeneratedLocalArray") ||
+            test_name.starts_with("FunctionReportGeneration") || test_name.starts_with("GeneratedSourceMaps") ||
+            test_name.starts_with("SourceBreakpointMapping") || test_name.starts_with("PdbUniversal") ||
+            test_name.starts_with("ListingMaterializesDenseInstructions") || test_name.starts_with("DependentLookup") ||
+            test_name == "SnapshotTargetMetadataUsesPdbRecoveredMemberAbi" ||
+            test_name == "GeneratedFunctionParameterRenameUsesStableSourceMapIdentity" ||
+            test_name == "RepeatedImplicitParameterRenamePreservesCanonicalName" ||
+            test_name == "GeneratedLocalSymbolRenameAndTypeAssignmentUsesStableIdentity" ||
+            test_name == "OrdinaryFunctionPrototypeCanBeReplacedAndRestored" ||
+            test_name == "RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter" ||
+            test_name == "GeneratedFunctionHeadersImportUsedPrimitiveAliases";
+        const auto& desired_fixture = needs_expanded_fixture ? snapshot_fixture_path_ : fixture_path_for_general_tests_;
+        if (fixture_path_ == desired_fixture)
+            return;
+
+        try {
+            const auto status = service().handle("project/status", object({}));
+            if (status.at("state").string() == "open") {
+                const auto closed = service().handle("project/close", object({}));
+                if (closed.at("state").string() != "closed")
+                    throw std::runtime_error("project/close did not close the current fixture");
+            }
+            fixture_path_ = desired_fixture;
+            // Analysis state belongs to the selected input image, so fixture changes must invalidate the suite cache.
+            analyzed_ = false;
+            analysis_error_.clear();
+            analyzed_snapshot_function_names_.clear();
+        } catch (const std::exception& error) {
+            setup_error_ = "Unable to select the integration fixture for the current test: " + std::string(error.what());
+        } catch (...) {
+            setup_error_ = "Unable to select the integration fixture for the current test: unknown RPC failure";
+        }
+    }
+
+    /// Reopens the persisted real project only when a shuffled test follows the close scenario.
+    static void reopen_after_close() {
+        if (service().handle("project/status", object({})).at("state").string() == "open")
+            return;
+        try {
+            std::error_code error;
+            project_root_ = std::filesystem::temp_directory_path() /
+                            ("rrpc-open-" + suite_token_ + "-" + std::to_string(++reopen_count_));
+            std::filesystem::create_directories(project_root_, error);
+            if (error)
+                throw std::runtime_error("Unable to create reopened project root: " + error.message());
+            project_roots_.push_back(project_root_);
+            static_cast<void>(
+                service().handle("project/create", object({{"project", object({{"id", "rpc-real-project"},
+                                                                               {"name", "RPC real integration project"},
+                                                                               {"rootPath", project_root_.string()},
+                                                                               {"binaryPath", fixture_path_.string()},
+                                                                               {"architecture", "x86-64"},
+                                                                               {"compiler", "windows-msvc"},
+                                                                               {"fixtureProfile", "test-analyzers-integration"},
+                                                                               {"analysisComplete", false}})}})));
+            analyzed_ = false;
+            analysis_error_.clear();
+            analysis_result_ = JsonValue{};
+            analyzed_snapshot_function_names_.clear();
+        } catch (const std::exception& error) {
+            setup_error_ = "Unable to reopen project after close: " + std::string(error.what());
+        }
+    }
+
+    /// Returns the shared service after suite setup has loaded the fixture.
+    [[nodiscard]] static BackendService& service() {
+        if (!service_)
+            throw std::runtime_error("shared RPC service is not initialized");
+        return *service_;
+    }
+
+    /// Starts a profile only after an already queued native delta releases the project's single-run lifecycle slot.
+    /// @param params Validated analysis/start request whose analyzer selection remains unchanged across retries.
+    /// @return The completed RPC analysis response.
+    /// @throws std::exception If the backend reports another error or automatic analysis does not quiesce in 30 seconds.
+    [[nodiscard]] static JsonValue start_analysis_when_idle(JsonValue params) {
+        return start_analysis_when_idle(service(), std::move(params));
+    }
+
+    /// Starts analysis on an explicit service while respecting its single-run lifecycle slot.
+    /// @param backend Independent backend instance whose analysis run may still be draining after project creation.
+    /// @param params Validated analysis/start request whose analyzer selection remains unchanged across retries.
+    /// @return The completed RPC analysis response.
+    /// @throws std::exception If the backend reports another error or automatic analysis does not quiesce in 30 seconds.
+    [[nodiscard]] static JsonValue start_analysis_when_idle(BackendService& backend, JsonValue params) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+        while (true) {
+            try {
+                return backend.handle("analysis/start", params);
+            } catch (const std::exception& error) {
+                // Project loading can enqueue a native-only delta; callers wait for that transient lifecycle conflict,
+                // so retry only it while preserving all other failures.
+                if (std::string_view{error.what()}.find("Another project analysis run is still active") ==
+                    std::string_view::npos)
+                    throw;
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error("Timed out waiting for automatic project analysis to finish: " +
+                                             std::string{error.what()});
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+        }
+    }
+
+    /// Waits for the asynchronous source worker before tests read paths returned in its pending manifest.
+    /// @return A refreshed generated-source tree whose function artifacts have been materialized.
+    /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
+    [[nodiscard]] static JsonValue wait_for_generated_source_tree() {
+        return wait_for_generated_source_tree(service());
+    }
+
+    /// Waits for the asynchronous source worker owned by an explicit backend service.
+    /// @param backend Backend whose project should materialize its generated source artifacts.
+    /// @param timeout Maximum time allowed for queued source work to finish.
+    /// @return A refreshed generated-source tree whose function artifacts have been materialized.
+    /// @throws std::runtime_error If generation reports errors or remains active past the bounded test wait.
+    [[nodiscard]] static JsonValue wait_for_generated_source_tree(BackendService& backend,
+                                                                 std::chrono::seconds timeout = std::chrono::seconds{60}) {
+        const auto initial_tree = backend.handle(
+            "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+        // A completed or unanalyzed project has no queued worker to wait for, so preserve its current manifest.
+        if (!initial_tree.at("generationPending").boolean())
+            return initial_tree;
+
+        auto status = backend.handle("source/tree/status", object({}));
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        // Poll only this asynchronous boundary; source-tree queries are intentionally nonblocking.
+        while ((status.at("state").string() == "queued" || status.at("state").string() == "running") &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            status = backend.handle("source/tree/status", object({}));
+        }
+        if (status.at("state").string() != "complete" || !status.at("errors").array().empty())
+            throw std::runtime_error("Generated source worker did not complete successfully: " + status.stringify());
+        return backend.handle("source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    }
+
+    /// Waits until the durable publisher has written one function's invalidated source pair.
+    /// @param function_id Stable identity of the function whose source output must become current.
+    /// @return A source-tree snapshot reporting the selected function source as materialized.
+    /// @throws std::runtime_error If the function is absent or queue publication does not finish in time.
+    [[nodiscard]] static JsonValue wait_for_function_source_files(std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        JsonValue last_task_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_task_page = service().handle(
+                "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
+            const JsonValue* latest_task = nullptr;
+            for (const auto& task : last_task_page.at("tasks").array()) {
+                if (task.at("functionId").string() != function_id ||
+                    task.at("kind").string() != "decompile_function")
+                    continue;
+                if (latest_task == nullptr || task.at("taskId").integer() > latest_task->at("taskId").integer())
+                    latest_task = &task;
+            }
+            if (latest_task != nullptr) {
+                const auto task_status = latest_task->at("status").string();
+                if (task_status == "pending" || task_status == "running" || task_status == "retry_wait") {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                    continue;
+                }
+                if (task_status == "failed" || task_status == "cancelled" || task_status == "superseded")
+                    throw std::runtime_error("Latest source task ended as " + task_status + ": " +
+                                             latest_task->stringify());
+            }
+            auto tree = service().handle("source/tree", object({}));
+            const auto source_file = std::ranges::find_if(tree.at("files").array(), [&](const auto& file) {
+                return file.at("kind").string() == "function-source" &&
+                       file.at("entityId").string() == function_id;
+            });
+            if (source_file == tree.at("files").array().end())
+                throw std::runtime_error("Generated source inventory does not contain function " +
+                                         std::string{function_id});
+            if (source_file->at("materialized").boolean())
+                return tree;
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        const auto source_status = service().handle("source/tree/status", object({}));
+        const auto queue_status = service().handle("taskQueue/status", object({}));
+        throw std::runtime_error("Timed out waiting for durable source publication for " +
+                                 std::string{function_id} + "; source status=" + source_status.stringify() +
+                                 "; queue status=" + queue_status.stringify() + "; function tasks=" +
+                                 last_task_page.stringify());
+    }
+
+    /// Confirms a source refresh has a durable queue record without waiting for its asynchronous worker.
+    /// @param function_id Stable identity of the function whose generated files were requested.
+    /// @return Queue record for the selected function after source refresh admission.
+    /// @throws std::runtime_error when the RPC returns without retaining the requested work in task history.
+    [[nodiscard]] static JsonValue function_source_task(std::string_view function_id) {
+        const auto page = service().handle(
+            "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}}, {"limit", std::int64_t{100}}}));
+        const auto task = std::ranges::find_if(page.at("tasks").array(), [&](const auto& candidate) {
+            return candidate.at("functionId").string() == function_id;
+        });
+        if (task == page.at("tasks").array().end())
+            throw std::runtime_error("No durable queue record exists for function " + std::string{function_id} +
+                                     ": " + page.stringify());
+        return *task;
+    }
+
+    /// Waits for a dependent function task updated after an asynchronous source mutation to publish both files.
+    /// @param function_id Stable function identity whose generated source should reflect the mutation.
+    /// @param updated_after_unix_ms Lower bound captured immediately before the mutation RPC.
+    /// @return The completed durable source task that ran after the mutation was requested.
+    /// @throws std::runtime_error when the bounded wait expires or the latest matching task fails.
+    [[nodiscard]] static JsonValue wait_for_function_source_task_after(std::string_view function_id,
+                                                                       std::int64_t updated_after_unix_ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        JsonValue last_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_page = service().handle(
+                "taskQueue/list", object({{"functionIdPrefix", std::string{function_id}},
+                                          {"limit", std::int64_t{100}}}));
+            const JsonValue* latest = nullptr;
+            for (const auto& task : last_page.at("tasks").array()) {
+                if (task.at("functionId").string() != function_id ||
+                    task.at("kind").string() != "decompile_function" ||
+                    task.at("updatedAtMs").integer() < updated_after_unix_ms)
+                    continue;
+                if (latest == nullptr || task.at("taskId").integer() > latest->at("taskId").integer())
+                    latest = &task;
+            }
+            if (latest != nullptr) {
+                const auto status = latest->at("status").string();
+                if (status == "completed")
+                    return *latest;
+                if (status == "failed" || status == "cancelled")
+                    throw std::runtime_error("Dependent source task ended as " + status + ": " + latest->stringify());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for a post-mutation source task for " +
+                                 std::string{function_id} + ": " + last_page.stringify());
+    }
+
+    /// Waits for the latest durable decompilation task for one function to reach a terminal outcome.
+    /// @param backend Backend that received the original request.
+    /// @param function_id Stable function identity whose decompilation task is pending.
+    /// @param deadline Shared bounded deadline for the caller's retry loop.
+    /// @throws std::runtime_error if the task fails or does not complete before the deadline.
+    static void wait_for_decompilation_task(BackendService& backend, std::string_view function_id,
+                                            std::chrono::steady_clock::time_point deadline) {
+        JsonValue last_page;
+        while (std::chrono::steady_clock::now() < deadline) {
+            last_page = backend.handle("taskQueue/list", object({{"limit", std::int64_t{100}},
+                                                                   {"status", "all"},
+                                                                   {"functionIdPrefix", std::string{function_id}}}));
+            const JsonValue* newest_task{};
+            for (const auto& candidate : last_page.at("tasks").array()) {
+                if (candidate.at("functionId").string() != function_id ||
+                    candidate.at("kind").string() != "decompile_function")
+                    continue;
+                if (newest_task == nullptr || candidate.at("taskId").integer() > newest_task->at("taskId").integer())
+                    newest_task = &candidate;
+            }
+            if (newest_task != nullptr) {
+                const auto status = newest_task->at("status").string();
+                if (status == "completed")
+                    return;
+                if (status == "failed" || status == "cancelled" || status == "superseded") {
+                    const auto* task_error = newest_task->find("lastError");
+                    const auto detail = task_error != nullptr && task_error->is_string() ? task_error->string() : status;
+                    throw std::runtime_error("Decompilation task for " + std::string{function_id} + " ended as " +
+                                             detail);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Timed out waiting for the decompilation task for " + std::string{function_id} +
+                                 ": " + last_page.stringify());
+    }
+
+    /// Extracts the function identity from the backend's documented asynchronous-source response.
+    /// @param message RPC error text returned while a generated-source artifact is pending.
+    /// @return Stable function ID when the error describes queued source generation; empty otherwise.
+    [[nodiscard]] static std::optional<std::string> queued_function_id(std::string_view message,
+                                                                      std::string_view queued_prefix) {
+        if (!message.starts_with(queued_prefix))
+            return std::nullopt;
+        message.remove_prefix(queued_prefix.size());
+        const auto end = message.find_first_of(" \t\r\n");
+        const auto function_id = message.substr(0U, end);
+        constexpr std::string_view identity_prefix{"function-"};
+        const auto is_decimal = [](std::string_view value) {
+            return !value.empty() && std::ranges::all_of(value, [](char character) {
+                       return character >= '0' && character <= '9';
+                   });
+        };
+        if (function_id.starts_with(identity_prefix) && is_decimal(function_id.substr(identity_prefix.size())))
+            return std::string{function_id};
+
+        constexpr std::string_view imported_identity_prefix{"function:"};
+        if (!function_id.starts_with(imported_identity_prefix))
+            return std::nullopt;
+        const auto imported_identity = function_id.substr(imported_identity_prefix.size());
+        const auto separator = imported_identity.find(':');
+        if (separator == std::string_view::npos)
+            return std::nullopt;
+        const auto address = imported_identity.substr(0U, separator);
+        if (!address.starts_with("0x") || address.size() <= 2U ||
+            !std::ranges::all_of(address.substr(2U), [](char character) {
+                return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                       (character >= 'A' && character <= 'F');
+            }) ||
+            !is_decimal(imported_identity.substr(separator + 1U)))
+            return std::nullopt;
+        return std::string{function_id};
+    }
+
+    /// Extracts the function identity from a generated-source queue response.
+    /// @param message RPC error text returned while a generated-source artifact is pending.
+    /// @return Stable function ID when the documented queue response is present; empty otherwise.
+    [[nodiscard]] static std::optional<std::string> queued_source_function_id(std::string_view message) {
+        return queued_function_id(message, "Function source is queued for asynchronous generation: ");
+    }
+
+    /// Waits for the durable worker when a nonblocking decompiler read reports that source was queued.
+    /// @param backend Backend that received the original decompiler request.
+    /// @param function_id Stable function identity whose decompiler document is requested.
+    /// @return The completed decompiler document after its queued task publishes the artifact.
+    /// @throws std::exception for any failure other than the documented asynchronous-pending response.
+    [[nodiscard]] static JsonValue decompiler_get_when_ready(BackendService& backend,
+                                                              std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("decompiler/get", object({{"functionId", std::string{function_id}}}));
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for generated decompiler source for " +
+                                 std::string{function_id} + ": " + last_pending_error);
+    }
+
+    /// Retries a function source-map read after its documented asynchronous artifact-generation response.
+    /// @param backend Backend that received the original source-map request.
+    /// @param params Source-map request containing the generated document path.
+    /// @param function_id Stable identity of the function represented by that document.
+    /// @return The resolved map after the function's durable artifact is available.
+    /// @throws std::exception for failures other than the asynchronous-pending response.
+    [[nodiscard]] static JsonValue source_map_when_ready(BackendService& backend, const JsonValue& params,
+                                                         std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("source/map", params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for the generated source map for " + std::string{function_id} +
+                                 ": " + last_pending_error);
+    }
+
+    /// Retries a generated function symbol-resolution request while its asynchronous artifact is pending.
+    /// @param backend Backend that received the original source-symbol request.
+    /// @param params Source-symbol request containing the document path and cursor position.
+    /// @param function_id Stable identity of the function represented by that document.
+    /// @return The resolved source symbol after its function artifact is available.
+    /// @throws std::exception for failures other than the asynchronous-pending response.
+    [[nodiscard]] static JsonValue source_resolve_symbol_when_ready(BackendService& backend, const JsonValue& params,
+                                                                    std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("source/resolveSymbol", params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting to resolve a generated source symbol for " +
+                                 std::string{function_id} + ": " + last_pending_error);
+    }
+
+    /// Retries one single-function RPC after the documented generated-source pending response.
+    /// @param backend Backend that received the original request.
+    /// @param method RPC method that reads or mutates the selected function's generated source state.
+    /// @param params Original RPC parameters, replayed only after the prior call failed before source became ready.
+    /// @param function_id Stable identity of the function whose source task is pending.
+    /// @return The RPC response once the function's durable artifact is available.
+    /// @throws std::exception for failures other than the asynchronous-pending response.
+    [[nodiscard]] static JsonValue function_source_rpc_when_ready(BackendService& backend, std::string_view method,
+                                                                  const JsonValue& params,
+                                                                  std::string_view function_id) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle(method, params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for function source before " + std::string{method} + " on " +
+                                 std::string{function_id} + ": " + last_pending_error);
+    }
+
+    /// Retries a High-Pcode read only after its requested function's durable task has completed.
+    /// @param backend Backend that received the request.
+    /// @param params Single-function `highPcode/get` request.
+    /// @return The completed High-Pcode graph.
+    /// @throws std::exception for non-pending failures, task failures, or timeout.
+    [[nodiscard]] static JsonValue high_pcode_get_when_ready(BackendService& backend, const JsonValue& params) {
+        const auto* requested_function = params.find("functionId");
+        if (requested_function == nullptr || !requested_function->is_string())
+            throw std::invalid_argument("The test helper requires a single-function highPcode/get request");
+        const auto& function_id = requested_function->string();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        std::string last_pending_error;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                return backend.handle("highPcode/get", params);
+            } catch (const std::exception& error) {
+                const auto queued_function_id = queued_source_function_id(error.what());
+                if (!queued_function_id)
+                    throw;
+                last_pending_error = error.what();
+                wait_for_decompilation_task(backend, *queued_function_id, deadline);
+            }
+        }
+        throw std::runtime_error("Timed out waiting for the High-Pcode graph for " + function_id + ": " +
+                                 last_pending_error);
+    }
+
+    /// Retries a snapshot capture after its target or a directly called function is queued for decompilation.
+    /// @param backend Backend that owns the trace and snapshot project.
+    /// @param params Single-target `traceTestSnapshot/create` request.
+    /// @return Snapshot capture result after the target's durable decompilation has completed.
+    /// @throws std::exception for non-pending RPC failures, failed queue work, or timeout.
+    [[nodiscard]] static JsonValue trace_test_snapshot_create_when_ready(BackendService& backend,
+                                                                         const JsonValue& params) {
+        const auto* requested_function = params.find("functionId");
+        if (requested_function == nullptr || !requested_function->is_string())
+            throw std::invalid_argument("The test helper only retries single-function snapshot requests");
+
+        const auto& function_id = requested_function->string();
+        constexpr std::string_view queued_target_message{
+            "The function snapshot is queued for asynchronous decompilation"};
+        constexpr std::string_view queued_callee_prefix{
+            "Snapshot callee graph is queued for asynchronous decompilation: "};
+        const auto pending_function_id = [&](const JsonValue& result) -> std::optional<std::string> {
+            const auto* targets = result.find("targets");
+            if (targets == nullptr || !targets->is_array())
+                return std::nullopt;
+            for (const auto& target : targets->array()) {
+                const auto* status = target.find("status");
+                const auto* diagnostics = target.find("diagnostics");
+                if (status == nullptr || !status->is_string() || status->string() != "failed" ||
+                    diagnostics == nullptr || !diagnostics->is_array())
+                    continue;
+                for (const auto& diagnostic : diagnostics->array()) {
+                    const auto* message = diagnostic.find("message");
+                    if (message == nullptr || !message->is_string())
+                        continue;
+                    if (message->string().find(queued_target_message) != std::string::npos)
+                        return std::string{function_id};
+                    if (const auto queued_id = queued_function_id(message->string(), queued_callee_prefix))
+                        return queued_id;
+                }
+            }
+            return std::nullopt;
+        };
+
+        // Schema preparation consumes the already published decompiler artifact. Waiting first avoids reopening and
+        // replaying the trace for each pending response from traceTestSnapshot/create.
+        static_cast<void>(decompiler_get_when_ready(backend, function_id));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{180};
+        JsonValue result;
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                result = backend.handle("traceTestSnapshot/create", params);
+            } catch (const std::exception& error) {
+                const auto queued_id = queued_source_function_id(error.what());
+                if (!queued_id)
+                    throw;
+                wait_for_decompilation_task(backend, *queued_id, deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+                continue;
+            }
+            const auto queued_id = pending_function_id(result);
+            if (!queued_id)
+                return result;
+            wait_for_decompilation_task(backend, *queued_id, deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds{25});
+        }
+        throw std::runtime_error("Snapshot decompilation remained queued before capture for " + function_id +
+                                 ": " + result.stringify());
+    }
+
+    /// Waits for preceding test cases' decompilation work so a fresh analyzer read can admit its listing scope.
+    /// The RPC integration fixture shares one service across cases; background workers from a source-generation case
+    /// can otherwise pin enough listing chunks to starve the next case's sequential analysis read.
+    /// @throws std::runtime_error If queued work does not drain before the bounded wait expires.
+    static void wait_for_background_decompilation_to_drain() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{120};
+        JsonValue last_status;
+        do {
+            last_status = service().handle("taskQueue/status", object({}));
+            const auto& counts = last_status.at("counts");
+            if (counts.at("pending").integer() == 0 && counts.at("running").integer() == 0 &&
+                counts.at("retryWait").integer() == 0 && !last_status.at("backfill").at("leaseActive").boolean())
+                return;
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("Timed out waiting for earlier RPC decompilation tasks to drain: " +
+                                 last_status.stringify());
+    }
+
+    /// Runs the shared native-facts profile once without coupling general RPC queries to DIA COM registration.
+    /// @return True when the available integration analyzers complete without an error; failures are reported by the
+    /// current call and a later test may retry.
+    [[nodiscard]] static bool ensure_analyzed() {
+        if (analyzed_)
+            return analysis_error_.empty();
+        analysis_error_.clear();
+        try {
+            wait_for_background_decompilation_to_drain();
+            const auto catalog = service().handle("analysis/catalog", object({}));
+            JsonValue::Array analyzer_ids;
+            for (const auto& analyzer : catalog.array()) {
+                const auto& analyzer_id = analyzer.at("id").string();
+                // DIA depends on a machine-registered COM server and has dedicated provider tests; other graph queries
+                // must still run on Windows hosts where that optional integration is unavailable.
+                if (analyzer_id == "pdb-msdia")
+                    continue;
+                analyzer_ids.emplace_back(analyzer_id);
+            }
+            analysis_result_ =
+                start_analysis_when_idle(object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}}}));
+            analyzed_ = true;
+        } catch (const std::exception& error) {
+            analysis_error_ = error.what();
+        } catch (...) {
+            analysis_error_ = "unknown native analysis failure";
+        }
+        return analysis_error_.empty();
+    }
+
+    /// Runs PDB analysis for the named snapshot targets even when a broader shared analysis already completed.
+    /// @param source_names Exact demangled procedure names whose PE-relative entries should be imported.
+    /// @return True when the requested function entries were analyzed with the snapshot-specific PDB profile.
+    /// @throws std::exception If PDB lookup, RPC analysis, or project access fails.
+    [[nodiscard]] static bool ensure_snapshot_functions_analyzed(std::span<const std::string_view> source_names) {
+        // The broad profile does not guarantee exact PDB facts; import only uncached targets and reuse successful
+        // imports while the same shared project remains open.
+        analysis_error_.clear();
+        if (source_names.empty()) {
+            analysis_error_ = "Focused snapshot analysis requires at least one PDB procedure name";
+            return false;
+        }
+        try {
+            const PdbSymbolResolver symbols{fixture_path_};
+            std::string function_rvas;
+            for (const auto source_name : source_names) {
+                if (analyzed_snapshot_function_names_.contains(std::string{source_name}))
+                    continue;
+                if (!function_rvas.empty())
+                    function_rvas.push_back(';');
+                function_rvas += std::format("0x{:X}", symbols.function_rva(source_name));
+            }
+            if (function_rvas.empty())
+                return true;
+            auto pdb_path = fixture_path_;
+            pdb_path.replace_extension(".pdb");
+            wait_for_background_decompilation_to_drain();
+            analysis_result_ = start_analysis_when_idle(
+                object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
+                        {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()},
+                                                                          {"functionRvas", function_rvas}})}})}}));
+            for (const auto source_name : source_names)
+                analyzed_snapshot_function_names_.emplace(source_name);
+        } catch (const std::exception& error) {
+            analysis_error_ = error.what();
+        } catch (...) {
+            analysis_error_ = "unknown focused snapshot analysis failure";
+        }
+        return analysis_error_.empty();
+    }
+
+    /// Returns the active image identifier used by listing and instruction requests.
+    [[nodiscard]] static std::string image_id() {
+        return service().handle("workspace/load", object({})).at("image").at("imageId").string();
+    }
+
+    /// Returns a stable function ID from the post-analysis workspace snapshot.
+    [[nodiscard]] static std::string first_function_id() {
+        const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+        if (functions.empty())
+            throw std::runtime_error("real PE produced no projected functions");
+        for (const auto& function : functions)
+            if (function.at("blockCount").integer() > 0)
+                return function.at("id").string();
+        return functions.front().at("id").string();
+    }
+
+    /// Returns the stable projected function ID for an exact native entry address.
+    /// @param entry Function entry address to decode.
+    [[nodiscard]] static std::string function_id_at_entry(std::string_view entry) {
+        const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+        for (const auto& function : functions)
+            if (function.at("entry").string() == entry)
+                return function.at("id").string();
+        throw std::runtime_error("real PE is missing function entry: " + std::string(entry));
+    }
+
+    /// Resolves one function's generated test folder from the stable entry-based source naming contract.
+    /// @param function_id Stable function identity returned by the active workspace.
+    /// @return `build/tests` beneath the function's generated source directory.
+    /// @note Generated function basenames use `FUN_<uppercase absolute entry>`. Creating only this folder keeps
+    /// snapshot tests from materializing every function's generated source file merely to prepare one test target.
+    /// @throws std::invalid_argument If the ID does not use the project's stable numeric function identity format.
+    [[nodiscard]] static std::filesystem::path test_directory_for_function(std::string_view function_id) {
+        constexpr std::string_view identity_prefix{"function-"};
+        if (!function_id.starts_with(identity_prefix))
+            throw std::invalid_argument("Snapshot test directory requires a stable function identity");
+        const auto ordinal = function_id.substr(identity_prefix.size());
+        std::uint64_t entry{};
+        const auto [parsed_end, parse_error] = std::from_chars(ordinal.data(), ordinal.data() + ordinal.size(), entry);
+        if (parse_error != std::errc{} || parsed_end != ordinal.data() + ordinal.size())
+            throw std::invalid_argument("Snapshot test function identity has a malformed address suffix");
+        return project_root_ / "recode" / "functions" / std::format("FUN_{:X}", entry) / "build" / "tests";
+    }
+
+    /// Returns the cached PDB index for the fixture currently selected by this test case.
+    /// @return Resolver whose maps match the active fixture PE and PDB and remain cached until fixture selection changes.
+    /// @throws std::runtime_error If the active fixture PDB or PE cannot be loaded.
+    [[nodiscard]] static const PdbSymbolResolver& fixture_symbols() {
+        static std::filesystem::path cached_fixture_path;
+        static std::unique_ptr<PdbSymbolResolver> cached_symbols;
+        if (!cached_symbols || cached_fixture_path != fixture_path_) {
+            auto replacement = std::make_unique<PdbSymbolResolver>(fixture_path_);
+            cached_fixture_path = fixture_path_;
+            cached_symbols = std::move(replacement);
+        }
+        return *cached_symbols;
+    }
+
+    /// Returns the preferred load base reported for the currently open fixture image.
+    /// @return Preferred virtual base used by project navigation addresses.
+    /// @throws std::runtime_error If workspace metadata does not contain a valid image base.
+    [[nodiscard]] static std::uint64_t preferred_image_base() {
+        const auto image = service().handle("workspace/load", object({})).at("image");
+        return std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+    }
+
+    /// Converts one source-level PDB function name into the preferred entry address used by project RPCs.
+    /// @param source_name Exact source-level or qualified function name in the fixture PDB.
+    /// @return Uppercase hexadecimal virtual address accepted by `function_id_at_entry`.
+    /// @throws std::runtime_error If the PDB record is absent, ambiguous, or cannot be added to the image base.
+    [[nodiscard]] static std::string fixture_function_entry(std::string_view source_name) {
+        return std::format("0x{:X}", fixture_symbols().function_address(source_name, preferred_image_base()));
+    }
+
+    /// Resolves one source-level PDB function name to the loaded workspace's stable function identity.
+    /// @param source_name Exact source-level or qualified function name in the fixture PDB.
+    /// @return Stable analyzed function ID at the PDB-selected entry address.
+    /// @throws std::runtime_error If the function is not projected at its PDB entry address.
+    [[nodiscard]] static std::string function_id_for_pdb_name(std::string_view source_name) {
+        return function_id_at_entry(fixture_function_entry(source_name));
+    }
+
+    /// Resolves a fixture export to its RVA so tests remain stable when adding fixture functions changes code layout.
+    /// @param name Exact case-sensitive function or data export name from the fixture PE.
+    /// @return Image-relative address of the export.
+    /// @throws std::runtime_error When the export cannot be mapped or is not a valid PE address.
+    [[nodiscard]] static std::uint64_t export_relative_address(std::string_view name) {
+#if defined(_WIN32)
+        // Map the PE without running its entry point; the analyzer fixture is a standalone executable, not a test DLL.
+        const auto module = LoadLibraryExW(fixture_path_.wstring().c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        if (module == nullptr)
+            throw std::runtime_error("Unable to map analyzer fixture exports; Win32 error " +
+                                     std::to_string(GetLastError()));
+        const auto symbol = reinterpret_cast<std::uintptr_t>(GetProcAddress(module, std::string{name}.c_str()));
+        const auto image_base = reinterpret_cast<std::uintptr_t>(module);
+        const auto export_rva = symbol == 0U || symbol < image_base ? 0U : symbol - image_base;
+        FreeLibrary(module);
+        if (export_rva == 0U)
+            throw std::runtime_error("Analyzer fixture export is missing: " + std::string{name});
+
+        return static_cast<std::uint64_t>(export_rva);
+#else
+        static_cast<void>(name);
+        throw std::runtime_error("Export-based fixture lookup requires Windows PE support");
+#endif
+    }
+
+    /// Converts an exported function's RVA to the stable function ID used by the loaded project.
+    /// @param name Exact case-sensitive function name from the fixture PE export table.
+    /// @return Stable analyzed function identity at the preferred image base plus the export RVA.
+    /// @throws std::runtime_error When the export does not correspond to an analyzed function.
+    [[nodiscard]] static std::string function_id_for_export(std::string_view name) {
+        const auto image = service().handle("workspace/load", object({})).at("image");
+        const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+        const auto relative_address = export_relative_address(name);
+        if (relative_address > (std::numeric_limits<std::uint64_t>::max)() - preferred_base)
+            throw std::runtime_error("Analyzer fixture export address overflows the preferred image base");
+        const auto exported_entry = std::format("0x{:X}", preferred_base + relative_address);
+        const auto functions = service().handle("workspace/load", object({})).at("functions").array();
+        const auto named_export = std::ranges::find_if(
+            functions, [name](const auto& function) { return function.at("name").string() == name; });
+        if (named_export != functions.end())
+            return named_export->at("id").string();
+        try {
+            return function_id_at_entry(exported_entry);
+        } catch (const std::exception&) {
+            throw std::runtime_error("Analyzer fixture export '" + std::string{name} + "' at " + exported_entry +
+                                     " is not represented by a named or address-resolved function");
+        }
+    }
+
+    /// Builds the project symbol identity for one exported global without hard-coding compiler-dependent RVAs.
+    /// @param name Exact case-sensitive data name from the fixture PE export table.
+    /// @return Module-qualified RAM symbol ID at the export's preferred image address.
+    /// @throws std::runtime_error When the export address overflows the preferred image base.
+    [[nodiscard]] static std::string global_id_for_export(std::string_view name) {
+        const auto image = service().handle("workspace/load", object({})).at("image");
+        const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+        const auto relative_address = export_relative_address(name);
+        if (relative_address > (std::numeric_limits<std::uint64_t>::max)() - preferred_base)
+            throw std::runtime_error("Analyzer fixture export address overflows the preferred image base");
+        return std::format("global.ram.0x{:X}", preferred_base + relative_address);
+    }
+
+    /// Returns a valid instruction listing entry for marker and navigation tests.
+    [[nodiscard]] static JsonValue first_instruction_entry() {
+        const auto image = image_id();
+        const auto info = service().handle("listing/info", object({{"imageId", image}}));
+        const auto total_count = static_cast<std::size_t>(info.at("entryCount").integer());
+        constexpr std::size_t page_size{512U};
+        // The logical Listing starts with PE headers and padding; search bounded pages until the first code row.
+        for (std::size_t offset{}; offset < total_count; offset += page_size) {
+            const auto page = service().handle(
+                "listing/range", object({{"imageId", image}, {"startPosition", static_cast<std::int64_t>(offset)},
+                                         {"count", static_cast<std::int64_t>(page_size)}}));
+            for (const auto& entry : page.at("entries").array())
+                if (entry.at("kind").string() == "instruction")
+                    return entry;
+        }
+        throw std::runtime_error("Listing contains no instruction row in its bounded pages");
+    }
+
+    /// Creates a complete structure descriptor used by type mutation tests.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param file_id Stable identity of the generated file to update or remove.
+    [[nodiscard]] static JsonValue structure_descriptor(std::string id, std::string name, std::string file_id) {
+        // Field IDs are project-wide symbol identities, so derive them from the owning type in the shared fixture.
+        const auto first_field_id = "field." + id + ".first";
+        const auto second_field_id = "field." + id + ".second";
+        return object({{"id", std::move(id)},
+                       {"name", std::move(name)},
+                       {"kind", "struct"},
+                       {"size", std::int64_t{8}},
+                       {"alignment", std::int64_t{4}},
+                       {"fileId", std::move(file_id)},
+                       {"comment", "RPC integration structure"},
+                       {"fields", JsonValue{JsonValue::Array{
+                                      object({{"id", first_field_id},
+                                              {"name", "first"},
+                                              {"typeId", "type.uint32"},
+                                              {"offset", std::int64_t{0}},
+                                              {"length", std::int64_t{4}},
+                                              {"ordinal", std::int64_t{0}},
+                                              {"comment", "First value"}}),
+                                      object({{"id", second_field_id},
+                                              {"name", "second"},
+                                              {"typeId", "type.uint32"},
+                                              {"offset", std::int64_t{4}},
+                                              {"length", std::int64_t{4}},
+                                              {"ordinal", std::int64_t{1}},
+                                              {"comment", "Second value"}}),
+                                  }}}});
+    }
+
+    /// Creates an enum descriptor with signed values and duplicate-safe member IDs.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param file_id Stable identity of the generated file to update or remove.
+    [[nodiscard]] static JsonValue enum_descriptor(std::string id, std::string name, std::string file_id) {
+        return object(
+            {{"id", std::move(id)},
+             {"name", std::move(name)},
+             {"kind", "enum"},
+             {"size", std::int64_t{4}},
+             {"alignment", std::int64_t{4}},
+             {"signed", true},
+             {"fileId", std::move(file_id)},
+             {"enumValues",
+              JsonValue{JsonValue::Array{
+                  object({{"id", "enum.rpc.zero"}, {"name", "Zero"}, {"value", "-1"}, {"ordinal", std::int64_t{0}}}),
+                  object({{"id", "enum.rpc.one"}, {"name", "One"}, {"value", "7"}, {"ordinal", std::int64_t{1}}}),
+              }}}});
+    }
+
+    /// Creates a function-signature descriptor with a parameter and calling-convention metadata.
+    /// @param id Stable identity of the item to look up or change.
+    /// @param name Name to resolve, look up, or assign.
+    /// @param file_id Stable identity of the generated file to update or remove.
+    [[nodiscard]] static JsonValue signature_descriptor(std::string id, std::string name, std::string file_id) {
+        const auto parameter = object({{"id", "parameter.rpc.value"},
+                                       {"name", "value"},
+                                       {"typeId", "type.uint32"},
+                                       {"ordinal", std::int64_t{0}},
+                                       {"storage", "rcx"},
+                                       {"comment", "Input value"}});
+        const auto signature = object({{"returnTypeId", "type.uint32"},
+                                       {"callingConvention", "cdecl"},
+                                       {"varargs", true},
+                                       {"noReturn", false},
+                                       {"inline", true},
+                                       {"thisCall", false},
+                                       {"parameters", JsonValue{JsonValue::Array{parameter}}}});
+        return object({{"id", std::move(id)},
+                       {"name", std::move(name)},
+                       {"kind", "function-signature"},
+                       {"size", std::int64_t{8}},
+                       {"alignment", std::int64_t{8}},
+                       {"fileId", std::move(file_id)},
+                       {"functionSignature", signature}});
+    }
+
+    /// Backend service shared by integration-test cases in this fixture.
+    inline static std::unique_ptr<BackendService> service_;
+    /// Path to the binary fixture used by the integration-test suite.
+    /// Current PE selected for the shared integration project and its PDB lookup helpers.
+    inline static std::filesystem::path fixture_path_;
+    /// Compact image used by broad project, analyzer, and RPC integration queries.
+    inline static std::filesystem::path fixture_path_for_general_tests_;
+    /// Expanded static-CRT image paired with the snapshot universality TTD recording.
+    inline static std::filesystem::path snapshot_fixture_path_;
+    /// Temporary project directory currently used by the shared fixture.
+    inline static std::filesystem::path project_root_;
+    /// Temporary project directories that fixture cleanup must remove.
+    inline static std::vector<std::filesystem::path> project_roots_;
+    /// Authentication token supplied to RPC requests made by this test suite.
+    inline static std::string suite_token_;
+    /// Diagnostic captured when shared fixture setup fails.
+    inline static std::string setup_error_;
+    /// Diagnostic captured when shared fixture analysis fails.
+    inline static std::string analysis_error_;
+    /// Cached JSON result returned by the shared fixture analysis.
+    inline static JsonValue analysis_result_;
+    /// Indicates that shared fixture analysis completed successfully.
+    inline static bool analyzed_{};
+    /// PDB targets already imported into the currently open shared project.
+    inline static std::set<std::string> analyzed_snapshot_function_names_;
+    /// Number of project reopen operations recorded by the fixture.
+    inline static std::uint32_t reopen_count_{};
+};
+} // namespace recode::runtime::rpc::tests

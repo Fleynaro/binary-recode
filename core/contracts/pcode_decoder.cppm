@@ -62,11 +62,11 @@ public:
         return {};
     }
 
-    /// Queues a bounded batch operation through the owning runtime.
+    /// Decodes one bounded batch synchronously for the owning runtime scheduler.
     /// @param request Typed request containing the caller's inputs for this operation.
     /// @param context Operation context carrying cancellation and logical identity into this work.
-    [[nodiscard]] virtual Task<Result<DecodeBatchResult>> decode_batch(const DecodeBatchRequest& request,
-                                                                       OperationContext context) const = 0;
+    [[nodiscard]] virtual Result<DecodeBatchResult> decode_batch(const DecodeBatchRequest& request,
+                                                                  OperationContext context) const = 0;
 };
 
 } // namespace recode::core::contracts

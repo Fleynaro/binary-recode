@@ -1,6 +1,7 @@
 // Module purpose: This module owns one project's event history, commit lane, projections, lock, and analysis lifecycle
-// so mutations remain serialized. It also routes user body writes through candidate hypotheses after the per-resource
-// function-body authority cut and schedules bounded native analysis waves from newly committed trigger events.
+// so mutations remain serialized. It commits direct project entities and schedules bounded native analysis waves from
+// newly committed trigger events. Decompilation requests capture an immutable query revision so their function root
+// and provider lookups remain consistent while queued native work runs.
 export module recode.runtime.project.session;
 
 import std;
@@ -15,7 +16,11 @@ import recode.runtime.event_store.log;
 import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
+import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.sqlite_runtime_configuration;
+import recode.runtime.storage.objects.store;
 import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
 import recode.observability.telemetry;
 import recode.service.decompiler;
 import recode.service.pe_loader;
@@ -26,11 +31,427 @@ import recode.runtime.project.state;
 import recode.runtime.project.loading.primary_binary_loader;
 import recode.runtime.project.analysis.coordinator;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
-// Make the native engine dependency explicit so MSVC's module scanner builds its interface partitions before the
-// project session consumes the decompiler service's private engine imports.
-import recode.decompiler;
+import recode.runtime.task_queue.sqlite_store;
+import recode.runtime.task_queue.dispatcher;
+import recode.runtime.decompilation_index.index;
+import recode.runtime.decompilation_index.snapshot;
+import recode.core.digest;
+
+namespace project_session_detail {
+
+/// Version of the dependency evidence extracted from each completed function snapshot.
+inline constexpr std::uint32_t dependency_extractor_version{2U};
+
+/// Carries the two project-owned task behaviors that are allowed to reuse a persisted native result.
+struct DurableTaskOptions final {
+    /// Requests generated source/header publication before the queue task is marked complete.
+    bool publish_generated_source{};
+    /// Forces the native provider to run even if the same input fingerprint already has a durable artifact.
+    bool force_native_decompilation{};
+};
+
+/// Carries one durable, paged fan-out over the reverse dependency index.
+struct DependencyFanoutTask final {
+    /// Semantic entity whose current indexed users should be refreshed.
+    recode::runtime::decompilation_index::DependencyKey key;
+    /// Exclusive keyset cursor from the prior page.
+    std::string cursor;
+    /// Function task options copied from the originating user mutation.
+    DurableTaskOptions options;
+    /// Queue priority inherited by every dependent function refresh.
+    std::int32_t priority{20};
+};
+
+/// Serializes the bounded handler options without introducing an RPC-layer dependency into the project runtime.
+/// @param options Handler behaviors selected by a typed project API call.
+/// @return Stable versioned JSON consumed by this project-session module after the task is claimed.
+[[nodiscard]] std::string serialize_task_options(DurableTaskOptions options) {
+    if (!options.publish_generated_source)
+        return R"({"schemaVersion":1})";
+    return options.force_native_decompilation
+               ? R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":true})"
+               : R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})";
+}
+
+/// Parses only the versioned task payloads produced by this project composition root.
+/// @param payload_json Durable handler input stored by the generic task queue.
+/// @return Supported task options, or no value when persisted input is malformed or from an unsupported version.
+[[nodiscard]] std::optional<DurableTaskOptions> parse_task_options(std::string_view payload_json) {
+    if (payload_json == R"({"schemaVersion":1})")
+        return DurableTaskOptions{};
+    if (payload_json == R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":false})")
+        return DurableTaskOptions{true, false};
+    if (payload_json == R"({"schemaVersion":1,"publishGeneratedSource":true,"forceNativeDecompilation":true})")
+        return DurableTaskOptions{true, true};
+    return std::nullopt;
+}
+
+/// Serializes one dependency fan-out page without adding an RPC JSON dependency to the project runtime.
+/// @param task Semantic key, continuation cursor, and output behavior for one background fan-out page.
+/// @return Versioned length-prefixed payload safe for arbitrary stable entity IDs and facets.
+[[nodiscard]] std::string serialize_dependency_fanout_task(const DependencyFanoutTask& task) {
+    std::string payload{"dependency-fanout-v1;"};
+    payload += std::to_string(static_cast<std::uint8_t>(task.key.entity_kind));
+    payload += task.options.publish_generated_source ? ";1;" : ";0;";
+    payload += task.options.force_native_decompilation ? "1;" : "0;";
+    payload += std::to_string(task.priority);
+    payload.push_back(';');
+    const auto append_field = [&payload](std::string_view field) {
+        payload += std::to_string(field.size());
+        payload.push_back(':');
+        payload.append(field);
+    };
+    append_field(task.key.entity_id);
+    append_field(task.key.facet);
+    append_field(task.cursor);
+    return payload;
+}
+
+/// Parses the versioned length-prefixed dependency fan-out payload persisted in runtime.sqlite.
+/// @param payload Durable handler input from one claimed task.
+/// @return Parsed key/cursor/options or no value for malformed or unsupported task data.
+[[nodiscard]] std::optional<DependencyFanoutTask> parse_dependency_fanout_task(std::string_view payload) {
+    constexpr std::string_view prefix{"dependency-fanout-v1;"};
+    if (!payload.starts_with(prefix))
+        return std::nullopt;
+    std::size_t offset = prefix.size();
+    const auto read_number = [&payload, &offset](char delimiter) -> std::optional<std::uint64_t> {
+        const auto end = payload.find(delimiter, offset);
+        if (end == std::string_view::npos)
+            return std::nullopt;
+        std::uint64_t value{};
+        const auto [parsed_end, error] = std::from_chars(payload.data() + offset, payload.data() + end, value);
+        if (error != std::errc{} || parsed_end != payload.data() + end)
+            return std::nullopt;
+        offset = end + 1U;
+        return value;
+    };
+    const auto read_field = [&payload, &offset, &read_number]() -> std::optional<std::string> {
+        const auto length = read_number(':');
+        if (!length || *length > payload.size() - offset)
+            return std::nullopt;
+        std::string value{payload.substr(offset, static_cast<std::size_t>(*length))};
+        offset += static_cast<std::size_t>(*length);
+        return value;
+    };
+    const auto entity_kind = read_number(';');
+    const auto publish_source = read_number(';');
+    const auto force_native = read_number(';');
+    const auto priority = read_number(';');
+    if (!entity_kind || *entity_kind > static_cast<std::uint8_t>(
+                                         recode::runtime::decompilation_index::DependencyEntityKind::other) ||
+        !publish_source || *publish_source > 1U || !force_native || *force_native > 1U || !priority ||
+        *priority > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+        return std::nullopt;
+    auto entity_id = read_field();
+    auto facet = read_field();
+    auto cursor = read_field();
+    if (!entity_id || entity_id->empty() || !facet || !cursor || offset != payload.size())
+        return std::nullopt;
+    return DependencyFanoutTask{
+        .key = {static_cast<recode::runtime::decompilation_index::DependencyEntityKind>(*entity_kind),
+                std::move(*entity_id), std::move(*facet)},
+        .cursor = std::move(*cursor),
+        .options = DurableTaskOptions{*publish_source != 0U, *force_native != 0U},
+        .priority = static_cast<std::int32_t>(*priority)};
+}
+
+/// Derives a compact stable queue key for every continuation of one dependency fan-out chain.
+/// @param key Semantic dependency whose indexed function users are being visited.
+/// @return Stable digest-based task key that stays bounded regardless of entity ID length.
+[[nodiscard]] std::string dependency_fanout_deduplication_key(
+    const recode::runtime::decompilation_index::DependencyKey& key) {
+    std::string material{"dependency-fanout-key-v1;"};
+    material += std::to_string(static_cast<std::uint8_t>(key.entity_kind));
+    material.push_back(';');
+    for (const auto value : {std::string_view{key.entity_id}, std::string_view{key.facet}}) {
+        material += std::to_string(value.size());
+        material.push_back(':');
+        material.append(value);
+    }
+    return "dependency-fanout-" + recode::core::sha256_digest_hex(material);
+}
+
+/// Creates a process-unique session key that stays distinct across rapid reopen operations.
+/// @return Stable-format identity derived from wall-clock milliseconds and a process-local sequence.
+[[nodiscard]] std::string make_runtime_session_id() {
+    static std::atomic_uint64_t sequence{};
+    const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+    const auto milliseconds =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+    const auto suffix = sequence.fetch_add(1U, std::memory_order_relaxed) & 0xffffU;
+    std::uint64_t entropy{};
+    try {
+        std::random_device source;
+        entropy = (static_cast<std::uint64_t>(source()) << 32U) ^ static_cast<std::uint64_t>(source());
+    } catch (...) {
+        // Keep session IDs distinct enough for local recovery even on systems without a random-device provider.
+        entropy = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) ^
+                  static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+    return std::format("runtime-session-{:016x}-{:016x}-{:04x}", milliseconds, entropy, suffix);
+}
+
+/// Compares a field's stable semantic and layout properties without relying on a generated source spelling.
+/// @param left Prior field descriptor whose indexed consumers may become stale.
+/// @param right Replacement descriptor with the same stable field identity.
+/// @return True when the field's meaning, storage, or rendered documentation changed.
+[[nodiscard]] bool field_changed(const recode::core::DataTypeField& left,
+                                 const recode::core::DataTypeField& right) {
+    return left.name != right.name || left.type_id != right.type_id || left.offset != right.offset ||
+           left.length != right.length || left.bit_offset != right.bit_offset || left.bit_size != right.bit_size ||
+           left.ordinal != right.ordinal || left.comment != right.comment;
+}
+
+/// Compares an enumerator's stable value and rendered properties across a descriptor edit.
+/// @param left Prior enumerator descriptor.
+/// @param right Replacement descriptor with the same stable enumerator identity.
+/// @return True when name, numeric value, order, or comment changed.
+[[nodiscard]] bool enum_value_changed(const recode::core::DataTypeEnumValue& left,
+                                      const recode::core::DataTypeEnumValue& right) {
+    return left.name != right.name || left.value != right.value || left.ordinal != right.ordinal ||
+           left.comment != right.comment;
+}
+
+/// Compares function-definition type properties that influence a decompiled declaration or ABI.
+/// @param left Prior optional signature descriptor.
+/// @param right Replacement optional signature descriptor.
+/// @return True when the function type shape or one of its stable parameter facts changed.
+[[nodiscard]] bool function_type_signature_changed(
+    const std::optional<recode::core::DataTypeFunctionSignature>& left,
+    const std::optional<recode::core::DataTypeFunctionSignature>& right) {
+    if (left.has_value() != right.has_value())
+        return true;
+    if (!left)
+        return false;
+    if (left->return_type != right->return_type || left->calling_convention != right->calling_convention ||
+        left->variadic != right->variadic || left->no_return != right->no_return ||
+        left->inline_hint != right->inline_hint || left->this_call != right->this_call ||
+        left->return_storage != right->return_storage || left->parameters.size() != right->parameters.size())
+        return true;
+    for (std::size_t index = 0; index < left->parameters.size(); ++index) {
+        const auto& before = left->parameters[index];
+        const auto& after = right->parameters[index];
+        if (before.id != after.id || before.name != after.name || before.type_id != after.type_id ||
+            before.ordinal != after.ordinal || before.storage != after.storage || before.comment != after.comment)
+            return true;
+    }
+    return false;
+}
+
+/// Produces only the entity keys whose stable facts changed in a type edit.
+/// @param previous Existing canonical descriptor, or null for a newly created type.
+/// @param replacement Replacement descriptor, or null for a removed type.
+/// @return Deduplicated type, changed field, and changed enumerator keys for reverse lookup.
+[[nodiscard]] std::vector<recode::runtime::decompilation_index::DependencyKey>
+type_refresh_keys(const recode::core::DataTypeDescriptor* previous,
+                  const recode::core::DataTypeDescriptor* replacement) {
+    namespace decompilation_index = recode::runtime::decompilation_index;
+    const auto* current = replacement != nullptr ? replacement : previous;
+    if (current == nullptr || current->id.empty())
+        return {};
+    const auto add_unique = [](std::vector<decompilation_index::DependencyKey>& keys,
+                               decompilation_index::DependencyKey candidate) {
+        if (std::ranges::none_of(keys, [&](const auto& existing) {
+                return existing.entity_kind == candidate.entity_kind && existing.entity_id == candidate.entity_id &&
+                       existing.facet == candidate.facet;
+            }))
+            keys.push_back(std::move(candidate));
+    };
+    std::vector<decompilation_index::DependencyKey> keys;
+    const auto add_type = [&] {
+        add_unique(keys, {decompilation_index::DependencyEntityKind::data_type, current->id, {}});
+    };
+    if (previous == nullptr || replacement == nullptr) {
+        add_type();
+        for (const auto& field : current->fields)
+            if (!field.id.empty())
+                add_unique(keys, {decompilation_index::DependencyEntityKind::structure_field, field.id, {}});
+        for (const auto& value : current->enum_values)
+            if (!value.id.empty())
+                add_unique(keys, {decompilation_index::DependencyEntityKind::enum_value, value.id, {}});
+        return keys;
+    }
+
+    const bool broad_type_change = previous->path != replacement->path || previous->name != replacement->name ||
+                                   previous->namespace_name != replacement->namespace_name ||
+                                   previous->kind != replacement->kind || previous->size != replacement->size ||
+                                   previous->alignment != replacement->alignment ||
+                                   previous->signed_value != replacement->signed_value ||
+                                   previous->element_type != replacement->element_type ||
+                                   previous->element_count != replacement->element_count ||
+                                   previous->source_archive != replacement->source_archive ||
+                                   previous->declaration != replacement->declaration ||
+                                   previous->comment != replacement->comment ||
+                                   previous->file_id != replacement->file_id ||
+                                   previous->source_priority != replacement->source_priority ||
+                                   function_type_signature_changed(previous->function_signature,
+                                                                   replacement->function_signature);
+    if (broad_type_change)
+        add_type();
+
+    std::map<std::string, const recode::core::DataTypeField*, std::less<>> old_fields;
+    std::map<std::string, const recode::core::DataTypeField*, std::less<>> new_fields;
+    for (const auto& field : previous->fields)
+        if (!field.id.empty())
+            old_fields.emplace(field.id, &field);
+    for (const auto& field : replacement->fields)
+        if (!field.id.empty())
+            new_fields.emplace(field.id, &field);
+    for (const auto& [identity, old_field] : old_fields) {
+        const auto found = new_fields.find(identity);
+        if (found == new_fields.end() || field_changed(*old_field, *found->second))
+            add_unique(keys, {decompilation_index::DependencyEntityKind::structure_field, identity, {}});
+    }
+    for (const auto& [identity, new_field] : new_fields)
+        if (!old_fields.contains(identity))
+            add_unique(keys, {decompilation_index::DependencyEntityKind::structure_field, identity, {}});
+
+    std::map<std::string, const recode::core::DataTypeEnumValue*, std::less<>> old_values;
+    std::map<std::string, const recode::core::DataTypeEnumValue*, std::less<>> new_values;
+    for (const auto& value : previous->enum_values)
+        if (!value.id.empty())
+            old_values.emplace(value.id, &value);
+    for (const auto& value : replacement->enum_values)
+        if (!value.id.empty())
+            new_values.emplace(value.id, &value);
+    for (const auto& [identity, old_value] : old_values) {
+        const auto found = new_values.find(identity);
+        if (found == new_values.end() || enum_value_changed(*old_value, *found->second))
+            add_unique(keys, {decompilation_index::DependencyEntityKind::enum_value, identity, {}});
+    }
+    for (const auto& [identity, new_value] : new_values)
+        if (!old_values.contains(identity))
+            add_unique(keys, {decompilation_index::DependencyEntityKind::enum_value, identity, {}});
+    return keys;
+}
+
+/// Converts selected typed-data snapshots into stable object, address, and type invalidation keys.
+/// @param objects Candidate snapshots whose bytes, assigned type, or selected interpretation changed.
+/// @return Deduplicated keys that cover both symbol-based and pre-type address-based accesses.
+[[nodiscard]] std::vector<recode::runtime::decompilation_index::DependencyKey>
+data_object_refresh_keys(std::span<const recode::core::DataObject> objects) {
+    namespace decompilation_index = recode::runtime::decompilation_index;
+    std::vector<decompilation_index::DependencyKey> keys;
+    const auto add_unique = [&keys](decompilation_index::DependencyKey candidate) {
+        if (candidate.entity_id.empty())
+            return;
+        if (std::ranges::none_of(keys, [&](const auto& existing) {
+                return existing.entity_kind == candidate.entity_kind && existing.entity_id == candidate.entity_id &&
+                       existing.facet == candidate.facet;
+            }))
+            keys.push_back(std::move(candidate));
+    };
+    for (const auto& object : objects) {
+        add_unique({decompilation_index::DependencyEntityKind::global_symbol, object.id.value(), {}});
+        add_unique({decompilation_index::DependencyEntityKind::memory_region,
+                    recode::core::format_address(object.range.start), {}});
+        if (object.type_state == recode::core::FactState::present && !object.type.value().empty())
+            add_unique({decompilation_index::DependencyEntityKind::data_type, object.type.value(), {}});
+    }
+    return keys;
+}
+
+} // namespace project_session_detail
+
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
+
+namespace recode::runtime::project::detail {
+
+namespace core = recode::core;
+
+/// Gives imported initialized bytes precedence while retaining PE section metadata and fallback reads.
+class LayeredMemoryProvider final : public core::contracts::IMemoryProvider {
+public:
+    /// Combines a parsed executable image with the memory bytes captured by a project migration.
+    /// @param base Immutable PE image used for section metadata and reads outside imported overlays.
+    /// @param overlays Exact memory slices that take precedence over the original PE image.
+    LayeredMemoryProvider(std::shared_ptr<const core::contracts::IMemoryProvider> base,
+                          std::vector<ProjectMemoryOverlaySegment> overlays)
+        : base_(std::move(base)), overlays_(std::move(overlays)) {
+        std::ranges::sort(overlays_, {}, [](const auto& overlay) {
+            return std::pair{overlay.start.space.name(), overlay.start.offset};
+        });
+    }
+
+    /// Returns a stable identity for the base image and every imported overlay segment.
+    /// @return Versioned fingerprint, or the base provider's diagnostic when unavailable.
+    [[nodiscard]] core::Result<std::string> content_fingerprint() const override {
+        const auto base_fingerprint = base_->content_fingerprint();
+        if (!base_fingerprint)
+            return std::unexpected(base_fingerprint.error());
+        std::string identity = "project-memory-overlay.v1\n" + *base_fingerprint + "\n";
+        for (const auto& overlay : overlays_) {
+            identity.append(overlay.start.space.name());
+            identity.push_back(':');
+            identity.append(std::to_string(overlay.start.offset));
+            identity.push_back(':');
+            identity.append(core::sha256_digest_hex(std::span<const core::Byte>{overlay.bytes}));
+            identity.push_back('\n');
+        }
+        return "project-memory-overlay-sha256-v1-" + core::sha256_digest_hex(identity);
+    }
+
+    /// Reads a mapped PE range and replaces any overlapping bytes with the imported memory snapshot.
+    /// @param address Starting address of the requested memory read.
+    /// @param size Number of bytes to read.
+    /// @return Exact layered bytes, or the base provider's address/range diagnostic.
+    [[nodiscard]] core::Result<core::Bytes> read(core::Address address, std::size_t size) const override {
+        if (size > std::numeric_limits<std::uint64_t>::max() - address.offset)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migrated memory read exceeds the address space"));
+        auto result = base_->read(address, size);
+        if (!result)
+            return std::unexpected(result.error());
+        auto bytes = result->values();
+        const auto read_end = address.offset + static_cast<std::uint64_t>(size);
+        for (const auto& overlay : overlays_) {
+            if (overlay.start.space != address.space || overlay.bytes.empty() ||
+                overlay.bytes.size() > std::numeric_limits<std::uint64_t>::max() - overlay.start.offset)
+                continue;
+            const auto overlay_end = overlay.start.offset + static_cast<std::uint64_t>(overlay.bytes.size());
+            const auto overlap_start = std::max(address.offset, overlay.start.offset);
+            const auto overlap_end = std::min(read_end, overlay_end);
+            if (overlap_start >= overlap_end)
+                continue;
+            const auto overlay_offset = static_cast<std::size_t>(overlap_start - overlay.start.offset);
+            const auto result_offset = static_cast<std::size_t>(overlap_start - address.offset);
+            const auto overlap_size = static_cast<std::size_t>(overlap_end - overlap_start);
+            // Replace only the intersecting slice so imported bytes preserve the original address layout.
+            std::copy_n(overlay.bytes.begin() + static_cast<std::ptrdiff_t>(overlay_offset), overlap_size,
+                        bytes.begin() + static_cast<std::ptrdiff_t>(result_offset));
+        }
+        return core::Bytes{std::move(bytes)};
+    }
+
+    /// Returns the PE region containing the requested address.
+    /// @param address Address whose containing region is requested.
+    /// @return Base-image region when mapped, otherwise no value.
+    [[nodiscard]] std::optional<core::MemoryRegion> region_at(core::Address address) const override {
+        return base_->region_at(std::move(address));
+    }
+
+    /// Returns the PE section map used to classify code, read-only data, and writable ranges.
+    /// @return Owned mapped-region snapshots from the base image.
+    [[nodiscard]] std::vector<core::MemoryRegion> regions() const override {
+        return base_->regions();
+    }
+
+    /// Preserves any volatile-range declarations from the wrapped provider.
+    /// @return Volatile ranges reported by the base provider.
+    [[nodiscard]] std::vector<core::AddressRange> volatile_ranges() const override {
+        return base_->volatile_ranges();
+    }
+
+private:
+    /// Immutable PE provider retained for reads outside imported snapshots and section classification.
+    std::shared_ptr<const core::contracts::IMemoryProvider> base_;
+    /// Ordered imported memory ranges whose saved contents override original executable bytes.
+    std::vector<ProjectMemoryOverlaySegment> overlays_;
+};
+
+} // namespace recode::runtime::project::detail
 
 export namespace recode::runtime::project {
 
@@ -41,12 +462,21 @@ namespace sleigh_service = recode::services::sleigh;
 namespace decompiler_service = recode::services::decompiler;
 namespace project_loading = recode::runtime::project::loading;
 namespace project_analysis = recode::runtime::project::analysis;
+namespace storage_objects = recode::runtime::storage::objects;
+namespace task_queue = recode::runtime::task_queue;
+namespace decompilation_index = recode::runtime::decompilation_index;
 
-/// Stable event name for an atomic manifest that records which current legacy function rows were shadow-imported.
-inline constexpr std::string_view legacy_function_migration_manifest_event_type{
-    "LegacyFunctionStateMigrationManifestRecorded"};
-/// Names the current migration reducer so opens can safely upgrade older shadow manifests without duplicate imports.
-inline constexpr std::string_view legacy_function_import_reducer{"legacy-current-function-import.v4"};
+/// Publishes one queued function's generated source while the task remains running.
+/// The callback must return only after both the `.cpp` and `.h` paths have been published to disk or an error is known.
+using GeneratedSourceTaskPublisher = std::function<core::Result<void>(
+    const core::FunctionSnapshot&, const decompilation_index::FunctionArtifactEnvelope&)>;
+
+/// Invalidates process-local generated source for one bounded page of affected functions before their tasks run.
+using GeneratedSourceFunctionInvalidator = std::function<void(std::span<const std::string>)>;
+
+/// Publishes project-wide type/global headers after startup analysis settles and before function workers are released.
+using GeneratedProjectHeadersPublisher = std::function<core::Result<void>()>;
+
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
 /// Bounds retained payload bytes so a burst of large analysis events cannot exhaust session memory.
@@ -54,12 +484,23 @@ inline constexpr std::size_t maximum_automatic_analysis_pending_payload_bytes{32
 /// Stops one automatic drain from looping forever if a producer feedback cycle does not reach quiescence.
 inline constexpr std::size_t maximum_automatic_analysis_waves{8U};
 
-
-
-
-
-
-
+/// Reports the durable files and immutable snapshot size produced by one project migration commit.
+struct ProjectMigrationCommitSummary final {
+    /// Revision assigned to the compact migration event after projection application.
+    core::Revision revision;
+    /// Canonical NDJSON snapshot length stored in the immutable object store.
+    std::uint64_t snapshot_bytes{};
+    /// Physical bytes used by the content-addressed immutable snapshot pack.
+    std::uint64_t snapshot_stored_bytes{};
+    /// Current size of the authoritative append-only event log.
+    std::uint64_t events_log_bytes{};
+    /// Current SQLite projection database size including active WAL/SHM sidecars.
+    std::uint64_t projection_bytes{};
+    /// Total immutable object-store file size.
+    std::uint64_t object_store_bytes{};
+    /// Total `.recode` directory size, including metadata, event log, projections, and immutable objects.
+    std::uint64_t project_bytes{};
+};
 
 /// Owns one project's lifecycle, services, authoritative history, and current projection.
 class ProjectSession final : public core::contracts::ICommandHandler,
@@ -69,11 +510,15 @@ public:
     /// @param config Durable project configuration used to open the session.
     /// @param workers Shared worker pool used to schedule asynchronous work.
     /// @param bus Event bus shared by the project sessions.
+    /// @param sqlite_configuration Startup SQLite settings shared by every project opened in this runtime.
     static core::Result<std::shared_ptr<ProjectSession>>
-    open(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus) {
+    open(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers, std::shared_ptr<event_bus::EventBus> bus,
+         storage::SqliteRuntimeConfiguration sqlite_configuration = {}) {
         telemetry::Span open_span{"project.open", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                   "project"};
         open_span.attribute("recode.project.id", config.id.value());
+        open_span.attribute("recode.storage.sqlite.ram_mode", sqlite_configuration.ram_mode);
+        open_span.attribute("recode.storage.sqlite.mmap_enabled", sqlite_configuration.mmap_enabled);
         std::error_code error;
         const auto fail_open = [&open_span, &config](std::string_view stage, const core::Error& diagnostic)
             -> core::Result<std::shared_ptr<ProjectSession>> {
@@ -98,6 +543,17 @@ public:
                                                 "Verify the configured project path and available disk permissions.");
             return fail_open("create_directory", diagnostic);
         }
+        // Whole-project migration snapshots can exceed four GiB even though the store retains only one bounded
+        // segment in memory at a time. Give project objects a finite 32 GiB ceiling and compress their independent
+        // segments so replayable history does not duplicate multi-gigabyte JSON snapshots on disk.
+        storage_objects::ObjectStoreOptions object_store_options;
+        object_store_options.codec = storage_objects::ObjectCodec::zstd_frame;
+        object_store_options.zstd_compression_level = config.object_store_zstd_compression_level;
+        object_store_options.maximum_object_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+        auto object_store = storage_objects::ObjectStore::open(
+            config.directory / "objects", object_store_options);
+        if (!object_store)
+            return fail_open("object_store", object_store.error());
         telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
         auto log = event_store::AppendOnlyLog::open(config.directory / "events.log");
@@ -106,31 +562,164 @@ public:
             return fail_open("event_log", log.error());
         }
         event_log_span.result("opened");
-        auto projection_store =
-            std::make_shared<storage::SqliteProjectionStore>(config.directory / "projection.sqlite");
+        // The backend resolves storage policy once so every project has the same query behavior for its lifetime.
+        storage::SqliteConnectionOptions sqlite_options;
+        sqlite_options.memory_database = sqlite_configuration.ram_mode;
+        sqlite_options.mmap_enabled = sqlite_configuration.mmap_enabled;
+        sqlite_options.journal_mode = config.sqlite_projection_uses_wal
+                                          ? storage::SqliteJournalMode::wal
+                                          : storage::SqliteJournalMode::delete_;
+        if (config.sqlite_page_size_bytes && !sqlite_configuration.ram_mode) {
+            const auto projection_path = config.directory / "projection.sqlite";
+            std::error_code projection_status_error;
+            const bool projection_exists = std::filesystem::exists(projection_path, projection_status_error);
+            if (projection_status_error) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to inspect the SQLite projection before opening it",
+                    "Verify that the project directory is readable and the projection path is accessible.");
+                return fail_open("sqlite_inspect", diagnostic);
+            }
+            // Page-size PRAGMA is only valid before a database receives schema pages; preserve existing projects.
+            if (!projection_exists)
+                sqlite_options.page_size_bytes = config.sqlite_page_size_bytes;
+        }
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            config.directory / "projection.sqlite", std::move(sqlite_options), *object_store, *log);
         telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "project"};
+        if (config.sqlite_page_size_bytes)
+            sqlite_span.attribute("recode.storage.sqlite.requested_page_size_bytes",
+                                  static_cast<std::int64_t>(*config.sqlite_page_size_bytes));
+        sqlite_span.attribute("recode.storage.sqlite.requested_journal_mode",
+                              config.sqlite_projection_uses_wal ? "wal" : "delete");
         if (const auto opened = projection_store->open(config.id); !opened) {
             sqlite_span.fail(opened.error().message);
             return fail_open("sqlite_open", opened.error());
         }
         sqlite_span.result("opened");
-        auto projection = std::make_shared<projections::SoftwareModelProjection>(config.id);
+        const auto runtime_sidecar_path = config.directory / "runtime.sqlite";
+        telemetry::Span sidecar_span{"project.open.runtime_sidecar", telemetry::current_operation_id(),
+                                     telemetry::SpanKind::internal, "task_queue"};
+        const bool sidecar_exists = std::filesystem::exists(runtime_sidecar_path, error);
+        if (error) {
+            const auto diagnostic = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to inspect the runtime SQLite sidecar",
+                "Verify that the project directory is readable and runtime.sqlite is accessible.");
+            sidecar_span.fail(diagnostic, "inspect");
+            return fail_open("runtime_sidecar_inspect", diagnostic);
+        }
+        sidecar_span.attribute("recode.runtime.sidecar.preexisting", sidecar_exists);
+        // Keep preflight read-only: an incompatible file must not be switched to WAL or migrated before rejection.
+        if (sidecar_exists) {
+            auto sidecar_probe = storage::SqliteConnection::open_readonly(runtime_sidecar_path);
+            if (!sidecar_probe) {
+                sidecar_span.fail(sidecar_probe.error(), "open_readonly");
+                return fail_open("runtime_sidecar_open", sidecar_probe.error());
+            }
+            if (const auto identity = (*sidecar_probe)->verify_runtime_sidecar_identity(); !identity) {
+                sidecar_span.fail(identity.error(), "identity");
+                return fail_open("runtime_sidecar_identity", identity.error());
+            }
+            if (const auto integrity = (*sidecar_probe)->verify_integrity(); !integrity) {
+                sidecar_span.fail(integrity.error(), "integrity");
+                return fail_open("runtime_sidecar_integrity", integrity.error());
+            }
+            sidecar_probe->reset();
+        }
+        sidecar_span.result(sidecar_exists ? "verified" : "new_sidecar");
+        auto runtime_queue = task_queue::SqliteTaskQueue::open(runtime_sidecar_path);
+        if (!runtime_queue)
+            return fail_open("runtime_task_queue_open", runtime_queue.error());
+        // Each active decompiler pins a SQLite listing scope and a bounded instruction snapshot. Reserve up to
+        // three shared workers for interactive project work, and cap decompilation at eight workers so concurrent
+        // listing leases leave the shared cache's interactive reserve available on larger hosts.
+        const auto shared_worker_count = std::max<std::size_t>(1U, workers->worker_count());
+        constexpr std::size_t maximum_decompilation_workers{8U};
+        const auto reserved_project_workers = std::min<std::size_t>(3U, shared_worker_count - 1U);
+        const auto requested_decompilation_workers = shared_worker_count - reserved_project_workers;
+        const auto decompilation_workers = std::max<std::size_t>(
+            1U, std::min(requested_decompilation_workers, maximum_decompilation_workers));
+        if (const auto configured = (*runtime_queue)->configure_queue(
+                "decompilation", static_cast<std::uint32_t>(decompilation_workers)); !configured)
+            return fail_open("runtime_task_queue_configure", configured.error());
+        open_span.attribute("recode.task_queue.decompilation_concurrency_limit",
+                            static_cast<std::int64_t>(decompilation_workers));
+        auto dependency_index = decompilation_index::SqliteDependencyIndex::open(config.directory / "runtime.sqlite",
+                                                                         config.id.value());
+        if (!dependency_index)
+            return fail_open("runtime_dependency_index_open", dependency_index.error());
+        auto projection =
+            std::make_shared<projections::SoftwareModelProjection>(config.id, projection_store, *object_store);
         auto session = std::shared_ptr<ProjectSession>(
             new ProjectSession(std::move(config), std::move(workers), std::move(bus), std::move(*log),
-                               std::move(projection_store), std::move(projection)));
+                               std::move(*object_store), std::move(projection_store), std::move(projection),
+                               std::move(*runtime_queue), std::move(*dependency_index)));
+        if (const auto registered = session->task_queue_->register_session(session->runtime_session_id_); !registered)
+            return fail_open("runtime_task_queue_session_register", registered.error());
+        std::weak_ptr<ProjectSession> weak_session = session;
+        session->task_dispatcher_ = std::make_unique<task_queue::DurableTaskDispatcher>(
+            session->task_queue_, "decompilation", session->runtime_session_id_, session->runtime_session_id_,
+            [weak_session](const task_queue::TaskRecord& task, std::stop_token stop)
+                -> core::Result<task_queue::TaskHandlerResult> {
+                const auto owner = weak_session.lock();
+                if (!owner)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                             "Project session ended before durable task execution"));
+                // Durable queue slots only admit work; the shared runtime pool remains the process-wide cap across
+                // projects and all other runtime operations.
+                auto submitted = owner->workers_->submit(
+                    owner->config_.id, workers::WorkPriority::background,
+                    [owner, task, stop](workers::CancellationToken cancellation)
+                        -> core::Result<task_queue::TaskHandlerResult> {
+                        if (stop.stop_requested() || cancellation.stop_requested())
+                            return std::unexpected(core::Error::make(
+                                core::DiagnosticCode::cancelled, "Durable decompilation stopped before worker execution"));
+                        return owner->execute_durable_task(task, stop);
+                    },
+                    telemetry::capture_context(), true);
+                if (!submitted)
+                    return std::unexpected(submitted.error());
+                try {
+                    return submitted->get();
+                } catch (const std::exception& error) {
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "Runtime worker failed while executing durable work",
+                                                             error.what()));
+                } catch (...) {
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Runtime worker failed while executing durable work"));
+                }
+            });
+        if (const auto started = session->task_dispatcher_->start(true); !started)
+            return fail_open("runtime_task_dispatcher_start", started.error());
         if (const auto registered = session->analyzer_registry_->register_analyzer(
                 std::make_shared<recode::services::analyzers::EntryMaterializationAnalyzer>());
             !registered) {
             return fail_open("register_core_analyzer", registered.error());
         }
-        telemetry::Span rebuild_span{"project.open.recovery", telemetry::current_operation_id(),
-                                     telemetry::SpanKind::internal, "project"};
-        if (const auto rebuilt = session->coordinator_.rebuild(session->config_.id); !rebuilt) {
-            rebuild_span.fail(rebuilt.error().message);
-            return fail_open("recovery", rebuilt.error());
+        // Recover committed project state before installing optional analyzer-trigger subscriptions.
+        telemetry::Span recovery_span{"project.open.recovery", telemetry::current_operation_id(),
+                                      telemetry::SpanKind::internal, "project"};
+        const auto recovery = session->coordinator_.recover(session->config_.id);
+        if (!recovery) {
+            recovery_span.fail(recovery.error(), "projection_recovery");
+            return fail_open("recovery", recovery.error());
         }
-        rebuild_span.result("rebuilt");
+        recovery_span.attribute("recode.projection.recovery.strategy",
+                                projections::projection_recovery_strategy_name(recovery->strategy));
+        recovery_span.attribute("recode.projection.recovery.events_read_for_memory",
+                                static_cast<std::int64_t>(recovery->events_read_for_memory));
+        recovery_span.attribute("recode.projection.recovery.events_persisted_to_sqlite",
+                                static_cast<std::int64_t>(recovery->events_persisted_to_sqlite));
+        recovery_span.result("recovered");
+        // Runtime work is not claimable until authoritative history and the disposable projection agree again.
+        if (const auto gates = session->task_queue_->release_recovered_batches(session->runtime_session_id_); !gates)
+            return fail_open("runtime_task_queue_gate_recovery", gates.error());
+        if (const auto leases = session->task_queue_->recover_expired_leases(); !leases)
+            return fail_open("runtime_task_queue_lease_recovery", leases.error());
+        if (const auto retries = session->task_queue_->promote_due_retries(); !retries)
+            return fail_open("runtime_task_queue_retry_recovery", retries.error());
         session->state_.status = ProjectStatus::open;
         session->state_.revision = session->projection_->checkpoint();
         const bool created = session->state_.revision.value == 0U;
@@ -142,15 +731,14 @@ public:
             if (const auto committed = session->commit(std::span{&created, 1}, std::nullopt); !committed)
                 return fail_open("create_initial_project_event", committed.error());
         }
-        telemetry::Span migration_span{"project.open.legacy_import", telemetry::current_operation_id(),
-                                       telemetry::SpanKind::internal, "project"};
-        if (const auto migrated = session->import_current_legacy_function_state(); !migrated) {
-            migration_span.fail(migrated.error().message);
-            return fail_open("legacy_import", migrated.error());
-        }
-        migration_span.result("complete");
         if (const auto subscribed = session->subscribe_to_automatic_analysis(); !subscribed)
             return fail_open("analysis_trigger_subscription", subscribed.error());
+        if (!session->config_.defer_task_dispatch_until_callbacks_registered) {
+            session->task_dispatcher_->enable_dispatch();
+            session->decompilation_dispatch_enabled_.store(true, std::memory_order_release);
+        }
+        if (const auto started = session->start_dependency_backfill_worker(); !started)
+            return fail_open("dependency_backfill_start", started.error());
         open_span.attribute("recode.project.open.created", created);
         open_span.attribute("recode.project.open.revision", static_cast<std::int64_t>(session->state_.revision.value));
         open_span.result(created ? "created" : "reopened");
@@ -168,6 +756,10 @@ public:
         telemetry::Span span{"project.close", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "project"};
         span.attribute("recode.project.id", config_.id.value());
+        // Join any task handler before closing project-owned resources used by its immutable query and providers.
+        stop_dependency_backfill_worker();
+        if (task_dispatcher_)
+            task_dispatcher_->stop();
         std::unique_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed) {
             span.result("already_closed");
@@ -175,6 +767,10 @@ public:
         }
         const auto previous_status = state_.status;
         state_.status = ProjectStatus::closing;
+        // Decoder lookups can be nested under pinned SQLite readers, so close revokes the separate read handle without
+        // waiting for the session mutex from those callers.
+        decoder_read_handle_.store({}, std::memory_order_release);
+        image_read_handle_.store({}, std::memory_order_release);
         // Keep the journal writable until an in-flight coordinator can persist its cancelled terminal marker.
         if (active_analysis_operation_)
             active_analysis_operation_->request_cancel();
@@ -191,6 +787,11 @@ public:
             analysis_finished_.wait(lock, [this] { return !analysis_running_; });
         if (log_)
             log_->close();
+        if (task_queue_) {
+            if (const auto closed = task_queue_->close_session(runtime_session_id_); !closed)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "task_queue",
+                                          "Unable to mark the project runtime session closed", closed.error());
+        }
         state_.status = ProjectStatus::closed;
         span.attribute("recode.project.close.previous_status", project_status_name(previous_status));
         span.attribute("recode.project.close.revision", static_cast<std::int64_t>(state_.revision.value));
@@ -201,10 +802,48 @@ public:
                                                    static_cast<std::int64_t>(state_.revision.value)}});
     }
 
+    /// Enables automatic native analysis after project loading and fixture writes have finished.
+    /// @post A full refresh is queued so events committed while the scheduler was disabled are still analyzed.
+    /// @return None; the existing worker pool receives the retained full-refresh request when available.
+    void enable_automatic_analysis() {
+        telemetry::Span span{"project.analysis.automatic_enable", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.program.id", config_.id.value());
+        {
+            std::scoped_lock lock(automatic_analysis_mutex_);
+            // A close racing project initialization must not restart background analysis on a shutting-down session.
+            if (automatic_analysis_stopping_) {
+                span.result("session_stopping");
+                return;
+            }
+            if (automatic_analysis_enabled_) {
+                span.result("already_enabled");
+                return;
+            }
+            automatic_analysis_enabled_ = true;
+            config_.automatic_analysis_enabled = true;
+            // The loader's events were intentionally ignored while initialization owned the project write lane.
+            automatic_analysis_full_refresh_required_ = true;
+        }
+        span.attribute("recode.analysis.automatic_scheduler.enabled", true);
+        span.attribute("recode.analysis.full_refresh_required", true);
+        span.result("enabled_full_refresh_requested");
+        telemetry::log(telemetry::Severity::info, "analysis",
+                       "Automatic native analysis enabled after project initialization",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.analysis.full_refresh_required", true}});
+        schedule_pending_automatic_analysis();
+    }
+
     /// Removes the weak event-bus observer if the owner releases this session without calling close.
     ~ProjectSession() {
+        stop_dependency_backfill_worker();
+        if (task_dispatcher_)
+            task_dispatcher_->stop();
         if (automatic_analysis_subscription_)
             bus_->unsubscribe(*automatic_analysis_subscription_);
+        if (task_queue_)
+            static_cast<void>(task_queue_->close_session(runtime_session_id_));
     }
 
     /// Returns the stable project identity.
@@ -246,43 +885,1269 @@ public:
         return projection_;
     }
 
-    /// Returns a candidate catalogue using this session's stable primary-artifact identity.
-    /// @param entry Space-aware function entry whose body alternatives are requested.
-    /// @return Candidate bodies, body-owned names, selection state, and the captured event revision.
-    [[nodiscard]] core::contracts::FunctionBodyCandidateListing
-    function_body_candidates_at(const core::Address& entry) const {
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        return projection_->hypothesis_query()->function_body_candidate_listing(artifact_key, entry);
+    /// Returns the durable project task store used by queue status, mutation invalidation, and runtime dispatch.
+    /// @return Shared SQLite task store, empty only after an unsupported construction path.
+    [[nodiscard]] std::shared_ptr<task_queue::SqliteTaskQueue> runtime_task_queue() const noexcept {
+        return task_queue_;
     }
 
-    /// Commits immutable hypothesis operations through the project event lane, including complete producer-set replace.
-    /// @param input_events Typed records, recipes, activations, withdrawals, and completed producer sets in dependency
-    /// order.
-    /// @param expected Expected current project revision for optimistic concurrency; producer replacements require it.
-    /// @return Revision committed for the complete batch, or an error without publishing a prefix.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_hypothesis_events(std::span<const core::events::HypothesisEvent> input_events,
-                              std::optional<core::Revision> expected = std::nullopt) {
-        return publish_analysis_batch({}, input_events, expected);
+    /// Returns the durable project artifact/dependency index used by reads and mutation impact queries.
+    /// @return Shared SQLite dependency index for this project sidecar.
+    [[nodiscard]] std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index() const noexcept {
+        return dependency_index_;
     }
 
-    /// Commits ordinary analysis facts and typed hypothesis publications through one validated event batch.
-    /// @param ordinary_drafts Compatibility or native event drafts that belong to the same completed analysis result.
-    /// @param input_events Typed hypothesis records, recipes, assertions, withdrawals, and completed producer sets.
-    /// @param expected Expected project revision for optimistic concurrency and producer read validation.
-    /// @return Revision committed for the whole result, or an error before any event in the batch is appended.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch(std::span<const core::events::EventDraft> ordinary_drafts,
-                           std::span<const core::events::HypothesisEvent> input_events,
-                           std::optional<core::Revision> expected,
-                           std::optional<core::CorrelationId> correlation = std::nullopt) {
-        std::scoped_lock lock(mutex_);
-        return publish_analysis_batch_locked(ordinary_drafts, input_events, expected, correlation);
+    /// Registers the source-layer callback required by backend decompilation tasks before terminal completion.
+    /// @param publisher Backend source service that builds and writes the function's generated `.cpp` and `.h` files.
+    /// @post Deferred tasks remain paused until `enable_decompilation_processing()` confirms startup inputs are stable.
+    void set_generated_source_task_publisher(GeneratedSourceTaskPublisher publisher) {
+        {
+            std::scoped_lock lock{generated_source_task_publisher_mutex_};
+            generated_source_task_publisher_ = std::move(publisher);
+        }
+    }
+
+    /// Registers the source-layer cache invalidator used by background dependency fan-out pages.
+    /// @param invalidator Backend source service that evicts only the supplied dependent function IDs.
+    void set_generated_source_function_invalidator(GeneratedSourceFunctionInvalidator invalidator) {
+        std::scoped_lock lock{generated_source_task_publisher_mutex_};
+        generated_source_function_invalidator_ = std::move(invalidator);
+    }
+
+    /// Registers the source-layer prerequisite that materializes shared headers before queued functions can include them.
+    /// @param publisher Backend source service that writes current type headers and `globals/default.h` from SQLite.
+    /// @post The initial decompilation pass cannot begin before this callback has completed successfully.
+    void set_generated_project_headers_publisher(GeneratedProjectHeadersPublisher publisher) {
+        std::scoped_lock lock{generated_source_task_publisher_mutex_};
+        generated_project_headers_publisher_ = std::move(publisher);
+    }
+
+    /// Releases deferred decompilation only after the composing backend finishes initial analysis and installs output.
+    /// @return Success when the activation request is retained, or a lifecycle/output configuration diagnostic.
+    [[nodiscard]] core::Result<void> enable_decompilation_processing() {
+        if (config_.publish_decompilation_source_files) {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_source_task_publisher_ || !generated_project_headers_publisher_)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Generated function and project-header publishers must be installed before decompilation starts"));
+        }
+        {
+            std::scoped_lock session_lock{mutex_};
+            if (state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
+                                                         "Project is closing or closed"));
+        }
+        decompilation_activation_requested_.store(true, std::memory_order_release);
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        telemetry::Span span{"project.decompilation.activation_request", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task_queue.decompilation.deferred", !decompilation_dispatch_enabled_.load());
+        span.result("retained");
+        return {};
+    }
+
+    /// Returns one indexed page of functions whose current artifact depends on the requested stable entity.
+    /// @param key Stable entity category/identity and optional facet to resolve.
+    /// @param after_function_identity Exclusive cursor from the previous page, or empty for the first page.
+    /// @param limit Maximum number of function identities returned, bounded by the index to 500.
+    /// @return Dependent function IDs with coverage certainty and indexed revision.
+    [[nodiscard]] core::Result<decompilation_index::DependentFunctionPage>
+    dependent_functions(const decompilation_index::DependencyKey& key, std::string_view after_function_identity,
+                        std::uint32_t limit) const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project dependency index is unavailable"));
+        return dependency_index_->query_dependents(key, after_function_identity, limit);
+    }
+
+    /// Returns aggregate state for the project's durable decompilation queue.
+    /// @return Pending, running, retry, terminal-failure, and historical counts.
+    [[nodiscard]] core::Result<task_queue::QueueCounts> runtime_task_counts() const {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        return task_queue_->counts("decompilation");
+    }
+
+    /// Reads the resumable dependency scanner cursor so observers can distinguish an empty queue from unfinished admission.
+    /// @return Persistent backfill progress or a storage diagnostic when the dependency index is unavailable.
+    [[nodiscard]] core::Result<std::optional<decompilation_index::DependencyBackfillProgress>>
+    runtime_dependency_backfill_progress() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project dependency index is unavailable"));
+        return dependency_index_->backfill_progress();
+    }
+
+    /// Returns the effective decompilation lane policy used by the local dispatcher.
+    /// @return Persisted enabled and concurrency settings, or a storage diagnostic.
+    [[nodiscard]] core::Result<task_queue::QueueConfiguration> runtime_task_configuration() const {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        return task_queue_->configuration("decompilation");
+    }
+
+    /// Returns a bounded metadata page for queue inspection without exposing serialized handler inputs.
+    /// @param after_task_id Exclusive descending durable task cursor; zero starts from the newest retained row.
+    /// @param limit Maximum queue rows in the page, bounded by the store to 500.
+    /// @param status Optional exact task lifecycle state.
+    /// @param function_identity Optional literal function identity prefix.
+    /// @param search_text Optional literal substring searched by the durable SQLite task-history index.
+    /// @return Task lifecycle rows ordered by durable task ID.
+    [[nodiscard]] core::Result<std::vector<task_queue::TaskPageRecord>>
+    runtime_task_page(std::int64_t after_task_id, std::uint32_t limit,
+                      std::optional<std::string_view> status = std::nullopt,
+                      std::optional<std::string_view> function_identity = std::nullopt,
+                      std::optional<std::string_view> search_text = std::nullopt) const {
+        if (!task_queue_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project runtime task queue is unavailable"));
+        return task_queue_->list("decompilation", after_task_id, limit, status, function_identity, search_text);
+    }
+
+    /// Reads a durable source/CFG/DFG result only when it matches the current pinned function input identity.
+    /// @param function_identity Stable function ID selected by the current query model.
+    /// @return Current matching artifact, empty on a cache miss or removed function, or a storage diagnostic.
+    [[nodiscard]] core::Result<std::optional<decompilation_index::FunctionArtifactEnvelope>>
+    durable_artifact(std::string_view function_identity) const {
+        if (!dependency_index_ || function_identity.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Durable artifact lookup requires an open index and function ID"));
+        const auto pinned = projection_->pinned_snapshot();
+        if (!pinned)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "No immutable project query is available for artifact lookup"));
+        const auto function = pinned->function_by_identity(function_identity);
+        if (!function)
+            return std::unexpected(function.error());
+        if (!function->has_value())
+            return std::optional<decompilation_index::FunctionArtifactEnvelope>{};
+        const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(function->value());
+        return dependency_index_->get_artifact(function_identity, fingerprint);
+    }
+
+    /// Reads terminal no-code identities so source publication can omit functions without a valid instruction.
+    /// @return Sorted identities whose current durable decompilation task recorded a no-code result, or a storage error.
+    [[nodiscard]] core::Result<std::vector<std::string>> no_code_function_identities() const {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project decompilation index is unavailable"));
+        return dependency_index_->no_code_function_identities();
+    }
+
+    /// Enqueues missing durable work and waits until its current artifact has been atomically published.
+    /// @param function_identity Stable function ID selected from the current project snapshot.
+    /// @param timeout Maximum caller wait; durable work remains queued if this observation times out.
+    /// @param force_refresh Whether to enqueue a successor even when a same-fingerprint artifact already exists.
+    /// @param cancellation Caller-owned signal that ends only this wait; already-enqueued durable work remains available.
+    /// @param publish_generated_source Whether the task must also publish `.cpp` and `.h` files before completion.
+    /// @return Current native artifact, or an error describing queue, worker, output, timeout, cancellation, or revision failure.
+    [[nodiscard]] core::Result<decompilation_index::FunctionArtifactEnvelope>
+    materialize_durable_artifact(std::string_view function_identity,
+                                 std::chrono::milliseconds timeout = std::chrono::minutes{10},
+                                 bool force_refresh = false,
+                                 std::stop_token cancellation = {},
+                                 bool publish_generated_source = false) {
+        if (function_identity.empty() || timeout <= std::chrono::milliseconds::zero())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Durable artifact materialization requires a function and positive timeout"));
+        if (!task_queue_ || !dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Durable decompilation queue is unavailable"));
+        const auto query_snapshot = projection_->pinned_snapshot();
+        if (!query_snapshot)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "No immutable project query is available for decompilation"));
+        const auto selected = query_snapshot->function_by_identity(function_identity);
+        if (!selected)
+            return std::unexpected(selected.error());
+        if (!selected->has_value() || selected->value().external)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Function is unavailable for local decompilation"));
+
+        const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value());
+        const bool publish_source_files = publish_generated_source || config_.publish_decompilation_source_files;
+        if (!force_refresh && !publish_source_files) {
+            if (const auto current = dependency_index_->get_artifact(function_identity, fingerprint); !current)
+                return std::unexpected(current.error());
+            else if (current->has_value())
+                return std::move(current->value());
+        }
+        if (!force_refresh) {
+            const auto terminal_no_code = dependency_index_->has_no_code_result(function_identity, fingerprint);
+            if (!terminal_no_code)
+                return std::unexpected(terminal_no_code.error());
+            if (*terminal_no_code)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::unsupported,
+                    "This function has no complete instruction inside its imported body range",
+                    "Repair or reanalyze the function body before requesting a native source artifact."));
+        }
+        if (cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Stopped waiting for durable function decompilation",
+                                                     "The durable task queue remains intact for a later reader."));
+
+        // Pending requests coalesce, but a claimed task is immutable: even an identical request becomes a successor
+        // so the active worker cannot absorb work that arrived after it began executing.
+        const task_queue::TaskRequest request{
+            .queue_name = "decompilation",
+            .task_kind = "decompile_function",
+            .deduplication_key = std::string(function_identity),
+            .function_identity = std::string(function_identity),
+            .payload_json = project_session_detail::serialize_task_options(
+                project_session_detail::DurableTaskOptions{publish_source_files, force_refresh}),
+            .input_fingerprint = fingerprint,
+            .requested_revision = query_snapshot->current_revision().value,
+            .priority = 0,
+            .gate_batch_id = std::nullopt,
+        };
+        const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+        if (!enqueued)
+            return std::unexpected(enqueued.error());
+        if (enqueued->empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Durable decompilation request returned no task identity"));
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        auto task_id = enqueued->front().task_id;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        telemetry::Span span{"task_queue.artifact.await", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.function.id", std::string(function_identity));
+        span.attribute("recode.task.id", task_id);
+
+        while (std::chrono::steady_clock::now() < deadline) {
+            // Project close joins the source worker, so cancellation must release this waiter while durable queue work
+            // remains available to another caller or a later project session.
+            if (cancellation.stop_requested()) {
+                span.result("cancelled");
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Stopped waiting for durable function decompilation",
+                                                         "The durable task queue remains intact for a later reader."));
+            }
+            const auto latest = projection_->pinned_snapshot();
+            if (!latest)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Project query became unavailable while awaiting decompilation"));
+            const auto latest_function = latest->function_by_identity(function_identity);
+            if (!latest_function)
+                return std::unexpected(latest_function.error());
+            if (!latest_function->has_value() || latest_function->value().external)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Function changed or disappeared while decompilation was queued"));
+            const auto latest_fingerprint =
+                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(latest_function->value());
+            if (latest_fingerprint != fingerprint)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Function inputs changed while awaiting durable decompilation; retry against the current revision"));
+            const auto task = task_queue_->read_task(task_id);
+            if (!task)
+                return std::unexpected(task.error());
+            if (task->status == "failed" || task->status == "cancelled") {
+                const auto detail = task->last_error.empty() ? task->result_key : task->last_error;
+                const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Durable decompilation did not publish a function artifact",
+                                                     detail);
+                span.fail(error, task->status);
+                return std::unexpected(error);
+            }
+            const auto artifact = dependency_index_->get_artifact(function_identity, fingerprint);
+            if (!artifact)
+                return std::unexpected(artifact.error());
+            if (artifact->has_value() &&
+                (!publish_source_files || task->status == "completed")) {
+                span.result(publish_source_files ? "files_published" : "artifact_published");
+                return std::move(artifact->value());
+            }
+            if (task->status == "completed" || task->status == "superseded") {
+                // A durable no-code completion intentionally has no artifact. Treat its result key as terminal here;
+                // otherwise this waiter would create successor rows forever for an unchanged impossible body range.
+                if (task->status == "completed" && task->result_key.starts_with("no_code:")) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::unsupported,
+                        "This function has no complete instruction inside its imported body range",
+                        "Repair or reanalyze the function body before requesting a native source artifact.");
+                    span.attribute("recode.task.decompilation_outcome", "no_code");
+                    span.result("no_code");
+                    return std::unexpected(error);
+                }
+                // A newer request may arrive after this generation commits but before its waiter observes the
+                // artifact; the index then correctly hides the old result, so join or create the pending successor.
+                const auto successor = task_queue_->enqueue_page(std::span{&request, 1U});
+                if (!successor)
+                    return std::unexpected(successor.error());
+                if (successor->empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Decompilation without a current artifact did not produce a successor task identity"));
+                task_id = successor->front().task_id;
+                if (task_dispatcher_)
+                    task_dispatcher_->wake();
+                continue;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        const auto error = core::Error::make(core::DiagnosticCode::timeout,
+                                             "Timed out while awaiting durable function decompilation",
+                                             "The queued task remains available; retry the read or inspect taskQueue/status.");
+        span.fail(error, "wait_timeout");
+        return std::unexpected(error);
+    }
+
+    /// Persists RPC-ready presentation JSON alongside the matching durable native artifact.
+    /// @param function_identity Stable function ID selected by the current query model.
+    /// @param input_fingerprint Native input fingerprint that must still own the artifact row.
+    /// @param presentation_json Versioned generated source, High-Pcode DTOs, locals, and source mappings.
+    /// @return Success, or a stale-generation/storage diagnostic without changing canonical project state.
+    [[nodiscard]] core::Result<void> cache_presentation_artifact(std::string_view function_identity,
+                                                                   std::string_view input_fingerprint,
+                                                                   std::string_view presentation_json) {
+        if (!dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Project dependency index is unavailable"));
+        return dependency_index_->cache_presentation_artifact(function_identity, input_fingerprint, presentation_json);
+    }
+
+    /// Stores one normalized migration snapshot and commits a compact event that makes it replayable.
+    /// @param snapshot_path Complete provider-neutral NDJSON snapshot produced before project persistence begins.
+    /// @param format_id Stable migration format identity registered by a provider.
+    /// @param source_name Display-safe source Program name.
+    /// @param source_path Canonical file or folder path selected for migration.
+    /// @param source_snapshot_id Provider identity or digest describing the exported source state.
+    /// @param entity_counts_json Compact JSON object mapping normalized entity families to exact counts.
+    /// @param source_metadata_json Provider-neutral source metadata retained for future readers.
+    /// @return Durable revision and measured project storage totals, or a storage/event diagnostic.
+    [[nodiscard]] core::Result<ProjectMigrationCommitSummary> import_migration_snapshot(
+        const std::filesystem::path& snapshot_path, std::string format_id, std::string source_name,
+        std::string source_path, std::string source_snapshot_id, std::string entity_counts_json,
+        std::string source_metadata_json) {
+        std::scoped_lock lock{mutex_};
+        if (state_.status == ProjectStatus::closed || !object_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::project_closed, "Project migration requires an open project session"));
+        telemetry::Span span{"project.migration.commit_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.migration.format_id", format_id);
+        std::ifstream snapshot(snapshot_path, std::ios::binary);
+        if (!snapshot)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::io_failure, "The normalized migration snapshot is not readable",
+                "Verify temporary-file access and retry the migration."));
+        const auto stored = object_store_->write_stream("project-migration", 1U, snapshot);
+        if (!stored) {
+            span.fail(stored.error(), "write_snapshot_object");
+            return std::unexpected(stored.error());
+        }
+        span.attribute("recode.migration.snapshot_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           stored->reference.byte_length, std::numeric_limits<std::int64_t>::max())));
+        span.attribute("recode.migration.snapshot_stored_bytes",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(
+                           stored->stored_byte_length, std::numeric_limits<std::int64_t>::max())));
+        const auto correlation = core::CorrelationId{core::make_identifier("migration", next_operation_++)};
+        const auto event = core::events::project_migration_imported(
+            config_.id, std::move(format_id), std::move(source_name), std::move(source_path),
+            std::move(source_snapshot_id), stored->reference.object_namespace, stored->reference.object_id.value(),
+            stored->reference.schema_version, stored->reference.byte_length, std::move(entity_counts_json),
+            std::move(source_metadata_json), correlation);
+        const auto committed = [&]() -> core::Result<core::contracts::AppendResult> {
+            try {
+                return commit(std::span{&event, 1U}, std::nullopt);
+            } catch (const std::exception& exception) {
+                auto message = std::string{exception.what()};
+                constexpr std::size_t maximum_exception_message_bytes{512U};
+                if (message.size() > maximum_exception_message_bytes)
+                    message.resize(maximum_exception_message_bytes);
+                const auto redact_path = [&message](const std::filesystem::path& path) {
+                    for (const auto& value : {path.string(), path.generic_string()}) {
+                        if (value.empty())
+                            continue;
+                        std::size_t position{};
+                        while ((position = message.find(value, position)) != std::string::npos) {
+                            message.replace(position, value.size(), "<path>");
+                            position += 6U;
+                        }
+                    }
+                };
+                redact_path(snapshot_path);
+                redact_path(std::filesystem::path{source_path});
+                redact_path(config_.directory);
+                telemetry::log_required(
+                    telemetry::Severity::error, "project", "Migration event projection raised an exception",
+                    std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}},
+                               telemetry::Field{"recode.error.exception_type", std::string{typeid(exception).name()}},
+                               telemetry::Field{"recode.error.exception_message", std::move(message)}});
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "A standard exception interrupted migration event projection"));
+            } catch (...) {
+                telemetry::log_required(
+                    telemetry::Severity::error, "project", "Migration event projection raised an unknown exception",
+                    std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}}});
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "An unknown exception interrupted migration event projection"));
+            }
+        }();
+        if (!committed) {
+            span.fail(committed.error(), "commit_migration_event");
+            return std::unexpected(committed.error());
+        }
+
+        std::error_code error;
+        const auto file_size = [&error](const std::filesystem::path& path) -> core::Result<std::uint64_t> {
+            if (!std::filesystem::exists(path, error)) {
+                if (error)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure, "Unable to inspect a project migration output file"));
+                return 0U;
+            }
+            const auto size = std::filesystem::file_size(path, error);
+            if (error)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to measure a project migration output file"));
+            return size;
+        };
+        std::uint64_t projection_bytes{};
+        for (const auto suffix : {"projection.sqlite", "projection.sqlite-wal", "projection.sqlite-shm"}) {
+            const auto size = file_size(config_.directory / suffix);
+            if (!size)
+                return std::unexpected(size.error());
+            projection_bytes += *size;
+        }
+        std::uint64_t object_store_bytes{};
+        for (std::filesystem::recursive_directory_iterator iterator{config_.directory / "objects", error}, end;
+             iterator != end && !error; iterator.increment(error)) {
+            if (iterator->is_regular_file(error) && !error) {
+                const auto size = iterator->file_size(error);
+                if (!error)
+                    object_store_bytes += size;
+            }
+        }
+        if (error) {
+            const auto failure = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to measure the immutable migration object store");
+            span.fail(failure, "measure_object_store");
+            return std::unexpected(failure);
+        }
+        const auto log_bytes = file_size(config_.directory / "events.log");
+        if (!log_bytes)
+            return std::unexpected(log_bytes.error());
+        std::uint64_t project_bytes{};
+        const auto metadata_root = config_.directory.parent_path();
+        for (std::filesystem::recursive_directory_iterator iterator{metadata_root, error}, end;
+             iterator != end && !error; iterator.increment(error)) {
+            if (iterator->is_regular_file(error) && !error) {
+                const auto size = iterator->file_size(error);
+                if (!error)
+                    project_bytes += size;
+            }
+        }
+        if (error) {
+            const auto failure = core::Error::make(
+                core::DiagnosticCode::io_failure, "Unable to measure completed project migration storage");
+            span.fail(failure, "measure_project_size");
+            return std::unexpected(failure);
+        }
+        span.attribute("recode.project.migration.revision", static_cast<std::int64_t>(state_.revision.value));
+        span.attribute("recode.project.migration.events_log_bytes", static_cast<std::int64_t>(*log_bytes));
+        span.attribute("recode.project.migration.projection_bytes", static_cast<std::int64_t>(projection_bytes));
+        span.attribute("recode.project.migration.object_store_bytes", static_cast<std::int64_t>(object_store_bytes));
+        span.attribute("recode.project.migration.project_bytes", static_cast<std::int64_t>(project_bytes));
+        span.result("snapshot_committed");
+        return ProjectMigrationCommitSummary{state_.revision, stored->reference.byte_length,
+                                             stored->stored_byte_length, *log_bytes, projection_bytes,
+                                             object_store_bytes, project_bytes};
     }
 
 private:
+    /// Starts the resumable scanner after recovery; deferred compositions gate admission at the initialization barrier.
+    /// @return Success when the worker thread is created, or a resource diagnostic when the runtime cannot start it.
+    [[nodiscard]] core::Result<void> start_dependency_backfill_worker() {
+        if (dependency_backfill_thread_.joinable())
+            return {};
+        // The scanner outlives project-open and must retain its trace and bounded test-capture state for page-level
+        // diagnostics; without this snapshot its asynchronous spans are detached from the migration operation.
+        const auto parent_context = telemetry::capture_context();
+        try {
+            dependency_backfill_thread_ = std::jthread([this, parent_context](std::stop_token stop) {
+                telemetry::ContextScope context_scope{parent_context};
+                run_dependency_backfill(stop);
+            });
+        } catch (const std::system_error& error) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Unable to start dependency backfill worker",
+                error.what()));
+        }
+        return {};
+    }
+
+    /// Publishes shared headers and opens dependency enumeration after startup analysis has drained.
+    /// @return Whether the resumable backfill may proceed; deferred function workers remain gated until its stable end.
+    [[nodiscard]] bool activate_decompilation_runtime_if_ready() {
+        if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
+            return true;
+        if (!decompilation_activation_requested_.load(std::memory_order_acquire))
+            return false;
+
+        {
+            // Analysis owns this mutex while publishing canonical changes, so a ready check cannot race a commit wave.
+            std::scoped_lock session_lock{mutex_};
+            if (analysis_running_ || state_.status == ProjectStatus::analyzing ||
+                state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
+                return false;
+            // Preserve the same session-then-mailbox lock order used by analysis completion and event callbacks.
+            std::scoped_lock trigger_lock{automatic_analysis_mutex_};
+            if (automatic_analysis_worker_scheduled_ || !automatic_analysis_pending_events_.empty() ||
+                automatic_analysis_full_refresh_required_)
+                return false;
+        }
+        if (config_.publish_decompilation_source_files) {
+            std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+            if (!generated_source_task_publisher_ || !generated_project_headers_publisher_)
+                return false;
+        }
+
+        if (config_.publish_decompilation_source_files &&
+            !generated_project_headers_published_.load(std::memory_order_acquire)) {
+            GeneratedProjectHeadersPublisher publisher;
+            {
+                std::scoped_lock publisher_lock{generated_source_task_publisher_mutex_};
+                publisher = generated_project_headers_publisher_;
+            }
+            if (!publisher)
+                return false;
+            try {
+                const auto published = publisher();
+                if (!published) {
+                    if (!generated_project_headers_failure_reported_.exchange(true, std::memory_order_acq_rel))
+                        telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                                  "Initial generated project headers could not be published",
+                                                  published.error());
+                    return false;
+                }
+                generated_project_headers_failure_reported_.store(false, std::memory_order_release);
+                generated_project_headers_published_.store(true, std::memory_order_release);
+            } catch (const std::exception& error) {
+                if (!generated_project_headers_failure_reported_.exchange(true, std::memory_order_acq_rel)) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::io_failure, "Initial generated project headers could not be published",
+                        error.what());
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                              "Initial generated project headers could not be published", diagnostic);
+                }
+                return false;
+            } catch (...) {
+                if (!generated_project_headers_failure_reported_.exchange(true, std::memory_order_acq_rel)) {
+                    const auto diagnostic = core::Error::make(
+                        core::DiagnosticCode::io_failure, "Initial generated project headers could not be published",
+                        "The source publisher raised an unknown exception.");
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "source",
+                                              "Initial generated project headers could not be published", diagnostic);
+                }
+                return false;
+            }
+        }
+        // Mutation hooks can now enqueue current work, but the durable lane stays paused until the scanner has
+        // admitted every function from this stable project revision. This avoids running stale startup generations.
+        initial_decompilation_backfill_ready_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    /// Opens deferred workers only after every function in the current stable revision has been admitted.
+    /// @return Whether the backfill cursor is complete at the same revision that is still visible under the session lock.
+    [[nodiscard]] bool enable_decompilation_dispatch_after_backfill_if_ready() {
+        if (decompilation_dispatch_enabled_.load(std::memory_order_acquire))
+            return true;
+        if (!initial_decompilation_backfill_ready_.load(std::memory_order_acquire) || !dependency_index_ ||
+            !projection_ || !task_dispatcher_)
+            return false;
+        if (config_.publish_decompilation_source_files &&
+            !generated_project_headers_published_.load(std::memory_order_acquire))
+            return false;
+
+        const auto progress = dependency_index_->backfill_progress();
+        if (!progress || !progress->has_value() || !progress->value().registry_initialized ||
+            progress->value().extractor_version != project_session_detail::dependency_extractor_version ||
+            !progress->value().enumeration_complete)
+            return false;
+        const auto completed_revision = progress->value().project_revision;
+
+        bool enabled{};
+        {
+            // Serialize the stable-revision check with commits so a mutation cannot slip between validation and open.
+            std::scoped_lock session_lock{mutex_};
+            if (analysis_running_ || state_.status == ProjectStatus::analyzing ||
+                state_.status == ProjectStatus::closing || state_.status == ProjectStatus::closed)
+                return false;
+            std::scoped_lock trigger_lock{automatic_analysis_mutex_};
+            if (automatic_analysis_worker_scheduled_ || !automatic_analysis_pending_events_.empty() ||
+                automatic_analysis_full_refresh_required_)
+                return false;
+            const auto snapshot = projection_->pinned_snapshot();
+            if (!snapshot || snapshot->current_revision().value != completed_revision)
+                return false;
+            enabled = !decompilation_dispatch_enabled_.exchange(true, std::memory_order_acq_rel);
+        }
+        if (!enabled)
+            return true;
+
+        task_dispatcher_->enable_dispatch();
+        telemetry::log(telemetry::Severity::info, "task_queue",
+                       "Initial decompilation workers activated after stable dependency backfill",
+                       std::array{telemetry::Field{"recode.program.id", config_.id.value()},
+                                  telemetry::Field{"recode.project.revision",
+                                                   static_cast<std::int64_t>(completed_revision)}});
+        return true;
+    }
+
+    /// Stops and joins the project-owned scanner before closing its SQLite and projection resources.
+    void stop_dependency_backfill_worker() noexcept {
+        if (!dependency_backfill_thread_.joinable())
+            return;
+        dependency_backfill_thread_.request_stop();
+        if (dependency_backfill_thread_.get_id() == std::this_thread::get_id())
+            return;
+        try {
+            dependency_backfill_thread_.join();
+        } catch (...) {
+            telemetry::log(telemetry::Severity::error, "task_queue",
+                           "Dependency backfill worker could not be joined cleanly",
+                           std::array{telemetry::Field{"recode.project.id", config_.id.value()}});
+        }
+    }
+
+    /// Reconciles indexed coverage only after every currently claimable decompilation task is terminal.
+    /// @return Success when coverage is current, or the underlying queue/index diagnostic.
+    [[nodiscard]] core::Result<void> reconcile_dependency_coverage_if_idle() {
+        if (!task_queue_ || !dependency_index_ || !projection_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Dependency coverage providers are unavailable"));
+        const auto counts = task_queue_->counts("decompilation");
+        if (!counts)
+            return std::unexpected(counts.error());
+        if (counts->pending != 0U || counts->running != 0U || counts->retry_wait != 0U)
+            return {};
+        const auto snapshot = projection_->pinned_snapshot();
+        if (!snapshot)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Cannot reconcile dependency coverage without a pinned project query"));
+        return dependency_index_->reconcile_coverage(snapshot->current_revision().value);
+    }
+
+    /// Runs a restart-safe, keyset-paged dependency scan and schedules every page before persisting its cursor.
+    /// @param stop Cooperative project-close signal observed between bounded page operations.
+    void run_dependency_backfill(std::stop_token stop) noexcept {
+        constexpr auto extractor_version = project_session_detail::dependency_extractor_version;
+        constexpr std::size_t page_size{64U};
+        const auto lease_owner = runtime_session_id_ + ":dependency-backfill";
+        const auto wait_briefly = [&] {
+            for (unsigned attempt = 0; attempt < 10U && !stop.stop_requested(); ++attempt)
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        };
+        const auto report_error = [&](std::string_view operation, const core::Error& error) {
+            telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill", operation, error);
+        };
+        std::optional<std::uint64_t> admission_policy_logged_revision;
+
+        while (!stop.stop_requested()) {
+            if (!activate_decompilation_runtime_if_ready()) {
+                wait_briefly();
+                continue;
+            }
+            bool owns_lease{};
+            try {
+                const auto initial_snapshot = projection_->pinned_snapshot();
+                if (!initial_snapshot) {
+                    wait_briefly();
+                    continue;
+                }
+                const auto prior_progress = dependency_index_->backfill_progress();
+                if (!prior_progress)
+                    throw std::runtime_error(prior_progress.error().message);
+                if (prior_progress->has_value() &&
+                    prior_progress->value().extractor_version < extractor_version) {
+                    if (prior_progress->value().extractor_version != 1U || extractor_version != 2U)
+                        throw std::runtime_error("No cached dependency migration is available for this extractor version");
+                    std::uint64_t migrated_artifacts{};
+                    std::uint64_t inserted_dependencies{};
+                    while (!stop.stop_requested()) {
+                        telemetry::Span migration_span{"runtime.dependency_backfill.cached_global_migration_page",
+                                                       telemetry::current_operation_id(),
+                                                       telemetry::SpanKind::internal, "dependency_backfill"};
+                        migration_span.attribute("recode.project.id", config_.id.value());
+                        migration_span.attribute("recode.backfill.migration.page.limit", std::int64_t{64});
+                        const auto migration = dependency_index_->migrate_cached_global_dependencies_page(64U);
+                        if (!migration) {
+                            migration_span.fail(migration.error(), "cached_artifact_migration");
+                            throw std::runtime_error(migration.error().message);
+                        }
+                        migrated_artifacts += migration->artifact_count;
+                        inserted_dependencies += migration->dependency_count;
+                        migration_span.attribute("recode.backfill.migration.artifact_count",
+                                                 static_cast<std::int64_t>(migration->artifact_count));
+                        migration_span.attribute("recode.backfill.migration.dependency_count",
+                                                 static_cast<std::int64_t>(migration->dependency_count));
+                        migration_span.result(migration->complete ? "complete" : "page_committed");
+                        if (migration->complete)
+                            break;
+                    }
+                    if (stop.stop_requested())
+                        break;
+                    telemetry::log(telemetry::Severity::info, "dependency_backfill",
+                                   "Cached global-symbol dependency migration completed without native decompilation",
+                                   std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                              telemetry::Field{"recode.backfill.migration.artifacts",
+                                                               static_cast<std::int64_t>(migrated_artifacts)},
+                                              telemetry::Field{"recode.backfill.migration.dependencies",
+                                                               static_cast<std::int64_t>(inserted_dependencies)}});
+                }
+                auto claimed = dependency_index_->claim_backfill(lease_owner,
+                                                                  initial_snapshot->current_revision().value,
+                                                                  extractor_version);
+                if (!claimed) {
+                    report_error("claim", claimed.error());
+                    wait_briefly();
+                    continue;
+                }
+                owns_lease = *claimed;
+                if (!owns_lease) {
+                    const auto reconciled = reconcile_dependency_coverage_if_idle();
+                    if (!reconciled)
+                        report_error("idle_coverage_reconcile", reconciled.error());
+                    static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
+                    wait_briefly();
+                    continue;
+                }
+                auto active_revision = initial_snapshot->current_revision().value;
+                if (const auto invalidated = dependency_index_->reconcile_coverage(active_revision); !invalidated)
+                    report_error("coverage_invalidate", invalidated.error());
+
+                while (!stop.stop_requested()) {
+                    const auto snapshot = projection_->pinned_snapshot();
+                    if (!snapshot)
+                        throw std::runtime_error("Pinned project query is unavailable");
+                    const auto revision = snapshot->current_revision().value;
+                    const auto renewed = dependency_index_->claim_backfill(lease_owner, revision, extractor_version);
+                    if (!renewed)
+                        throw std::runtime_error(renewed.error().message);
+                    if (!*renewed) {
+                        owns_lease = false;
+                        break;
+                    }
+                    if (revision != active_revision) {
+                        active_revision = revision;
+                        if (const auto invalidated = dependency_index_->reconcile_coverage(active_revision);
+                            !invalidated)
+                            report_error("coverage_invalidate", invalidated.error());
+                    }
+                    const auto progress = dependency_index_->backfill_progress();
+                    if (!progress || !progress->has_value())
+                        throw std::runtime_error(progress ? "Backfill progress disappeared" : progress.error().message);
+                    if (progress->value().project_revision != revision)
+                        continue;
+                    if (progress->value().enumeration_complete) {
+                        const auto reconciled = reconcile_dependency_coverage_if_idle();
+                        if (!reconciled)
+                            report_error("coverage_reconcile", reconciled.error());
+                        static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
+                        owns_lease = false;
+                        break;
+                    }
+
+                    core::contracts::ProjectModelFunctionTextSearchRequest request;
+                    request.limit = page_size;
+                    request.cursor_last_modified_at = progress->value().cursor_last_modified_at;
+                    request.cursor_entity_id = progress->value().cursor_function_identity;
+                    telemetry::Span page_span{"runtime.dependency_backfill.page", telemetry::current_operation_id(),
+                                              telemetry::SpanKind::internal, "dependency_backfill"};
+                    page_span.attribute("recode.project.id", config_.id.value());
+                    page_span.attribute("recode.project.revision", static_cast<std::int64_t>(revision));
+                    page_span.attribute("recode.backfill.page.limit", static_cast<std::int64_t>(page_size));
+                    const auto page = snapshot->project_model_function_text_search_page(request);
+                    if (!page)
+                        throw std::runtime_error(page.error().message);
+                    const bool automatic_decompilation_admission_allowed =
+                        should_queue_initial_decompilation(page->total_count,
+                                                             config_.automatic_decompilation_function_limit);
+                    if (!admission_policy_logged_revision || *admission_policy_logged_revision != revision) {
+                        telemetry::log(telemetry::Severity::info, "dependency_backfill",
+                                       automatic_decompilation_admission_allowed
+                                           ? "Initial project decompilation admission is enabled"
+                                           : "Initial project decompilation admission is deferred by the function limit",
+                                       std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                                  telemetry::Field{"recode.decompilation.function_count",
+                                                                   static_cast<std::int64_t>(page->total_count)},
+                                                  telemetry::Field{"recode.decompilation.automatic_limit",
+                                                                   static_cast<std::int64_t>(
+                                                                       config_.automatic_decompilation_function_limit)},
+                                                  telemetry::Field{"recode.decompilation.initial_admission_allowed",
+                                                                   automatic_decompilation_admission_allowed}});
+                        admission_policy_logged_revision = revision;
+                    }
+
+                    std::vector<std::pair<std::string, std::string>> staged_functions;
+                    staged_functions.reserve(page->rows.size());
+                    std::unordered_map<std::string, std::string> fingerprints_by_identity;
+                    fingerprints_by_identity.reserve(page->rows.size());
+                    for (const auto& row : page->rows) {
+                        if (row.function.external)
+                            continue;
+                        const auto identity = row.function.key.entity.value();
+                        const auto fingerprint = decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(
+                            row.function);
+                        staged_functions.emplace_back(identity, fingerprint);
+                        fingerprints_by_identity.emplace(identity, fingerprint);
+                    }
+                    const auto unresolved = dependency_index_->stage_backfill_functions(lease_owner, staged_functions);
+                    if (!unresolved)
+                        throw std::runtime_error(unresolved.error().message);
+                    // Keep completed, unchanged functions reusable across ordinary project revisions; only changed or
+                    // previously incomplete identities receive a new durable task.
+                    std::vector<task_queue::TaskRequest> requests;
+                    if (automatic_decompilation_admission_allowed) {
+                        requests.reserve(unresolved->size());
+                        for (const auto& identity : *unresolved) {
+                            requests.push_back(task_queue::TaskRequest{
+                                .queue_name = "decompilation",
+                                .task_kind = "decompile_function",
+                                .deduplication_key = identity,
+                                .function_identity = identity,
+                                .payload_json = project_session_detail::serialize_task_options(
+                                    project_session_detail::DurableTaskOptions{
+                                        config_.publish_decompilation_source_files, false}),
+                                .input_fingerprint = fingerprints_by_identity.at(identity),
+                                .requested_revision = revision,
+                                .priority = 20,
+                                .gate_batch_id = std::nullopt,
+                            });
+                        }
+                    }
+                    if (!requests.empty()) {
+                        const auto enqueued = task_queue_->enqueue_page(requests);
+                        if (!enqueued)
+                            throw std::runtime_error(enqueued.error().message);
+                        if (task_dispatcher_)
+                            task_dispatcher_->wake();
+                    }
+
+                    const bool enumeration_complete = page->rows.size() < page_size;
+                    std::optional<std::uint64_t> cursor_timestamp;
+                    std::string cursor_identity;
+                    if (!page->rows.empty()) {
+                        cursor_timestamp = page->rows.back().last_modified_at;
+                        cursor_identity = page->rows.back().function.key.entity.value();
+                    }
+                    if (const auto advanced = dependency_index_->advance_backfill(
+                            lease_owner, cursor_timestamp, cursor_identity, enumeration_complete);
+                        !advanced)
+                        throw std::runtime_error(advanced.error().message);
+                    page_span.attribute("recode.backfill.page.total_functions",
+                                        static_cast<std::int64_t>(page->total_count));
+                    page_span.attribute("recode.backfill.page.automatic_admission_allowed",
+                                        automatic_decompilation_admission_allowed);
+                    page_span.attribute("recode.backfill.page.returned_functions",
+                                        static_cast<std::int64_t>(page->rows.size()));
+                    page_span.attribute("recode.backfill.page.enqueued_functions",
+                                        static_cast<std::int64_t>(requests.size()));
+                    page_span.result(enumeration_complete ? "enumeration_complete" : "advanced");
+                    if (enumeration_complete) {
+                        static_cast<void>(enable_decompilation_dispatch_after_backfill_if_ready());
+                        owns_lease = false;
+                        const auto reconciled = reconcile_dependency_coverage_if_idle();
+                        if (!reconciled)
+                            report_error("coverage_reconcile", reconciled.error());
+                        break;
+                    }
+                }
+            } catch (const std::exception& error) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Dependency backfill page could not be committed and will be retried", error.what());
+                telemetry::Span failure_span{"runtime.dependency_backfill.failure", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "dependency_backfill"};
+                failure_span.attribute("recode.project.id", config_.id.value());
+                failure_span.fail(error.what());
+                report_error("page", diagnostic);
+                if (owns_lease)
+                    static_cast<void>(dependency_index_->release_backfill(lease_owner));
+                owns_lease = false;
+            } catch (...) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Dependency backfill failed with an unknown runtime error");
+                telemetry::Span failure_span{"runtime.dependency_backfill.failure", telemetry::current_operation_id(),
+                                             telemetry::SpanKind::internal, "dependency_backfill"};
+                failure_span.attribute("recode.project.id", config_.id.value());
+                failure_span.fail(diagnostic.message);
+                report_error("page", diagnostic);
+                if (owns_lease)
+                    static_cast<void>(dependency_index_->release_backfill(lease_owner));
+                owns_lease = false;
+            }
+            if (stop.stop_requested() && owns_lease)
+                static_cast<void>(dependency_index_->release_backfill(lease_owner));
+            wait_briefly();
+        }
+    }
+
+    /// Admits one bounded page of indexed dependents and durably continues from its stable cursor.
+    /// @param task Durable fan-out row claimed by the shared decompilation dispatcher.
+    /// @param stop Cooperative dispatcher shutdown signal checked before SQLite or queue work.
+    /// @return One compact task result after the function page and successor page are durable.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_dependency_fanout_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        telemetry::Span span{"task_queue.dependency_fanout", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        constexpr std::uint32_t page_limit{500U};
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Dependency fan-out stopped before its next bounded page"));
+        const auto fanout = project_session_detail::parse_dependency_fanout_task(task.payload_json);
+        if (!fanout || task.task_kind != "dependency_fanout" || task.function_identity.size() != 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "Dependency fan-out queue received an unsupported payload"));
+        if (!task_queue_ || !dependency_index_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Dependency fan-out providers are unavailable"));
+        const auto backfill = dependency_index_->backfill_progress();
+        if (!backfill)
+            return std::unexpected(backfill.error());
+        if (!backfill->has_value() ||
+            backfill->value().extractor_version < project_session_detail::dependency_extractor_version)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Dependency fan-out is waiting for the reverse dependency index migration"));
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "No immutable project query is available for dependency fan-out"));
+        const auto page = dependency_index_->query_dependents(fanout->key, fanout->cursor, page_limit);
+        if (!page)
+            return std::unexpected(page.error());
+        if (page->indexed_revision > query->current_revision().value)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Dependency index is newer than the visible project revision"));
+        if (fanout->options.publish_generated_source || config_.publish_decompilation_source_files) {
+            GeneratedSourceFunctionInvalidator invalidator;
+            {
+                std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                invalidator = generated_source_function_invalidator_;
+            }
+            if (invalidator && !page->function_identities.empty())
+                invalidator(page->function_identities);
+        }
+        if (const auto marked = dependency_index_->mark_functions_pending(page->function_identities); !marked)
+            return std::unexpected(marked.error());
+
+        std::vector<task_queue::TaskRequest> requests;
+        requests.reserve(page->function_identities.size() + (page->next_cursor ? 1U : 0U));
+        const auto options_json = project_session_detail::serialize_task_options(fanout->options);
+        for (const auto& function_identity : page->function_identities) {
+            requests.push_back(task_queue::TaskRequest{
+                .queue_name = "decompilation",
+                .task_kind = "decompile_function",
+                .deduplication_key = function_identity,
+                .function_identity = function_identity,
+                .payload_json = options_json,
+                .input_fingerprint = "",
+                .requested_revision = query->current_revision().value,
+                .priority = fanout->priority,
+                .gate_batch_id = std::nullopt,
+            });
+        }
+        if (page->next_cursor) {
+            requests.push_back(task_queue::TaskRequest{
+                .queue_name = "decompilation",
+                .task_kind = "dependency_fanout",
+                .deduplication_key = task.deduplication_key,
+                .function_identity = "",
+                .payload_json = project_session_detail::serialize_dependency_fanout_task(
+                    project_session_detail::DependencyFanoutTask{fanout->key, *page->next_cursor, fanout->options,
+                                                                 fanout->priority}),
+                .input_fingerprint = "",
+                .requested_revision = query->current_revision().value,
+                .priority = fanout->priority,
+                .gate_batch_id = std::nullopt,
+            });
+        }
+        if (!requests.empty()) {
+            // Function rows and the continuation share one SQLite queue transaction, so restart recovery never loses
+            // a page cursor after admitting its dependent function work.
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return std::unexpected(enqueued.error());
+            if (task_dispatcher_)
+                task_dispatcher_->wake();
+        }
+        span.attribute("recode.task_queue.dependency_fanout.page_limit", static_cast<std::int64_t>(page_limit));
+        span.attribute("recode.task_queue.dependency_fanout.functions_enqueued",
+                       static_cast<std::int64_t>(page->function_identities.size()));
+        span.attribute("recode.task_queue.dependency_fanout.has_next_page", page->next_cursor.has_value());
+        span.attribute("recode.task_queue.dependency_fanout.indexed_revision",
+                       static_cast<std::int64_t>(page->indexed_revision));
+        span.result(page->next_cursor ? "page_advanced" : "complete");
+        return task_queue::TaskHandlerResult{
+            page->next_cursor ? "dependency_fanout_page_admitted" : "dependency_fanout_complete", false};
+    }
+
+    /// Runs one revision-pinned decompilation and keeps configured tasks leased through function-file publication.
+    /// @param task Durable row whose function identity and generation were claimed by the queue.
+    /// @param stop Cooperative dispatcher shutdown signal checked before and after the synchronous native call.
+    /// @return Compact task result, including whether artifact/file publication already recorded terminal queue state.
+    [[nodiscard]] core::Result<task_queue::TaskHandlerResult>
+    execute_durable_task(const task_queue::TaskRecord& task, std::stop_token stop) {
+        if (task.task_kind == "dependency_fanout")
+            return execute_dependency_fanout_task(task, stop);
+        telemetry::Span span{"task_queue.decompile_function", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "decompiler"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.task.id", task.task_id);
+        span.attribute("recode.function.id", task.function_identity);
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Decompilation stopped before native work began"));
+        const auto task_options = project_session_detail::parse_task_options(task.payload_json);
+        if (task.task_kind != "decompile_function" || task.function_identity.empty() || !task_options)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "The decompilation queue received an unsupported task payload"));
+        const bool publish_source_files =
+            task_options->publish_generated_source || config_.publish_decompilation_source_files;
+        if (!decompiler_ || !decoder_ || !dependency_index_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Decompiler runtime providers are unavailable",
+                "Reopen the project after restoring its language and binary providers."));
+
+        const auto query_snapshot = projection_->pinned_snapshot();
+        if (!query_snapshot)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "No immutable project query is available for durable decompilation"));
+        const auto selected = query_snapshot->function_by_identity(task.function_identity);
+        if (!selected)
+            return std::unexpected(selected.error());
+        if (!selected->has_value() || selected->value().external) {
+            if (const auto removed = dependency_index_->mark_function_removed(task.function_identity); !removed)
+                return std::unexpected(removed.error());
+            span.result("obsolete_function");
+            return task_queue::TaskHandlerResult{"obsolete:function_unavailable", false};
+        }
+
+        const auto& selected_function = selected->value();
+        const auto selected_ranges = selected_function.body.ranges();
+        const bool migrated_one_byte_body = selected_function.analysis_status == "migrated" &&
+                                            selected_ranges.size() == 1U &&
+                                            selected_ranges.front().start == selected_function.key.entry &&
+                                            selected_ranges.front().end == selected_function.key.entry;
+        if (migrated_one_byte_body && !query_snapshot->instruction_at(selected_function.key.entry)) {
+            // GZF keeps executable bytes even when Ghidra saved no listing row; admit a one-byte instruction such as
+            // RET, and classify only opcodes whose decoded length cannot fit the authoritative imported body.
+            bool decoded_instruction_exceeds_body{};
+            if (decompiler_memory_ && architecture_ && architecture_->language_id.starts_with("x86:LE:")) {
+                const auto region = decompiler_memory_->region_at(selected_function.key.entry);
+                if (region && region->range.end.space == selected_function.key.entry.space &&
+                    region->range.end.offset >= selected_function.key.entry.offset) {
+                    const auto available = region->range.end.offset - selected_function.key.entry.offset + 1U;
+                    const auto decode_size = static_cast<std::size_t>(std::min<std::uint64_t>(available, 15U));
+                    const auto bytes = decompiler_memory_->read(selected_function.key.entry, decode_size);
+                    if (bytes && !bytes->empty()) {
+                        core::ProcessorContext context;
+                        if (architecture_->language_id == "x86:LE:64:default")
+                            context = decompiler_service::x86_64_processor_context();
+                        else if (architecture_->language_id == "x86:LE:32:default")
+                            context = core::ProcessorContext{{{"addrsize", 1}, {"opsize", 1},
+                                                              {"rexprefix", 0}, {"longMode", 0}}};
+                        const core::contracts::DecodeRequest request{selected_function.key.entry, *bytes,
+                                                                     std::move(context)};
+                        const auto decoded = decoder_->decode(request);
+                        decoded_instruction_exceeds_body = decoded && decoded->length > 1U;
+                    }
+                }
+            }
+            if (decoded_instruction_exceeds_body) {
+                constexpr std::string_view no_code_result{"no_code:instruction_exceeds_function_body"};
+                const auto completed = dependency_index_->complete_no_code_task(
+                    static_cast<std::uint64_t>(task.task_id), task.function_identity,
+                    task.input_fingerprint,
+                    decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected_function),
+                    query_snapshot->current_revision().value, task.lease_owner, no_code_result);
+                if (!completed)
+                    return std::unexpected(completed.error());
+                const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
+                                         ? std::string_view{"no_code"}
+                                         : std::string_view{"superseded"};
+                span.attribute("recode.task.decompilation_outcome", "instruction_exceeds_function_body");
+                span.result(outcome);
+                return task_queue::TaskHandlerResult{
+                    std::string{*completed == decompilation_index::ArtifactPublicationStatus::published
+                                    ? no_code_result
+                                    : std::string_view{"superseded"}},
+                    true};
+            }
+        }
+
+        const auto publish_source_and_complete = [&](const decompilation_index::FunctionArtifactEnvelope& artifact)
+            -> core::Result<task_queue::TaskHandlerResult> {
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Source publication stopped before writing generated files"));
+            GeneratedSourceTaskPublisher publisher;
+            {
+                std::scoped_lock lock{generated_source_task_publisher_mutex_};
+                publisher = generated_source_task_publisher_;
+            }
+            if (!publisher)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Generated-source task publisher is not registered for this project",
+                    "Open the project through the backend source service before dispatching source-output tasks."));
+            const auto output = publisher(selected->value(), artifact);
+            if (!output)
+                return std::unexpected(output.error());
+            if (stop.stop_requested())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                         "Source publication stopped before queue completion"));
+            // The queue row already carries function_identity; keep the result key bounded independently of that ID.
+            const auto result_key = "source:" + std::to_string(task.task_id);
+            const auto completed = dependency_index_->complete_after_output_publication(
+                static_cast<std::uint64_t>(task.task_id), task.function_identity, task.lease_owner, result_key);
+            if (!completed)
+                return std::unexpected(completed.error());
+            const auto outcome = *completed == decompilation_index::ArtifactPublicationStatus::published
+                                     ? std::string_view{"source_published"}
+                                     : std::string_view{"superseded"};
+            span.attribute("recode.source.task_output_published", *completed ==
+                                                                         decompilation_index::ArtifactPublicationStatus::published);
+            span.result(outcome);
+            return task_queue::TaskHandlerResult{std::string(outcome), true};
+        };
+
+        if (publish_source_files && !task_options->force_native_decompilation) {
+            const auto existing = dependency_index_->get_artifact(
+                task.function_identity,
+                decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected->value()));
+            if (!existing)
+                return std::unexpected(existing.error());
+            if (existing->has_value()) {
+                const auto authorization = dependency_index_->authorize_output_publication(
+                    static_cast<std::uint64_t>(task.task_id), task.function_identity, task.lease_owner);
+                if (!authorization)
+                    return std::unexpected(authorization.error());
+                if (*authorization == decompilation_index::ArtifactPublicationStatus::superseded) {
+                    span.result("superseded");
+                    return task_queue::TaskHandlerResult{"superseded", true};
+                }
+                auto published = publish_source_and_complete(existing->value());
+                // An older durable envelope may not contain enough builder provenance to create editor files. In
+                // that case this same leased task upgrades the artifact with a fresh native result before retrying.
+                if (published || published.error().code != core::DiagnosticCode::unsupported)
+                    return published;
+            }
+        }
+
+        core::contracts::DecompileRequest request;
+        request.function = selected->value();
+        request.read_revision = query_snapshot->current_revision();
+        request.providers = core::contracts::ProviderContext{
+            std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
+            decompiler_memory_ ? decompiler_memory_ : image_, query_snapshot, architecture_};
+        const auto native_result = decompiler_->decompile_now(request);
+        if (stop.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Durable decompilation was stopped before publication"));
+        if (!native_result)
+            return std::unexpected(native_result.error());
+        if (native_result->status != core::DecompilationStatus::complete) {
+            const auto status_name = native_result->status == core::DecompilationStatus::timeout
+                                         ? std::string_view{"timeout"}
+                                         : native_result->status == core::DecompilationStatus::cancelled
+                                               ? std::string_view{"cancelled"}
+                                               : std::string_view{"failed"};
+            auto message = "Native decompilation returned " + std::string{status_name} +
+                           " without a complete durable artifact";
+            std::size_t diagnostic_count{};
+            for (const auto& diagnostic : native_result->diagnostics) {
+                if (diagnostic.message.empty())
+                    continue;
+                // Keep the durable task's retry history useful without copying unbounded provider output into SQLite.
+                if (diagnostic_count == 0U)
+                    message += ": ";
+                else
+                    message += "; ";
+                constexpr std::size_t diagnostic_message_limit{192U};
+                message.append(diagnostic.message.substr(0U, diagnostic_message_limit));
+                if (diagnostic.message.size() > diagnostic_message_limit)
+                    message += "...";
+                if (++diagnostic_count == 2U)
+                    break;
+            }
+            span.attribute("recode.decompiler.native_status", status_name);
+            span.attribute("recode.decompiler.diagnostic_count",
+                           static_cast<std::int64_t>(native_result->diagnostics.size()));
+            const auto code = native_result->status == core::DecompilationStatus::timeout
+                                  ? core::DiagnosticCode::timeout
+                                  : native_result->status == core::DecompilationStatus::cancelled
+                                        ? core::DiagnosticCode::cancelled
+                                        : core::DiagnosticCode::resource_unavailable;
+            const auto error = core::Error::make(code, std::move(message),
+                                                 "The durable queue will retry the function using bounded backoff.");
+            span.fail(error, "incomplete_native_result");
+            return std::unexpected(error);
+        }
+
+        const auto snapshot = decompilation_index::DecompilationSnapshotBuilder::build(
+            selected->value(), *native_result, *query_snapshot, static_cast<std::uint64_t>(task.task_id));
+        if (!snapshot)
+            return std::unexpected(snapshot.error());
+        if (publish_source_files) {
+            const auto publication = dependency_index_->publish_before_output_completion(
+                snapshot->artifact, snapshot->dependencies, task.lease_owner);
+            if (!publication)
+                return std::unexpected(publication.error());
+            if (*publication == decompilation_index::ArtifactPublicationStatus::superseded) {
+                span.result("superseded");
+                return task_queue::TaskHandlerResult{"superseded", true};
+            }
+            auto published = publish_source_and_complete(snapshot->artifact);
+            if (!published)
+                return std::unexpected(published.error());
+            if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)
+                telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
+                                          "Dependency coverage could not be reconciled after artifact publication",
+                                          reconciled.error());
+            span.attribute("recode.dependency.count",
+                           static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
+            span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
+            return published;
+        }
+
+        const auto publication = dependency_index_->publish_and_complete(
+            snapshot->artifact, snapshot->dependencies, task.lease_owner);
+        if (!publication)
+            return std::unexpected(publication.error());
+        if (const auto reconciled = reconcile_dependency_coverage_if_idle(); !reconciled)
+            telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill",
+                                      "Dependency coverage could not be reconciled after artifact publication",
+                                      reconciled.error());
+        const auto outcome = *publication == decompilation_index::ArtifactPublicationStatus::published
+                                 ? "published"
+                                 : "superseded";
+        span.attribute("recode.dependency.count", static_cast<std::int64_t>(snapshot->dependencies.dependencies.size()));
+        span.attribute("recode.artifact.input_revision", static_cast<std::int64_t>(snapshot->artifact.project_revision));
+        span.result(outcome);
+        return task_queue::TaskHandlerResult{outcome, true};
+    }
+
     /// Replaces snapshot variables whose storage start is superseded by a source-selected local type.
     /// @param function Immutable function snapshot copied for one decompilation request.
     /// @param overrides Process-local local-variable descriptions derived from the selected source symbol. The function
@@ -303,239 +2168,37 @@ private:
         }
     }
 
-    /// Wraps every typed/combined publication so callers receive one structured commit outcome in addition to the
-    /// inner span's detailed validation events, including publication paths initiated outside analysis runs.
-    /// @param ordinary_drafts Compatibility or native event drafts in this atomic publication.
-    /// @param input_events Typed hypothesis records, recipes, activations, withdrawals, and producer replacements.
-    /// @param expected Optional project revision that the publication must still match.
-    /// @param correlation Optional operation identity shared by the event envelopes.
-    /// @return New project revision or the exact preflight/append/projection diagnostic.
-    /// @pre The caller owns mutex_ so state and durable publication remain serialized.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch_locked(std::span<const core::events::EventDraft> ordinary_drafts,
-                                  std::span<const core::events::HypothesisEvent> input_events,
-                                  std::optional<core::Revision> expected,
-                                  std::optional<core::CorrelationId> correlation) {
-        telemetry::Span span{"project.hypothesis.publication", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "hypothesis"};
-        const auto read_revision = state_.revision;
-        span.attribute("recode.program.id", config_.id.value());
-        span.attribute("recode.project.read_revision", static_cast<std::int64_t>(read_revision.value));
-        span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));
-        span.attribute("recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size()));
-        if (expected)
-            span.attribute("recode.project.expected_revision", static_cast<std::int64_t>(expected->value));
-        if (correlation)
-            span.attribute("recode.correlation.id", correlation->value());
-        telemetry::log(
-            telemetry::Severity::debug, "hypothesis", "Hypothesis publication preflight started",
-            std::array{
-                telemetry::Field{"recode.program.id", config_.id.value()},
-                telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
-                telemetry::Field{"recode.project.expected_revision",
-                                 static_cast<std::int64_t>(expected ? expected->value : 0U)},
-                telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
-                telemetry::Field{"recode.event.ordinary_input_count",
-                                 static_cast<std::int64_t>(ordinary_drafts.size())},
-                telemetry::Field{"recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size())},
-                telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}}});
-        auto result = publish_analysis_batch_locked_impl(ordinary_drafts, input_events, expected, correlation);
-        if (!result) {
-            const auto& error = result.error();
-            const bool recoverable = error.code == core::DiagnosticCode::invalid_argument ||
-                                     error.code == core::DiagnosticCode::resource_mismatch ||
-                                     error.code == core::DiagnosticCode::conflict ||
-                                     error.code == core::DiagnosticCode::project_closed;
-            span.fail("Hypothesis publication did not commit");
-            span.attribute("recode.error.code", static_cast<std::int64_t>(error.code));
-            telemetry::log(
-                recoverable ? telemetry::Severity::warning : telemetry::Severity::error, "hypothesis",
-                "Hypothesis publication failed before a revision was returned",
-                std::array{
-                    telemetry::Field{"recode.program.id", config_.id.value()},
-                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state_.revision.value)},
-                    telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
-                    telemetry::Field{"recode.project.expected_revision",
-                                     static_cast<std::int64_t>(expected ? expected->value : 0U)},
-                    telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
-                    telemetry::Field{"recode.event.ordinary_input_count",
-                                     static_cast<std::int64_t>(ordinary_drafts.size())},
-                    telemetry::Field{"recode.event.hypothesis_input_count",
-                                     static_cast<std::int64_t>(input_events.size())},
-                    telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}},
-                    telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
-                    telemetry::Field{"recode.error.message", error.message.substr(0U, 512U)},
-                    telemetry::Field{"recode.error.remediation", error.remediation.substr(0U, 512U)}});
-            return std::unexpected(error);
-        }
-        span.attribute("recode.project.committed_revision", static_cast<std::int64_t>(result->value));
-        span.result("committed");
-        telemetry::log(
-            telemetry::Severity::info, "hypothesis", "Hypothesis publication committed atomically",
-            std::array{
-                telemetry::Field{"recode.program.id", config_.id.value()},
-                telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
-                telemetry::Field{"recode.project.expected_revision",
-                                 static_cast<std::int64_t>(expected ? expected->value : 0U)},
-                telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
-                telemetry::Field{"recode.project.committed_revision", static_cast<std::int64_t>(result->value)},
-                telemetry::Field{"recode.event.ordinary_input_count",
-                                 static_cast<std::int64_t>(ordinary_drafts.size())},
-                telemetry::Field{"recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size())},
-                telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}}});
-        return *result;
-    }
-
-    /// Validates and commits one mixed analysis result while the owning session mutation lock is already held.
-    /// @param ordinary_drafts Compatibility or native event drafts that belong to the same completed analysis result.
-    /// @param input_events Typed hypothesis records, recipes, assertions, withdrawals, and completed producer sets.
-    /// @param expected Expected project revision for optimistic concurrency and producer read validation.
-    /// @param correlation Optional operation identity shared by ordinary and typed event envelopes; absent means a
-    /// fresh local publication identity is allocated.
-    /// @return Revision committed for the whole result, or an error before any event in the batch is appended.
-    /// @pre The caller owns mutex_; this avoids recursively locking when AnalysisCoordinator already owns the lane.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch_locked_impl(std::span<const core::events::EventDraft> ordinary_drafts,
-                                       std::span<const core::events::HypothesisEvent> input_events,
-                                       std::optional<core::Revision> expected,
-                                       std::optional<core::CorrelationId> correlation) {
-        telemetry::Span span{"project.analysis_result_publish", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));
-        span.attribute("recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size()));
-        if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing) {
-            span.fail("Project is closed");
-            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
-                                                     "Project is closed or closing"));
-        }
-        if (ordinary_drafts.empty() && input_events.empty()) {
-            span.result("rejected");
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "An analysis publication batch cannot be empty"));
-        }
-
-        const auto event_correlation =
-            correlation ? *correlation : core::CorrelationId{core::make_identifier("hypothesis", next_operation_++)};
-        const auto existing_hypothesis_view = projection_->hypothesis_query();
-        std::vector<core::events::HypothesisEvent> events(input_events.begin(), input_events.end());
-        std::set<std::pair<std::string, std::string>> producer_scopes;
-        bool contains_producer_publication{};
-        for (const auto& event : events) {
-            const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
-            if (publication == nullptr)
-                continue;
-            contains_producer_publication = true;
-            const auto key = std::pair{publication->producer_id, publication->scope.value()};
-            if (publication->producer_id.empty() || publication->producer_version.empty() ||
-                publication->scope.value().empty() || publication->read_set_fingerprint.empty() ||
-                !producer_scopes.insert(key).second) {
-                span.fail("Producer publication batch has an incomplete or duplicate scope identity");
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "A batch may contain one complete producer publication per non-empty producer/scope key"));
-            }
-        }
-        if (contains_producer_publication && (!expected || *expected != existing_hypothesis_view->revision())) {
-            span.fail("Producer publication was not pinned to the read revision");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_mismatch,
-                "A completed producer replacement must pin its commit to the revision used for publication",
-                "Rerun or revalidate the producer against the latest hypothesis snapshot, then pass that revision."));
-        }
-
-        // A completed producer replaces its whole scoped output set; mirror omitted outputs as withdrawals before
-        // previewing the exact transition so old support remains active if the replacement is rejected.
-        if (contains_producer_publication) {
-            std::vector<core::events::HypothesisEvent> lifecycle_events;
-            lifecycle_events.reserve(events.size());
-            for (const auto& event : events) {
-                const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
-                if (publication == nullptr) {
-                    lifecycle_events.push_back(event);
-                    continue;
-                }
-                std::set<std::pair<core::DerivationId, core::SupportActivationId>> retained_outputs;
-                for (const auto& activation : publication->activations)
-                    retained_outputs.emplace(activation.derivation_id, activation.activation_id);
-                const auto previous_outputs = existing_hypothesis_view->producer_publication_activations(
-                    publication->producer_id, publication->scope);
-                lifecycle_events.push_back(event);
-                for (const auto& [derivation_id, activation_id] : previous_outputs)
-                    if (!retained_outputs.contains({derivation_id, activation_id}))
-                        lifecycle_events.emplace_back(core::events::HypothesisSupportWithdrawal{activation_id});
-            }
-            events = std::move(lifecycle_events);
-        }
-
-        // The projection's copy-on-write reducer validates payloads, ownership, derivations, and support transitions
-        // on a private state. This keeps malformed typed events out of the append-only history.
-        const auto preview = projection_->preview_hypothesis_events(events);
-        if (!preview) {
-            span.fail("Hypothesis publication failed staged registry validation");
-            return std::unexpected(preview.error());
-        }
-
-        std::vector<core::events::EventDraft> drafts;
-        drafts.reserve(ordinary_drafts.size() + events.size());
-        drafts.insert(drafts.end(), ordinary_drafts.begin(), ordinary_drafts.end());
-        for (const auto& event : events) {
-            auto draft = std::visit(
-                [&](const auto& value) -> core::Result<core::events::EventDraft> {
-                    using EventType = std::remove_cvref_t<decltype(value)>;
-                    if constexpr (std::is_same_v<EventType, core::HypothesisRecord>)
-                        return core::events::hypothesis_recorded(config_.id, value, event_correlation);
-                    else if constexpr (std::is_same_v<EventType, core::DerivationRecord>)
-                        return core::events::derivation_recorded(config_.id, value, event_correlation);
-                    else if constexpr (std::is_same_v<EventType, core::events::HypothesisSupportActivation>)
-                        return core::events::support_activated(config_.id, value.derivation_id, value.activation_id,
-                                                               event_correlation);
-                    else if constexpr (std::is_same_v<EventType, core::events::HypothesisProducerPublicationSet>)
-                        return core::events::producer_publication_set_recorded(config_.id, value, event_correlation,
-                                                                               value.producer_id);
-                    else
-                        return core::events::support_withdrawn(config_.id, value.activation_id, event_correlation);
-                },
-                event);
-            if (!draft) {
-                span.fail("Hypothesis event validation failed");
-                return std::unexpected(draft.error());
-            }
-            drafts.push_back(std::move(*draft));
-        }
-
-        auto committed = commit(drafts, expected);
-        if (!committed) {
-            span.fail("Hypothesis event batch commit failed");
-            return std::unexpected(committed.error());
-        }
-        span.attribute("recode.event.committed_hypothesis_count", static_cast<std::int64_t>(events.size()));
-        span.result("ok");
-        return committed->committed_revision;
+    /// Returns the immutable project decoder for read-only operations that may run beside a pinned SQLite query.
+    /// @return Shared decoder while the session accepts reads, or empty after close begins.
+    /// The atomic handle is published after primary loading and revoked when close begins, so these reads never take
+    /// the session mutex that analysis needs while committing SQLite-backed projections.
+    [[nodiscard]] std::shared_ptr<sleigh_service::SleighService> decoder_for_read() const noexcept {
+        return decoder_read_handle_.load(std::memory_order_acquire);
     }
 
 public:
+    /// Reads bounded immutable PE bytes without acquiring the project mutex held across analysis commits.
+    /// @param address Starting preferred-image address supplied by a bounded listing page.
+    /// @param size Number of bytes requested; listing pages keep this at or below 512.
+    /// @return Exact bytes from the retained primary image, or a checked lifecycle/range diagnostic.
+    [[nodiscard]] core::Result<core::Bytes> read_primary_image(core::Address address, std::size_t size) const {
+        const auto image = image_read_handle_.load(std::memory_order_acquire);
+        if (!image)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Primary image bytes are unavailable"));
+        return image->read(address, size);
+    }
 
-
-
-
-
-
-
-private:
-
-public:
-    /// Persists a complete candidate decompilation's High CFG and DFG as exact-owner hypotheses.
-    /// @param candidate_id Supported function-body candidate that owns the graph-local node IDs.
-    /// @param decompilation Completed native result carrying that exact candidate identity.
-    /// @param expected Expected project revision for the atomic graph/support publication.
-    /// @return Graph IDs, extracted condition IDs, their shared export fingerprint, and committed revision.
+    /// Decodes one instruction using the project-scoped decoder.
+    /// @param request Address and bytes supplied to the project decoder.
+    /// @return Decoded instruction or a diagnostic when the decoder is unavailable or rejects the input.
     [[nodiscard]] core::Result<core::DecodedInstruction>
     decode_instruction(const core::contracts::DecodeRequest& request) const {
-        std::scoped_lock lock(mutex_);
-        if (state_.status == ProjectStatus::closed || !decoder_)
+        const auto decoder = decoder_for_read();
+        if (!decoder)
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::resource_unavailable, "Sleigh decoder is not initialized"));
-        return decoder_->decode(request);
+        return decoder->decode(request);
     }
 
     /// Returns the processor register name for a project decoder storage range.
@@ -544,10 +2207,20 @@ public:
     /// @param size Register storage width in bytes.
     [[nodiscard]] std::string register_name(std::string_view space_name, std::uint64_t offset,
                                             std::uint32_t size) const {
+        const auto decoder = decoder_for_read();
+        if (!decoder)
+            return {};
+        return decoder->register_name(space_name, offset, size);
+    }
+
+    /// Resolves one named processor register to its exact address-space storage.
+    /// @param name Processor register name declared by the active Sleigh specification.
+    /// @return Exact register bank and byte range, or no value when the register is unknown.
+    [[nodiscard]] std::optional<core::StorageLocation> register_storage(std::string_view name) const {
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed || !decoder_)
-            return {};
-        return decoder_->register_name(space_name, offset, size);
+            return std::nullopt;
+        return decoder_->register_storage(name);
     }
 
     /// Commits a complete canonical data-type snapshot through the event log.
@@ -565,9 +2238,10 @@ public:
         const auto current_type = projection_->data_type(type.id);
         type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
         type.name = requested_name;
+        auto refresh_keys = project_session_detail::type_refresh_keys(current_type ? &*current_type : nullptr, &type);
         const auto correlation = core::CorrelationId{core::make_identifier("type", next_operation_++)};
         const auto event = core::events::type_state_changed(config_.id, type, correlation);
-        const auto committed = commit(std::span{&event, 1}, expected);
+        const auto committed = commit(std::span{&event, 1}, expected, std::move(refresh_keys));
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;
@@ -589,6 +2263,7 @@ public:
         const auto current_type = projection_->data_type(type.id);
         type.revision = current_type ? current_type->revision + 1 : state_.revision.value + 1;
         type.name = requested_name;
+        auto refresh_keys = project_session_detail::type_refresh_keys(current_type ? &*current_type : nullptr, &type);
         if (file) {
             const auto current_file = projection_->data_type_files();
             const auto existing =
@@ -599,7 +2274,7 @@ public:
         events.push_back(core::events::type_state_changed(config_.id, type, correlation));
         if (file)
             events.push_back(core::events::type_file_state_changed(config_.id, *file, correlation));
-        const auto committed = commit(events, expected);
+        const auto committed = commit(events, expected, std::move(refresh_keys));
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;
@@ -630,9 +2305,11 @@ public:
         std::scoped_lock lock(mutex_);
         if (state_.status == ProjectStatus::closed)
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
+        const auto current_type = projection_->data_type(type_id);
+        auto refresh_keys = project_session_detail::type_refresh_keys(current_type ? &*current_type : nullptr, nullptr);
         const auto correlation = core::CorrelationId{core::make_identifier("type-remove", next_operation_++)};
         const auto event = core::events::type_removed(config_.id, std::move(type_id), correlation);
-        const auto committed = commit(std::span{&event, 1}, expected);
+        const auto committed = commit(std::span{&event, 1}, expected, std::move(refresh_keys));
         if (!committed)
             return std::unexpected(committed.error());
         return committed->committed_revision;
@@ -664,16 +2341,107 @@ public:
         // Event drafts must pass through this session's coordinator so revision updates stay serialized.
         const auto commit_callback = [this](std::span<const core::events::EventDraft> drafts,
                                             std::optional<core::Revision> expected) {
-            return commit(drafts, expected);
+            return commit_chunked(drafts, expected);
         };
         // Entry/export bodies use the decoder callback after the loader installs the project's Sleigh instance.
         const auto decode_entry_callback = [this](core::Address entry, const core::CorrelationId& correlation,
                                                   std::optional<core::Address> upper_bound) {
             return decode_entry(entry, correlation, upper_bound);
         };
-        return project_loading::PrimaryBinaryLoader::load(config_, state_, next_operation_, loader_, workers_, image_,
-                                                          decoder_, decompiler_, architecture_, projection_, span,
-                                                          commit_callback, decode_entry_callback);
+        auto loaded = project_loading::PrimaryBinaryLoader::load(
+            config_, state_, next_operation_, loader_, image_, decoder_, decompiler_, architecture_, projection_, span,
+            object_store_, commit_callback, decode_entry_callback);
+        // Publish a separate reader handle only after loading has fully installed the decoder used by RPC lookups.
+        if (loaded)
+            decoder_read_handle_.store(decoder_, std::memory_order_release);
+        if (loaded)
+            image_read_handle_.store(image_, std::memory_order_release);
+        if (loaded)
+            decompiler_memory_ = image_;
+        return loaded;
+    }
+
+    /// Opens the imported executable and binds saved memory to the ordinary native decompiler services.
+    /// This setup is derived from the migration snapshot and deliberately commits no per-function or per-instruction
+    /// events, preserving the compact migration event history.
+    /// @param executable_path Project-local PE materialized from the common migration File Bytes entity.
+    /// @param overlays Imported initialized memory slices that override original PE bytes.
+    /// @return Preferred image base needed by listing and address rendering, or a load/architecture diagnostic.
+    [[nodiscard]] core::Result<std::uint64_t> initialize_migration_decompiler(
+        const std::filesystem::path& executable_path, std::vector<ProjectMemoryOverlaySegment> overlays) {
+        const auto current_operation_id = telemetry::current_operation_id();
+        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
+        telemetry::Span span{"project.migration.decompiler_context", operation_id,
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.program.id", config_.id.value());
+        span.attribute("recode.migration.memory_overlay_count", static_cast<std::int64_t>(overlays.size()));
+        std::scoped_lock lock(mutex_);
+        if (state_.status == ProjectStatus::closed) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed, "Project is closed");
+            span.fail(error, "project_closed");
+            return std::unexpected(error);
+        }
+        for (const auto& overlay : overlays) {
+            if (overlay.start.space.name() != "ram" || overlay.bytes.empty() ||
+                overlay.bytes.size() > std::numeric_limits<std::uint64_t>::max() - overlay.start.offset) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migrated memory contains an invalid address range");
+                span.fail(error, "validate_memory_overlays");
+                return std::unexpected(error);
+            }
+        }
+        core::BinaryArtifact artifact;
+        artifact.id = core::ArtifactId{config_.id.value() + ".migration-image"};
+        artifact.display_name = executable_path.filename().string();
+        artifact.format = "PE";
+        artifact.locator = executable_path.string();
+        artifact.primary = true;
+        auto loaded = loader_.load(artifact, config_.load_options);
+        if (!loaded) {
+            span.fail(loaded.error(), "parse_migrated_executable");
+            return std::unexpected(loaded.error());
+        }
+        auto image = loader_.open(executable_path, config_.load_options);
+        if (!image) {
+            span.fail(image.error(), "open_migrated_memory_image");
+            return std::unexpected(image.error());
+        }
+        std::filesystem::path specification = config_.sleigh_specification;
+        if (specification.empty()) {
+            const auto& language = loaded->architecture.language_id;
+            // The runtime currently bundles native specifications for its supported x86 PE architectures.
+            if (language == "x86:LE:64:default")
+                specification = std::filesystem::path{SLEIGH_RUNTIME_SPECIFICATION_DIR} / "x86-64.sla";
+            else if (language == "x86:LE:32:default")
+                specification = std::filesystem::path{SLEIGH_RUNTIME_SPECIFICATION_DIR} / "x86.sla";
+            else {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::unsupported,
+                    "The migrated executable architecture has no configured Sleigh specification",
+                    "Use a supported x86 PE project or provide a matching Sleigh specification.");
+                span.fail(error, "select_migrated_architecture");
+                return std::unexpected(error);
+            }
+        }
+        auto decoder = sleigh_service::SleighService::open(specification);
+        if (!decoder) {
+            span.fail(decoder.error(), "open_migrated_decoder");
+            return std::unexpected(decoder.error());
+        }
+        auto layered_memory = std::make_shared<detail::LayeredMemoryProvider>(*image, std::move(overlays));
+        image_ = std::move(*image);
+        decoder_ = std::move(*decoder);
+        decoder_read_handle_.store(decoder_, std::memory_order_release);
+        image_read_handle_.store(image_, std::memory_order_release);
+        architecture_ = std::make_shared<core::ArchitectureDescription>(loaded->architecture);
+        decompiler_memory_ = std::move(layered_memory);
+        decompiler_ = std::make_shared<decompiler_service::DecompilerService>(specification, projection_,
+                                                                              decompiler_memory_);
+        config_.sleigh_specification = specification;
+        span.attribute("recode.sleigh.language_id", architecture_->language_id);
+        span.attribute("recode.sleigh.sla_filename", specification.filename().string());
+        span.result("ready");
+        return loaded->details.image_base;
     }
 
     /// Starts analysis with the established complete native profile.
@@ -736,14 +2504,7 @@ public:
             // The terminal-state guard can run during exception unwinding after analyzer work released this lane.
             if (!lock.owns_lock())
                 lock.lock();
-            return commit(drafts, expected);
-        };
-        // Analysis results use the typed hypothesis preflight but append alongside compatibility facts only once.
-        const auto publish_callback = [this](std::span<const core::events::EventDraft> drafts,
-                                             std::span<const core::events::HypothesisEvent> events,
-                                             std::optional<core::Revision> expected,
-                                             const core::CorrelationId& correlation) {
-            return publish_analysis_batch_locked(drafts, events, expected, correlation);
+            return commit_chunked(drafts, expected);
         };
         const auto unlock_commit_lane = [&lock] {
             if (lock.owns_lock())
@@ -753,7 +2514,7 @@ public:
             if (!lock.owns_lock())
                 lock.lock();
         };
-        auto operation = std::make_shared<core::contracts::OperationControl>();
+        auto operation = std::make_shared<workers::OperationControl>();
         active_analysis_operation_ = operation;
         analysis_running_ = true;
         core::Result<AnalysisSummary> result = std::unexpected(
@@ -762,8 +2523,8 @@ public:
             result = project_analysis::AnalysisCoordinator::run(
                 config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
                 std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
-                commit_callback, publish_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
-                std::move(progress_handler));
+                commit_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
+                std::move(progress_handler), object_store_);
         } catch (const std::exception& error) {
             if (!lock.owns_lock())
                 lock.lock();
@@ -808,25 +2569,22 @@ public:
             schedule_pending_automatic_analysis();
         return result;
     }
-    /// Queues native decompilation of one current function snapshot at the requested priority.
-    ///
-    /// `function` identifies the current snapshot; `priority` controls worker scheduling, and
-    /// `wait_for_capacity` blocks only this caller while a full queue drains.
-    /// It returns a task; a missing function snapshot produces a failed task.
-    /// The request is queued as one worker operation and may outlive this method call.
-    /// @param function Function identity or snapshot to process.
+    /// Prepares native decompilation for one function key and uses an imported snapshot when no native row exists.
+    /// The request captures one immutable query revision and may outlive this method after worker admission.
+    /// @param function Stable function identity whose entry point must resolve in the query or imported fallback.
     /// @param priority Scheduling priority assigned to the work.
     /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
     /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
     /// @param signature_override Optional ABI snapshot to keep local type edits from changing an inferred function
     /// prototype.
     /// @return A queued decompilation task, or a failed task when the current function is unavailable.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
+    [[nodiscard]] workers::Task<core::Result<core::Decompilation>>
     decompile(core::FunctionKey function,
-              core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
+              workers::WorkPriority priority = workers::WorkPriority::interactive,
               bool wait_for_capacity = false,
               std::vector<core::VariableDescription> local_variable_overrides = {},
-              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
+              std::optional<core::FunctionSignature> signature_override = std::nullopt,
+              std::optional<core::FunctionSnapshot> imported_function = std::nullopt) {
         const auto current_operation_id = telemetry::current_operation_id();
         const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
         telemetry::Span span{"project.decompile.prepare", operation_id, telemetry::SpanKind::internal, "project"};
@@ -835,82 +2593,64 @@ public:
         span.attribute("recode.function.address_space", function.entry.space.name());
         span.attribute("recode.function.address_offset_hex", std::format("0x{:x}", function.entry.offset));
         span.attribute("recode.decompile.priority",
-                       priority == core::contracts::WorkPriority::interactive ? "interactive"
-                       : priority == core::contracts::WorkPriority::analysis  ? "analysis"
+                       priority == workers::WorkPriority::interactive ? "interactive"
+                       : priority == workers::WorkPriority::analysis  ? "analysis"
                                                                               : "background");
         span.attribute("recode.decompile.wait_for_capacity", wait_for_capacity);
         span.attribute("recode.decompile.signature_override", signature_override.has_value());
-        auto current = projection_->function_at(function.entry);
+        // Capture the function and every later provider lookup from one revision so queued work cannot mix rows from
+        // a later publication with the root snapshot selected here.
+        const auto query_snapshot = projection_->pinned_snapshot();
+        if (!query_snapshot) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "No immutable project query is available for decompilation");
+            span.fail(error, "prepare_snapshot");
+            return submit_error<core::Result<core::Decompilation>>(error);
+        }
+        const auto read_revision = query_snapshot->current_revision();
+        auto current = query_snapshot->function_at(function.entry);
+        // Migration snapshots live in the provider-neutral entity projection instead of one event per function.
+        // RPC source materialization passes its selected immutable snapshot through this fallback.
+        if (!current && imported_function && config_.primary_artifact.format != "PE")
+            current = std::move(imported_function);
         if (!current || !decompiler_) {
             const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                  "No decoded function/decompiler is available");
             span.fail(error, "prepare_snapshot");
             return submit_error<core::Result<core::Decompilation>>(error);
         }
-        // The root snapshot is the native prototype input, including on exact-body candidate routes below.
         if (signature_override)
             current->signature = std::move(signature_override);
-
-        const auto hypothesis_view = projection_->hypothesis_query();
-        const auto artifact_identity = config_.primary_artifact.sha256.empty()
-                                           ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                           : config_.primary_artifact.sha256;
-        const auto candidates = hypothesis_view->function_body_candidate_listing(artifact_identity, function.entry);
-        std::vector<core::HypothesisId> exact_candidate_ids;
-        for (const auto& candidate : candidates.candidates) {
-            if (!candidate.eligible || candidate.body.entry != current->key.entry ||
-                candidate.body.entry.space != current->key.entry.space ||
-                candidate.body.body_ranges.size() != current->body.ranges().size())
-                continue;
-            const bool ranges_match = std::ranges::equal(
-                candidate.body.body_ranges, current->body.ranges(), [](const auto& claim, const auto& projected) {
-                    return projected.end.offset != std::numeric_limits<std::uint64_t>::max() &&
-                           projected.start.space == projected.end.space && claim.start == projected.start.offset &&
-                           claim.end_exclusive == projected.end.offset + 1U;
-                });
-            if (!ranges_match)
-                continue;
-            exact_candidate_ids.push_back(candidate.id);
-        }
-        std::optional<core::HypothesisId> exact_candidate;
-        if (exact_candidate_ids.size() == 1U)
-            exact_candidate = exact_candidate_ids.front();
-        else if (candidates.selection.selected_candidate &&
-                 std::ranges::contains(exact_candidate_ids, *candidates.selection.selected_candidate))
-            exact_candidate = candidates.selection.selected_candidate;
-        if (exact_candidate) {
-            // Route the compatibility request through the candidate completion hook so native graph hypotheses are
-            // committed from this one expensive decompilation result, never by scheduling a second decompiler pass.
-            span.attribute("recode.hypothesis.candidate_decompile", true);
-            span.attribute("recode.hypothesis.graph_publication", "same_decompilation_completion");
-            span.attribute("recode.decompile.route", "exact_body_candidate");
-            span.attribute("recode.hypothesis.candidate_id", exact_candidate->value());
-            span.result("delegated_candidate");
-            return decompile_candidate(*exact_candidate, priority, wait_for_capacity, *current,
-                                       std::move(local_variable_overrides));
-        }
-
         core::contracts::DecompileRequest request;
         request.function = *current;
         apply_local_variable_overrides(request.function, std::move(local_variable_overrides));
-        request.read_revision = projection_->checkpoint();
+        request.read_revision = read_revision;
         request.providers =
             core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-                                             image_, projection_, architecture_};
-        auto operation = std::make_shared<core::contracts::OperationControl>();
+                                             decompiler_memory_ ? decompiler_memory_ : image_, query_snapshot, architecture_};
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
         span.attribute("recode.function.address", core::format_address(current->key.entry));
-        span.attribute("recode.decompile.route", "compatibility_snapshot");
+        span.attribute("recode.decompile.route", "runtime_worker_pool");
         try {
-            auto task = decompiler_->decompile(std::move(request),
-                                               core::contracts::OperationContext{config_.id, projection_->checkpoint(),
-                                                                                 operation->cancellation(), operation,
-                                                                                 operation_id},
-                                               priority, wait_for_capacity);
-            // The service returns a task only after the worker accepts it, so this result names admission accurately.
+            auto submitted = workers_->submit(
+                config_.id, priority,
+                [service = decompiler_, request = std::move(request)](
+                    workers::CancellationToken cancellation) mutable -> core::Result<core::Decompilation> {
+                    // Runtime owns admission and cancellation; the domain service only runs captured immutable input.
+                    if (cancellation.stop_requested())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::cancelled, "Decompilation was cancelled before native analysis"));
+                    return service->decompile_now(request);
+                },
+                telemetry::capture_context(operation_id), wait_for_capacity);
+            if (!submitted) {
+                span.fail(submitted.error(), "worker_admission");
+                throw std::runtime_error(submitted.error().message);
+            }
+            // Task admission is owned by the runtime pool, so this method returns before native work starts.
             span.result("queued");
-            return task;
+            return std::move(*submitted);
         } catch (const std::exception& error) {
             span.exception("std.exception", error.what());
             throw;
@@ -920,138 +2660,30 @@ public:
         }
     }
 
-    /// Queues one supported body hypothesis without replacing the compatibility function projection.
-    /// @param candidate_id Durable identity of an eligible FunctionBodyHypothesis.v1 record.
-    /// @param priority Scheduling priority assigned to the candidate-specific work.
-    /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
-    /// @param compatibility_function Optional current function metadata whose body exactly matches this selected
-    /// candidate; it is preserved only for compatibility decompilation, while direct candidate requests stay isolated.
-    /// @param local_variable_overrides Function-scoped local type selections applied to this candidate request.
-    /// @return A task tagged with the exact body hypothesis, or a failed task when ownership/evidence is stale.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile_candidate(core::HypothesisId candidate_id,
-                        core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
-                        bool wait_for_capacity = false,
-                        std::optional<core::FunctionSnapshot> compatibility_function = std::nullopt,
-                        std::vector<core::VariableDescription> local_variable_overrides = {}) {
-        const auto current_operation_id = telemetry::current_operation_id();
-        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
-        telemetry::Span span{"project.decompile.candidate.prepare", operation_id, telemetry::SpanKind::internal,
-                             "project"};
-        const auto hypothesis_view = projection_->hypothesis_query();
-        const auto eligible_values = hypothesis_view->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        const auto candidate = hypothesis_view->hypothesis(candidate_id);
-        if (!candidate || candidate->identity.kind != "FunctionBodyHypothesis.v1" || !eligible.contains(candidate_id)) {
-            span.fail("Candidate body is missing or unsupported");
-            return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                core::DiagnosticCode::conflict, "The requested function-body candidate is not currently supported",
-                "Refresh function candidates and select a supported body before decompiling it."));
-        }
-
-        const auto subject = core::decode_function_body_subject(candidate->identity.subject);
-        const auto body = core::decode_function_body_hypothesis_payload(candidate->identity.payload_key);
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        if (!subject || !body || subject->resource_identity != artifact_key || subject->entry != body->entry ||
-            candidate->identity.subject != core::function_body_subject(artifact_key, body->entry)) {
-            span.fail("Candidate body subject or payload does not belong to the open primary artifact");
-            return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "The requested body candidate does not match the open artifact and its canonical entry",
-                "Refresh analysis for the active artifact and retry with one of its candidate IDs."));
-        }
-        auto function = projection_->function_at(body->entry);
-        if (!function || !decompiler_) {
-            span.fail("No current function/decompiler is available for the candidate entry");
-            return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                core::DiagnosticCode::resource_unavailable, "No decoded function/decompiler is available",
-                "Load and analyze the primary binary before requesting candidate decompilation."));
-        }
-
-        function->body = {};
-        for (const auto& range : body->body_ranges)
-            function->body.add(core::AddressRange{core::Address{body->entry.space, range.start},
-                                                  core::Address{body->entry.space, range.end_exclusive - 1U}});
-        function->instruction_starts = body->instruction_starts;
-        function->blocks.clear();
-        function->signature.reset();
-        function->variables.clear();
-        function->stack_frame.reset();
-        function->no_return = false;
-        function->thunk_target.reset();
-        function->external = false;
-        function->source = "hypothesis:" + candidate_id.value();
-
-        if (compatibility_function && compatibility_function->key == function->key) {
-            // A matching body candidate supplies immutable code evidence, but the compatibility caller still owns
-            // the current user prototype and variable names needed for typed native rendering.
-            function->name = compatibility_function->name;
-            function->signature = compatibility_function->signature;
-            function->variables = compatibility_function->variables;
-            function->stack_frame = compatibility_function->stack_frame;
-            function->no_return = compatibility_function->no_return;
-            function->thunk_target = compatibility_function->thunk_target;
-            function->external = compatibility_function->external;
-        }
-
-        // Reusing a current decode is safe only when its exact bytes agree with the immutable candidate evidence.
-        for (const auto& evidence : body->instruction_evidence)
-            if (const auto decoded = projection_->instruction_at(core::Address{body->entry.space, evidence.start});
-                decoded && decoded->bytes.values() != evidence.bytes) {
-                span.fail("Candidate instruction bytes differ from the currently loaded artifact");
-                return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "The candidate's decoder evidence no longer matches the loaded instruction bytes",
-                    "Reload the matching artifact and refresh candidate analysis before decompiling."));
-            }
-
-        std::set<std::string> supported_names;
-        for (const auto& name_id : hypothesis_view->function_name_candidates_at(artifact_key, body->entry))
-            if (eligible.contains(name_id))
-                if (const auto name = hypothesis_view->hypothesis(name_id);
-                    name && name->identity.kind == "FunctionNameHypothesis.v1" &&
-                    name->identity.required_references == std::vector<core::HypothesisId>{candidate_id} &&
-                    !name->identity.payload_key.empty())
-                    supported_names.insert(name->identity.payload_key);
-        if (supported_names.size() == 1U)
-            function->name = *supported_names.begin();
-        else
-            // A shared legacy name may belong to another body; use a stable generated spelling until one name is
-            // supported uniquely by this exact candidate.
-            function->name = "FUN_" + std::format("{:X}", body->entry.offset);
-        const auto candidate_instructions = projection_->instructions_in(function->body);
-        function->blocks = core::build_basic_blocks(*function, candidate_instructions);
-        apply_local_variable_overrides(*function, std::move(local_variable_overrides));
-
-        core::contracts::DecompileRequest request;
-        request.function = std::move(*function);
-        request.body_hypothesis = candidate_id;
-        request.read_revision = hypothesis_view->revision();
-        request.providers =
-            core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-                                             image_, projection_, architecture_};
-        auto operation = std::make_shared<core::contracts::OperationControl>();
-        span.attribute("recode.program.id", config_.id.value());
-        span.attribute("recode.function.address", static_cast<std::int64_t>(body->entry.offset));
-        span.attribute("recode.hypothesis.candidate_decompile", true);
-        span.result("queued");
-        return decompiler_->decompile(std::move(request),
-                                      core::contracts::OperationContext{config_.id, hypothesis_view->revision(),
-                                                                        operation->cancellation(), operation,
-                                                                        operation_id},
-                                      priority, wait_for_capacity);
+    /// Queues decompilation for one complete function snapshot while preferring any newer canonical project row.
+    /// @param function Immutable function snapshot selected by the project or imported migration projection.
+    /// @param priority Scheduling class assigned to the native decompilation.
+    /// @param wait_for_capacity Whether submission waits for bounded worker-queue capacity.
+    /// @param local_variable_overrides Function-scoped local type selections applied only to this native request.
+    /// @param signature_override Optional ABI snapshot that preserves an inferred prototype during local type edits.
+    /// @return A queued decompilation task, or a failed task when the snapshot or native services are unavailable.
+    [[nodiscard]] workers::Task<core::Result<core::Decompilation>>
+    decompile(core::FunctionSnapshot function,
+              workers::WorkPriority priority = workers::WorkPriority::interactive,
+              bool wait_for_capacity = false,
+              std::vector<core::VariableDescription> local_variable_overrides = {},
+              std::optional<core::FunctionSignature> signature_override = std::nullopt) {
+        auto key = function.key;
+        return decompile(std::move(key), priority, wait_for_capacity, std::move(local_variable_overrides),
+                         std::move(signature_override), std::move(function));
     }
 
-    /// Decompiles function keys in bounded worker-pool waves and preserves their input order.
-    ///
-    /// `functions` are submitted in order and `consume_wave` receives each bounded result span with its first index.
-    /// It returns an error on submission, worker, or consumer failure after draining the active wave.
-    /// The consumer span is valid only for its call, so no project-sized result vector is retained.
-    /// @param functions Function identities or snapshots to decompile as one batch.
-    /// @param consume_wave Callback that consumes one coalesced trigger wave.
-    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionKey> functions,
+    /// Decompiles function snapshots in bounded worker-pool waves and preserves their input order.
+    /// Each consumer span is valid only during its callback, so no project-sized result vector is retained.
+    /// @param functions Immutable function snapshots to decompile as one batch.
+    /// @param consume_wave Callback receiving the first input index and one bounded result span.
+    /// @return Success after all waves are consumed, or a submission, worker, or consumer diagnostic.
+    [[nodiscard]] core::Result<void> decompile_batch(std::span<const core::FunctionSnapshot> functions,
                                                      const core::contracts::DecompilationBatchConsumer& consume_wave) {
         telemetry::Span span{"project.decompile.batch", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
@@ -1110,13 +2742,13 @@ public:
         };
         for (std::size_t offset = 0; offset < functions.size(); offset += wave_size) {
             const auto count = std::min(wave_size, functions.size() - offset);
-            std::vector<core::contracts::Task<core::Result<core::Decompilation>>> tasks;
+            std::vector<workers::Task<core::Result<core::Decompilation>>> tasks;
             tasks.reserve(count);
             std::optional<core::Error> submission_error;
             for (std::size_t index = 0; index < count; ++index) {
                 try {
                     tasks.push_back(
-                        decompile(functions[offset + index], core::contracts::WorkPriority::background, true));
+                        decompile(functions[offset + index], workers::WorkPriority::background, true));
                 } catch (const std::exception& error) {
                     submission_error = core::Error::make(core::DiagnosticCode::resource_unavailable, error.what());
                     ++submission_exception_count;
@@ -1298,12 +2930,6 @@ public:
         span.attribute("recode.command.id", request.id.value());
         span.attribute("recode.command.correlation_id", request.correlation.value());
         span.attribute("recode.command.kind", command_kind);
-        span.attribute("recode.command.execution_mode",
-                       request.mode == core::contracts::ExecutionMode::queued ? "queued" : "inline");
-        span.attribute("recode.command.priority",
-                       request.priority == core::contracts::WorkPriority::interactive ? "interactive"
-                       : request.priority == core::contracts::WorkPriority::analysis  ? "analysis"
-                                                                                      : "background");
         if (request.causation)
             span.attribute("recode.command.causation_id", request.causation->value());
         if (request.expected_revision)
@@ -1336,9 +2962,6 @@ public:
                 telemetry::Field{"recode.project.id", request.project.value()},
                 telemetry::Field{"recode.command.id", request.id.value()},
                 telemetry::Field{"recode.command.kind", std::string{command_kind}},
-                telemetry::Field{"recode.command.execution_mode",
-                                 std::string{request.mode == core::contracts::ExecutionMode::queued ? "queued"
-                                                                                                    : "inline"}},
                 telemetry::Field{"recode.command.status", std::string{status}},
                 telemetry::Field{"recode.command.appended_event_count",
                                  static_cast<std::int64_t>(response->appended_events.size())},
@@ -1364,14 +2987,23 @@ private:
     /// @param workers Shared worker pool used to schedule asynchronous work.
     /// @param bus Event bus shared by the project sessions.
     /// @param log Append-only event log that persists project changes.
+    /// @param object_store Immutable project objects referenced by durable listing chunk events.
     /// @param projection_store SQLite projection store used by the project commit coordinator.
     /// @param projection Projection that receives committed event state.
+    /// @param task_queue Durable runtime task store recovered only after the event/projection state is open.
+    /// @param dependency_index Durable artifact and dependency index stored beside task state.
     ProjectSession(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers,
                    std::shared_ptr<event_bus::EventBus> bus, std::shared_ptr<event_store::AppendOnlyLog> log,
+                   std::shared_ptr<storage_objects::ObjectStore> object_store,
                    std::shared_ptr<storage::SqliteProjectionStore> projection_store,
-                   std::shared_ptr<projections::SoftwareModelProjection> projection)
+                   std::shared_ptr<projections::SoftwareModelProjection> projection,
+                   std::shared_ptr<task_queue::SqliteTaskQueue> task_queue,
+                   std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index)
         : config_(std::move(config)), workers_(std::move(workers)), bus_(std::move(bus)), log_(std::move(log)),
-          projection_store_(std::move(projection_store)), projection_(std::move(projection)),
+          object_store_(std::move(object_store)), projection_store_(std::move(projection_store)),
+          projection_(std::move(projection)), task_queue_(std::move(task_queue)),
+          dependency_index_(std::move(dependency_index)),
+          runtime_session_id_(project_session_detail::make_runtime_session_id()),
           coordinator_(log_, projection_, projection_store_, bus_),
           analyzer_registry_(std::make_shared<recode::runtime::analysis::AnalyzerRegistry>()),
           scheduler_(analyzer_registry_, workers_) {
@@ -1463,8 +3095,8 @@ private:
         // lanes reject work, a later event or manual analysis completion retries the retained mailbox.
         const std::weak_ptr<ProjectSession> weak_session = weak_from_this();
         auto submitted = workers_->submit(
-            config_.id, core::contracts::WorkPriority::background,
-            [weak_session](core::contracts::CancellationToken cancellation) {
+            config_.id, workers::WorkPriority::background,
+            [weak_session](workers::CancellationToken cancellation) {
                 if (const auto session = weak_session.lock())
                     session->run_automatic_analysis_waves(cancellation);
             },
@@ -1492,7 +3124,7 @@ private:
 
     /// Drains bounded delta waves until no registered analyzer matches a newly committed event.
     /// @param cancellation Worker-pool cancellation token checked between complete analysis waves.
-    void run_automatic_analysis_waves(core::contracts::CancellationToken cancellation) {
+    void run_automatic_analysis_waves(workers::CancellationToken cancellation) {
         const auto operation_id = telemetry::make_operation_id();
         telemetry::Span span{"project.analysis.post_commit_delta", operation_id, telemetry::SpanKind::internal,
                              "analysis"};
@@ -1608,190 +3240,282 @@ private:
             schedule_pending_automatic_analysis();
     }
 
-    /// Shadow-imports the latest replayed legacy function rows once, preserving deterministic IDs and exact mappings.
-    /// @return Success when no current legacy rows need import or an atomic candidate/manifest batch commits.
-    [[nodiscard]] core::Result<void> import_current_legacy_function_state() {
-        telemetry::Span span{"project.migration.legacy_function_state", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        const auto functions = projection_->legacy_functions();
-        if (functions.empty()) {
-            span.result("no_legacy_functions");
+    /// Durably queues bounded function refresh pages behind a gate before the matching event-log append.
+    /// @param current_revision Event-log revision checked by the coordinator before invoking this hook.
+    /// @param drafts Mutation events whose dependency keys are being invalidated.
+    /// @param refresh_keys Exact entity keys whose indexed function users need refresh work.
+    /// @param direct_refresh_functions Functions changed directly, even when no reverse dependency edge exists.
+    /// @param gate_batch_id Shared gate identity later released at append failure or projection visibility.
+    /// @return Success after every affected page is durable, or an error that aborts the event append.
+    [[nodiscard]] core::Result<void> prepare_mutation_refresh(
+        core::Revision current_revision, std::span<const core::events::EventDraft> drafts,
+        const std::vector<decompilation_index::DependencyKey>& refresh_keys,
+        const std::vector<std::string>& direct_refresh_functions,
+        const std::shared_ptr<std::optional<std::int64_t>>& gate_batch_id,
+        project_session_detail::DurableTaskOptions task_options, std::int32_t priority,
+        bool defer_until_initial_backfill,
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) {
+        telemetry::Span span{"project.mutation_refresh.enqueue", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "task_queue"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.mutation.refresh.dependency_key_count",
+                       static_cast<std::int64_t>(refresh_keys.size()));
+        if (!task_queue_ || !dependency_index_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Project runtime task storage is unavailable",
+                "Reopen the project after restoring write access to its runtime.sqlite sidecar."));
+        if (defer_until_initial_backfill && config_.defer_task_dispatch_until_callbacks_registered &&
+            !initial_decompilation_backfill_ready_.load(std::memory_order_acquire)) {
+            // Startup analyzer commits are already represented by the final-state backfill; queuing each transient
+            // revision would create stale generations before the deferred dispatcher is allowed to claim work.
+            span.attribute("recode.mutation.refresh.deferred_until_initial_backfill", true);
+            span.result("deferred_to_initial_backfill");
             return {};
         }
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto migration_aggregate = "function-state:" + artifact_key;
-        const auto prior_manifest = projection_->legacy_function_migration_manifest(migration_aggregate);
-        if (prior_manifest) {
-            if (prior_manifest->schema_version != 1U || prior_manifest->manifest_version != "1") {
-                span.fail("Legacy migration manifest is malformed or uses an unsupported version");
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "The current-function migration manifest is malformed or unsupported",
-                                      "Restore a compatible project backup or open the project with a reader that "
-                                      "supports this schema."));
+        constexpr auto sqlite_maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (drafts.size() > sqlite_maximum - current_revision.value)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Mutation target revision exceeds the durable queue range"));
+        const auto target_revision = current_revision.value + drafts.size();
+        const bool needs_dependency_lookup = !refresh_keys.empty();
+        bool indexed_lookup_available{};
+        if (needs_dependency_lookup) {
+            const auto coverage = dependency_index_->coverage();
+            if (!coverage) {
+                span.fail(coverage.error(), "read_dependency_coverage");
+                return std::unexpected(coverage.error());
             }
-            if (prior_manifest->reducer_version != "legacy-current-function-import.v1" &&
-                prior_manifest->reducer_version != "legacy-current-function-import.v2" &&
-                prior_manifest->reducer_version != "legacy-current-function-import.v3" &&
-                prior_manifest->reducer_version != legacy_function_import_reducer) {
-                span.fail("Legacy migration manifest was produced by an unsupported reducer");
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "The current-function migration manifest names an unsupported reducer",
-                                      "Open the project with a reader that supports its recorded migration reducer."));
+            const auto backfill = dependency_index_->backfill_progress();
+            if (!backfill) {
+                span.fail(backfill.error(), "read_dependency_backfill_progress");
+                return std::unexpected(backfill.error());
             }
-            if (prior_manifest->import_status != "complete" && prior_manifest->import_status != "partial") {
-                span.fail("Legacy migration manifest has an unknown import status");
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "The current-function migration manifest has an unknown status"));
-            }
-            // Replay records the latest source and manifest sequence, avoiding a second full-history scan on open.
-            const auto latest_source_sequence = std::max(projection_->latest_legacy_function_state_sequence(),
-                                                         projection_->latest_legacy_type_state_sequence());
-            if (prior_manifest->reducer_version == legacy_function_import_reducer &&
-                latest_source_sequence <= prior_manifest->event_sequence) {
-                span.result(prior_manifest->import_status == "complete" ? "already_imported" : "partial_unchanged");
+            const bool registry_initialized = backfill->has_value() &&
+                                              backfill->value().registry_initialized &&
+                                              backfill->value().extractor_version ==
+                                                  project_session_detail::dependency_extractor_version;
+            // Per-function reverse edges are useful as soon as any artifact has been indexed; waiting for a complete
+            // project registry would miss edits made during startup. The active backfill already queues unprocessed
+            // or incomplete functions, while this fan-out covers the indexed functions immediately.
+            indexed_lookup_available = coverage->indexed_revision <= current_revision.value;
+            span.attribute("recode.dependency.coverage.complete", coverage->complete);
+            span.attribute("recode.dependency.coverage.registry_initialized", registry_initialized);
+            span.attribute("recode.dependency.coverage.indexed_revision",
+                           static_cast<std::int64_t>(coverage->indexed_revision));
+        }
+
+        const auto ensure_gate = [&]() -> core::Result<void> {
+            if (*gate_batch_id)
                 return {};
+            const auto gate = task_queue_->create_gated_batch(runtime_session_id_, target_revision);
+            if (!gate)
+                return std::unexpected(gate.error());
+            *gate_batch_id = *gate;
+            return {};
+        };
+        const auto abort_preappend = [&](const core::Error& error) -> core::Result<void> {
+            if (*gate_batch_id) {
+                // Any pages inserted before a later page failed are redundant because their event never appended.
+                if (const auto released = task_queue_->release_batch(**gate_batch_id); !released)
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "task_queue",
+                                              "Unable to release partial refresh work after enqueue failure",
+                                              released.error());
+                gate_batch_id->reset();
+                if (task_dispatcher_)
+                    task_dispatcher_->wake();
+            }
+            span.fail(error, "enqueue_refresh_page");
+            return std::unexpected(error);
+        };
+        const auto enqueue_function_page = [&](std::span<const std::string> function_ids) -> core::Result<void> {
+            if (function_ids.empty())
+                return {};
+            if (const auto gated = ensure_gate(); !gated)
+                return std::unexpected(gated.error());
+            if (const auto marked = dependency_index_->mark_functions_pending(function_ids); !marked)
+                return std::unexpected(marked.error());
+            std::vector<task_queue::TaskRequest> requests;
+            requests.reserve(function_ids.size());
+            for (const auto& function_id : function_ids) {
+                if (function_id.empty())
+                    continue;
+                requests.push_back(task_queue::TaskRequest{
+                    "decompilation", "decompile_function", function_id, function_id,
+                    project_session_detail::serialize_task_options(task_options), "", target_revision, priority,
+                    **gate_batch_id});
+            }
+            if (requests.empty())
+                return {};
+            const auto enqueued = task_queue_->enqueue_page(requests);
+            if (!enqueued)
+                return std::unexpected(enqueued.error());
+            if (on_functions_queued)
+                on_functions_queued(function_ids);
+            return {};
+        };
+
+        std::uint64_t function_count{};
+        std::uint64_t fanout_task_count{};
+        if (!direct_refresh_functions.empty()) {
+            if (const auto queued = enqueue_function_page(direct_refresh_functions); !queued)
+                return abort_preappend(queued.error());
+            function_count += direct_refresh_functions.size();
+        }
+
+        if (indexed_lookup_available) {
+            for (const auto& key : refresh_keys) {
+                if (key.entity_id.empty())
+                    return abort_preappend(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Mutation dependency key has no stable entity identity"));
+                if (const auto gated = ensure_gate(); !gated)
+                    return abort_preappend(gated.error());
+                const task_queue::TaskRequest request{
+                    .queue_name = "decompilation",
+                    .task_kind = "dependency_fanout",
+                    .deduplication_key =
+                        project_session_detail::dependency_fanout_deduplication_key(key),
+                    .function_identity = "",
+                    .payload_json = project_session_detail::serialize_dependency_fanout_task(
+                        project_session_detail::DependencyFanoutTask{key, "", task_options, priority}),
+                    .input_fingerprint = "",
+                    .requested_revision = target_revision,
+                    .priority = priority,
+                    .gate_batch_id = **gate_batch_id,
+                };
+                const auto enqueued = task_queue_->enqueue_page(std::span{&request, 1U});
+                if (!enqueued)
+                    return abort_preappend(enqueued.error());
+                ++fanout_task_count;
             }
         }
-
-        const auto source_revision = projection_->checkpoint();
-        const auto correlation = core::CorrelationId{
-            "legacy-function-import:" +
-            core::hypothesis_digest_hex(artifact_key + ":" + std::to_string(source_revision.value))};
-        const auto current_hypotheses = projection_->hypothesis_query();
-        const std::span<const std::string> previously_imported_type_ids =
-            prior_manifest ? std::span<const std::string>{prior_manifest->data_type_ids}
-                           : std::span<const std::string>{};
-        const auto imported = project_analysis::LegacyAnalysisAdapter::import_current_function_state(
-            config_, functions, projection_->instructions(), projection_->data_types(), *current_hypotheses,
-            previously_imported_type_ids, correlation);
-        if (!imported) {
-            span.fail("Current legacy functions could not be encoded as shadow candidates");
-            return std::unexpected(imported.error());
-        }
-
-        std::map<std::string, std::string> manifest_fields{
-            {"manifest_version", "1"},
-            {"reducer", std::string{legacy_function_import_reducer}},
-            {"artifact_key", artifact_key},
-            {"source_revision", std::to_string(source_revision.value)},
-            {"authority.function_body",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"authority.function_name",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_name) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"authority.function_prototype",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_prototype) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"authority.data_type",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::data_type) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"import_status",
-             imported->skipped.empty() && imported->unresolved_type_reference_count == 0U ? "complete" : "partial"},
-            {"mapping_count", std::to_string(imported->mappings.size())},
-            {"data_type_mapping_count", std::to_string(imported->data_type_mappings.size())},
-            {"unresolved_type_reference_count", std::to_string(imported->unresolved_type_reference_count)},
-            {"withdrawn_support_count", std::to_string(imported->withdrawn_support_count)},
-            {"skipped_count", std::to_string(imported->skipped.size())}};
-        for (std::size_t index = 0; index < imported->mappings.size(); ++index) {
-            const auto prefix = "mapping." + std::to_string(index) + ".";
-            const auto& mapping = imported->mappings[index];
-            manifest_fields.emplace(prefix + "legacy_entity", mapping.legacy_entity.value());
-            manifest_fields.emplace(prefix + "entry_space", mapping.entry.space.name());
-            manifest_fields.emplace(prefix + "entry_offset", std::to_string(mapping.entry.offset));
-            manifest_fields.emplace(prefix + "body_hypothesis", mapping.body_candidate.value());
-            manifest_fields.emplace(prefix + "name_hypothesis",
-                                    mapping.name_candidate ? mapping.name_candidate->value() : "");
-            manifest_fields.emplace(prefix + "prototype_hypothesis",
-                                    mapping.prototype_candidate ? mapping.prototype_candidate->value() : "");
-        }
-        for (std::size_t index = 0; index < imported->skipped.size(); ++index) {
-            const auto prefix = "skipped." + std::to_string(index) + ".";
-            manifest_fields.emplace(prefix + "legacy_entity", imported->skipped[index].legacy_entity.value());
-            manifest_fields.emplace(prefix + "reason", imported->skipped[index].reason);
-        }
-        for (std::size_t index = 0; index < imported->data_type_mappings.size(); ++index) {
-            const auto prefix = "data_type_mapping." + std::to_string(index) + ".";
-            const auto& mapping = imported->data_type_mappings[index];
-            manifest_fields.emplace(prefix + "type_id", mapping.type_id);
-            manifest_fields.emplace(prefix + "hypothesis", mapping.candidate.value());
-        }
-        for (std::size_t index = 0; index < imported->unresolved_type_ids.size(); ++index)
-            manifest_fields.emplace("unresolved_type." + std::to_string(index) + ".type_id",
-                                    imported->unresolved_type_ids[index]);
-
-        auto drafts = std::move(imported->candidate_events);
-        const auto manifest_payload = core::events::encode_fields(manifest_fields);
-        const auto manifest_digest = core::hypothesis_digest_hex(manifest_payload);
-        drafts.push_back(core::events::EventDraft{config_.id, "project-migration", "function-state:" + artifact_key,
-                                                  std::string{legacy_function_migration_manifest_event_type}, 1,
-                                                  correlation, std::nullopt, "legacy-migration",
-                                                  "legacy-function-import.v2:" + manifest_digest, manifest_payload});
-        span.attribute("recode.migration.source_revision", static_cast<std::int64_t>(source_revision.value));
-        span.attribute("recode.migration.imported_function_count",
-                       static_cast<std::int64_t>(imported->mappings.size()));
-        const auto imported_prototype_count = static_cast<std::size_t>(std::ranges::count_if(
-            imported->mappings, [](const auto& mapping) { return mapping.prototype_candidate.has_value(); }));
-        span.attribute("recode.migration.imported_prototype_count",
-                       static_cast<std::int64_t>(imported_prototype_count));
-        span.attribute("recode.migration.imported_data_type_count",
-                       static_cast<std::int64_t>(imported->data_type_mappings.size()));
-        span.attribute("recode.migration.unresolved_type_reference_count",
-                       static_cast<std::int64_t>(imported->unresolved_type_reference_count));
-        span.attribute("recode.migration.withdrawn_support_count",
-                       static_cast<std::int64_t>(imported->withdrawn_support_count));
-        span.attribute("recode.migration.skipped_function_count", static_cast<std::int64_t>(imported->skipped.size()));
-        const auto committed = commit(drafts, source_revision);
-        if (!committed) {
-            span.fail("Legacy function shadow-import commit failed");
-            return std::unexpected(committed.error());
-        }
-        telemetry::log(
-            telemetry::Severity::info, "project",
-            "Imported the current legacy function and referenced type snapshots into shadow hypotheses",
-            std::array{telemetry::Field{"recode.migration.import_status",
-                                        imported->skipped.empty() && imported->unresolved_type_reference_count == 0U
-                                            ? std::string{"complete"}
-                                            : std::string{"partial"}},
-                       telemetry::Field{"recode.migration.imported_function_count",
-                                        static_cast<std::int64_t>(imported->mappings.size())},
-                       telemetry::Field{"recode.migration.imported_prototype_count",
-                                        static_cast<std::int64_t>(imported_prototype_count)},
-                       telemetry::Field{"recode.migration.imported_data_type_count",
-                                        static_cast<std::int64_t>(imported->data_type_mappings.size())},
-                       telemetry::Field{"recode.migration.unresolved_type_reference_count",
-                                        static_cast<std::int64_t>(imported->unresolved_type_reference_count)},
-                       telemetry::Field{"recode.migration.withdrawn_support_count",
-                                        static_cast<std::int64_t>(imported->withdrawn_support_count)},
-                       telemetry::Field{"recode.migration.skipped_function_count",
-                                        static_cast<std::int64_t>(imported->skipped.size())}});
-        span.result(imported->skipped.empty() && imported->unresolved_type_reference_count == 0U ? "complete"
-                                                                                                 : "partial");
+        span.attribute("recode.mutation.refresh.function_rows_considered",
+                       static_cast<std::int64_t>(function_count));
+        span.attribute("recode.mutation.refresh.dependency_fanout_tasks",
+                       static_cast<std::int64_t>(fanout_task_count));
+        span.attribute("recode.mutation.refresh.dependency_fanout_deferred_to_backfill",
+                       needs_dependency_lookup && !indexed_lookup_available);
+        span.attribute("recode.mutation.refresh.gate_created", gate_batch_id->has_value());
+        span.attribute("recode.mutation.refresh.publish_source_files", task_options.publish_generated_source);
+        span.attribute("recode.mutation.refresh.force_native_decompilation", task_options.force_native_decompilation);
+        span.result(needs_dependency_lookup ? indexed_lookup_available ? "fanout_queued" : "deferred_to_backfill"
+                                            : "direct_only");
         return {};
     }
 
+public:
+    /// Admits one bounded direct/dependency refresh request without waiting for decompilation or source publication.
+    /// @param refresh_keys Stable semantic dependencies whose indexed users should be regenerated.
+    /// @param direct_refresh_functions Function identities that must be queued even without an index edge.
+    /// @param force_native_decompilation Whether matching native artifacts should be recomputed.
+    /// @param publish_generated_source Whether workers must publish generated `.cpp` and `.h` files.
+    /// @param priority Durable queue priority; smaller values are scheduled before background work.
+    /// @param on_functions_queued Optional callback invoked after each function page is durably admitted.
+    /// @return Success once every affected queue page is durable, or a project/index/queue diagnostic.
+    [[nodiscard]] core::Result<void> enqueue_mutation_refresh(
+        const std::vector<decompilation_index::DependencyKey>& refresh_keys,
+        const std::vector<std::string>& direct_refresh_functions,
+        bool force_native_decompilation, bool publish_generated_source, std::int32_t priority,
+        const std::function<void(std::span<const std::string>)>& on_functions_queued = {}) {
+        if (refresh_keys.empty() && direct_refresh_functions.empty())
+            return {};
+        const auto query = projection_->pinned_snapshot();
+        if (!query)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "A pinned project query is unavailable for queued function refresh",
+                "Restore project read access and retry the source operation."));
+        auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
+        const auto prepared = prepare_mutation_refresh(
+            query->current_revision(), {}, refresh_keys, direct_refresh_functions, gate_batch_id,
+            project_session_detail::DurableTaskOptions{publish_generated_source, force_native_decompilation}, priority,
+            false, on_functions_queued);
+        if (!prepared)
+            return std::unexpected(prepared.error());
+        if (*gate_batch_id) {
+            const auto released = task_queue_->release_batch(**gate_batch_id);
+            if (!released)
+                return std::unexpected(released.error());
+        }
+        if (task_dispatcher_)
+            task_dispatcher_->wake();
+        return {};
+    }
+
+private:
     /// Appends drafts and applies them through the coordinator while updating lifecycle revision.
     /// @param drafts Event drafts to append and apply in one commit.
     /// @param expected Expected current project revision for optimistic concurrency.
+    /// @param refresh_keys Stable dependencies whose indexed users must be refreshed for this mutation.
+    /// @param direct_refresh_functions Functions changed directly by the mutation even if they have no inbound edge.
     [[nodiscard]] core::Result<core::contracts::AppendResult> commit(std::span<const core::events::EventDraft> drafts,
-                                                                     std::optional<core::Revision> expected) {
+                                                                     std::optional<core::Revision> expected,
+                                                                     std::vector<decompilation_index::DependencyKey> refresh_keys = {},
+                                                                     std::vector<std::string> direct_refresh_functions = {}) {
         telemetry::Span span{"project.event_commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "event_bus"};
         span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
         // Shutdown rejects user/project writes but keeps exactly one cancelled run marker writable until analysis exits.
+        const bool cancelled_run_terminal = drafts.size() == 1U &&
+                                            drafts.front().event_type == "AnalysisRunStateChanged" &&
+                                            drafts.front().idempotency_key.ends_with("-cancelled");
+        // A closing project must still persist its terminal cancellation event so observers can finish the run.
+        if (state_.status == ProjectStatus::closed ||
+            (state_.status == ProjectStatus::closing && !cancelled_run_terminal)) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "Project is closed or closing",
+                                                 "Retry the operation after opening the project again.");
+            span.fail(error, "project_shutdown");
+            return std::unexpected(error);
+        }
+        projections::ProjectionCommitHooks hooks;
+        if (!refresh_keys.empty() || !direct_refresh_functions.empty()) {
+            auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
+            hooks.before_append =
+                [this, gate_batch_id, refresh_keys = std::move(refresh_keys),
+                 direct_refresh_functions = std::move(direct_refresh_functions)](
+                    core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
+                    return prepare_mutation_refresh(
+                        current_revision, current_drafts, refresh_keys, direct_refresh_functions, gate_batch_id,
+                        project_session_detail::DurableTaskOptions{config_.publish_decompilation_source_files, false},
+                        20, true);
+                };
+            hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
+                if (!*gate_batch_id)
+                    return {};
+                if (boundary != "append_failed" && boundary != "projection_visible")
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Unknown project refresh gate boundary"));
+                const auto released = task_queue_->release_batch(**gate_batch_id);
+                if (!released)
+                    return std::unexpected(released.error());
+                gate_batch_id->reset();
+                if (task_dispatcher_)
+                    task_dispatcher_->wake();
+                return {};
+            };
+        }
+        auto committed = coordinator_.commit(config_.id, drafts, expected, std::move(hooks));
+        if (committed) {
+            state_.revision = committed->committed_revision;
+            span.result("ok");
+        } else {
+            span.fail("Project event batch commit failed");
+        }
+        return committed;
+    }
+
+    /// Publishes a potentially large logical operation as bounded visible chunks and tracks its completed prefix.
+    /// @param drafts Ordered event drafts whose stable idempotency keys make a partial retry safe.
+    /// @param expected Expected current project revision checked before the first chunk when supplied.
+    /// @return Compact final revision/count summary or a diagnostic that identifies a committed partial operation.
+    [[nodiscard]] core::Result<core::contracts::ChunkedCommitSummary>
+    commit_chunked(std::span<const core::events::EventDraft> drafts, std::optional<core::Revision> expected,
+                   std::vector<decompilation_index::DependencyKey> refresh_keys = {},
+                   std::vector<std::string> direct_refresh_functions = {}) {
+        telemetry::Span span{"project.event_commit_chunked", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "event_bus"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
         const bool cancelled_run_terminal = drafts.size() == 1U &&
                                             drafts.front().event_type == "AnalysisRunStateChanged" &&
                                             drafts.front().idempotency_key.ends_with("-cancelled");
@@ -1803,13 +3527,50 @@ private:
             span.fail(error, "project_shutdown");
             return std::unexpected(error);
         }
-        auto committed = coordinator_.commit(config_.id, drafts, expected);
-        if (committed) {
-            state_.revision = committed->committed_revision;
-            span.result("ok");
-        } else {
-            span.fail("Project event batch commit failed");
+        projections::ProjectionCommitHooks hooks;
+        if (!refresh_keys.empty() || !direct_refresh_functions.empty()) {
+            auto gate_batch_id = std::make_shared<std::optional<std::int64_t>>();
+            hooks.before_append =
+                [this, gate_batch_id, refresh_keys = std::move(refresh_keys),
+                 direct_refresh_functions = std::move(direct_refresh_functions)](
+                    core::Revision current_revision, std::span<const core::events::EventDraft> current_drafts) {
+                    return prepare_mutation_refresh(
+                        current_revision, current_drafts, refresh_keys, direct_refresh_functions, gate_batch_id,
+                        project_session_detail::DurableTaskOptions{config_.publish_decompilation_source_files, false},
+                        20, true);
+                };
+            hooks.after_boundary = [this, gate_batch_id](std::string_view boundary) -> core::Result<void> {
+                if (!*gate_batch_id)
+                    return {};
+                if (boundary != "append_failed" && boundary != "projection_visible")
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                             "Unknown project refresh gate boundary"));
+                const auto released = task_queue_->release_batch(**gate_batch_id);
+                if (!released)
+                    return std::unexpected(released.error());
+                gate_batch_id->reset();
+                if (task_dispatcher_)
+                    task_dispatcher_->wake();
+                return {};
+            };
         }
+        auto committed = coordinator_.commit_chunked(config_.id, drafts, expected, std::move(hooks));
+        // A later frame can fail after earlier frames became visible; read the actual projection checkpoint so the
+        // lifecycle state keeps the successfully published prefix instead of reporting its pre-operation revision.
+        state_.revision = projection_->checkpoint();
+        if (!committed) {
+            span.attribute("recode.project.revision.visible", static_cast<std::int64_t>(state_.revision.value));
+            span.fail(committed.error(), "chunked_commit");
+            return std::unexpected(committed.error());
+        }
+        span.attribute("recode.project.revision.previous",
+                       static_cast<std::int64_t>(committed->previous_revision.value));
+        span.attribute("recode.project.revision.committed",
+                       static_cast<std::int64_t>(committed->committed_revision.value));
+        span.attribute("recode.project.commit.chunk_count", static_cast<std::int64_t>(committed->chunk_count));
+        span.attribute("recode.project.commit.event_count",
+                       static_cast<std::int64_t>(committed->committed_event_count));
+        span.result("published");
         return committed;
     }
 
@@ -1975,10 +3736,10 @@ private:
 
     /// Returns a completed task containing a deterministic error without exposing a null task.
     /// @param error Failure value to format or propagate.
-    template <class T> [[nodiscard]] core::contracts::Task<T> submit_error(core::Error error) {
+    template <class T> [[nodiscard]] workers::Task<T> submit_error(core::Error error) {
         auto submitted = workers_->submit(
-            config_.id, core::contracts::WorkPriority::interactive,
-            [error = std::move(error)](core::contracts::CancellationToken) { return T{std::unexpected(error)}; });
+            config_.id, workers::WorkPriority::interactive,
+            [error = std::move(error)](workers::CancellationToken) { return T{std::unexpected(error)}; });
         if (!submitted)
             throw std::runtime_error(submitted.error().message);
         return std::move(*submitted);
@@ -2034,302 +3795,30 @@ private:
                                                 {}};
     }
 
-    /// Persists a user-selected body candidate and atomically cuts body reads to hypotheses for its resource.
-    /// Names, prototypes, and types remain under their legacy authority until their own cuts are implemented.
-    /// @param command Exact candidate ID and function entry selected by the user.
-    /// @param request Typed request carrying the expected revision and durable command identity.
-    [[nodiscard]] core::Result<core::contracts::CommandResponse>
-    handle_command(const core::contracts::SelectFunctionCandidate& command,
-                   const core::contracts::CommandRequest& request) {
-        telemetry::Span span{"project.hypothesis.function_selection", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto query = projection_->hypothesis_query();
-        if (request.expected_revision && *request.expected_revision != query->revision()) {
-            span.fail("Function selection request used a stale project revision");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "The project changed before the function candidate selection could be applied",
-                "Refresh the project snapshot and retry the selection against its current revision."));
-        }
-        const auto body_subject = core::function_body_subject(artifact_key, command.function.entry);
-        const auto candidates = query->function_body_candidates_at(artifact_key, command.function.entry);
-        const auto eligible_values = query->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        const auto candidate = query->hypothesis(command.candidate);
-        if (command.candidate.empty() || !candidate || candidate->identity.kind != "FunctionBodyHypothesis.v1" ||
-            candidate->identity.subject != body_subject || !eligible.contains(command.candidate) ||
-            std::ranges::find(candidates, command.candidate) == candidates.end()) {
-            span.fail("Selected function-body candidate is unavailable");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "The requested function-body candidate is missing, unsupported, or belongs to another entry",
-                "Refresh the candidate list and select a currently supported candidate for this exact resource "
-                "entry."));
-        }
-        const auto selected_before = query->function_body_selection_at(artifact_key, command.function.entry);
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        if (selected_before.selected_candidate == command.candidate &&
-            body_authority == core::contracts::SemanticAuthority::hypothesis) {
-            span.result("unchanged");
-            return core::contracts::CommandResponse{request.id,
-                                                    core::contracts::CommandStatus::completed,
-                                                    core::contracts::CommandResult{command.candidate.value()},
-                                                    {},
-                                                    query->revision(),
-                                                    {}};
-        }
-
-        const core::ScopeRef scope{"resource:" + artifact_key};
-        const auto preference_subject = core::function_selection_subject(artifact_key, command.function.entry);
-        const auto preference =
-            core::HypothesisRecord::create(core::HypothesisIdentity{"FunctionSelectionPreference.v1",
-                                                                    preference_subject,
-                                                                    command.candidate.value(),
-                                                                    scope,
-                                                                    {command.candidate}});
-        const auto recipe = core::DerivationRecord::create(
-            preference.id, "user-function-selection.v1:" + request.id.value(), {}, scope);
-        std::vector<core::events::EventDraft> drafts;
-        const auto eligible_derivations = query->eligible_derivations();
-        for (const auto& old_preference : selected_before.preference_hypotheses)
-            for (const auto& derivation_id : eligible_derivations) {
-                const auto derivation = query->derivation(derivation_id);
-                if (!derivation || derivation->conclusion != old_preference)
-                    continue;
-                for (const auto& activation_id : query->active_activations_of(derivation_id)) {
-                    auto withdrawn = core::events::support_withdrawn(config_.id, activation_id, request.correlation,
-                                                                     "user-selection");
-                    if (!withdrawn) {
-                        span.fail("Prior function selection could not be encoded for withdrawal");
-                        return std::unexpected(withdrawn.error());
-                    }
-                    drafts.push_back(std::move(*withdrawn));
-                }
-            }
-
-        // Historical preference records remain inspectable; only their active assertions are withdrawn.
-        if (!query->hypothesis(preference.id)) {
-            auto record_event =
-                core::events::hypothesis_recorded(config_.id, preference, request.correlation, "user-selection");
-            if (!record_event) {
-                span.fail("Function selection preference failed validation");
-                return std::unexpected(record_event.error());
-            }
-            drafts.push_back(std::move(*record_event));
-        }
-        if (!query->derivation(recipe.id)) {
-            auto recipe_event =
-                core::events::derivation_recorded(config_.id, recipe, request.correlation, "user-selection");
-            if (!recipe_event) {
-                span.fail("Function selection recipe failed validation");
-                return std::unexpected(recipe_event.error());
-            }
-            drafts.push_back(std::move(*recipe_event));
-        }
-        const core::SupportActivationId activation_id{"user-function-selection:v1:" + request.id.value()};
-        auto activation_event = core::events::support_activated(config_.id, recipe.id, activation_id,
-                                                                request.correlation, "user-selection");
-        if (!activation_event) {
-            span.fail("Function selection activation failed validation");
-            return std::unexpected(activation_event.error());
-        }
-        drafts.push_back(std::move(*activation_event));
-
-        auto current = projection_->legacy_function_at(command.function.entry);
-        if (!current) {
-            // Candidate-only projects still need a compatibility anchor so the new body-authority read path can
-            // resolve the selected entry after this atomic preference/cut commit.
-            current.emplace();
-            current->key = command.function;
-            current->analysis_status = "candidate-selected";
-        }
-        {
-            std::vector<std::string> candidate_names;
-            for (const auto& name_id : query->function_name_candidates_at(artifact_key, command.function.entry))
-                if (eligible.contains(name_id))
-                    if (const auto name = query->hypothesis(name_id);
-                        name && name->identity.kind == "FunctionNameHypothesis.v1" &&
-                        name->identity.required_references == std::vector<core::HypothesisId>{candidate->id})
-                        candidate_names.push_back(name->identity.payload_key);
-            if (std::ranges::find(candidate_names, current->name) == candidate_names.end())
-                // A name supported by another body cannot leak across selection; multiple owned names stay unresolved.
-                current->name = candidate_names.size() == 1U ? candidate_names.front() : std::string{};
-            const auto function_event = core::events::function_metadata_changed(
-                config_.id, *current, request.correlation, "hypothesis-selection", request.id.value());
-            drafts.push_back(function_event);
-        }
-
-        if (body_authority == core::contracts::SemanticAuthority::legacy) {
-            auto authority_event = core::events::semantic_authority_changed(
-                config_.id, artifact_key, core::contracts::SemanticKind::function_body, request.correlation,
-                "user-selection", "function-body-authority:v1:" + request.id.value());
-            if (!authority_event) {
-                span.fail("Function-body authority cut failed validation");
-                return std::unexpected(authority_event.error());
-            }
-            drafts.push_back(std::move(*authority_event));
-        }
-
-        const auto committed = commit(drafts, request.expected_revision);
-        if (!committed) {
-            span.fail("Function candidate selection commit failed");
-            return std::unexpected(committed.error());
-        }
-        span.attribute("recode.hypothesis.selection_conflict_count",
-                       static_cast<std::int64_t>(selected_before.conflicting_candidates.size()));
-        span.attribute("recode.migration.function_body_authority_cut",
-                       body_authority == core::contracts::SemanticAuthority::legacy);
-        span.result("selected");
-        return core::contracts::CommandResponse{request.id,
-                                                core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{command.candidate.value()},
-                                                {},
-                                                committed->committed_revision,
-                                                {}};
-    }
-
-    /// Persists a function rename in compatibility state and, when identifiable, as a body-owned name hypothesis.
-    /// @param command Typed command variant handled by this overload.
-    /// @param request Typed request containing the caller's inputs for this operation.
+    /// Persists a user rename in the direct function snapshot event stream.
+    /// @param command Typed rename request containing the function entry and replacement name.
+    /// @param request Typed command metadata containing correlation, idempotency, and revision expectations.
+    /// @return Completed command response or the commit diagnostic.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::RenameFunction& command, const core::contracts::CommandRequest& request) {
-        telemetry::Span span{"project.hypothesis.function_rename", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
         auto current = projection_->function_at(command.function.entry);
-        if (!current) {
-            span.fail("Function rename target was not found");
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot rename an unknown function"));
-        }
-        if (command.name.empty()) {
-            span.fail("Function rename used an empty name");
+        if (!current)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A function name cannot be empty",
-                                                     "Provide a non-empty name and retry the rename."));
-        }
-
-        std::vector<core::events::EventDraft> drafts;
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto query = projection_->hypothesis_query();
-        const auto eligible_values = query->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        std::vector<core::FunctionBodyAddressRange> current_ranges;
-        bool representable_ranges = true;
-        for (const auto& range : current->body.ranges()) {
-            if (range.start.space != current->key.entry.space || range.end.space != current->key.entry.space ||
-                range.end.offset == std::numeric_limits<std::uint64_t>::max()) {
-                representable_ranges = false;
-                break;
-            }
-            current_ranges.push_back(core::FunctionBodyAddressRange{range.start.offset, range.end.offset + 1U});
-        }
-
-        std::vector<core::HypothesisRecord> body_candidates;
-        if (representable_ranges && !current_ranges.empty())
-            for (const auto& candidate_id : query->function_body_candidates_at(artifact_key, current->key.entry))
-                if (eligible.contains(candidate_id))
-                    if (const auto candidate = query->hypothesis(candidate_id);
-                        candidate && candidate->identity.kind == "FunctionBodyHypothesis.v1") {
-                        const auto payload =
-                            core::decode_function_body_hypothesis_payload(candidate->identity.payload_key);
-                        if (payload && payload->entry == current->key.entry && payload->body_ranges == current_ranges)
-                            body_candidates.push_back(*candidate);
-                    }
-
-        std::optional<core::HypothesisRecord> selected_body;
-        if (!body_candidates.empty()) {
-            std::set<core::HypothesisId> current_name_owners;
-            // A legacy name candidate can disambiguate equal body ranges that came from different decoder evidence.
-            for (const auto& name_id : query->function_name_candidates_at(artifact_key, current->key.entry))
-                if (const auto name = query->hypothesis(name_id);
-                    name && name->identity.kind == "FunctionNameHypothesis.v1" &&
-                    name->identity.payload_key == current->name && name->identity.required_references.size() == 1U &&
-                    eligible.contains(name_id))
-                    current_name_owners.insert(name->identity.required_references.front());
-
-            std::vector<core::HypothesisRecord> name_matched_candidates;
-            for (const auto& candidate : body_candidates)
-                if (current_name_owners.contains(candidate.id))
-                    name_matched_candidates.push_back(candidate);
-            if (name_matched_candidates.size() == 1U)
-                selected_body = name_matched_candidates.front();
-            else if (body_candidates.size() == 1U)
-                selected_body = body_candidates.front();
-            else {
-                span.fail("Rename target maps to multiple supported function bodies");
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "The legacy function view does not identify one exact body candidate for this rename",
-                    "Select the intended function-body candidate before assigning its name."));
-            }
-        }
-
-        // Projects without a promoted candidate model keep the established durable function-event behavior.
-        if (selected_body) {
-            const auto name = core::HypothesisRecord::create(
-                core::HypothesisIdentity{"FunctionNameHypothesis.v1",
-                                         core::function_name_subject(artifact_key, current->key.entry),
-                                         command.name,
-                                         selected_body->identity.scope,
-                                         {selected_body->id}});
-            if (!query->hypothesis(name.id)) {
-                auto name_event =
-                    core::events::hypothesis_recorded(config_.id, name, request.correlation, command.source);
-                if (!name_event) {
-                    span.fail("Function name hypothesis failed validation");
-                    return std::unexpected(name_event.error());
-                }
-                drafts.push_back(std::move(*name_event));
-            }
-            const auto recipe = core::DerivationRecord::create(name.id, "user-function-rename.v1:" + request.id.value(),
-                                                               {}, selected_body->identity.scope);
-            if (!query->derivation(recipe.id)) {
-                auto recipe_event =
-                    core::events::derivation_recorded(config_.id, recipe, request.correlation, command.source);
-                if (!recipe_event) {
-                    span.fail("Function name support recipe failed validation");
-                    return std::unexpected(recipe_event.error());
-                }
-                drafts.push_back(std::move(*recipe_event));
-            }
-            const core::SupportActivationId activation_id{"user-function-rename:v1:" + request.id.value()};
-            auto activation_event = core::events::support_activated(config_.id, recipe.id, activation_id,
-                                                                    request.correlation, command.source);
-            if (!activation_event) {
-                span.fail("Function name support activation failed validation");
-                return std::unexpected(activation_event.error());
-            }
-            drafts.push_back(std::move(*activation_event));
-        }
-
+                                                     "Cannot rename an unknown function"));
         current->name = command.name;
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        const auto draft = body_authority == core::contracts::SemanticAuthority::hypothesis
-                               ? core::events::function_metadata_changed(config_.id, *current, request.correlation,
-                                                                         command.source, request.id.value())
-                               : core::events::function_state_changed(config_.id, *current, request.correlation,
-                                                                      command.source, request.id.value());
-        drafts.push_back(draft);
-        const auto committed = commit(drafts, request.expected_revision);
-        if (!committed) {
-            span.fail("Function rename commit failed");
+        const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation,
+                                                                 command.source, request.id.value());
+        const auto function_id = current->key.entity.value();
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::function, function_id, {}}};
+        std::vector<std::string> direct_refresh_functions{function_id};
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision, std::move(refresh_keys),
+                                      std::move(direct_refresh_functions));
+        if (!committed)
             return std::unexpected(committed.error());
-        }
-        span.attribute("recode.hypothesis.function_name_candidate_published", selected_body.has_value());
-        span.result("renamed");
-        return core::contracts::CommandResponse{request.id,
-                                                core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{*current},
-                                                {},
-                                                committed->committed_revision,
-                                                {}};
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{*current}, {},
+                                                committed->committed_revision, {}};
     }
 
     /// Persists a user-assigned function signature so subsequent decompilations receive the updated prototype.
@@ -2343,18 +3832,16 @@ private:
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot update an unknown function"));
         current->signature = command.signature;
+        current->signature_state = core::FactState::present;
         current->no_return = command.signature.no_return;
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        const auto draft = body_authority == core::contracts::SemanticAuthority::hypothesis
-                               ? core::events::function_metadata_changed(config_.id, *current, request.correlation,
-                                                                         "user", request.id.value())
-                               : core::events::function_state_changed(config_.id, *current, request.correlation, "user",
-                                                                      request.id.value());
-        const auto committed = commit(std::span{&draft, 1}, request.expected_revision);
+        const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation, "user",
+                                                                request.id.value());
+        const auto function_id = current->key.entity.value();
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::function, function_id, {}}};
+        std::vector<std::string> direct_refresh_functions{function_id};
+        const auto committed = commit(std::span{&draft, 1}, request.expected_revision, std::move(refresh_keys),
+                                      std::move(direct_refresh_functions));
         if (!committed)
             return std::unexpected(committed.error());
         return core::contracts::CommandResponse{request.id,
@@ -2365,140 +3852,282 @@ private:
                                                 {}};
     }
 
-    /// Builds a hypothesis-ready proposal from a user function snapshot and exact retained decode bytes.
-    /// @param function Function interpretation supplied to the user command.
-    /// @param producer Stable command provenance attached to independent candidate support.
-    /// @return Canonical pre-carving body proposal or a diagnostic when byte-level evidence is missing or conflicting.
-    [[nodiscard]] core::Result<legacy::FunctionCandidateProposal>
-    make_function_candidate_proposal(const core::FunctionSnapshot& function, std::string producer) const {
-        if (function.body.empty() || function.instruction_starts.empty())
+    /// Persists a user-selected typed-data candidate without replacing other candidates at the same address.
+    /// @param command Typed data definition requested by the user.
+    /// @param request Correlation, command identity, and revision fence for the durable edit.
+    /// @return The selected DataObject snapshot and committed revision, or a validation/commit diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::DefineData& command, const core::contracts::CommandRequest& request) {
+        auto data = command.data;
+        if (data.id.value().empty() || data.range.start.space != data.range.end.space ||
+            data.range.start.offset > data.range.end.offset)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
-                "A post-cut function body needs at least one body range and decoded instruction start",
-                "Decode the intended function entry and include its exact instruction starts before creating it."));
-
-        std::vector<legacy::AddressRange> ranges;
-        ranges.reserve(function.body.ranges().size());
-        for (const auto& range : function.body.ranges()) {
-            if (range.start.space != function.key.entry.space || range.end.space != function.key.entry.space ||
-                range.start.offset > range.end.offset || range.end.offset == std::numeric_limits<std::uint64_t>::max())
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::invalid_argument,
-                                      "A post-cut function body contains an unrepresentable address range",
-                                      "Keep every range in the function entry space and below the address-space end."));
-            ranges.push_back(legacy::AddressRange{range.start.offset, range.end.offset});
-        }
-
-        auto starts = function.instruction_starts;
-        std::ranges::sort(starts);
-        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
-        std::set<std::uint64_t> requested_starts{starts.begin(), starts.end()};
-        std::map<std::uint64_t, std::vector<std::uint8_t>> evidence_by_start;
-        const auto add_evidence = [&](std::uint64_t start,
-                                      const std::vector<std::uint8_t>& bytes) -> core::Result<void> {
-            if (!requested_starts.contains(start) || bytes.empty())
-                return {};
-            const auto [found, inserted] = evidence_by_start.try_emplace(start, bytes);
-            if (!inserted && found->second != bytes)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "Available decoders disagree on exact bytes for a post-cut function instruction",
-                    "Refresh the listing or select a body candidate whose instruction-byte evidence is consistent."));
-            return {};
-        };
-
-        // Prefer committed listing rows, then reuse exact bytes already retained by supported body candidates.
-        for (const auto& instruction : projection_->instructions())
-            if (instruction.key.address.space == function.key.entry.space &&
-                requested_starts.contains(instruction.key.address.offset) && instruction.length > 0U &&
-                instruction.bytes.size() == instruction.length)
-                if (const auto added = add_evidence(instruction.key.address.offset, instruction.bytes.values()); !added)
-                    return std::unexpected(added.error());
-
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto query = projection_->hypothesis_query();
-        const auto eligible_values = query->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        for (const auto& id : query->function_body_candidates_at(artifact_key, function.key.entry))
-            if (eligible.contains(id))
-                if (const auto record = query->hypothesis(id);
-                    record && record->identity.kind == "FunctionBodyHypothesis.v1") {
-                    const auto body = core::decode_function_body_hypothesis_payload(record->identity.payload_key);
-                    if (!body || body->entry != function.key.entry)
-                        continue;
-                    for (const auto& evidence : body->instruction_evidence)
-                        if (const auto added = add_evidence(evidence.start, evidence.bytes); !added)
-                            return std::unexpected(added.error());
-                }
-
-        std::vector<core::FunctionInstructionEvidence> evidence;
-        evidence.reserve(starts.size());
-        for (const auto start : starts) {
-            const auto bytes = evidence_by_start.find(start);
-            if (bytes == evidence_by_start.end())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "A post-cut function body is missing exact decoded bytes for an instruction start",
-                    "Refresh the decoded listing or reuse a supported candidate that retains bytes for every start."));
-            evidence.push_back(core::FunctionInstructionEvidence{start, bytes->second});
-        }
-        return legacy::FunctionCandidateProposal{
-            function.key.entry.offset, function.name,       std::move(ranges),
-            std::move(starts),         std::move(producer), "projected-listing-or-retained-candidate-bytes.v1",
-            std::move(evidence)};
-    }
-
-    /// Routes a user-created body to hypotheses after its resource body-authority cut.
-    /// @param command Typed command variant handled by this overload.
-    /// @param request Typed request containing the caller's inputs for this operation.
-    [[nodiscard]] core::Result<core::contracts::CommandResponse>
-    handle_command(const core::contracts::CreateFunction& command, const core::contracts::CommandRequest& request) {
-        telemetry::Span span{"project.hypothesis.function_create", telemetry::current_operation_id(),
+                "Typed data requires a stable identity and a valid inclusive range in one address space"));
+        if (std::to_underlying(data.type_state) > std::to_underlying(core::FactState::present) ||
+            std::to_underlying(data.value_state) > std::to_underlying(core::FactState::present) ||
+            std::to_underlying(data.selection) > std::to_underlying(core::CandidateSelectionState::selected))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Typed data contains an unsupported fact or selection state"));
+        if ((data.type_state == core::FactState::present && data.type.value().empty()) ||
+            (data.value_state == core::FactState::present && data.value.empty()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A present typed-data fact must contain its type identity or non-empty value"));
+        // Defining data is an explicit user decision; same-range candidates remain indexed under their own IDs.
+        data.selection = core::CandidateSelectionState::selected;
+        std::vector<core::DataObject> refresh_objects{data};
+        const auto existing_objects = projection_->data_objects();
+        const auto previous = std::ranges::find_if(existing_objects, [&](const core::DataObject& existing) {
+            return existing.id == data.id;
+        });
+        if (previous != existing_objects.end())
+            refresh_objects.push_back(*previous);
+        auto refresh_keys = project_session_detail::data_object_refresh_keys(refresh_objects);
+        telemetry::Span span{"project.data_object.define", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "project"};
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        span.attribute("recode.semantic.function_body_authority",
-                       body_authority == core::contracts::SemanticAuthority::hypothesis ? "hypothesis" : "legacy");
-        std::vector<core::events::EventDraft> drafts;
-        if (body_authority == core::contracts::SemanticAuthority::legacy) {
-            drafts.push_back(core::events::function_state_changed(config_.id, command.function, request.correlation,
-                                                                  "user", request.id.value()));
-        } else {
-            auto proposal =
-                make_function_candidate_proposal(command.function, "user-create-function:" + request.id.value());
-            if (!proposal) {
-                span.fail("Post-cut function body did not carry complete candidate evidence");
-                return std::unexpected(proposal.error());
-            }
-            const auto candidate_drafts = analysis::LegacyAnalysisAdapter::candidate_events(
-                config_, std::span{&*proposal, 1U}, request.correlation);
-            if (!candidate_drafts) {
-                span.fail("Post-cut function candidate could not be encoded");
-                return std::unexpected(candidate_drafts.error());
-            }
-            drafts.push_back(core::events::function_metadata_changed(config_.id, command.function, request.correlation,
-                                                                     "user", request.id.value()));
-            drafts.insert(drafts.end(), candidate_drafts->begin(), candidate_drafts->end());
-            span.attribute("recode.hypothesis.function_candidate_event_count",
-                           static_cast<std::int64_t>(candidate_drafts->size()));
-        }
-        const auto committed = commit(drafts, request.expected_revision);
+        span.attribute("recode.data_object.selection", std::string{"selected"});
+        const auto draft = core::events::data_object_state_changed(config_.id, data, request.correlation, "user",
+                                                                   request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision, std::move(refresh_keys));
         if (!committed) {
-            span.fail("Function creation commit failed");
+            span.fail(committed.error(), "commit_data_object");
             return std::unexpected(committed.error());
         }
-        span.result(body_authority == core::contracts::SemanticAuthority::hypothesis ? "candidate_added" : "created");
+        span.result("committed");
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{std::move(data)},
+                                                {committed->batch.events.front().event_id},
+                                                committed->committed_revision, {}};
+    }
+
+    /// Replaces a function's explicitly committed local-variable set in one function-entity event.
+    /// @param command Function identity and complete committed variable set to persist.
+    /// @param request Correlation, command identity, and revision fence for the durable edit.
+    /// @return The updated FunctionSnapshot and committed revision, or a validation/commit diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse> handle_command(
+        const core::contracts::AssignFunctionVariables& command, const core::contracts::CommandRequest& request) {
+        telemetry::Span span{"project.function.assign_variables", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.function.id", command.function.entity.value());
+        span.attribute("recode.function.committed_variable_count",
+                       static_cast<std::int64_t>(command.variables.size()));
+        const auto fail = [&span](const core::Error& error, std::string_view stage)
+            -> core::Result<core::contracts::CommandResponse> {
+            span.fail(error, stage);
+            return std::unexpected(error);
+        };
+        const auto candidates = projection_->function_candidates_at(command.function.entry);
+        if (!candidates)
+            return fail(candidates.error(), "resolve_function_candidates");
+        auto current = std::ranges::find_if(*candidates, [&](const core::FunctionSnapshot& function) {
+            return function.key.entity == command.function.entity;
+        });
+        if (current == candidates->end())
+            return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                          "Cannot update variables for an unknown function"),
+                        "resolve_function_identity");
+        auto updated = *current;
+        updated.variables = command.variables;
+        std::set<std::string> variable_ids;
+        for (auto& variable : updated.variables) {
+            if (variable.id.value().empty() || !variable_ids.insert(variable.id.value()).second)
+                return fail(core::Error::make(
+                                core::DiagnosticCode::invalid_argument,
+                                "Committed function variables require unique, non-empty stable identities"),
+                            "validate_variable_identity");
+            if (std::to_underlying(variable.name_state) > std::to_underlying(core::FactState::present) ||
+                std::to_underlying(variable.type_state) > std::to_underlying(core::FactState::present) ||
+                std::to_underlying(variable.storage_state) > std::to_underlying(core::FactState::present) ||
+                std::to_underlying(variable.live_ranges_state) > std::to_underlying(core::FactState::present) ||
+                (variable.name_state == core::FactState::present && variable.name.empty()) ||
+                (variable.type_state == core::FactState::present && variable.type.value().empty()) ||
+                (variable.storage_state == core::FactState::present && variable.storage.pieces.empty()) ||
+                (variable.live_ranges_state == core::FactState::present && variable.live_ranges.empty()))
+                return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                              "Committed function variable facts have inconsistent knowledge states"),
+                            "validate_variable_facts");
+            if (std::ranges::any_of(variable.live_ranges, [](const core::AddressRange& range) {
+                    return range.start.space != range.end.space || range.start.offset > range.end.offset;
+                }))
+                return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                              "Committed function variable contains an invalid live range"),
+                            "validate_variable_ranges");
+            // A concrete field is stronger evidence than an omitted state; canonicalize it before event serialization.
+            variable.committed = true;
+            if (!variable.name.empty())
+                variable.name_state = core::FactState::present;
+            if (!variable.type.value().empty())
+                variable.type_state = core::FactState::present;
+            if (!variable.storage.pieces.empty())
+                variable.storage_state = core::FactState::present;
+            if (!variable.live_ranges.empty())
+                variable.live_ranges_state = core::FactState::present;
+        }
+        updated.variables_state = updated.variables.empty() ? core::FactState::empty : core::FactState::present;
+        const auto draft = core::events::function_state_changed(config_.id, updated, request.correlation, "user",
+                                                                 request.id.value());
+        std::vector<std::string> direct_refresh_functions{updated.key.entity.value()};
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision, {},
+                                      std::move(direct_refresh_functions));
+        if (!committed)
+            return fail(committed.error(), "commit_function_variables");
+        span.result("committed");
+        telemetry::log(telemetry::Severity::info, "project", "Persisted committed function variables",
+                       std::array{telemetry::Field{"recode.function.id", command.function.entity.value()},
+                                  telemetry::Field{"recode.function.committed_variable_count",
+                                                   static_cast<std::int64_t>(updated.variables.size())}});
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{std::move(updated)},
+                                                {committed->batch.events.front().event_id},
+                                                committed->committed_revision, {}};
+    }
+
+    /// Appends a tombstone and removes only the requested typed-data candidate from current state.
+    /// @param command Stable identity of the typed-data candidate being removed.
+    /// @param request Correlation, command identity, and revision fence for the durable edit.
+    /// @return Committed revision or a missing-candidate/storage diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::RemoveDataObject& command, const core::contracts::CommandRequest& request) {
+        const auto candidates = projection_->data_objects();
+        const auto removed = std::ranges::find(candidates, command.data_object, &core::DataObject::id);
+        if (removed == candidates.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Cannot remove an unknown typed-data candidate"));
+        const std::array<core::DataObject, 1> refresh_objects{*removed};
+        auto refresh_keys = project_session_detail::data_object_refresh_keys(refresh_objects);
+        telemetry::Span span{"project.data_object.remove", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        const auto draft = core::events::data_object_removed(config_.id, command.data_object, request.correlation,
+                                                             request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision, std::move(refresh_keys));
+        if (!committed) {
+            span.fail(committed.error(), "remove_data_object");
+            return std::unexpected(committed.error());
+        }
+        span.result("removed");
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{committed->committed_revision},
+                                                {committed->batch.events.front().event_id},
+                                                committed->committed_revision, {}};
+    }
+
+    /// Commits one sparse instruction overlay after checking its immutable publication precondition.
+    /// @param command Typed instruction edit or history-preserving toggle.
+    /// @param request Command metadata containing the caller's revision fence and correlation identity.
+    /// @return Completed command response with the revision that made the overlay visible.
+    /// @throws Returns a conflict before append when the selected base publication is stale or absent.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::SetInstructionOverride& command,
+                   const core::contracts::CommandRequest& request) {
+        const auto& value = command.override_value;
+        const bool toggles_history = value.operation == core::events::InstructionOverrideOperation::revert ||
+                                     value.operation == core::events::InstructionOverrideOperation::restore;
+        if (value.override_identity.empty() || value.override_identity.size() > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Instruction override identity must contain 1 through 256 bytes"));
+        if (toggles_history) {
+            if (value.target_override_identity.empty() || value.target_override_identity.size() > 256U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Undo and redo require a target override identity of at most 256 bytes"));
+        } else {
+            if (value.module_identity.empty() || value.base_producer_identity.empty() ||
+                value.base_candidate_identity.empty() || value.candidate_identity.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Instruction overrides require a complete candidate scope"));
+            if (value.operation == core::events::InstructionOverrideOperation::replace ||
+                value.operation == core::events::InstructionOverrideOperation::alternative) {
+                if (!value.instruction || value.instruction->key.address != value.address ||
+                    value.instruction->length == 0U || value.instruction->bytes.size() != value.instruction->length)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Replacement instructions must contain nonempty bytes and match the selected address"));
+            }
+            if (value.operation == core::events::InstructionOverrideOperation::set_mask &&
+                value.instruction_mask.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Instruction masks must contain at least one byte"));
+            if (value.operation == core::events::InstructionOverrideOperation::set_context &&
+                value.processor_context.values.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Processor context overrides must contain named values"));
+
+            auto lookup = projection_->lookup_listing_address(value.address);
+            if (!lookup)
+                return std::unexpected(lookup.error());
+            const auto base = std::ranges::find_if(lookup->candidates, [&](const auto& candidate) {
+                const auto candidate_base = candidate.base_candidate_identity.empty()
+                                                ? candidate.candidate_identity
+                                                : candidate.base_candidate_identity;
+                const auto candidate_publication = candidate.base_publication_identity.empty()
+                                                       ? candidate.publication_identity
+                                                       : candidate.base_publication_identity;
+                const auto candidate_producer = candidate.base_producer_identity.empty()
+                                                    ? candidate.producer_id
+                                                    : candidate.base_producer_identity;
+                return candidate.instruction.key.address == value.address &&
+                       candidate.module_id == value.module_identity &&
+                       candidate_base == value.base_candidate_identity &&
+                       (value.operation == core::events::InstructionOverrideOperation::alternative
+                            ? candidate.candidate_identity == candidate_base
+                            : candidate.candidate_identity == value.candidate_identity) &&
+                       candidate_producer == value.base_producer_identity &&
+                       (value.base_publication_identity.empty() ||
+                        candidate_publication == value.base_publication_identity);
+            });
+            if (base == lookup->candidates.end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Instruction override base candidate or publication is no longer active",
+                    "Refresh the candidate list and retry the edit against its current base publication."));
+            if (value.operation == core::events::InstructionOverrideOperation::set_mask &&
+                value.instruction_mask.size() != base->instruction.length)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Instruction mask length must match the selected instruction boundary"));
+            if (value.operation == core::events::InstructionOverrideOperation::alternative &&
+                std::ranges::any_of(lookup->candidates, [&](const auto& candidate) {
+                    return candidate.candidate_identity == value.candidate_identity;
+                }))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Instruction alternative identity is already active"));
+        }
+
+        // A fresh checkpoint is captured when a caller omitted its fence; commit_locked still serializes competing edits.
+        const auto expected = request.expected_revision.value_or(projection_->checkpoint());
+        const auto draft = core::events::instruction_override_changed(config_.id, value, request.correlation);
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::memory_region, core::format_address(value.address), {}}};
+        const auto committed = commit(std::span{&draft, 1U}, expected, std::move(refresh_keys));
+        if (!committed)
+            return std::unexpected(committed.error());
         return core::contracts::CommandResponse{request.id,
                                                 core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{command.function},
-                                                {},
+                                                core::contracts::CommandResult{committed->committed_revision},
+                                                {committed->batch.events.front().event_id},
                                                 committed->committed_revision,
                                                 {}};
+    }
+
+    /// Persists a newly created function as a direct complete snapshot event.
+    /// @param command Typed request containing the complete function snapshot to add.
+    /// @param request Typed command metadata containing correlation, idempotency, and revision expectations.
+    /// @return Completed command response or the commit diagnostic.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::CreateFunction& command, const core::contracts::CommandRequest& request) {
+        const auto draft = core::events::function_state_changed(config_.id, command.function, request.correlation,
+                                                                 "user", request.id.value());
+        const auto function_id = command.function.key.entity.value();
+        std::vector<decompilation_index::DependencyKey> refresh_keys{
+            {decompilation_index::DependencyEntityKind::function, function_id, {}}};
+        std::vector<std::string> direct_refresh_functions{function_id};
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision, std::move(refresh_keys),
+                                      std::move(direct_refresh_functions));
+        if (!committed)
+            return std::unexpected(committed.error());
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{command.function}, {},
+                                                committed->committed_revision, {}};
     }
 
     /// Runs a selected decompilation synchronously when explicitly requested as an inline command.
@@ -2535,12 +4164,26 @@ private:
     ProjectConfig config_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
+    /// Atomic decoder ownership for read-only requests that cannot wait on the session commit mutex.
+    std::atomic<std::shared_ptr<sleigh_service::SleighService>> decoder_read_handle_;
+    /// Read-only primary-image handle revoked before project teardown so bounded listing pages never pin the session lock.
+    std::atomic<std::shared_ptr<pe_service::PeImage>> image_read_handle_;
     /// Wakes close() after the active coordinator commits a terminal state and releases its shared operation handle.
     std::condition_variable analysis_finished_;
     /// True from coordinator entry until analyze_impl has reacquired the session lock after every exit.
     bool analysis_running_{};
     /// Cancellation handle shared with the coordinator so close() can stop unlocked analyzer work.
-    std::shared_ptr<core::contracts::OperationControl> active_analysis_operation_;
+    std::shared_ptr<workers::OperationControl> active_analysis_operation_;
+    /// Records that backend composition has requested initial decompilation after initialization.
+    std::atomic_bool decompilation_activation_requested_{false};
+    /// Opens mutation refresh admission after startup analysis and shared-header publication are ready.
+    std::atomic_bool initial_decompilation_backfill_ready_{false};
+    /// Records whether recovered work and first-pass backfill are released from the initialization barrier.
+    std::atomic_bool decompilation_dispatch_enabled_{false};
+    /// Prevents queued C++ files from being published before their project-wide include dependencies exist.
+    std::atomic_bool generated_project_headers_published_{false};
+    /// Avoids repeating the same prerequisite-publication warning while the startup dispatcher retries admission.
+    std::atomic_bool generated_project_headers_failure_reported_{false};
     /// Mutable project state updated as events are committed.
     ProjectState state_;
     /// Worker pool that runs analysis and decompilation work for the project.
@@ -2571,10 +4214,30 @@ private:
     bool automatic_analysis_stopping_{};
     /// Append-only event log that persists committed project changes.
     std::shared_ptr<event_store::AppendOnlyLog> log_;
+    /// Project-local object store shared by publication and both replay projections.
+    std::shared_ptr<storage_objects::ObjectStore> object_store_;
     /// SQLite store that persists the current project projections.
     std::shared_ptr<storage::SqliteProjectionStore> projection_store_;
     /// Software-model projection updated by committed events.
     std::shared_ptr<projections::SoftwareModelProjection> projection_;
+    /// Durable task state and dispatch gates for recoverable runtime work.
+    std::shared_ptr<task_queue::SqliteTaskQueue> task_queue_;
+    /// Durable artifacts and indexed dependency relationships for decompiled functions.
+    std::shared_ptr<decompilation_index::SqliteDependencyIndex> dependency_index_;
+    /// Protects replacement of the optional source-layer callback used by file-publishing queue tasks.
+    mutable std::mutex generated_source_task_publisher_mutex_;
+    /// Source-layer callback retained only by the active project composition root.
+    GeneratedSourceTaskPublisher generated_source_task_publisher_;
+    /// Backend source callback that invalidates bounded dependent pages before their queued source tasks can run.
+    GeneratedSourceFunctionInvalidator generated_source_function_invalidator_;
+    /// Source-layer callback that materializes project-wide headers before any decompilation task can run.
+    GeneratedProjectHeadersPublisher generated_project_headers_publisher_;
+    /// Runtime-owned lane that claims durable work only after startup recovery reaches the project-visible boundary.
+    std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
+    /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.
+    std::jthread dependency_backfill_thread_;
+    /// Unique runtime-session identity stored on pre-append task dispatch gates.
+    std::string runtime_session_id_;
     /// Commit coordinator that serializes event and projection updates.
     projections::ProjectionCoordinator coordinator_;
     /// Registry used to look up project analyzers.
@@ -2585,6 +4248,8 @@ private:
     pe_service::PeLoaderService loader_;
     /// Binary image associated with the selected process or project.
     std::shared_ptr<pe_service::PeImage> image_;
+    /// Memory provider consumed by decompilation; migrated sessions layer saved memory over the original PE image.
+    std::shared_ptr<const core::contracts::IMemoryProvider> decompiler_memory_;
     /// P-code decoder used to interpret instruction bytes.
     std::shared_ptr<sleigh_service::SleighService> decoder_;
     /// Decompiler service used to lift analyzed functions.

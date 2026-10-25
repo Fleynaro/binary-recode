@@ -35,6 +35,9 @@ set "BUILD_TARGET=recode_app"
 set "TEST_FILTER=^recode_app_smoke$"
 set "GTEST_FILTER="
 set "RUN_TESTS=0"
+rem Bare --parallel uses the native default; pass the requested level explicitly for bounded builds.
+set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel"
+if defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_ARGUMENT=--parallel %CMAKE_BUILD_PARALLEL_LEVEL%"
 set "CTEST_PARALLEL_ARGUMENT=--parallel"
 if defined CTEST_PARALLEL_LEVEL set "CTEST_PARALLEL_ARGUMENT=--parallel %CTEST_PARALLEL_LEVEL%"
 set "FULL_BUILD=0"
@@ -77,8 +80,8 @@ if /I "%MODE%"=="runtime" (
     goto mode_selected
 )
 if /I "%MODE%"=="observability" (
-    set "BUILD_TARGET=recode_observability_tests"
-    set "TEST_FILTER=^recode_observability_tests$"
+    set "BUILD_TARGET=recode_observability_tests recode_observability_disabled_tests"
+    set "TEST_FILTER=^(recode_observability_tests|recode_observability_disabled_tests)$"
     goto mode_selected
 )
 if /I "%MODE%"=="patch" (
@@ -102,6 +105,11 @@ if /I "%MODE%"=="services" (
     set "TEST_FILTER=^recode_service_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="migration" (
+    set "BUILD_TARGET=ghidra_gzf_migrator_tests"
+    set "TEST_FILTER=^ghidra_gzf_migrator_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="project" (
     set "BUILD_TARGET=recode_project_tests"
     set "TEST_FILTER=^recode_project_tests$"
@@ -115,6 +123,11 @@ if /I "%MODE%"=="integration" (
 if /I "%MODE%"=="replay" (
     set "BUILD_TARGET=architecture_replay_tests"
     set "TEST_FILTER=^architecture_replay_tests$"
+    goto mode_selected
+)
+if /I "%MODE%"=="storage_scaling" (
+    set "BUILD_TARGET=recode_storage_scale_fixture recode_storage_scale_benchmark recode_event_dedup_benchmark recode_projection_recovery_benchmark recode_projection_apply_benchmark recode_instruction_chunk_benchmark recode_listing_chunk_import_benchmark storage_scale_fixture_tests"
+    set "TEST_FILTER=^storage_scale_fixture_tests$"
     goto mode_selected
 )
 if /I "%MODE%"=="bindings" (
@@ -167,6 +180,11 @@ if /I "%MODE%"=="ttd_replay" (
 if /I "%MODE%"=="test_snapshots" (
     set "BUILD_TARGET=recode_test_snapshots schema_snapshot_tests test_snapshot_fixture"
     set "TEST_FILTER=^(schema_snapshot_tests|test_snapshot_fixture)$"
+    goto mode_selected
+)
+if /I "%MODE%"=="pcode_emulator" (
+    set "BUILD_TARGET=recode_pcode_emulator pcode_emulator_tests"
+    set "TEST_FILTER=^pcode_emulator_tests$"
     goto mode_selected
 )
 if /I "%MODE%"=="ttd_all" (
@@ -431,12 +449,14 @@ if errorlevel 1 exit /b 1
 if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="hello" set "BUILD_TARGET=hello_service"
     if /I "%MODE%"=="core" set "BUILD_TARGET=recode_core"
+    if /I "%MODE%"=="storage_scaling" set "BUILD_TARGET=recode_storage_scale_fixture recode_storage_scale_benchmark recode_event_dedup_benchmark recode_projection_recovery_benchmark recode_projection_apply_benchmark recode_instruction_chunk_benchmark recode_listing_chunk_import_benchmark"
     if /I "%MODE%"=="runtime" set "BUILD_TARGET=recode_runtime"
     if /I "%MODE%"=="observability" set "BUILD_TARGET=recode_observability"
     if /I "%MODE%"=="patch" set "BUILD_TARGET=recode_patch_sdk"
     if /I "%MODE%"=="rpc" set "BUILD_TARGET=recode-backend"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_services"
     if /I "%MODE%"=="services" set "BUILD_TARGET=recode_service_tests"
+    if /I "%MODE%"=="migration" set "BUILD_TARGET=ghidra_gzf_migrator"
     if /I "%MODE%"=="project" set "BUILD_TARGET=recode_runtime_project"
     if /I "%MODE%"=="integration" set "BUILD_TARGET=architecture_end_to_end_tests"
     if /I "%MODE%"=="replay" set "BUILD_TARGET=architecture_replay_tests"
@@ -448,6 +468,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="debugger" set "BUILD_TARGET=recode_win_dbg_eng"
     if /I "%MODE%"=="ttd_replay" set "BUILD_TARGET=recode_win_ttd_replay"
     if /I "%MODE%"=="test_snapshots" set "BUILD_TARGET=recode_test_snapshots"
+    if /I "%MODE%"=="pcode_emulator" set "BUILD_TARGET=recode_pcode_emulator"
     if /I "%MODE%"=="trace_recorder" set "BUILD_TARGET=recode_ttd_recorder"
     if /I "%MODE%"=="analyzer" set "BUILD_TARGET=analyzer"
     if /I "%MODE%"=="constant_propagation" set "BUILD_TARGET=analyzer_constant_propagation"
@@ -541,15 +562,15 @@ if "%NEEDS_CMAKE_CONFIGURE%"=="1" (
 )
 
 if "%FULL_BUILD%"=="1" (
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" %CMAKE_BUILD_PARALLEL_ARGUMENT%
 ) else (
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %BUILD_TARGET% --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %BUILD_TARGET% %CMAKE_BUILD_PARALLEL_ARGUMENT%
 )
 if errorlevel 1 exit /b 1
 
 if "%RUN_TESTS%"=="1" if "%FULL_BUILD%"=="1" (
     rem Test executables are intentionally opt-in feature targets and must be built before full CTest discovery.
-    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_all_test_executables --parallel
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target recode_all_test_executables %CMAKE_BUILD_PARALLEL_ARGUMENT%
     if errorlevel 1 exit /b 1
 )
 
@@ -783,6 +804,7 @@ echo Use all to build every target; add --test to run every registered test.
 echo Use --clean only when a clean rebuild is required.
 echo Combine --test and --profile to run the selected tests under Intel VTune Profiler and export a hotspots CSV under build\vtune.
 echo Add --gtest_filter=PATTERN to restrict GoogleTest cases; it also applies during profiled runs.
+echo Set CMAKE_BUILD_PARALLEL_LEVEL to bound concurrent build jobs.
 echo Set CTEST_PARALLEL_LEVEL to bound the number of test executables CTest runs at once.
 endlocal
 exit /b 0

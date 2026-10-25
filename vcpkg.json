@@ -6,6 +6,7 @@
   "dependencies": [
     "glaze",
     "gtest",
+    "lz4",
     {
       "name": "minhook",
       "platform": "windows"
@@ -14,9 +15,10 @@
     "pugixml",
     "openssl",
     "zlib",
+    "zstd",
     {
       "name": "sqlite3",
-      "features": ["fts5"]
+      "features": ["fts5", "dbstat"]
     },
     {
       "name": "opentelemetry-cpp",

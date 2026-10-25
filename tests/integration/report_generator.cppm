@@ -11,6 +11,7 @@ import recode.runtime.project.config;
 import recode.runtime.project.runtime_core;
 import recode.runtime.project.state;
 import recode.runtime.workers.pool;
+import recode.runtime.workers.task;
 import recode.test_report_snapshots;
 import std;
 
@@ -21,7 +22,7 @@ namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
 namespace workers = recode::runtime::workers;
 
-/// Waits until loading-triggered hypothesis deltas have left the project and worker queues idle.
+/// Waits until loading-triggered analysis deltas have left the project and worker queues idle.
 /// @param facade Open project facade whose lifecycle must return to ready before explicit analysis begins.
 /// @param worker_pool Runtime worker pool used to observe queued and deferred automatic work.
 /// @param timeout Maximum duration to wait for a stable idle state.
@@ -79,6 +80,8 @@ export struct SqliteReportData {
     std::vector<std::vector<std::string>> memory_regions;
     std::vector<std::vector<std::string>> functions;
     std::vector<std::vector<std::string>> instructions;
+    /// Active chunk-candidate boundaries declared by the durable SQLite publication manifest.
+    std::uint64_t listing_candidate_count{};
     std::vector<std::vector<std::string>> symbols;
     std::vector<std::vector<std::string>> analysis_runs;
     std::vector<std::vector<std::string>> references;
@@ -171,8 +174,9 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
         return read_sqlite_rows(path, statement);
     };
     auto event_types = query("SELECT event_type,COUNT(*) FROM applied_events GROUP BY event_type ORDER BY event_type;");
-    auto event_records =
-        query("SELECT sequence,event_type,source_service,payload FROM projection_events ORDER BY sequence,event_id;");
+    auto event_records = query(
+        "SELECT CAST(sequence_key AS INTEGER),event_type,source_service,summary FROM event_history "
+        "ORDER BY sequence_key,event_id;");
     auto memory_regions =
         query("SELECT space,start_address,end_address,name,readable,writable,executable FROM memory_regions ORDER BY "
               "start_address;");
@@ -181,19 +185,27 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
     auto instructions = query("SELECT space,address,length,mnemonic,assembly,bytes,instruction_mask,flow_kind,"
                               "flow_fallthrough,flow_terminal,COALESCE(flow_target,''),pcode_count,source_service "
                               "FROM instructions ORDER BY address;");
+    const auto listing_candidate_count = read_sqlite_rows(
+        path,
+        "SELECT COALESCE(SUM(c.entry_count),0) FROM listing_active_publications a "
+        "JOIN listing_chunks c ON c.project_id=a.project_id AND c.publication_id=a.publication_id "
+        "WHERE a.project_id=?;",
+        project);
     auto symbols = query(
         "SELECT COALESCE(space,''),COALESCE(address,''),name,namespace,priority FROM symbols ORDER BY entity_id;");
     auto analysis_runs = query("SELECT run_id,status,sequence FROM analysis_runs ORDER BY sequence,run_id;");
-    auto references = query(
-        "SELECT source_address,target_address,kind FROM references_projection ORDER BY source_address,target_address;");
-    auto data_objects = query("SELECT address,type,value FROM data_objects ORDER BY address;");
-    if (!event_types || !event_records || !memory_regions || !functions || !instructions || !symbols ||
+    // Packed keys preserve unsigned numeric address ordering now that display offsets are stored as decimal text.
+    auto references = query("SELECT source_address,target_address,kind FROM references_projection "
+                            "ORDER BY source_address_key,target_address_key,kind;");
+    auto data_objects = query("SELECT start_address,type,value FROM data_objects ORDER BY start_key,entity_id;");
+    if (!event_types || !event_records || !memory_regions || !functions || !instructions || !listing_candidate_count || !symbols ||
         !analysis_runs || !references || !data_objects)
         return std::unexpected(!event_types      ? event_types.error()
                                : !event_records  ? event_records.error()
                                : !memory_regions ? memory_regions.error()
                                : !functions      ? functions.error()
                                : !instructions   ? instructions.error()
+                               : !listing_candidate_count ? listing_candidate_count.error()
                                : !symbols        ? symbols.error()
                                : !analysis_runs  ? analysis_runs.error()
                                : !references     ? references.error()
@@ -203,6 +215,13 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
     result.memory_regions = std::move(*memory_regions);
     result.functions = std::move(*functions);
     result.instructions = std::move(*instructions);
+    if (listing_candidate_count->empty() || listing_candidate_count->front().empty())
+        return std::unexpected("SQLite listing manifest returned no candidate count");
+    try {
+        result.listing_candidate_count = std::stoull(listing_candidate_count->front().front());
+    } catch (const std::exception& error) {
+        return std::unexpected(std::string("Invalid SQLite listing candidate count: ") + error.what());
+    }
     result.symbols = std::move(*symbols);
     result.analysis_runs = std::move(*analysis_runs);
     result.references = std::move(*references);
@@ -380,25 +399,6 @@ sample_decompilation_functions(const std::vector<core::FunctionSnapshot>& functi
     return "<none>";
 }
 
-/// Replaces machine-specific project-input locators with the report's stable
-/// repository-relative fixture label before payload sampling.
-[[nodiscard]] std::vector<std::vector<std::string>>
-stable_event_records(const std::vector<std::vector<std::string>>& records, std::string_view fixture_label) {
-    auto stable = records;
-    for (auto& row : stable) {
-        if (row.size() < 4U)
-            continue;
-        const auto locator = row[3].find("locator=");
-        if (locator == std::string::npos)
-            continue;
-        const auto value_start = locator + std::string_view{"locator="}.size();
-        const auto value_end = row[3].find(';', value_start);
-        row[3].replace(value_start, value_end == std::string::npos ? std::string::npos : value_end - value_start,
-                       "<" + std::string{fixture_label} + ">");
-    }
-    return stable;
-}
-
 /// Writes a bounded Markdown table and records total/selected counts in its heading.
 void write_table(std::ostream& output, std::string_view title, const std::vector<std::string>& headers,
                  const std::vector<std::vector<std::string>>& rows, std::size_t limit, std::uint64_t seed,
@@ -545,8 +545,8 @@ export [[nodiscard]] std::expected<std::string, std::string> generate_report(con
                 function_rows, limits.max_functions, limits.seed, "functions", limits);
     write_table(output, "SQLite Event Types", {"Event type", "Rows"}, input.sqlite.event_types, limits.max_event_types,
                 limits.seed, "event-types", limits);
-    const auto event_records = stable_event_records(input.sqlite.event_records, input.fixture_label);
-    write_table(output, "SQLite Event Records", {"Sequence", "Event type", "Service", "Payload"}, event_records,
+    write_table(output, "SQLite Event History", {"Sequence", "Event type", "Service", "Summary"},
+                input.sqlite.event_records,
                 limits.max_event_records, limits.seed, "event-records", limits);
     write_table(output, "SQLite Memory Regions", {"Space", "Start", "End", "Name", "Read", "Write", "Execute"},
                 input.sqlite.memory_regions, limits.max_memory_regions, limits.seed, "memory-regions", limits);
@@ -569,7 +569,11 @@ export [[nodiscard]] std::expected<std::string, std::string> generate_report(con
                                   iterator->flow.target ? std::to_string(iterator->flow.target->offset) : "<none>",
                                   iterator->pcode.operations.size()));
     }
-    write_table(output, "SQLite Instructions",
+    output << "### Active Listing Chunk Candidates\n\n"
+           << "- Candidate boundaries: " << input.sqlite.listing_candidate_count << "\n"
+           << "- Chunk-backed instructions are resolved from immutable listing objects; legacy per-instruction rows: "
+           << input.sqlite.instructions.size() << "\n\n";
+    write_table(output, "Legacy SQLite Instructions",
                 {"Space", "Address", "Length", "Mnemonic", "Assembly", "Bytes", "Mask", "Flow", "Fallthrough",
                  "Terminal", "Target", "P-code", "Producer", "Metadata"},
                 sqlite_instructions, limits.max_sqlite_instructions, limits.seed, "sqlite-instructions", limits);
@@ -645,9 +649,14 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     if (!std::filesystem::exists(sla))
         return std::unexpected("Missing integration SLA fixture: " + sla.string());
     std::error_code error;
-    std::filesystem::remove_all(report_path.parent_path(), error);
+    // Other CTest targets write their own artifacts beneath the same build/test-reports parent, so only remove this
+    // pipeline's project and Markdown outputs instead of deleting the shared directory while those tests run.
+    std::filesystem::remove_all(directory, error);
     if (error)
-        return std::unexpected("Unable to reset integration report directory: " + error.message());
+        return std::unexpected("Unable to reset integration project directory: " + error.message());
+    std::filesystem::remove(report_path, error);
+    if (error)
+        return std::unexpected("Unable to reset integration report file: " + error.message());
 
     project::ProjectConfig config;
     config.id = core::ProjectId{"architecture-integration"};
@@ -676,7 +685,7 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     if (!analyzed)
         return std::unexpected("ProjectFacade::analyze failed: " + analyzed.error().message);
     if (!wait_for_project_analysis_quiescence(**facade, runtime->workers()))
-        return std::unexpected("Analysis-triggered hypothesis deltas did not return to a stable idle state");
+        return std::unexpected("Analysis-triggered analysis deltas did not return to a stable idle state");
     const auto query = (*facade)->query();
     if (!query)
         return std::unexpected("ProjectFacade returned a null project query");
@@ -686,7 +695,7 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
         return std::unexpected("Project query projection is missing required PE entities");
 
     const auto targets = sample_decompilation_functions(functions, limits);
-    std::vector<core::contracts::Task<core::Result<core::Decompilation>>> tasks;
+    std::vector<workers::Task<core::Result<core::Decompilation>>> tasks;
     tasks.reserve(targets.size());
     for (const auto& function : targets) {
         auto task = (*facade)->decompile(function.key);
@@ -698,7 +707,7 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     decompilations.reserve(tasks.size());
     for (std::size_t index = 0; index < tasks.size(); ++index) {
         tasks[index].wait();
-        if (tasks[index].control()->status() != core::contracts::OperationStatus::completed)
+        if (tasks[index].control()->status() != workers::OperationStatus::completed)
             return std::unexpected("A decompilation task did not reach completed status");
         core::Result<core::Decompilation> result;
         try {
@@ -724,15 +733,20 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
         return std::unexpected("SQLite checkpoint does not match the in-memory query revision");
     if (sqlite->functions.size() != functions.size())
         return std::unexpected("SQLite function count does not match the in-memory projection");
-    if (sqlite->instructions.size() != query->instructions().size())
-        return std::unexpected("SQLite instruction count does not match the in-memory projection");
+    const auto listing_candidates = query->listing_page(
+        0U, 1U, core::contracts::ListingQueryDirection::forward);
+    if (!listing_candidates)
+        return std::unexpected("The pinned project query could not read its listing manifest: " +
+                               listing_candidates.error().message);
+    if (sqlite->listing_candidate_count != listing_candidates->total_count)
+        return std::unexpected("SQLite listing candidate count does not match the pinned query manifest");
     if (sqlite->memory_regions.size() != query->memory_regions().size())
         return std::unexpected("SQLite memory-region count does not match the in-memory projection");
     if (sqlite->symbols.size() != query->symbols().size())
         return std::unexpected("SQLite symbol count does not match the in-memory projection");
     if (sqlite->data_objects.size() != query->data_objects().size())
         return std::unexpected("SQLite data-object count does not match the in-memory projection");
-    if (sqlite->functions.empty() || sqlite->instructions.empty() || sqlite->memory_regions.empty() ||
+    if (sqlite->functions.empty() || sqlite->listing_candidate_count == 0U || sqlite->memory_regions.empty() ||
         sqlite->symbols.empty() || sqlite->analysis_runs.empty())
         return std::unexpected("SQLite projection is missing required durable entities");
 

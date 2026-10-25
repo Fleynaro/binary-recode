@@ -2328,7 +2328,8 @@ TEST(ReferenceAnalyzerTest, CreatesFoundCodeBookmarkForInstructionDerivedSubrout
     ASSERT_TRUE(result.completed)
         << (result.errors.empty() ? "no analyzer error recorded" : result.errors.front());
     ASSERT_TRUE(context.instructions().contains(target))
-        << "Reference must validate and disassemble the target before adding its discovery bookmark";
+        << "Reference must validate and disassemble the target before adding its discovery bookmark; trace="
+        << ::testing::PrintToString(trace_phases);
     const auto cmov = context.instructions().find(target + 3U);
     ASSERT_NE(cmov, context.instructions().end()) << "the target's JMP path must reach the CMOV regression instruction";
     EXPECT_EQ(cmov->second.instruction.mnemonic, "CMOVL");

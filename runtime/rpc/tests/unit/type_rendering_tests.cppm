@@ -1,0 +1,507 @@
+// Module purpose: Checks C and display rendering for recursive, namespaced, aggregate, and nested PDB-backed type graphs.
+// It isolates type graph projection from generated-source filesystem behavior and runtime-patch materialization.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.runtime.rpc.tests.type_rendering;
+
+import recode.runtime.rpc.tests;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace protocol = recode::runtime::rpc::protocol;
+namespace core = recode::core;
+namespace source = recode::runtime::rpc::service::source;
+namespace debugger_dto = recode::runtime::rpc::debugger::dto;
+namespace debugger_model = recode::core::debugger;
+namespace http = recode::runtime::rpc::http;
+namespace rpc_service = recode::runtime::rpc::service;
+
+namespace {
+
+/// Verifies pure type rendering preserves pointer/array binding and frontend kind aliases with cyclic-safe lookup.
+TEST(RuntimeRpcTypeRendering, RendersResolvedAndRecursiveTypeGraphs) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    types.emplace(
+        "u32", core::DataTypeDescriptor{.id = "u32", .name = "uint32_t", .kind = core::DataTypeKind::unsigned_integer});
+    types.emplace("array", core::DataTypeDescriptor{.id = "array",
+                                                    .name = "Values",
+                                                    .kind = core::DataTypeKind::array,
+                                                    .element_type = "u32",
+                                                    .element_count = 4U});
+    types.emplace("pointer", core::DataTypeDescriptor{.id = "pointer",
+                                                      .name = "ValuePointer",
+                                                      .kind = core::DataTypeKind::pointer,
+                                                      .element_type = "u32"});
+    types.emplace("pointer_to_array", core::DataTypeDescriptor{.id = "pointer_to_array",
+                                                               .name = "ArrayPointer",
+                                                               .kind = core::DataTypeKind::pointer,
+                                                               .element_type = "array"});
+    types.emplace("array_of_pointer", core::DataTypeDescriptor{.id = "array_of_pointer",
+                                                               .name = "PointerArray",
+                                                               .kind = core::DataTypeKind::array,
+                                                               .element_type = "pointer",
+                                                               .element_count = 4U});
+    types.emplace("recursive", core::DataTypeDescriptor{.id = "recursive",
+                                                        .name = "RecursiveNode",
+                                                        .kind = core::DataTypeKind::pointer,
+                                                        .element_type = "recursive"});
+
+    /// Supplies descriptor copies to demonstrate the renderer does not retain query-owned references.
+    const auto resolve = [&types](std::string_view id) -> std::optional<core::DataTypeDescriptor> {
+        const auto iterator = types.find(id);
+        return iterator == types.end() ? std::nullopt : std::optional{iterator->second};
+    };
+
+    EXPECT_EQ(source::TypeRendering::source_declaration("array", "values", resolve), "uint32_t values[4]");
+    EXPECT_EQ(source::TypeRendering::source_declaration("pointer_to_array", "pointer", resolve),
+              "uint32_t (*pointer)[4]");
+    EXPECT_EQ(source::TypeRendering::source_declaration("array_of_pointer", "pointers", resolve),
+              "uint32_t *pointers[4]");
+    EXPECT_EQ(source::TypeRendering::display_name("recursive", resolve), "RecursiveNode*");
+    EXPECT_EQ(source::TypeRendering::display_name("missing", resolve), "missing");
+    EXPECT_EQ(source::TypeRendering::wire_kind(core::DataTypeKind::structure), "struct");
+    EXPECT_EQ(source::TypeRendering::parse_wire_kind("structure"), core::DataTypeKind::structure);
+    EXPECT_EQ(source::TypeRendering::parse_wire_kind("unsupported"), std::nullopt);
+    EXPECT_EQ(source::TypeRendering::find_identifier("Player player Player2", "player"), 7U);
+    EXPECT_EQ(source::TypeRendering::find_identifier("Player2", "Player"), std::nullopt);
+}
+
+/// Verifies preserved GZF built-in spellings remain valid C types even when their archived descriptor kind is unknown.
+TEST(RuntimeRpcTypeRendering, PreservesBuiltinFloatingAndWideCharacterTypeNames) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor float_type;
+    float_type.id = "ghidra.type.float";
+    float_type.name = "float";
+    float_type.kind = core::DataTypeKind::unknown;
+    float_type.size = 4U;
+    float_type.source_archive = "ghidra.gzf";
+    types.emplace(float_type.id, float_type);
+
+    core::DataTypeDescriptor wide_character_type;
+    wide_character_type.id = "ghidra.type.wchar";
+    wide_character_type.name = "wchar_t";
+    wide_character_type.kind = core::DataTypeKind::unknown;
+    wide_character_type.size = 2U;
+    wide_character_type.source_archive = "ghidra.gzf";
+    types.emplace(wide_character_type.id, wide_character_type);
+
+    core::DataTypeDescriptor unicode_character_type;
+    unicode_character_type.id = "native.type.char32";
+    unicode_character_type.name = "char32_t";
+    unicode_character_type.kind = core::DataTypeKind::typedef_type;
+    unicode_character_type.size = 4U;
+    types.emplace(unicode_character_type.id, unicode_character_type);
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+
+    EXPECT_EQ(source::TypeRendering::source_name(float_type), "float");
+    EXPECT_EQ(source::TypeRendering::source_name(wide_character_type), "wchar_t");
+    EXPECT_EQ(source::TypeRendering::source_spelling(float_type.id, resolve), "float");
+    EXPECT_EQ(source::TypeRendering::source_spelling(wide_character_type.id, resolve), "wchar_t");
+    EXPECT_EQ(source::TypeRendering::source_name(unicode_character_type), "char32_t");
+    EXPECT_EQ(source::TypeRendering::source_spelling(unicode_character_type.id, resolve), "char32_t");
+
+    // Native analysis can classify compiler built-ins as typedef nodes, but their spelling still denotes a C++ keyword.
+    float_type.kind = core::DataTypeKind::typedef_type;
+    EXPECT_EQ(source::TypeRendering::source_name(float_type), "float");
+}
+
+/// Verifies a migrated GZF callback retains its real function type, scalar ABI widths, and valid generated aliases.
+TEST(RuntimeRpcTypeRendering, RendersGzfCallbackPointersAndWidthExplicitAbiTypes) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor int4;
+    int4.id = "ghidra.type.int";
+    int4.name = "int";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.source_archive = "ghidra.gzf";
+    types.emplace(int4.id, int4);
+
+    core::DataTypeDescriptor uint8;
+    uint8.id = "ghidra.type.ulonglong";
+    uint8.name = "ulonglong";
+    uint8.kind = core::DataTypeKind::unsigned_integer;
+    uint8.size = 8U;
+    uint8.source_archive = "ghidra.gzf";
+    types.emplace(uint8.id, uint8);
+
+    core::DataTypeDescriptor void_type;
+    void_type.id = "type.void";
+    void_type.name = "void_t";
+    void_type.kind = core::DataTypeKind::void_type;
+    void_type.source_archive = "ghidra.gzf";
+    types.emplace(void_type.id, void_type);
+
+    core::DataTypeDescriptor void_pointer;
+    void_pointer.id = "ghidra.type.void-pointer";
+    void_pointer.name = "void_pointer";
+    void_pointer.kind = core::DataTypeKind::pointer;
+    void_pointer.element_type = void_type.id;
+    void_pointer.source_archive = "ghidra.gzf";
+    types.emplace(void_pointer.id, void_pointer);
+
+    core::DataTypeDescriptor ulong64;
+    ulong64.id = "ghidra.type.ulong64";
+    ulong64.name = "ulong64";
+    ulong64.kind = core::DataTypeKind::typedef_type;
+    ulong64.element_type = uint8.id;
+    ulong64.source_archive = "ghidra.gzf";
+    types.emplace(ulong64.id, ulong64);
+
+    core::DataTypeDescriptor callback;
+    callback.id = "ghidra.type.callback";
+    callback.name = "_func___cdecl_int_void_ptr_void_ptr";
+    callback.kind = core::DataTypeKind::function_definition;
+    callback.source_archive = "ghidra.gzf";
+    callback.function_signature = core::DataTypeFunctionSignature{
+        int4.id,
+        {{"left", "left", void_pointer.id, 0U, {}, {}}, {"right", "right", void_pointer.id, 1U, {}, {}}},
+        "__cdecl", false, false, false, false, {}};
+    types.emplace(callback.id, callback);
+
+    core::DataTypeDescriptor callback_pointer;
+    callback_pointer.id = "ghidra.type.callback-pointer";
+    callback_pointer.name = "callback_pointer";
+    callback_pointer.kind = core::DataTypeKind::pointer;
+    callback_pointer.element_type = callback.id;
+    callback_pointer.source_archive = "ghidra.gzf";
+    types.emplace(callback_pointer.id, callback_pointer);
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const auto spelling = [&resolve](std::string_view id) {
+        return source::TypeRendering::source_spelling(id, resolve);
+    };
+    const auto declaration = [&resolve](std::string_view id, std::string name) {
+        return source::TypeRendering::source_declaration(id, std::move(name), resolve);
+    };
+    const source::GeneratedSourceTextContext context{
+        .find_type = resolve,
+        .source_type_spelling = spelling,
+        .source_type_declaration = declaration,
+    };
+
+    EXPECT_EQ(spelling(int4.id), "int4");
+    EXPECT_EQ(spelling(ulong64.id), "uint8");
+    EXPECT_EQ(declaration(callback_pointer.id, "param_4"),
+              "int4 (__cdecl *param_4)(void_t *left, void_t *right)");
+
+    core::FunctionSnapshot qsort;
+    qsort.name = "qsort";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{void_type.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters = {
+        {"param_1", core::DataTypeId{void_pointer.id}, {}, 0U, false},
+        {"param_2", core::DataTypeId{ulong64.id}, {}, 1U, false},
+        {"param_3", core::DataTypeId{ulong64.id}, {}, 2U, false},
+        {"param_4", core::DataTypeId{callback_pointer.id}, {}, 3U, false},
+    };
+    qsort.signature = signature;
+    const auto qsort_declaration = source::GeneratedSourceTextBuilder::render_function_declaration(
+        qsort, "void_t __cdecl qsort(void) { }", qsort.signature, context);
+    EXPECT_EQ(qsort_declaration,
+              "void_t __cdecl qsort(void_t* param_1, uint8 param_2, uint8 param_3, "
+              "int4 (__cdecl *param_4)(void_t *left, void_t *right))");
+
+    const std::array type_rows{int4, uint8, void_type, callback};
+    const auto header = source::GeneratedSourceTextBuilder::render_type_file(type_rows, "types/ghidra.h", context);
+    EXPECT_NE(header.find("using int4 = std::int32_t;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using uint8 = std::uint64_t;"), std::string::npos) << header;
+    EXPECT_NE(header.find("using _func___cdecl_int_void_ptr_void_ptr = int4 (__cdecl)("), std::string::npos)
+        << header;
+    EXPECT_EQ(header.find("namespace !_anon_funcs_"), std::string::npos) << header;
+}
+
+/// Verifies PDB namespaces render as valid C++ scopes and the generated function header includes the owning type file.
+TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.signed_value = true;
+    integer.file_id = "type-file.primitives";
+    types.emplace(integer.id, integer);
+
+    core::DataTypeDescriptor ped;
+    ped.id = "type.pdb.named.engine-ped";
+    ped.name = "Ped";
+    ped.namespace_name = "engine";
+    ped.kind = core::DataTypeKind::structure;
+    ped.size = 32U;
+    ped.alignment = 1U;
+    ped.file_id = "type-file.pdb.engine-ped";
+    ped.fields.push_back(core::DataTypeField{.id = ped.id + ".field.health",
+                                             .name = "health",
+                                             .type_id = integer.id,
+                                             .offset = 24U,
+                                             .length = 4U,
+                                             .ordinal = 0U});
+    types.emplace(ped.id, ped);
+
+    core::DataTypeDescriptor ped_pointer;
+    ped_pointer.id = "type.pdb.pointer.engine-ped";
+    ped_pointer.name = "PedPointer";
+    ped_pointer.kind = core::DataTypeKind::pointer;
+    ped_pointer.size = 8U;
+    ped_pointer.alignment = 8U;
+    ped_pointer.element_type = ped.id;
+    types.emplace(ped_pointer.id, ped_pointer);
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.pdb.engine-ped", "types/pdb/engine/Ped_engine-ped.h", {ped.id}, true,
+                                  0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array<core::DataTypeDescriptor, 1> declarations{ped};
+    const auto type_header = source::GeneratedSourceTextBuilder::render_type_file(
+        declarations, "types/pdb/engine/Ped_engine-ped.h", context);
+    EXPECT_NE(type_header.find("namespace engine {"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("struct alignas(1) Ped {"), std::string::npos) << type_header;
+    EXPECT_NE(type_header.find("int4 health;"), std::string::npos) << type_header;
+
+    core::FunctionSnapshot function;
+    function.name = "snapshot_damage";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{integer.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{.name = "param_1",
+                                                           .type = core::DataTypeId{ped_pointer.id},
+                                                           .ordinal = 0U});
+    function.signature = signature;
+    const std::string body{"int4 snapshot_damage(engine::Ped* param_1) { return param_1->health; }"};
+    const auto function_header = source::GeneratedSourceTextBuilder::render_function_header(
+        function, body, function.signature, context);
+    EXPECT_NE(function_header.find("#include \"types/pdb/engine/Ped_engine-ped.h\""), std::string::npos)
+        << function_header;
+    EXPECT_NE(function_header.find("engine::Ped* param_1"), std::string::npos) << function_header;
+}
+
+/// Verifies global declarations resolve their owning type header through the prebuilt identity-to-path index.
+TEST(RuntimeRpcTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.signed_value = true;
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{integer.id, integer}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("symbol.global-value", source::GeneratedGlobalSymbol{
+                                                  "symbol.global-value", "global_value", integer.id, "ram", 0x1000U, 4U});
+
+    const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
+    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("extern int4 global_value;"), std::string::npos) << header;
+}
+
+/// Verifies a global CRT aggregate can retain nested PDB fields and that its generated type and function headers link.
+TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedFieldTypes) {
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types;
+    core::DataTypeDescriptor int4;
+    int4.id = "type.int4";
+    int4.name = "int4";
+    int4.kind = core::DataTypeKind::signed_integer;
+    int4.size = 4U;
+    int4.alignment = 4U;
+    int4.signed_value = true;
+    int4.file_id = "type-file.primitives";
+    types.emplace(int4.id, int4);
+
+    core::DataTypeDescriptor uint4;
+    uint4.id = "type.uint4";
+    uint4.name = "uint4";
+    uint4.kind = core::DataTypeKind::unsigned_integer;
+    uint4.size = 4U;
+    uint4.alignment = 4U;
+    uint4.file_id = "type-file.primitives";
+    types.emplace(uint4.id, uint4);
+
+    core::DataTypeDescriptor boolean;
+    boolean.id = "type.pdb.bool";
+    boolean.name = "bool";
+    boolean.kind = core::DataTypeKind::boolean;
+    boolean.size = 1U;
+    boolean.alignment = 1U;
+    boolean.file_id = "type-file.primitives";
+    types.emplace(boolean.id, boolean);
+
+    core::DataTypeDescriptor errno_cache;
+    errno_cache.id = "type.pdb.nested.cached-int";
+    errno_cache.name = "PdbNestedType_4573";
+    errno_cache.kind = core::DataTypeKind::structure;
+    errno_cache.size = 8U;
+    errno_cache.alignment = 4U;
+    errno_cache.file_id = "type-file.pdb.cached-int";
+    errno_cache.comment = "PDB nested declaration: __crt_cached_ptd_host::cached<int>";
+    errno_cache.fields = {
+        core::DataTypeField{.id = errno_cache.id + ".field._value",
+                            .name = "_value",
+                            .type_id = int4.id,
+                            .offset = 0U,
+                            .length = 4U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = errno_cache.id + ".field._valid",
+                            .name = "_valid",
+                            .type_id = boolean.id,
+                            .offset = 4U,
+                            .length = 1U,
+                            .ordinal = 1U},
+    };
+    types.emplace(errno_cache.id, errno_cache);
+
+    core::DataTypeDescriptor doserrno_cache;
+    doserrno_cache.id = "type.pdb.nested.cached-uint";
+    doserrno_cache.name = "PdbNestedType_4581";
+    doserrno_cache.kind = core::DataTypeKind::structure;
+    doserrno_cache.size = 8U;
+    doserrno_cache.alignment = 4U;
+    doserrno_cache.file_id = "type-file.pdb.cached-uint";
+    doserrno_cache.comment = "PDB nested declaration: __crt_cached_ptd_host::cached<unsigned long>";
+    doserrno_cache.fields = {
+        core::DataTypeField{.id = doserrno_cache.id + ".field._value",
+                            .name = "_value",
+                            .type_id = uint4.id,
+                            .offset = 0U,
+                            .length = 4U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = doserrno_cache.id + ".field._valid",
+                            .name = "_valid",
+                            .type_id = boolean.id,
+                            .offset = 4U,
+                            .length = 1U,
+                            .ordinal = 1U},
+    };
+    types.emplace(doserrno_cache.id, doserrno_cache);
+
+    core::DataTypeDescriptor host;
+    host.id = "type.pdb.named.crt-cached-ptd-host";
+    host.name = "__crt_cached_ptd_host";
+    host.kind = core::DataTypeKind::structure;
+    host.size = 64U;
+    host.alignment = 8U;
+    host.file_id = "type-file.pdb.crt-cached-ptd-host";
+    host.fields = {
+        core::DataTypeField{.id = host.id + ".field._current_errno",
+                            .name = "_current_errno",
+                            .type_id = errno_cache.id,
+                            .offset = 44U,
+                            .length = 8U,
+                            .ordinal = 0U},
+        core::DataTypeField{.id = host.id + ".field._current_doserrno",
+                            .name = "_current_doserrno",
+                            .type_id = doserrno_cache.id,
+                            .offset = 52U,
+                            .length = 8U,
+                            .ordinal = 1U},
+    };
+    types.emplace(host.id, host);
+
+    core::DataTypeDescriptor host_pointer;
+    host_pointer.id = "type.pdb.pointer.crt-cached-ptd-host";
+    host_pointer.name = "PdbPointer";
+    host_pointer.kind = core::DataTypeKind::pointer;
+    host_pointer.size = 8U;
+    host_pointer.alignment = 8U;
+    host_pointer.element_type = host.id;
+    types.emplace(host_pointer.id, host_pointer);
+
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.pdb.crt-cached-ptd-host",
+                                  "types/pdb/__crt_cached_ptd_host_cce5a78de624.h", {host.id}, true, 0U},
+        core::DataTypeFileBinding{"type-file.pdb.cached-int", "types/pdb/PdbNestedType_4573.h", {errno_cache.id},
+                                  true, 0U},
+        core::DataTypeFileBinding{"type-file.pdb.cached-uint", "types/pdb/PdbNestedType_4581.h", {doserrno_cache.id},
+                                  true, 0U},
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {int4.id, uint4.id, boolean.id}, true,
+                                  0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+
+    const std::array<core::DataTypeDescriptor, 1> host_declaration{host};
+    const auto host_header = source::GeneratedSourceTextBuilder::render_type_file(
+        host_declaration, "types/pdb/__crt_cached_ptd_host_cce5a78de624.h", context);
+    EXPECT_NE(host_header.find("struct alignas(8) __crt_cached_ptd_host {"), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("_current_errno"), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("_current_doserrno"), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("#include \"types/pdb/PdbNestedType_4573.h\""), std::string::npos) << host_header;
+    EXPECT_NE(host_header.find("#include \"types/pdb/PdbNestedType_4581.h\""), std::string::npos) << host_header;
+
+    core::FunctionSnapshot fclose_function;
+    fclose_function.name = "_fclose_internal";
+    core::FunctionSignature signature;
+    signature.return_type = core::DataTypeId{int4.id};
+    signature.calling_convention = {"__cdecl", "windows"};
+    signature.parameters.push_back(core::FunctionParameter{.name = "param_2",
+                                                             .type = core::DataTypeId{host_pointer.id},
+                                                             .ordinal = 0U});
+    fclose_function.signature = signature;
+    const std::string fclose_source{
+        "int4 __cdecl _fclose_internal(__crt_cached_ptd_host* param_2) { "
+        "return param_2->_current_errno._value; }"};
+    const auto fclose_header = source::GeneratedSourceTextBuilder::render_function_header(
+        fclose_function, fclose_source, fclose_function.signature, context);
+    EXPECT_NE(fclose_header.find("#include \"types/pdb/__crt_cached_ptd_host_cce5a78de624.h\""), std::string::npos)
+        << fclose_header;
+    EXPECT_NE(fclose_header.find("__crt_cached_ptd_host* param_2"), std::string::npos) << fclose_header;
+}
+} // namespace
+} // namespace recode::runtime::rpc::tests

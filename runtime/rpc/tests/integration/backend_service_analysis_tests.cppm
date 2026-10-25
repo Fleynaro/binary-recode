@@ -1,0 +1,644 @@
+// Module purpose: Covers analyzer catalog execution and PDB-backed function/global symbol resolution.
+// Each case exercises the real BackendService dispatcher with the shared fixture and checked-in test inputs.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+export module recode.runtime.rpc.backend_service.analysis_integration_tests;
+
+import recode.runtime.rpc.backend_service.integration_tests;
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
+import recode.core.debugger;
+import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
+import recode.test_report_snapshots;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace {
+/// Verifies the real analyzer catalog, selection validation, lifecycle events, and projected revision.
+TEST_F(BackendServiceIntegrationTest, NativeAnalysisCatalogAndExecution) {
+    const auto catalog = service().handle("analysis/catalog", object({}));
+    ASSERT_EQ(catalog.array().size(), 29U);
+    EXPECT_TRUE(std::ranges::none_of(catalog.array(), [](const auto& analyzer) {
+        return analyzer.at("id").string() == "pe-load" || analyzer.at("id").string() == "native-analysis";
+    }));
+    const auto ascii_strings = std::ranges::find_if(
+        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "ascii-strings"; });
+    ASSERT_NE(ascii_strings, catalog.array().end());
+    EXPECT_TRUE(std::ranges::any_of(ascii_strings->at("settings").array(), [](const auto& setting) {
+        return setting.at("id").string() == "minimumLength" && setting.at("kind").string() == "number";
+    }));
+    const auto pdb_universal = std::ranges::find_if(
+        catalog.array(), [](const auto& analyzer) { return analyzer.at("id").string() == "pdb-universal"; });
+    ASSERT_NE(pdb_universal, catalog.array().end());
+    EXPECT_TRUE(std::ranges::any_of(pdb_universal->at("settings").array(), [](const auto& setting) {
+        return setting.at("id").string() == "functionRvas" && setting.at("kind").string() == "text";
+    }));
+
+    expect_rpc_error([&] { return service().handle("analysis/start", object({})); }, -32602, "at least one");
+    expect_rpc_error(
+        [&] { return service().handle("analysis/start", object({{"analyzerIds", JsonValue{strings({"unknown"})}}})); },
+        -32602, "Unsupported analyzer ID");
+    expect_rpc_error(
+        [&] {
+            return service().handle("analysis/start",
+                                    object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
+                                            {"settings", object({{"ascii-strings", object({{"missing", true}})}})}}));
+        },
+        -32602, "Unsupported setting");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "analysis/start",
+                object({{"analyzerIds", JsonValue{strings({"pdb-msdia", "pdb-universal"})}},
+                        {"settings", object({{"pdb-msdia", object({{"pdbPath", "msdia.pdb"}})},
+                                             {"pdb-universal", object({{"pdbPath", "universal.pdb"}})}})}}));
+        },
+        -32602, "same PDB path");
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "analysis/start",
+                object({{"analyzerIds", JsonValue{strings({"pdb-universal"})}},
+                        {"settings", object({{"pdb-universal", object({{"functionRvas", "0x1000;invalid"}})}})}}));
+        },
+        -32602, "valid PE-relative integers");
+    // Project-load deltas may still be draining after fixture setup, so wait for that single-run slot before testing
+    // the explicit analyzer profile instead of letting background scheduling make this integration check flaky.
+    const auto selected_analysis = start_analysis_when_idle(
+        object({{"analyzerIds", JsonValue{strings({"ascii-strings"})}},
+                {"settings", object({{"ascii-strings", object({{"minimumLength", std::int64_t{8}}})}})}}));
+    ASSERT_EQ(selected_analysis.at("status").string(), "completed");
+    ASSERT_FALSE(selected_analysis.at("events").array().empty());
+    EXPECT_TRUE(std::ranges::any_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
+        return event.at("analyzerId").string() == "ASCII Strings" &&
+               event.at("phase").string() == "completed";
+    }));
+    EXPECT_TRUE(std::ranges::all_of(selected_analysis.at("events").array(), [](const JsonValue& event) {
+        const auto phase = event.at("phase").string();
+        return phase == "completed" || phase == "skipped" || phase == "disabled" || phase == "failed";
+    }));
+    EXPECT_EQ(service().handle("project/status", object({})).at("analysisStatus").string(), "ready");
+
+    // Do not let this intentionally partial analyzer profile contaminate the shared full-analysis fixture.
+    const auto closed = service().handle("project/close", object({}));
+    EXPECT_EQ(closed.at("state").string(), "closed");
+}
+
+/// Verifies a PDB-enabled project imports namespaced aggregate fields and uses them in decompiled function reports.
+TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlobalNames) {
+    const auto project_root =
+        std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-pdb-name-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService pdb_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    const auto created =
+        pdb_service.handle("project/create", object({{"project", object({{"id", "rpc-pdb-name-project"},
+                                                                         {"name", "RPC PDB name integration"},
+                                                                         {"rootPath", project_root.string()},
+                                                                         {"binaryPath", fixture_path_.string()},
+                                                                         {"architecture", "x86-64"},
+                                                                         {"compiler", "windows-msvc"},
+                                                                         {"fixtureProfile", "test-analyzers-integration"},
+                                                                         {"analysisComplete", false}})}}));
+    ASSERT_EQ(created.at("state").string(), "open");
+
+    // The ready-on-open path runs native analysis without a configured PDB input, so explicitly run the profile that
+    // imports the adjacent sidecar before asserting on PDB-only symbols.
+    const auto catalog = pdb_service.handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array()) {
+        // This fixture is covered by the portable PDB reader; registered DIA COM is intentionally optional.
+        if (analyzer.at("id").string() != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer.at("id").string());
+    }
+    ASSERT_FALSE(analyzer_ids.empty());
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    // Project creation can enqueue native analysis before the explicit PDB profile starts.
+    const auto analysis = start_analysis_when_idle(
+        pdb_service,
+        object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
+                {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+
+    const auto type_summaries = pdb_service.handle("types/get", object({}));
+    // Every source-compatible global PDB declaration must own a real header instead of a search fallback path.
+    const auto is_cpp_identifier = [](std::string_view name) {
+        if (name.empty())
+            return false;
+        const auto is_initial = [](unsigned char character) {
+            return std::isalpha(character) != 0 || character == '_';
+        };
+        if (!is_initial(static_cast<unsigned char>(name.front())))
+            return false;
+        return std::ranges::all_of(name.substr(1U), [](unsigned char character) {
+            return std::isalnum(character) != 0 || character == '_';
+        });
+    };
+    std::vector<std::string> unbound_global_pdb_types;
+    for (const auto& type : type_summaries.array()) {
+        const auto kind = type.at("kind").string();
+        const bool declaration = kind == "struct" || kind == "union" || kind == "enum" || kind == "typedef";
+        if (type.at("id").string().starts_with("type.pdb.named.") &&
+            type.at("namespaceName").string().empty() && declaration &&
+            is_cpp_identifier(type.at("name").string()) && type.at("fileId").string().empty())
+            unbound_global_pdb_types.push_back(type.at("name").string());
+    }
+    std::ranges::sort(unbound_global_pdb_types);
+    std::string unbound_global_pdb_type_names;
+    for (const auto& name : unbound_global_pdb_types)
+        unbound_global_pdb_type_names += (unbound_global_pdb_type_names.empty() ? "" : ", ") + name;
+    EXPECT_TRUE(unbound_global_pdb_types.empty())
+        << "Global named PDB declarations without generated type files: " << unbound_global_pdb_type_names;
+
+    const auto ped_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
+        return type.at("name").string() == "Ped" && type.at("namespaceName").string() == "engine";
+    });
+    ASSERT_NE(ped_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(ped_type->at("fileId").string().starts_with("type-file.pdb.")) << ped_type->stringify();
+    const auto type_files = pdb_service.handle("type/file/list", object({}));
+    EXPECT_FALSE(std::ranges::any_of(type_files.array(), [](const JsonValue& file) {
+        return file.at("relativePath").string() == "types/pdb_imported.h";
+    })) << type_files.stringify();
+    const auto ped_file = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == ped_type->at("fileId").string();
+    });
+    ASSERT_NE(ped_file, type_files.array().end()) << type_files.stringify();
+    EXPECT_TRUE(ped_file->at("relativePath").string().starts_with("types/pdb/engine/Ped_"))
+        << ped_file->stringify();
+    const auto type_source_map =
+        pdb_service.handle("source/map", object({{"documentPath", ped_file->at("absolutePath").string()}}));
+    EXPECT_TRUE(std::ranges::any_of(type_source_map.at("entries").array(), [&](const JsonValue& entry) {
+        return entry.at("entityId").string() == ped_type->at("id").string();
+    })) << type_source_map.stringify();
+    const auto ped_detail = pdb_service.handle("type/get", object({{"typeId", ped_type->at("id")}}));
+    const auto health_field = std::ranges::find_if(ped_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "health";
+    });
+    ASSERT_NE(health_field, ped_detail.at("fields").array().end()) << ped_detail.stringify();
+    EXPECT_EQ(health_field->at("offset").integer(), 24);
+
+    // The CRT host type uses a reserved-looking global spelling, but its complete PDB layout must remain navigable.
+    const auto crt_type = std::ranges::find_if(type_summaries.array(), [](const JsonValue& type) {
+        return type.at("name").string() == "__crt_cached_ptd_host" && type.at("namespaceName").string().empty();
+    });
+    ASSERT_NE(crt_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(crt_type->at("fileId").string().starts_with("type-file.pdb.")) << crt_type->stringify();
+    const auto crt_type_files = pdb_service.handle("type/file/list", object({}));
+    const auto crt_type_file = std::ranges::find_if(crt_type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == crt_type->at("fileId").string();
+    });
+    ASSERT_NE(crt_type_file, crt_type_files.array().end()) << crt_type_files.stringify();
+    EXPECT_TRUE(crt_type_file->at("relativePath").string().starts_with("types/pdb/__crt_cached_ptd_host_"))
+        << crt_type_file->stringify();
+    const auto crt_detail = pdb_service.handle("type/get", object({{"typeId", crt_type->at("id")}}));
+    ASSERT_EQ(crt_detail.at("fields").array().size(), 7U) << crt_detail.stringify();
+    const auto current_errno = std::ranges::find_if(crt_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_current_errno";
+    });
+    ASSERT_NE(current_errno, crt_detail.at("fields").array().end()) << crt_detail.stringify();
+    EXPECT_EQ(current_errno->at("offset").integer(), 44);
+    const auto current_doserrno = std::ranges::find_if(crt_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_current_doserrno";
+    });
+    ASSERT_NE(current_doserrno, crt_detail.at("fields").array().end()) << crt_detail.stringify();
+    EXPECT_EQ(current_doserrno->at("offset").integer(), 52);
+
+    // These global CRT/exception records previously appeared in search without owning generated definition files.
+    const auto find_global_pdb_type = [&](std::string_view name) {
+        return std::ranges::find_if(type_summaries.array(), [&](const JsonValue& type) {
+            return type.at("id").string().starts_with("type.pdb.named.") && type.at("name").string() == name &&
+                   type.at("namespaceName").string().empty();
+        });
+    };
+    const auto iobuf_type = find_global_pdb_type("_iobuf");
+    ASSERT_NE(iobuf_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(iobuf_type->at("fileId").string().starts_with("type-file.pdb.")) << iobuf_type->stringify();
+    const auto iobuf_file = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == iobuf_type->at("fileId").string();
+    });
+    ASSERT_NE(iobuf_file, type_files.array().end()) << type_files.stringify();
+    EXPECT_TRUE(iobuf_file->at("relativePath").string().starts_with("types/pdb/_iobuf_")) << iobuf_file->stringify();
+    const auto iobuf_detail = pdb_service.handle("type/get", object({{"typeId", iobuf_type->at("id")}}));
+    EXPECT_TRUE(std::ranges::any_of(iobuf_detail.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_Placeholder";
+    })) << iobuf_detail.stringify();
+
+    const auto exception_list_type = find_global_pdb_type("_s_ESTypeList");
+    ASSERT_NE(exception_list_type, type_summaries.array().end()) << type_summaries.stringify();
+    EXPECT_TRUE(exception_list_type->at("fileId").string().starts_with("type-file.pdb."))
+        << exception_list_type->stringify();
+    const auto exception_list_file = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+        return file.at("fileId").string() == exception_list_type->at("fileId").string();
+    });
+    ASSERT_NE(exception_list_file, type_files.array().end()) << type_files.stringify();
+    EXPECT_TRUE(exception_list_file->at("relativePath").string().starts_with("types/pdb/_s_ESTypeList_"))
+        << exception_list_file->stringify();
+    const auto exception_list_detail =
+        pdb_service.handle("type/get", object({{"typeId", exception_list_type->at("id")}}));
+    for (const auto expected_field : {"nCount", "dispTypeArray"}) {
+        EXPECT_TRUE(std::ranges::any_of(exception_list_detail.at("fields").array(), [&](const JsonValue& field) {
+            return field.at("name").string() == expected_field;
+        })) << exception_list_detail.stringify();
+    }
+
+    // Nested CodeView template aggregates keep their inner names so the recovered field accesses remain meaningful.
+    const auto errno_cache = pdb_service.handle("type/get", object({{"typeId", current_errno->at("typeId")}}));
+    const auto errno_value = std::ranges::find_if(errno_cache.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_value";
+    });
+    const auto errno_valid = std::ranges::find_if(errno_cache.at("fields").array(), [](const JsonValue& field) {
+        return field.at("name").string() == "_valid";
+    });
+    ASSERT_NE(errno_value, errno_cache.at("fields").array().end()) << errno_cache.stringify();
+    ASSERT_NE(errno_valid, errno_cache.at("fields").array().end()) << errno_cache.stringify();
+
+    const auto fclose_workspace = pdb_service.handle("workspace/load", object({}));
+    const auto fclose_function = std::ranges::find_if(
+        fclose_workspace.at("functions").array(), [](const JsonValue& function) {
+            return function.at("name").string() == "_fclose_internal";
+        });
+    ASSERT_NE(fclose_function, fclose_workspace.at("functions").array().end()) << fclose_workspace.stringify();
+    // Prime the selected artifact so the later source-tree pass renders its declaration from the PDB-backed signature.
+    const auto fclose_decompiled = decompiler_get_when_ready(pdb_service, fclose_function->at("id").string());
+    EXPECT_NE(fclose_decompiled.at("source").string().find("_current_errno"), std::string::npos)
+        << fclose_decompiled.at("source").string();
+
+    const auto fclose_reports = pdb_service.handle(
+        "function/reports/generate", object({{"functionIds", JsonValue::Array{fclose_function->at("id")}}}));
+    ASSERT_EQ(fclose_reports.at("generatedFunctionCount").integer(), 1) << fclose_reports.stringify();
+    const auto& fclose_markdown = fclose_reports.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(fclose_markdown.find("param_2->_current_errno"), std::string::npos) << fclose_markdown;
+    EXPECT_NE(fclose_markdown.find("._valid"), std::string::npos) << fclose_markdown;
+    EXPECT_NE(fclose_markdown.find("._value"), std::string::npos) << fclose_markdown;
+
+    const auto damage_results = pdb_service.handle(
+        "search/global", object({{"query", "snapshot_damage"}, {"filter", "functions"},
+                                 {"requestId", "pdb-snapshot-damage-type"}}));
+    const auto damage_function = std::ranges::find_if(damage_results.at("results").array(), [](const JsonValue& row) {
+        return row.at("name").string() == "snapshot_damage";
+    });
+    ASSERT_NE(damage_function, damage_results.at("results").array().end()) << damage_results.stringify();
+    static_cast<void>(decompiler_get_when_ready(pdb_service, damage_function->at("id").string()));
+    const auto damage_reports = pdb_service.handle(
+        "function/reports/generate",
+        object({{"functionIds", JsonValue::Array{damage_function->at("id")}}}));
+    ASSERT_EQ(damage_reports.at("generatedFunctionCount").integer(), 1) << damage_reports.stringify();
+    const auto& damage_markdown = damage_reports.at("reports").array().front().at("markdown").string();
+    EXPECT_NE(damage_markdown.find("engine::Ped* param_1"), std::string::npos) << damage_markdown;
+    EXPECT_NE(damage_markdown.find("param_1->health"), std::string::npos) << damage_markdown;
+    const auto exception_spec_function = std::ranges::find_if(
+        fclose_workspace.at("functions").array(), [](const JsonValue& function) {
+            return function.at("name").string() == "IsInExceptionSpec";
+        });
+    ASSERT_NE(exception_spec_function, fclose_workspace.at("functions").array().end())
+        << fclose_workspace.stringify();
+    // Prime this function too, because the source tree only materializes cached function artifacts synchronously.
+    const auto exception_spec_decompiled =
+        decompiler_get_when_ready(pdb_service, exception_spec_function->at("id").string());
+    EXPECT_NE(exception_spec_decompiled.at("source").string().find("_s_ESTypeList"), std::string::npos)
+        << exception_spec_decompiled.at("source").string();
+
+    // Imported PDB fields need stable source-map IDs so F2 and Change Type target the real declaration from body uses.
+    const auto pdb_source_tree = pdb_service.handle("source/tree", object({}));
+    std::set<std::string> sourceable_global_pdb_file_ids;
+    for (const auto& type : type_summaries.array()) {
+        const auto kind = type.at("kind").string();
+        const bool declaration = kind == "struct" || kind == "union" || kind == "enum" || kind == "typedef";
+        if (type.at("id").string().starts_with("type.pdb.named.") &&
+            type.at("namespaceName").string().empty() && declaration &&
+            is_cpp_identifier(type.at("name").string()))
+            sourceable_global_pdb_file_ids.insert(type.at("fileId").string());
+    }
+    for (const auto& file_id : sourceable_global_pdb_file_ids) {
+        const auto binding = std::ranges::find_if(type_files.array(), [&](const JsonValue& file) {
+            return file.at("fileId").string() == file_id;
+        });
+        ASSERT_NE(binding, type_files.array().end()) << "Missing PDB type/file binding: " << file_id;
+        const auto generated_header = std::ranges::find_if(
+            pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+                return file.at("kind").string() == "type-header" && file.at("fileId").string() == file_id;
+            });
+        ASSERT_NE(generated_header, pdb_source_tree.at("files").array().end())
+            << "Missing generated PDB header for " << file_id;
+        EXPECT_TRUE(generated_header->at("materialized").boolean()) << generated_header->stringify();
+        EXPECT_TRUE(std::filesystem::is_regular_file(generated_header->at("absolutePath").string()))
+            << generated_header->stringify();
+    }
+
+    const auto fclose_header = std::ranges::find_if(
+        pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "function-header" &&
+                   file.at("entityId").string() == fclose_function->at("id").string();
+        });
+    ASSERT_NE(fclose_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream fclose_header_file(fclose_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(fclose_header_file) << fclose_header->stringify();
+    const std::string fclose_header_source((std::istreambuf_iterator<char>(fclose_header_file)),
+                                           std::istreambuf_iterator<char>());
+    fclose_header_file.close();
+    EXPECT_NE(fclose_header_source.find("#include \"types/pdb/__crt_cached_ptd_host_"), std::string::npos)
+        << fclose_header_source;
+    EXPECT_NE(fclose_header_source.find("#include \"types/pdb/_iobuf_"), std::string::npos) << fclose_header_source;
+
+    // Read each generated PDB header to ensure its file binding points at a materialized definition for F12.
+    const auto iobuf_header = std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+        return file.at("kind").string() == "type-header" &&
+               file.at("fileId").string() == iobuf_type->at("fileId").string();
+    });
+    ASSERT_NE(iobuf_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream iobuf_header_file(iobuf_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(iobuf_header_file) << iobuf_header->stringify();
+    const std::string iobuf_header_source((std::istreambuf_iterator<char>(iobuf_header_file)),
+                                          std::istreambuf_iterator<char>());
+    iobuf_header_file.close();
+    EXPECT_NE(iobuf_header_source.find("struct alignas(8) _iobuf"), std::string::npos) << iobuf_header_source;
+    EXPECT_NE(iobuf_header_source.find("_Placeholder"), std::string::npos) << iobuf_header_source;
+
+    const auto crt_header = std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+        return file.at("kind").string() == "type-header" &&
+               file.at("fileId").string() == crt_type->at("fileId").string();
+    });
+    ASSERT_NE(crt_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream crt_header_file(crt_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(crt_header_file) << crt_header->stringify();
+    const std::string crt_header_source((std::istreambuf_iterator<char>(crt_header_file)),
+                                        std::istreambuf_iterator<char>());
+    crt_header_file.close();
+    EXPECT_NE(crt_header_source.find("_current_errno"), std::string::npos) << crt_header_source;
+    EXPECT_NE(crt_header_source.find("_current_doserrno"), std::string::npos) << crt_header_source;
+
+    const auto exception_list_header =
+        std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "type-header" &&
+                   file.at("fileId").string() == exception_list_type->at("fileId").string();
+        });
+    ASSERT_NE(exception_list_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream exception_list_header_file(exception_list_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(exception_list_header_file) << exception_list_header->stringify();
+    const std::string exception_list_header_source((std::istreambuf_iterator<char>(exception_list_header_file)),
+                                                   std::istreambuf_iterator<char>());
+    exception_list_header_file.close();
+    EXPECT_NE(exception_list_header_source.find("struct alignas(4) _s_ESTypeList"), std::string::npos)
+        << exception_list_header_source;
+    EXPECT_NE(exception_list_header_source.find("nCount"), std::string::npos) << exception_list_header_source;
+    EXPECT_NE(exception_list_header_source.find("dispTypeArray"), std::string::npos) << exception_list_header_source;
+
+    const auto exception_spec_header =
+        std::ranges::find_if(pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "function-header" &&
+                   file.at("entityId").string() == exception_spec_function->at("id").string();
+        });
+    ASSERT_NE(exception_spec_header, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    std::ifstream exception_spec_header_file(exception_spec_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(exception_spec_header_file) << exception_spec_header->stringify();
+    const std::string exception_spec_header_source((std::istreambuf_iterator<char>(exception_spec_header_file)),
+                                                   std::istreambuf_iterator<char>());
+    exception_spec_header_file.close();
+    EXPECT_NE(exception_spec_header_source.find("#include \"types/pdb/_s_ESTypeList_"), std::string::npos)
+        << exception_spec_header_source;
+
+    // Search navigation must use the owned generated paths, never the legacy synthetic `types/<name>.h` fallback.
+    const auto iobuf_search = pdb_service.handle(
+        "search/global", object({{"query", "_iobuf"}, {"filter", "types"}, {"requestId", "pdb-type-iobuf"}}));
+    const auto iobuf_search_result = std::ranges::find_if(
+        iobuf_search.at("results").array(), [](const JsonValue& result) {
+            return result.at("kind").string() == "types" && result.at("name").string() == "_iobuf";
+        });
+    ASSERT_NE(iobuf_search_result, iobuf_search.at("results").array().end()) << iobuf_search.stringify();
+    EXPECT_EQ(iobuf_search_result->at("navigation").at("file").string(), iobuf_file->at("absolutePath").string());
+
+    const auto exception_list_search = pdb_service.handle(
+        "search/global", object({{"query", "_s_ESTypeList"}, {"filter", "types"},
+                                 {"requestId", "pdb-type-exception-list"}}));
+    const auto exception_list_search_result = std::ranges::find_if(
+        exception_list_search.at("results").array(), [](const JsonValue& result) {
+            return result.at("kind").string() == "types" && result.at("name").string() == "_s_ESTypeList";
+        });
+    ASSERT_NE(exception_list_search_result, exception_list_search.at("results").array().end())
+        << exception_list_search.stringify();
+    EXPECT_EQ(exception_list_search_result->at("navigation").at("file").string(),
+              exception_list_file->at("absolutePath").string());
+
+    const auto damage_source = std::ranges::find_if(
+        pdb_source_tree.at("files").array(), [&](const JsonValue& file) {
+            return file.at("kind").string() == "function-source" &&
+                   file.at("entityId").string() == damage_function->at("id").string();
+        });
+    ASSERT_NE(damage_source, pdb_source_tree.at("files").array().end()) << pdb_source_tree.stringify();
+    const auto damage_source_map =
+        pdb_service.handle("source/map", object({{"documentPath", damage_source->at("absolutePath")}}));
+    const auto health_use = std::ranges::find_if(
+        damage_source_map.at("entries").array(), [](const JsonValue& entry) {
+            return entry.at("entityType").string() == "field" && entry.at("name").string() == "health";
+        });
+    ASSERT_NE(health_use, damage_source_map.at("entries").array().end()) << damage_source_map.stringify();
+    EXPECT_EQ(health_use->at("entityId").string(), health_field->at("id").string());
+    const auto resolved_health_use = pdb_service.handle(
+        "source/resolveSymbol",
+        object({{"documentPath", damage_source->at("absolutePath")},
+                {"line", health_use->at("range").at("startLine")},
+                {"character", health_use->at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_health_use.is_null()) << damage_source_map.stringify();
+    EXPECT_EQ(resolved_health_use.at("entityType").string(), "field");
+    EXPECT_EQ(resolved_health_use.at("fieldId").string(), health_field->at("id").string());
+
+    const auto status = pdb_service.handle("project/status", object({}));
+    ASSERT_EQ(status.at("analysisStatus").string(), "ready") << status.stringify();
+    ASSERT_TRUE(status.at("project").at("analysisComplete").boolean()) << status.stringify();
+    const auto image = pdb_service.handle("workspace/load", object({})).at("image");
+    const auto preferred_base = std::stoull(image.at("preferredImageBase").string(), nullptr, 0);
+
+    // These first names map to the generated labels from the user report; the additional PDB-only records ensure the
+    // complete profile actually loads the sidecar rather than passing solely because of PE export metadata.
+    const auto function_results = pdb_service.handle(
+        "search/global",
+        object({{"query", "update_entity"}, {"filter", "functions"}, {"requestId", "pdb-function-name-address"}}));
+    // Require the exact source name so a generated FUN_ label cannot satisfy this address lookup.
+    const auto function = std::ranges::find_if(function_results.at("results").array(), [](const auto& result) {
+        return result.at("name").string() == "update_entity";
+    });
+    ASSERT_NE(function, function_results.at("results").array().end()) << function_results.stringify();
+    EXPECT_EQ(function->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().function_address("update_entity", preferred_base)))
+        << function->stringify();
+
+    const auto global_results = pdb_service.handle(
+        "search/global",
+        object({{"query", "engine_state"}, {"filter", "all"}, {"requestId", "pdb-global-name-address"}}));
+    // Require the exact source name so a generated DAT_ label cannot satisfy this address lookup.
+    const auto global = std::ranges::find_if(global_results.at("results").array(), [](const auto& result) {
+        return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+    });
+    ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
+    EXPECT_EQ(global->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().global_address("engine_state", preferred_base)))
+        << global->stringify();
+
+    const auto filtered_global_results = pdb_service.handle(
+        "search/global",
+        object({{"query", "engine_state"}, {"filter", "globals"}, {"requestId", "pdb-global-filter"}}));
+    const auto filtered_global =
+        std::ranges::find_if(filtered_global_results.at("results").array(), [](const auto& result) {
+            return result.at("name").string() == "engine_state" && result.at("kind").string() == "globals";
+        });
+    ASSERT_NE(filtered_global, filtered_global_results.at("results").array().end())
+        << filtered_global_results.stringify();
+    EXPECT_EQ(filtered_global->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().global_address("engine_state", preferred_base)));
+
+    const auto pdb_only_function_results =
+        pdb_service.handle("search/global", object({{"query", "engine::Entity::update"},
+                                                    {"filter", "functions"},
+                                                    {"requestId", "pdb-only-function-name-address"}}));
+    // Search accepts the qualified PDB spelling while the result keeps the canonical basename for display.
+    const auto pdb_only_function_address =
+        std::format("0x{:X}", fixture_symbols().function_address("engine::Entity::update", preferred_base));
+    const auto pdb_only_function =
+        std::ranges::find_if(pdb_only_function_results.at("results").array(),
+                             [&](const auto& result) {
+                                 return result.at("navigation").at("address").string() == pdb_only_function_address;
+                             });
+    ASSERT_NE(pdb_only_function, pdb_only_function_results.at("results").array().end())
+        << pdb_only_function_results.stringify();
+    EXPECT_EQ(pdb_only_function->at("name").string(), "update") << pdb_only_function->stringify();
+
+    const auto pdb_only_global_results = pdb_service.handle(
+        "search/global",
+        object({{"query", "engine_static_cache"}, {"filter", "all"}, {"requestId", "pdb-only-global-name-address"}}));
+    // This non-exported static name proves PDB global data records entered the project search index.
+    const auto pdb_only_global =
+        std::ranges::find_if(pdb_only_global_results.at("results").array(),
+                             [](const auto& result) { return result.at("name").string() == "engine_static_cache"; });
+    ASSERT_NE(pdb_only_global, pdb_only_global_results.at("results").array().end())
+        << pdb_only_global_results.stringify();
+    EXPECT_EQ(pdb_only_global->at("navigation").at("address").string(),
+              std::format("0x{:X}", fixture_symbols().data_address("engine_static_cache", preferred_base)))
+        << pdb_only_global->stringify();
+
+    EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
+}
+
+/// Verifies named PDB arrays and language-declared Sleigh operations survive native function-report generation.
+TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAndLockUserOperations) {
+    const auto project_root =
+        std::filesystem::temp_directory_path() /
+        ("recode-runtime-rpc-pdb-lock-userops-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedRpcProjectDirectory project_directory{project_root};
+    BackendService pdb_service{DebuggerSessionHosting::managed_workers, {}, runtime_rpc_test_sqlite_configuration()};
+    const auto created = pdb_service.handle(
+        "project/create",
+        object({{"project", object({{"id", "rpc-pdb-lock-userops-project"},
+                                    {"name", "RPC PDB lock user-operation integration"},
+                                    {"rootPath", project_root.string()},
+                                    {"binaryPath", fixture_path_.string()},
+                                    {"architecture", "x86-64"},
+                                    {"compiler", "windows-msvc"},
+                                    {"analysisComplete", false}})}}));
+    ASSERT_EQ(created.at("state").string(), "open");
+
+    // Select the portable PDB analyzer so the test exercises the CodeView type index from the adjacent sidecar.
+    const auto catalog = pdb_service.handle("analysis/catalog", object({}));
+    JsonValue::Array analyzer_ids;
+    for (const auto& analyzer : catalog.array())
+        if (analyzer.at("id").string() != "pdb-msdia")
+            analyzer_ids.emplace_back(analyzer.at("id").string());
+    ASSERT_FALSE(analyzer_ids.empty());
+    auto pdb_path = fixture_path_;
+    pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(pdb_path)) << pdb_path.string();
+    const auto analysis = start_analysis_when_idle(
+        pdb_service,
+        object({{"analyzerIds", JsonValue{std::move(analyzer_ids)}},
+                {"settings", object({{"pdb-universal", object({{"pdbPath", pdb_path.string()}})}})}}));
+    ASSERT_EQ(analysis.at("status").string(), "completed") << analysis.stringify();
+
+    // Confirm the portable PDB installed each array at the oracle's preferred-image address before testing decompilation.
+    const std::array expected_arrays{
+        std::pair<std::string_view, std::string_view>{"function_pointers", "0x14001A000"},
+        std::pair<std::string_view, std::string_view>{"module_handles", "0x140017D80"},
+        std::pair<std::string_view, std::string_view>{"module_names", "0x14000CC90"},
+        std::pair<std::string_view, std::string_view>{"function_pointers", "0x140017F48"},
+        std::pair<std::string_view, std::string_view>{"module_handles", "0x140017F30"},
+        std::pair<std::string_view, std::string_view>{"module_names", "0x140010EB0"},
+    };
+    for (const auto& [name, address] : expected_arrays) {
+        const auto global_results = pdb_service.handle(
+            "search/global", object({{"query", std::string{name}}, {"filter", "globals"},
+                                     {"requestId", "pdb-global-" + std::string{name}}}));
+        const auto global = std::ranges::find_if(global_results.at("results").array(), [&](const JsonValue& row) {
+            return row.at("name").string() == name && row.at("navigation").at("address").string() == address;
+        });
+        ASSERT_NE(global, global_results.at("results").array().end()) << global_results.stringify();
+    }
+
+    const auto image = pdb_service.handle("workspace/load", object({}));
+    const auto preferred_base = std::stoull(image.at("image").at("preferredImageBase").string(), nullptr, 0);
+
+    // Select by preferred-image RVA and return only the C section so low-p-code diagnostics cannot satisfy source
+    // assertions for native CALLOTHER names.
+    const auto generated_c_at_rva = [&](std::uint32_t rva) {
+        const auto entry = std::format("0x{:X}", preferred_base + rva);
+        const auto selected = std::ranges::find_if(image.at("functions").array(), [&](const JsonValue& row) {
+            return row.at("entry").string() == entry;
+        });
+        EXPECT_NE(selected, image.at("functions").array().end()) << image.stringify();
+        if (selected == image.at("functions").array().end())
+            return std::string{};
+        static_cast<void>(decompiler_get_when_ready(pdb_service, selected->at("id").string()));
+        const auto generated = pdb_service.handle(
+            "function/reports/generate",
+            object({{"functionIds", JsonValue::Array{selected->at("id")}}}));
+        EXPECT_EQ(generated.at("generatedFunctionCount").integer(), 1) << generated.stringify();
+        if (generated.at("reports").array().empty())
+            return std::string{};
+        const std::string& function_markdown = generated.at("reports").array().front().at("markdown").string();
+        const auto c_section = function_markdown.find("## Decompiled C");
+        EXPECT_NE(c_section, std::string::npos) << function_markdown;
+        return c_section == std::string::npos ? std::string{} : function_markdown.substr(c_section);
+    };
+
+    const std::string cached_export_c = generated_c_at_rva(0x3A7CU);
+    EXPECT_NE(cached_export_c.find("function_pointers["), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("module_handles["), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("module_names["), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("0x14001a000"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("0x140017d80"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("0x14000cc90"), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("LOCK();"), std::string::npos) << cached_export_c;
+    EXPECT_NE(cached_export_c.find("UNLOCK();"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("userop_17"), std::string::npos) << cached_export_c;
+    EXPECT_EQ(cached_export_c.find("userop_18"), std::string::npos) << cached_export_c;
+
+    const std::string function_lookup_c = generated_c_at_rva(0x88CCU);
+    EXPECT_NE(function_lookup_c.find("function_pointers["), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("module_handles["), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("module_names["), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("0x140017f48"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("0x140017f30"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("0x140010eb0"), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("LOCK();"), std::string::npos) << function_lookup_c;
+    EXPECT_NE(function_lookup_c.find("UNLOCK();"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("userop_17"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(function_lookup_c.find("userop_18"), std::string::npos) << function_lookup_c;
+    EXPECT_EQ(pdb_service.handle("project/close", object({})).at("state").string(), "closed");
+}
+} // namespace
+} // namespace recode::runtime::rpc::tests
