@@ -1776,11 +1776,13 @@ public:
     /// @param address Address of the instruction whose preceding branch is inspected.
     [[nodiscard]] std::optional<std::string> preceding_branch_condition_address(const core::FunctionSnapshot& function,
                                                                                 std::uint64_t address) const {
-        const auto current =
-            context_.query_state.instruction_index_by_address.find(core::Address{function.key.entry.space, address});
-        if (current == context_.query_state.instruction_index_by_address.end())
+        const core::Address branch_address{function.key.entry.space, address};
+        const auto current = std::ranges::lower_bound(
+            context_.query_state.instructions, branch_address, std::ranges::less{},
+            [](const core::Instruction& instruction) -> const core::Address& { return instruction.key.address; });
+        if (current == context_.query_state.instructions.end() || current->key.address != branch_address)
             return std::nullopt;
-        const auto& branch = context_.query_state.instructions[current->second];
+        const auto& branch = *current;
         if (!branch.mnemonic.starts_with("J") && !branch.mnemonic.starts_with("B"))
             return std::nullopt;
         const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);

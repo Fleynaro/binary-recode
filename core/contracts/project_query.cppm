@@ -1108,6 +1108,22 @@ public:
             "This project query provider cannot read normalized migration entities"));
     }
 
+    /// Returns the next bounded migration page after a stable source identity.
+    /// @param kind Stable normalized source entity family, such as `function` or `instruction`.
+    /// @param after_source_id Exclusive source identity cursor; an empty value selects the first page.
+    /// @param limit Maximum entity count; implementations must cap it at the migration-record page limit.
+    /// @return Import identity, exact family total, and bounded common-format entities, or a storage diagnostic.
+    [[nodiscard]] virtual Result<MigrationEntityKeysetPage>
+    migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
+                                          std::size_t limit) const {
+        static_cast<void>(kind);
+        static_cast<void>(after_source_id);
+        static_cast<void>(limit);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot read keyset-paged normalized migration entities"));
+    }
+
     /// Returns one bounded page from an exact function or symbol name-and-namespace search.
     /// @param search Exact case-sensitive name and namespace selection.
     /// @param offset Zero-based position in stable entity-ID order.

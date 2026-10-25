@@ -106,8 +106,6 @@ private:
         std::vector<std::size_t> instruction_positions;
         /// Map from function entry addresses to their positions in the function vector.
         std::map<core::Address, std::size_t> function_index_by_entry;
-        /// Map from instruction addresses to their positions in the instruction vector.
-        std::map<core::Address, std::size_t> instruction_index_by_address;
         /// Mapping from function identities to their listing instruction positions.
         std::vector<std::vector<std::size_t>> function_instruction_indices;
         /// Identity of the binary image loaded into the project.

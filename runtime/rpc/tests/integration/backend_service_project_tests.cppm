@@ -120,11 +120,32 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
     ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
     const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
     const std::array<std::string, 1U> migration_table{"migration_entities"};
-    const auto clustered_migration_table = (*database)->scalar_u64(
+    const auto migration_table_without_rowid = (*database)->scalar_u64(
         "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?;", migration_table);
-    ASSERT_TRUE(clustered_migration_table.has_value())
-        << (clustered_migration_table ? "" : clustered_migration_table.error().message);
-    EXPECT_EQ(*clustered_migration_table, 1U);
+    ASSERT_TRUE(migration_table_without_rowid.has_value())
+        << (migration_table_without_rowid ? "" : migration_table_without_rowid.error().message);
+    EXPECT_EQ(*migration_table_without_rowid, 0U);
+    const std::array<std::string, 1U> migration_unique_index{"migration_entities_by_kind"};
+    const auto migration_index_unique = (*database)->scalar_u64(
+        "SELECT \"unique\" FROM pragma_index_list('migration_entities') WHERE name=?;", migration_unique_index);
+    ASSERT_TRUE(migration_index_unique.has_value())
+        << (migration_index_unique ? "" : migration_index_unique.error().message);
+    EXPECT_EQ(*migration_index_unique, 1U);
+    const auto migration_event = (*database)->query_text_rows(
+        "SELECT event_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;", project_id);
+    ASSERT_TRUE(migration_event.has_value()) << (migration_event ? "" : migration_event.error().message);
+    ASSERT_EQ(migration_event->size(), 1U);
+    ASSERT_EQ(migration_event->front().size(), 1U);
+    const auto migration_family_plan = (*database)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT source_id,payload_json FROM migration_entities "
+        "WHERE project_id=? AND event_id=? AND kind=? ORDER BY source_id LIMIT ?;",
+        std::array<std::string, 4U>{project_id.front(), migration_event->front().front(), "function", "64"});
+    ASSERT_TRUE(migration_family_plan.has_value())
+        << (migration_family_plan ? "" : migration_family_plan.error().message);
+    ASSERT_FALSE(migration_family_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*migration_family_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("migration_entities_by_kind") != std::string::npos;
+    }));
     const auto page_size = (*database)->scalar_u64("PRAGMA page_size;");
     ASSERT_TRUE(page_size.has_value()) << (page_size ? "" : page_size.error().message);
     EXPECT_EQ(*page_size, 16U * 1024U);
@@ -132,7 +153,9 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
     ASSERT_TRUE(journal_mode.has_value()) << (journal_mode ? "" : journal_mode.error().message);
     ASSERT_EQ(journal_mode->size(), 1U);
     ASSERT_EQ(journal_mode->front().size(), 1U);
-    EXPECT_EQ(journal_mode->front().front(), "wal");
+    EXPECT_EQ(journal_mode->front().front(), "delete");
+    EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-wal"));
+    EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-shm"));
     const auto projected_total =
         (*database)->scalar_u64("SELECT COUNT(*) FROM migration_entities WHERE project_id=?;", project_id);
     ASSERT_TRUE(projected_total.has_value()) << (projected_total ? "" : projected_total.error().message);

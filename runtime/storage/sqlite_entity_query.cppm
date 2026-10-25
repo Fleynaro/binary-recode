@@ -60,18 +60,6 @@ struct SqliteSymbolTextSearchPage final {
     std::vector<contracts::ProjectModelSymbolTextSearchMatch> rows;
 };
 
-/// Carries a bounded compact-migration keyset page without inventing an ordinal offset for source IDs.
-struct SqliteMigrationEntityKeysetPage final {
-    /// Import event whose normalized rows are being traversed.
-    std::string event_id;
-    /// Provider format needed to decode the normalized payloads.
-    std::string format_id;
-    /// Exact family count persisted in the import manifest.
-    std::size_t total_count{};
-    /// Rows strictly after the requested source-ID cursor.
-    std::vector<contracts::MigrationEntity> entities;
-};
-
 /// Serves indexed current-entity pages from one SQLite read transaction and hydrates selected rows from the event log.
 /// The connection must already be pinned to the same committed projection revision as the owning query snapshot.
 class SqliteEntityQuery final {
@@ -333,12 +321,12 @@ public:
         return result;
     }
 
-    /// Reads imported entities after a stable source ID so dependency backfill remains linear at large project sizes.
-    /// @param kind Normalized source family selected by the caller; currently used for compact function records.
+    /// Reads imported entities after a stable source ID so large family scans stay linear instead of revisiting offsets.
+    /// @param kind Normalized source family selected by the caller.
     /// @param after_source_id Exclusive keyset cursor, or empty to begin at the first source identity.
-    /// @param limit Requested row count, bounded by the project-model page contract.
+    /// @param limit Requested row count, bounded by the migration entity page contract.
     /// @return Manifest family count and bounded rows, or an integrity/storage error.
-    [[nodiscard]] core::Result<SqliteMigrationEntityKeysetPage>
+    [[nodiscard]] core::Result<contracts::MigrationEntityKeysetPage>
     migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
                                           std::size_t limit) const {
         telemetry::Span span{"storage.sqlite_entity_query.migration_entities.keyset", telemetry::current_operation_id(),
@@ -346,29 +334,36 @@ public:
         span.attribute("recode.project.id", project_.value());
         span.attribute("recode.migration.entity_kind", kind);
         span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(limit));
-        if (!connection_ || kind != "function" || after_source_id.size() > 4096U || limit == 0U ||
-            limit > contracts::maximum_project_model_enumeration_page_size) {
+        const auto valid_kind = !kind.empty() && kind.size() <= 128U && std::ranges::all_of(
+            kind, [](char value) {
+                const auto character = static_cast<unsigned char>(value);
+                return (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') ||
+                       character == '_';
+            });
+        if (!connection_ || !valid_kind || after_source_id.size() > 4096U || limit == 0U ||
+            limit > contracts::maximum_migration_entity_page_size) {
             const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
                                                  "Keyset migration page is outside its supported bounds");
             span.fail(error, "validate_migration_keyset");
             return std::unexpected(error);
         }
         const auto imports = connection_->query_text_rows_without_span(
-            "SELECT event_id,format_id,json_extract(entity_counts_json,'$.function') FROM migration_imports "
+            "SELECT event_id,format_id,json_extract(entity_counts_json,?) FROM migration_imports "
             "WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
-            std::array<std::string, 1>{project_.value()});
+            std::array<std::string, 2>{"$." + std::string{kind}, project_.value()});
         if (!imports) {
             span.fail(imports.error(), "select_latest_migration");
             return std::unexpected(imports.error());
         }
         if (imports->empty()) {
             span.result("no_migration_import");
-            return SqliteMigrationEntityKeysetPage{};
+            return contracts::MigrationEntityKeysetPage{{}, {}, std::string{kind}, 0U,
+                                                         std::string{after_source_id}, {}};
         }
         if (imports->size() != 1U || imports->front().size() != 3U || imports->front()[0].empty() ||
             imports->front()[1].empty() || imports->front()[2].empty()) {
             const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                 "Latest migration import metadata has an invalid row shape");
+                                                 "Latest migration import keyset metadata has an invalid row shape");
             span.fail(error, "validate_latest_migration");
             return std::unexpected(error);
         }
@@ -379,8 +374,8 @@ public:
             std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
         if (count_error != std::errc{} || count_end != count_text.data() + count_text.size()) {
             const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
-                                                 "Migration import function count is missing or malformed");
-            span.fail(error, "parse_migration_function_count");
+                                                 "Migration import family count is missing or malformed");
+            span.fail(error, "parse_migration_family_count");
             return std::unexpected(error);
         }
         const auto rows = connection_->query_text_rows_without_span(
@@ -398,7 +393,8 @@ public:
             span.fail(error, "validate_migration_keyset_page");
             return std::unexpected(error);
         }
-        SqliteMigrationEntityKeysetPage result{event_id, imports->front()[1], total, {}};
+        contracts::MigrationEntityKeysetPage result{event_id, imports->front()[1], std::string{kind}, total,
+                                                     std::string{after_source_id}, {}};
         result.entities.reserve(rows->size());
         for (const auto& row : *rows) {
             if (row.size() != 2U || row[0].empty() || row[1].empty()) {

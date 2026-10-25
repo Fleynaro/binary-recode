@@ -112,6 +112,41 @@ TEST(SqliteMmapConnectionTest, EnablesMappedIoByDefaultAndHonorsExplicitDisable)
     EXPECT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
+/// Verifies migrated file projections reopen in DELETE mode without leaving WAL sidecars.
+/// FULL synchronous transactions remain durable while the rollback journal is removed after each commit.
+TEST(SqliteProjectionJournalModeTest, KeepsMigratedProjectionOutOfWalAcrossReopen) {
+    const auto directory = temporary_project_path("sqlite-delete-journal");
+    const auto database_path = directory / "projection.sqlite";
+    storage::SqliteConnectionOptions options;
+    options.journal_mode = storage::SqliteJournalMode::delete_;
+
+    auto writer = storage::SqliteConnection::open(database_path, options);
+    ASSERT_TRUE(writer) << (writer ? "" : writer.error().message);
+    const auto settings = (*writer)->pragma_settings();
+    ASSERT_TRUE(settings) << (settings ? "" : settings.error().message);
+    EXPECT_EQ(settings->journal_mode, "delete");
+    EXPECT_GE(settings->synchronous, 2);
+    ASSERT_TRUE((*writer)->execute("CREATE TABLE migration_probe(value INTEGER NOT NULL);"));
+    ASSERT_TRUE((*writer)->execute("INSERT INTO migration_probe(value) VALUES(42);"));
+    writer->reset();
+
+    EXPECT_FALSE(std::filesystem::exists(database_path.string() + "-wal"));
+    EXPECT_FALSE(std::filesystem::exists(database_path.string() + "-shm"));
+    auto reopened = storage::SqliteConnection::open(database_path, options);
+    ASSERT_TRUE(reopened) << (reopened ? "" : reopened.error().message);
+    const auto reopened_settings = (*reopened)->pragma_settings();
+    ASSERT_TRUE(reopened_settings) << (reopened_settings ? "" : reopened_settings.error().message);
+    EXPECT_EQ(reopened_settings->journal_mode, "delete");
+    const auto value = (*reopened)->scalar_u64("SELECT value FROM migration_probe;");
+    ASSERT_TRUE(value) << (value ? "" : value.error().message);
+    EXPECT_EQ(*value, 42U);
+    reopened->reset();
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error) << cleanup_error.message();
+}
+
 /// Verifies named in-memory readers share projection rows and serialize writer transactions behind pinned snapshots.
 /// The gate avoids SQLite shared-cache table-lock errors while preserving immutable reader visibility.
 TEST(SqliteMemoryProjectionTest, SharesRowsAndWaitsForPinnedReaderBeforeWriting) {

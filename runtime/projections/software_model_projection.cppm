@@ -835,6 +835,20 @@ public:
         return (*query)->migration_entity_page(kind, offset, limit);
     }
 
+    /// Reads a bounded migration family page after its stable source identity.
+    /// @param kind Normalized source family retained in the immutable migration snapshot.
+    /// @param after_source_id Exclusive cursor from the last returned entity, or empty for the first page.
+    /// @param limit Maximum owned entities requested, capped by the shared migration page limit.
+    /// @return Import metadata and the next identity-ordered page, or a storage/projection diagnostic.
+    [[nodiscard]] core::Result<core::contracts::MigrationEntityKeysetPage>
+    migration_entity_page_after_source_id(std::string_view kind, std::string_view after_source_id,
+                                          std::size_t limit) const override {
+        const auto query = entity_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->migration_entity_page_after_source_id(kind, after_source_id, limit);
+    }
+
     /// Reads a bounded substring-search page from the pinned SQLite function-name projection.
     /// @param request Literal name query, optional last-modified/entity cursor, and result limit.
     /// @return Stable total match count and newest-first decoded snapshots, or an index/storage diagnostic.
@@ -1406,8 +1420,95 @@ public:
         return model_query::SoftwareModelQuery::function_containing(query_context(), address);
     }
 
-    /// Returns all function snapshots in entry order.
+    /// Returns all function snapshots in stable entry order, using large keyset pages for compact imports.
+    /// @return Every current function in deterministic order; query failures are logged and yield an empty result.
     [[nodiscard]] std::vector<core::FunctionSnapshot> functions() const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            std::vector<core::FunctionSnapshot> imported_functions;
+            std::string after_source_id;
+            std::optional<std::size_t> expected_total;
+            std::optional<std::string> expected_import_id;
+            std::optional<std::string> expected_format_id;
+            std::size_t consumed{};
+
+            while (!expected_total || consumed < *expected_total) {
+                auto page = (*entity_query)->migration_entity_page_after_source_id(
+                    "function", after_source_id, core::contracts::maximum_migration_entity_page_size);
+                if (!page) {
+                    log_entity_query_failure("functions_migration_keyset", page.error());
+                    return {};
+                }
+                if (page->format_id.empty()) {
+                    if (page->total_count != 0U || !page->entities.empty() || consumed != 0U) {
+                        log_entity_query_failure(
+                            "functions_migration_keyset", core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "The imported function keyset lost its migration identity"));
+                        return {};
+                    }
+                    return read_all_enumeration_rows<core::FunctionSnapshot>(
+                        core::contracts::ProjectModelEnumerationKind::functions, "functions");
+                }
+                if (page->kind != "function" || page->import_id.empty() ||
+                    page->after_source_id != after_source_id ||
+                    (expected_total && page->total_count != *expected_total) ||
+                    (expected_import_id && page->import_id != *expected_import_id) ||
+                    (expected_format_id && page->format_id != *expected_format_id)) {
+                    log_entity_query_failure(
+                        "functions_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported function keyset changed its family, cursor, or snapshot metadata"));
+                    return {};
+                }
+                expected_total = page->total_count;
+                expected_import_id = page->import_id;
+                expected_format_id = page->format_id;
+                imported_functions.reserve(*expected_total);
+                if (page->entities.empty()) {
+                    if (consumed == *expected_total)
+                        break;
+                    log_entity_query_failure(
+                        "functions_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported function keyset ended before its declared family total"));
+                    return {};
+                }
+                if (page->entities.size() > *expected_total - consumed) {
+                    log_entity_query_failure(
+                        "functions_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported function keyset exceeded its declared family total"));
+                    return {};
+                }
+                for (const auto& entity : page->entities) {
+                    if (entity.kind != "function" || entity.source_id.empty() || entity.source_id <= after_source_id) {
+                        log_entity_query_failure(
+                            "functions_migration_keyset", core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "The imported function keyset contains a duplicate or unordered identity"));
+                        return {};
+                    }
+                    auto function = decode_migration_function(entity, page->format_id);
+                    if (!function) {
+                        log_entity_query_failure("functions_migration_keyset_decode", function.error());
+                        return {};
+                    }
+                    after_source_id = entity.source_id;
+                    imported_functions.push_back(std::move(*function));
+                }
+                consumed += page->entities.size();
+            }
+            if (expected_format_id) {
+                if (imported_functions.size() != *expected_total) {
+                    log_entity_query_failure(
+                        "functions_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported function keyset did not return its declared family total"));
+                    return {};
+                }
+                return imported_functions;
+            }
+        }
         return read_all_enumeration_rows<core::FunctionSnapshot>(
             core::contracts::ProjectModelEnumerationKind::functions, "functions");
     }
@@ -1810,8 +1911,105 @@ public:
         return (*query)->count_to(address);
     }
 
-    /// Returns all symbols in stable entity order.
+    /// Returns all symbols in stable entity order, using indexed keyset pages for compact imports.
+    /// @return Every current symbol; a query or decode failure is logged and yields an empty result.
     [[nodiscard]] std::vector<core::Symbol> symbols() const override {
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            std::vector<core::Symbol> imported_symbols;
+            std::string after_source_id;
+            std::optional<std::size_t> expected_total;
+            std::optional<std::string> expected_import_id;
+            std::optional<std::string> expected_format_id;
+            std::size_t consumed{};
+
+            while (!expected_total || consumed < *expected_total) {
+                auto page = (*entity_query)->migration_entity_page_after_source_id(
+                    "symbol", after_source_id, core::contracts::maximum_migration_entity_page_size);
+                if (!page) {
+                    log_entity_query_failure("symbols_migration_keyset", page.error());
+                    return {};
+                }
+                if (page->format_id.empty()) {
+                    if (page->total_count != 0U || !page->entities.empty() || consumed != 0U) {
+                        log_entity_query_failure(
+                            "symbols_migration_keyset", core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "The imported symbol keyset lost its migration identity"));
+                        return {};
+                    }
+                    return read_all_enumeration_rows<core::Symbol>(
+                        core::contracts::ProjectModelEnumerationKind::symbols, "symbols");
+                }
+                if (page->kind != "symbol" || page->import_id.empty() ||
+                    page->after_source_id != after_source_id ||
+                    (expected_total && page->total_count != *expected_total) ||
+                    (expected_import_id && page->import_id != *expected_import_id) ||
+                    (expected_format_id && page->format_id != *expected_format_id)) {
+                    log_entity_query_failure(
+                        "symbols_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported symbol keyset changed its family, cursor, or snapshot metadata"));
+                    return {};
+                }
+                expected_total = page->total_count;
+                expected_import_id = page->import_id;
+                expected_format_id = page->format_id;
+                imported_symbols.reserve(*expected_total);
+                if (page->entities.empty()) {
+                    if (consumed == *expected_total)
+                        break;
+                    log_entity_query_failure(
+                        "symbols_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported symbol keyset ended before its declared family total"));
+                    return {};
+                }
+                if (page->entities.size() > *expected_total - consumed) {
+                    log_entity_query_failure(
+                        "symbols_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported symbol keyset exceeded its declared family total"));
+                    return {};
+                }
+                for (const auto& entity : page->entities) {
+                    if (entity.kind != "symbol" || entity.source_id.empty() || entity.source_id <= after_source_id) {
+                        log_entity_query_failure(
+                            "symbols_migration_keyset", core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "The imported symbol keyset contains a duplicate or unordered identity"));
+                        return {};
+                    }
+                    nlohmann::json payload;
+                    try {
+                        payload = nlohmann::json::parse(entity.payload_json);
+                    } catch (const nlohmann::json::exception&) {
+                        log_entity_query_failure(
+                            "symbols_migration_keyset_decode", core::Error::make(
+                                core::DiagnosticCode::event_corrupt,
+                                "An imported symbol keyset record contains malformed JSON"));
+                        return {};
+                    }
+                    auto symbol = decode_migration_symbol(entity.source_id, payload);
+                    if (!symbol) {
+                        log_entity_query_failure("symbols_migration_keyset_decode", symbol.error());
+                        return {};
+                    }
+                    after_source_id = entity.source_id;
+                    imported_symbols.push_back(std::move(*symbol));
+                }
+                consumed += page->entities.size();
+            }
+            if (expected_format_id) {
+                if (imported_symbols.size() != *expected_total) {
+                    log_entity_query_failure(
+                        "symbols_migration_keyset", core::Error::make(
+                            core::DiagnosticCode::event_corrupt,
+                            "The imported symbol keyset did not return its declared family total"));
+                    return {};
+                }
+                return imported_symbols;
+            }
+        }
         return read_all_enumeration_rows<core::Symbol>(core::contracts::ProjectModelEnumerationKind::symbols,
                                                        "symbols");
     }
@@ -2091,10 +2289,11 @@ private:
         using Page = core::contracts::ProjectModelSymbolTextSearchPage;
         using Match = core::contracts::ProjectModelSymbolTextSearchMatch;
         Page page;
-        const auto first = entity_query.migration_entity_page("symbol", 0U, 64U);
+        const auto first = entity_query.migration_entity_page_after_source_id(
+            "symbol", {}, core::contracts::maximum_migration_entity_page_size);
         if (!first)
             return std::unexpected(first.error());
-        if (first->total_count == 0U)
+        if (first->total_count == 0U || first->format_id.empty())
             return page;
 
         const auto lower = [](std::string value) {
@@ -2104,12 +2303,26 @@ private:
         };
         const auto query = lower(request.query);
         std::map<std::pair<std::string, std::uint64_t>, Match> locations;
-        for (std::size_t offset{}; offset < first->total_count; offset += 64U) {
-            auto selected = offset == 0U ? core::Result<core::contracts::MigrationEntityPage>{*first}
-                                         : entity_query.migration_entity_page("symbol", offset, 64U);
+        std::string after_source_id;
+        std::size_t consumed{};
+        while (consumed < first->total_count) {
+            auto selected = consumed == 0U ? core::Result<core::contracts::MigrationEntityKeysetPage>{*first}
+                                           : entity_query.migration_entity_page_after_source_id(
+                                                 "symbol", after_source_id,
+                                                 core::contracts::maximum_migration_entity_page_size);
             if (!selected)
                 return std::unexpected(selected.error());
+            if (selected->kind != "symbol" || selected->import_id != first->import_id ||
+                selected->format_id != first->format_id || selected->total_count != first->total_count ||
+                selected->after_source_id != after_source_id || selected->entities.empty() ||
+                selected->entities.size() > first->total_count - consumed)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt, "A migrated symbol keyset disagrees with its manifest"));
             for (const auto& entity : selected->entities) {
+                if (entity.kind != "symbol" || entity.source_id.empty() || entity.source_id <= after_source_id)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "A migrated symbol keyset has an invalid cursor order"));
+                after_source_id = entity.source_id;
                 nlohmann::json payload;
                 try {
                     payload = nlohmann::json::parse(entity.payload_json);
@@ -2138,6 +2351,7 @@ private:
                 if (existing == locations.end() || (!existing->second.entity_id.empty() && symbol->primary))
                     locations.insert_or_assign(key, std::move(match));
             }
+            consumed += selected->entities.size();
         }
 
         std::vector<Match> ordered;

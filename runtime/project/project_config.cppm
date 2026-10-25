@@ -26,6 +26,8 @@ struct ProjectConfig {
     int object_store_zstd_compression_level{3};
     /// Optional page size requested before creating the disposable SQLite projection database.
     std::optional<std::uint32_t> sqlite_page_size_bytes;
+    /// Retains WAL reader concurrency for ordinary projects; large imported snapshots use DELETE to avoid a huge WAL.
+    bool sqlite_projection_uses_wal{true};
     /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
     /// Project-local verified materialization used to read the pinned input during this session.

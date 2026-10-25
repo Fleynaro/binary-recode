@@ -34,7 +34,7 @@ namespace core = recode::core;
         "'', origin TEXT NOT NULL DEFAULT 'analysis', location_kind TEXT NOT NULL DEFAULT 'memory', offset_present "
         "INTEGER NOT NULL DEFAULT 0, reference_offset TEXT NOT NULL DEFAULT '', shift_present INTEGER NOT NULL DEFAULT "
         "0, reference_shift TEXT NOT NULL DEFAULT '', location_name TEXT NOT NULL DEFAULT '', order_sequence INTEGER "
-        "NOT NULL DEFAULT 0, order_index INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(set_id,entity_id)) WITHOUT ROWID;"
+        "NOT NULL DEFAULT 0, order_index INTEGER NOT NULL DEFAULT 0);"
         "CREATE TABLE IF NOT EXISTS reference_scope_heads(producer_id TEXT NOT NULL,resource_scope TEXT NOT NULL,"
         "active_set_id TEXT NOT NULL,PRIMARY KEY(producer_id,resource_scope)) WITHOUT ROWID;"
         "CREATE TABLE IF NOT EXISTS reference_set_parts(set_id TEXT NOT NULL,producer_id TEXT NOT NULL,"
@@ -47,6 +47,7 @@ namespace core = recode::core;
     // SQLite is only a cache of the active event history, so this schema is created after any unsupported database
     // version has been discarded instead of translating columns or rows from an earlier project format.
     return connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS references_projection_identity ON references_projection(set_id,entity_id);"
         "CREATE INDEX IF NOT EXISTS references_projection_owner ON references_projection(producer_id,resource_scope,set_id);"
         "CREATE INDEX IF NOT EXISTS references_projection_source_key ON "
         "references_projection(source_space_id,source_address_key,order_sequence,order_index,entity_id,kind);"

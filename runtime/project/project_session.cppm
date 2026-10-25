@@ -461,6 +461,9 @@ public:
         storage::SqliteConnectionOptions sqlite_options;
         sqlite_options.memory_database = sqlite_configuration.ram_mode;
         sqlite_options.mmap_enabled = sqlite_configuration.mmap_enabled;
+        sqlite_options.journal_mode = config.sqlite_projection_uses_wal
+                                          ? storage::SqliteJournalMode::wal
+                                          : storage::SqliteJournalMode::delete_;
         if (config.sqlite_page_size_bytes && !sqlite_configuration.ram_mode) {
             const auto projection_path = config.directory / "projection.sqlite";
             std::error_code projection_status_error;
@@ -482,6 +485,8 @@ public:
         if (config.sqlite_page_size_bytes)
             sqlite_span.attribute("recode.storage.sqlite.requested_page_size_bytes",
                                   static_cast<std::int64_t>(*config.sqlite_page_size_bytes));
+        sqlite_span.attribute("recode.storage.sqlite.requested_journal_mode",
+                              config.sqlite_projection_uses_wal ? "wal" : "delete");
         if (const auto opened = projection_store->open(config.id); !opened) {
             sqlite_span.fail(opened.error().message);
             return fail_open("sqlite_open", opened.error());

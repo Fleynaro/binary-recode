@@ -68,23 +68,14 @@ struct FunctionSnapshot {
     bool listing_state_stale{};
 };
 
-/// Builds deterministic basic blocks and intra-function successors from decoded instruction flow.
+namespace detail {
+
+/// Builds blocks after a caller has bounded the candidate instructions to one function.
 /// @param function Function identity and authoritative instruction starts or body ranges.
-/// @param instructions Decoded instructions to partition; unrelated addresses are ignored.
+/// @param owned Candidate instruction pointers for this function; the helper sorts and deduplicates them.
 /// @return Address-ordered blocks with branch targets, fallthrough edges, and predecessor IDs.
-[[nodiscard]] inline std::vector<BasicBlock> build_basic_blocks(const FunctionSnapshot& function,
-                                                                std::span<const Instruction> instructions) {
-    std::set<std::uint64_t> requested_starts(function.instruction_starts.begin(), function.instruction_starts.end());
-    std::vector<const Instruction*> owned;
-    owned.reserve(instructions.size());
-    for (const auto& instruction : instructions) {
-        if (instruction.key.address.space != function.key.entry.space)
-            continue;
-        const bool belongs = requested_starts.empty() ? function.body.contains(instruction.key.address)
-                                                      : requested_starts.contains(instruction.key.address.offset);
-        if (belongs)
-            owned.push_back(&instruction);
-    }
+[[nodiscard]] inline std::vector<BasicBlock> build_basic_blocks_from_owned_instructions(
+    const FunctionSnapshot& function, std::vector<const Instruction*> owned) {
     std::ranges::sort(owned, {}, [](const Instruction* instruction) { return instruction->key.address; });
     owned.erase(
         std::unique(owned.begin(), owned.end(),
@@ -195,6 +186,55 @@ struct FunctionSnapshot {
         if (block.successors.empty() && block.kind != BasicBlockKind::entry)
             block.kind = BasicBlockKind::exit;
     return blocks;
+}
+
+} // namespace detail
+
+/// Builds deterministic basic blocks and intra-function successors from an arbitrary decoded instruction span.
+/// @param function Function identity and authoritative instruction starts or body ranges.
+/// @param instructions Decoded instructions to partition; unrelated addresses are ignored.
+/// @return Address-ordered blocks with branch targets, fallthrough edges, and predecessor IDs.
+[[nodiscard]] inline std::vector<BasicBlock> build_basic_blocks(const FunctionSnapshot& function,
+                                                                std::span<const Instruction> instructions) {
+    std::set<std::uint64_t> requested_starts(function.instruction_starts.begin(), function.instruction_starts.end());
+    std::vector<const Instruction*> owned;
+    if (!requested_starts.empty())
+        owned.reserve(std::min(instructions.size(), requested_starts.size()));
+    for (const auto& instruction : instructions) {
+        if (instruction.key.address.space != function.key.entry.space)
+            continue;
+        const bool belongs = requested_starts.empty() ? function.body.contains(instruction.key.address)
+                                                      : requested_starts.contains(instruction.key.address.offset);
+        if (belongs)
+            owned.push_back(&instruction);
+    }
+    return detail::build_basic_blocks_from_owned_instructions(function, std::move(owned));
+}
+
+/// Builds a CFG from an already bounded per-function instruction index list.
+/// @param function Function identity and authoritative instruction starts or body ranges.
+/// @param instructions The canonical instruction vector referenced by `instruction_indices`.
+/// @param instruction_indices Valid indices into `instructions` that are candidates for this function.
+/// @return Address-ordered blocks with branch targets, fallthrough edges, and predecessor IDs.
+/// @throws std::out_of_range when an index is outside the canonical instruction vector.
+[[nodiscard]] inline std::vector<BasicBlock> build_basic_blocks_from_instruction_indices(
+    const FunctionSnapshot& function, std::span<const Instruction> instructions,
+    std::span<const std::size_t> instruction_indices) {
+    std::set<std::uint64_t> requested_starts(function.instruction_starts.begin(), function.instruction_starts.end());
+    std::vector<const Instruction*> owned;
+    owned.reserve(instruction_indices.size());
+    for (const auto index : instruction_indices) {
+        if (index >= instructions.size())
+            throw std::out_of_range{"Function instruction index is outside the canonical instruction vector"};
+        const auto& instruction = instructions[index];
+        if (instruction.key.address.space != function.key.entry.space)
+            continue;
+        const bool belongs = requested_starts.empty() ? function.body.contains(instruction.key.address)
+                                                      : requested_starts.contains(instruction.key.address.offset);
+        if (belongs)
+            owned.push_back(&instruction);
+    }
+    return detail::build_basic_blocks_from_owned_instructions(function, std::move(owned));
 }
 
 } // namespace recode::core

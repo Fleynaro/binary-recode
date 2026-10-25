@@ -285,16 +285,17 @@ public:
         const auto for_each_migration_entity = [&](std::string_view kind, auto&& visit) {
             if (!query_view)
                 return;
-            constexpr std::size_t migration_page_size = 64U;
-            std::size_t offset{};
+            std::string after_source_id;
+            std::size_t consumed{};
             std::optional<std::size_t> expected_total;
             std::optional<std::string> expected_import;
             std::optional<std::string> expected_format;
-            while (!expected_total || offset < *expected_total) {
-                const auto page = query_view->migration_entity_page(kind, offset, migration_page_size);
+            while (!expected_total || consumed < *expected_total) {
+                const auto page = query_view->migration_entity_page_after_source_id(
+                    kind, after_source_id, core::contracts::maximum_migration_entity_page_size);
                 if (!page)
                     throw RpcError{-32001, "Global " + std::string{kind} + " search failed: " + page.error().message};
-                if (page->kind != kind || page->offset != offset ||
+                if (page->kind != kind || page->after_source_id != after_source_id ||
                     (expected_total && page->total_count != *expected_total) ||
                     (expected_import && page->import_id != *expected_import) ||
                     (expected_format && page->format_id != *expected_format))
@@ -303,14 +304,15 @@ public:
                 expected_import = page->import_id;
                 expected_format = page->format_id;
                 if (page->entities.empty()) {
-                    if (offset != *expected_total)
-                        throw RpcError{-32001, "The imported " + std::string{kind} + " page ended before its total."};
+                    if (consumed != *expected_total)
+                        throw RpcError{-32001, "The imported " + std::string{kind} +
+                                                   " keyset ended before its declared total."};
                     break;
                 }
-                if (page->entities.size() > *expected_total - offset)
-                    throw RpcError{-32001, "The imported " + std::string{kind} + " page exceeds its total."};
+                if (page->entities.size() > *expected_total - consumed)
+                    throw RpcError{-32001, "The imported " + std::string{kind} + " keyset exceeds its total."};
                 for (const auto& entity : page->entities) {
-                    if (entity.kind != kind || entity.source_id.empty())
+                    if (entity.kind != kind || entity.source_id.empty() || entity.source_id <= after_source_id)
                         throw RpcError{-32001, "The imported " + std::string{kind} + " entity has invalid identity."};
                     JsonValue payload;
                     try {
@@ -321,8 +323,9 @@ public:
                     if (!payload.is_object())
                         throw RpcError{-32001, "The imported " + std::string{kind} + " payload is not an object."};
                     std::invoke(visit, entity.source_id, payload, *expected_format);
+                    after_source_id = entity.source_id;
                 }
-                offset += page->entities.size();
+                consumed += page->entities.size();
             }
         };
         // Global addresses are the shared identity across PDB symbols and decompiler-generated source declarations.

@@ -48,19 +48,18 @@ static_assert(sizeof(ListingUnknownSpan) <= 20U, "Unknown-byte run metadata must
 // Keep the hot million-row projection compact: segment identity uses one narrow index instead of an embedded region.
 static_assert(sizeof(ListingRow) <= 32U, "Listing rows must remain within the bounded 32-byte layout");
 
-/// Resolves one indexed row to its canonical address using the borrowed project snapshots.
+/// Resolves one indexed row to a borrowed canonical address without copying its address-space name.
 /// @param row Presentation row whose indexes refer to the supplied snapshots.
 /// @param functions Canonical functions retained for the current listing version.
 /// @param instructions Canonical instructions retained for the current listing version.
 /// @param symbols Canonical symbols retained for the current listing version.
 /// @param memory_regions Canonical mapped regions retained for the current listing version.
 /// @pre The selected index is in range for its row kind; data rows reference addressed symbols and segment rows reference mapped regions.
-/// @return The segment start, function entry, symbol address, or instruction address represented by the row.
-[[nodiscard]] inline core::Address listing_row_address(const ListingRow& row,
-                                                       const std::vector<core::FunctionSnapshot>& functions,
-                                                       const std::vector<core::Instruction>& instructions,
-                                                       const std::vector<core::Symbol>& symbols,
-                                                       const std::vector<core::MemoryRegion>& memory_regions) {
+/// @return A reference to the segment start, function entry, symbol address, or instruction address represented by the row.
+[[nodiscard]] inline const core::Address& listing_row_address_ref(
+    const ListingRow& row, const std::vector<core::FunctionSnapshot>& functions,
+    const std::vector<core::Instruction>& instructions, const std::vector<core::Symbol>& symbols,
+    const std::vector<core::MemoryRegion>& memory_regions) {
     if (row.memory_region_index != ListingRow::no_memory_region_index)
         return memory_regions[row.memory_region_index].range.start;
     if (row.function_header)
@@ -68,6 +67,22 @@ static_assert(sizeof(ListingRow) <= 32U, "Listing rows must remain within the bo
     if (row.data_row)
         return *symbols[row.symbol_index].address;
     return instructions[row.instruction_index].key.address;
+}
+
+/// Resolves one indexed row to an owned address for callers that need to retain the value.
+/// @param row Presentation row whose indexes refer to the supplied snapshots.
+/// @param functions Canonical functions retained for the current listing version.
+/// @param instructions Canonical instructions retained for the current listing version.
+/// @param symbols Canonical symbols retained for the current listing version.
+/// @param memory_regions Canonical mapped regions retained for the current listing version.
+/// @pre The selected index is in range for its row kind; data rows reference addressed symbols and segment rows reference mapped regions.
+/// @return A copy of the segment start, function entry, symbol address, or instruction address represented by the row.
+[[nodiscard]] inline core::Address listing_row_address(const ListingRow& row,
+                                                       const std::vector<core::FunctionSnapshot>& functions,
+                                                       const std::vector<core::Instruction>& instructions,
+                                                       const std::vector<core::Symbol>& symbols,
+                                                       const std::vector<core::MemoryRegion>& memory_regions) {
+    return listing_row_address_ref(row, functions, instructions, symbols, memory_regions);
 }
 
 } // namespace recode::runtime::rpc::service
