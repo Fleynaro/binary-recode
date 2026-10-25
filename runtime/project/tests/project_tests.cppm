@@ -637,6 +637,78 @@ TEST(ProjectRuntimeTest, DurableDecompilationQueueCapsWorkersForSharedCacheHeadr
     EXPECT_FALSE(filesystem_error) << filesystem_error.message();
 }
 
+/// Verifies automatic whole-project task admission is disabled above the configured count and at zero.
+TEST(ProjectRuntimeTest, InitialDecompilationAdmissionHonorsConfiguredFunctionLimit) {
+    EXPECT_FALSE(should_queue_initial_decompilation(501U, 500U));
+    EXPECT_TRUE(should_queue_initial_decompilation(500U, 500U));
+    EXPECT_FALSE(should_queue_initial_decompilation(1U, 0U));
+}
+
+/// Verifies a project above the automatic limit is fully indexed without queuing every function.
+TEST(ProjectRuntimeTest, DeferredBackfillLeavesQueueEmptyAboveAutomaticFunctionLimit) {
+    const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
+                         "data" / "test_analyzers_integration_core.exe";
+    const auto specification =
+        std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "sleigh" / "specifications" / "x86-64.sla";
+    ProjectConfig config;
+    config.id = core::ProjectId{"deferred-decompilation-limit-project"};
+    config.directory = std::filesystem::temp_directory_path() /
+                       ("recode-deferred-decompilation-limit-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    config.primary_artifact = core::BinaryArtifact{
+        core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0U, "fixture", "x86-64", true};
+    set_primary_test_artifact_identity(config);
+    config.sleigh_specification = specification;
+    config.automatic_analysis_enabled = false;
+    config.defer_task_dispatch_until_callbacks_registered = true;
+    config.publish_decompilation_source_files = true;
+    config.automatic_decompilation_function_limit = 1U;
+
+    std::error_code filesystem_error;
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+    auto workers = std::make_shared<recode::runtime::workers::WorkerPool>(
+        recode::runtime::workers::WorkerPoolConfig{2U, 64U});
+    auto opened = recode::runtime::project::ProjectSession::open(
+        config, workers, std::make_shared<recode::runtime::event_bus::EventBus>());
+    ASSERT_TRUE(opened) << (opened ? "" : opened.error().message);
+    auto session = std::move(*opened);
+    const auto loaded = session->load_primary_binary();
+    ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
+    const auto functions = session->query()->functions();
+    const auto local_function_count = std::ranges::count_if(
+        functions, [](const auto& function) { return !function.external; });
+    ASSERT_GT(local_function_count, 1U);
+
+    session->set_generated_project_headers_publisher([] { return core::Result<void>{}; });
+    session->set_generated_source_task_publisher([](const auto&, const auto&) { return core::Result<void>{}; });
+    const auto enabled = session->enable_decompilation_processing();
+    ASSERT_TRUE(enabled) << (enabled ? "" : enabled.error().message);
+
+    bool enumeration_complete{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (!enumeration_complete && std::chrono::steady_clock::now() < deadline) {
+        const auto progress = session->runtime_dependency_backfill_progress();
+        ASSERT_TRUE(progress) << (progress ? "" : progress.error().message);
+        if (progress->has_value())
+            enumeration_complete = progress->value().enumeration_complete;
+        if (!enumeration_complete)
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    EXPECT_TRUE(enumeration_complete) << "The dependency index scan must finish even when task admission is deferred";
+    const auto counts = session->runtime_task_counts();
+    ASSERT_TRUE(counts) << (counts ? "" : counts.error().message);
+    EXPECT_EQ(counts->pending + counts->running + counts->retry_wait + counts->completed + counts->failed +
+                  counts->cancelled + counts->superseded,
+              0U) << "A project over its configured automatic function limit must not receive bulk decompilation tasks";
+
+    session->close();
+    session.reset();
+    workers->shutdown();
+    std::filesystem::remove_all(config.directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error) << filesystem_error.message();
+}
+
 /// Verifies the first durable backfill waits for composition and creates one generation per stable local function.
 TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActivation) {
     const auto fixture = std::filesystem::path{RECODE_PROJECT_FIXTURE_DIR} / "services" / "analyzers" / "tests" /
@@ -655,6 +727,7 @@ TEST(ProjectRuntimeTest, DeferredBackfillQueuesOneTaskPerLocalFunctionAfterActiv
     config.automatic_analysis_enabled = false;
     config.defer_task_dispatch_until_callbacks_registered = true;
     config.publish_decompilation_source_files = true;
+    config.automatic_decompilation_function_limit = (std::numeric_limits<std::size_t>::max)();
 
     std::error_code filesystem_error;
     std::filesystem::remove_all(config.directory, filesystem_error);

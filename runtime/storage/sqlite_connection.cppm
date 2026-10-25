@@ -341,8 +341,14 @@ enum class SqliteTempStore : std::uint8_t {
 
 /// Selects a synchronous mode that does not weaken the existing full-commit durability contract.
 enum class SqliteSynchronousMode : std::uint8_t {
-    full,  ///< Sync the disk-backed WAL at each transaction commit; this is the file-projection default.
+    full,  ///< Sync the rollback journal or WAL at each file-backed transaction commit; this is the default.
     extra, ///< Request SQLite's strongest synchronous mode for file-backed projections that support it.
+};
+
+/// Selects the file-backed journal policy for a projection while preserving SQLite's atomic commit behavior.
+enum class SqliteJournalMode : std::uint8_t {
+    wal,     ///< Allow concurrent readers during writes; this is the ordinary project default.
+    delete_, ///< Keep the rollback journal transient instead of retaining a multi-gigabyte WAL sidecar.
 };
 
 /// Coordinates shared in-memory SQLite connections so readers can coexist while projection writes wait for snapshots.
@@ -383,7 +389,9 @@ struct SqliteConnectionOptions final {
     bool memory_database{};
     /// Requests memory-mapped reads for file-backed databases; disabled only by explicit connection policy.
     bool mmap_enabled{true};
-    /// New-database page size to request before enabling WAL; unset preserves the existing database setting.
+    /// File-backed journal mode; shared in-memory databases always use SQLite's MEMORY journal.
+    SqliteJournalMode journal_mode{SqliteJournalMode::wal};
+    /// New-database page size to request before selecting a journal; unset preserves the existing database setting.
     std::optional<std::uint32_t> page_size_bytes;
     /// Per-connection page-cache budget in KiB; unset preserves SQLite's built-in cache budget.
     std::optional<std::uint32_t> cache_size_kib;
@@ -403,7 +411,7 @@ inline constexpr std::uint64_t sqlite_mmap_limit_bytes{
 
 /// Reports effective PRAGMA settings read from the live SQLite connection used by the measured workload.
 struct SqlitePragmaSettings final {
-    /// Effective journal mode, `wal` for file projections and `memory` for an in-memory projection.
+    /// Effective journal mode: `wal`/`delete` for file projections and `memory` for an in-memory projection.
     std::string journal_mode;
     /// Effective SQLite page size in bytes.
     std::int64_t page_size_bytes{};
@@ -511,6 +519,9 @@ public:
             options.temp_store != SqliteTempStore::memory)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "SQLite temporary-store mode is not supported"));
+        if (options.journal_mode != SqliteJournalMode::wal && options.journal_mode != SqliteJournalMode::delete_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "SQLite projection journal mode is not supported"));
         if (options.synchronous != SqliteSynchronousMode::full && options.synchronous != SqliteSynchronousMode::extra)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "SQLite synchronous mode must be FULL or EXTRA"));
@@ -539,7 +550,7 @@ public:
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::projection_failure, sqlite3_errmsg(handle),
                 "SQLite could not configure its bounded cross-connection writer wait."));
-        // SQLite only accepts a page-size change before pages are written and before WAL mode is selected.
+        // SQLite only accepts a page-size change before pages are written and before the journal is selected.
         if (options.page_size_bytes) {
             if (const auto page_size = connection->execute("PRAGMA page_size=" +
                                                            std::to_string(*options.page_size_bytes) + ";");
@@ -554,17 +565,25 @@ public:
                     "SQLite could not change the existing database page size before WAL initialization",
                     "Use the requested page size only with a new database file."));
         }
-        const auto journal_name = location.in_memory ? "MEMORY" : "WAL";
+        const auto journal_name = location.in_memory
+                                      ? "MEMORY"
+                                      : options.journal_mode == SqliteJournalMode::delete_ ? "DELETE" : "WAL";
+        const auto expected_journal_mode = location.in_memory
+                                               ? "memory"
+                                               : options.journal_mode == SqliteJournalMode::delete_ ? "delete" : "wal";
         const auto journal_mode =
             connection->query_text_rows("PRAGMA journal_mode=" + std::string{journal_name} + ";");
         if (!journal_mode)
             return std::unexpected(journal_mode.error());
         if (journal_mode->size() != 1U || journal_mode->front().size() != 1U ||
-            journal_mode->front().front() != (location.in_memory ? "memory" : "wal"))
+            journal_mode->front().front() != expected_journal_mode)
             return std::unexpected(core::Error::make(
-                core::DiagnosticCode::projection_failure, "SQLite could not enable the required WAL journal mode",
-                location.in_memory ? "The in-memory projection requires SQLite's MEMORY journal mode."
-                                   : "Use a writable filesystem that supports SQLite WAL and its shared-memory files."));
+                core::DiagnosticCode::projection_failure, "SQLite could not enable the requested journal mode",
+                location.in_memory
+                    ? "The in-memory projection requires SQLite's MEMORY journal mode."
+                    : options.journal_mode == SqliteJournalMode::delete_
+                          ? "Close other project readers and verify the projection database is writable."
+                          : "Use a writable filesystem that supports SQLite WAL and its shared-memory files."));
         const auto synchronous = options.synchronous == SqliteSynchronousMode::full ? "FULL" : "EXTRA";
         if (const auto durability = connection->execute("PRAGMA synchronous=" + std::string{synchronous} + ";");
             !durability)

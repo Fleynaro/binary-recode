@@ -85,6 +85,59 @@ TEST(CoreDomainTest, BasicBlockBuilderSplitsConditionalBranchAndPreservesReachab
     EXPECT_EQ(recovered_blocks[0].successors, blocks[0].successors);
 }
 
+/// Verifies the bounded instruction-index CFG path preserves the complete graph without walking unrelated rows.
+TEST(CoreDomainTest, BasicBlockBuilderMatchesBoundedInstructionIndices) {
+    const AddressSpaceId ram{"ram"};
+    FunctionSnapshot function;
+    function.key = FunctionKey{EntityId{"function-indexed-cfg"}, Address{ram, 0x1000}};
+    function.instruction_starts = {0x1000, 0x1002, 0x1004, 0x1006};
+    function.body.add(AddressRange{Address{ram, 0x1000}, Address{ram, 0x1006}});
+
+    // The branch target and terminal row exercise successor and predecessor reconstruction through the subset path.
+    const auto make_instruction = [&](std::uint64_t address, FlowKind kind, std::optional<std::uint64_t> target,
+                                      std::size_t length) {
+        Instruction instruction;
+        instruction.key.address = Address{ram, address};
+        instruction.length = length;
+        instruction.flow.kind = kind;
+        instruction.flow.target = target ? std::optional<Address>{Address{ram, *target}} : std::nullopt;
+        instruction.flow.has_fallthrough = kind != FlowKind::return_op;
+        instruction.flow.terminal = kind == FlowKind::return_op;
+        return instruction;
+    };
+    const std::vector<Instruction> instructions{
+        make_instruction(0x1000, FlowKind::none, std::nullopt, 2),
+        make_instruction(0x1002, FlowKind::conditional_branch, 0x1006, 2),
+        make_instruction(0x1004, FlowKind::none, std::nullopt, 2),
+        make_instruction(0x1006, FlowKind::return_op, std::nullopt, 1),
+        make_instruction(0x2000, FlowKind::return_op, std::nullopt, 1),
+    };
+    const std::array<std::size_t, 4U> function_instruction_indices{0U, 1U, 2U, 3U};
+
+    const auto expected = build_basic_blocks(function, instructions);
+    const auto actual =
+        build_basic_blocks_from_instruction_indices(function, instructions, function_instruction_indices);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        EXPECT_EQ(actual[index].id, expected[index].id);
+        EXPECT_EQ(actual[index].kind, expected[index].kind);
+        EXPECT_EQ(actual[index].instruction_starts, expected[index].instruction_starts);
+        EXPECT_EQ(actual[index].successors, expected[index].successors);
+        EXPECT_EQ(actual[index].predecessors, expected[index].predecessors);
+        ASSERT_EQ(actual[index].ranges.ranges().size(), expected[index].ranges.ranges().size());
+        for (std::size_t range_index = 0; range_index < expected[index].ranges.ranges().size(); ++range_index) {
+            EXPECT_EQ(actual[index].ranges.ranges()[range_index].start,
+                      expected[index].ranges.ranges()[range_index].start);
+            EXPECT_EQ(actual[index].ranges.ranges()[range_index].end,
+                      expected[index].ranges.ranges()[range_index].end);
+        }
+    }
+    const std::array<std::size_t, 1U> invalid_instruction_indices{instructions.size()};
+    EXPECT_THROW(static_cast<void>(build_basic_blocks_from_instruction_indices(
+                     function, instructions, invalid_instruction_indices)),
+                 std::out_of_range);
+}
+
 /// Verifies that formatted addresses accepted by diagnostics also parse back into the same domain value.
 TEST(CoreDomainTest, AddressFactoryParsesFormattedHexOffsets) {
     AddressFactory factory{

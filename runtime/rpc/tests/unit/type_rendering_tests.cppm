@@ -302,6 +302,44 @@ TEST(RuntimeRpcTypeRendering, RendersNamespacedPdbTypesAndIncludesTheirHeader) {
     EXPECT_NE(function_header.find("engine::Ped* param_1"), std::string::npos) << function_header;
 }
 
+/// Verifies global declarations resolve their owning type header through the prebuilt identity-to-path index.
+TEST(RuntimeRpcTypeRendering, GlobalHeaderUsesIndexedTypeFilePaths) {
+    core::DataTypeDescriptor integer;
+    integer.id = "type.int4";
+    integer.name = "int4";
+    integer.kind = core::DataTypeKind::signed_integer;
+    integer.size = 4U;
+    integer.alignment = 4U;
+    integer.signed_value = true;
+
+    std::map<std::string, core::DataTypeDescriptor, std::less<>> types{{integer.id, integer}};
+    const auto resolve = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+        const auto found = types.find(id);
+        return found == types.end() ? nullptr : std::addressof(found->second);
+    };
+    const std::vector<core::DataTypeFileBinding> bindings{
+        core::DataTypeFileBinding{"type-file.primitives", "types/primitives.h", {integer.id}, true, 0U},
+    };
+    const source::GeneratedSourceTextContext context{
+        .data_type_files = bindings,
+        .type_file_paths_by_id = source::GeneratedSourceTextBuilder::index_type_file_paths(bindings),
+        .find_type = resolve,
+        .source_type_spelling = [&resolve](std::string_view id) {
+            return source::TypeRendering::source_spelling(id, resolve);
+        },
+        .source_type_declaration = [&resolve](std::string_view id, std::string declarator) {
+            return source::TypeRendering::source_declaration(id, std::move(declarator), resolve);
+        },
+    };
+    std::map<std::string, source::GeneratedGlobalSymbol> symbols;
+    symbols.emplace("symbol.global-value", source::GeneratedGlobalSymbol{
+                                                  "symbol.global-value", "global_value", integer.id, "ram", 0x1000U, 4U});
+
+    const auto header = source::GeneratedSourceTextBuilder::render_global_file(symbols, context);
+    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("extern int4 global_value;"), std::string::npos) << header;
+}
+
 /// Verifies a global CRT aggregate can retain nested PDB fields and that its generated type and function headers link.
 TEST(RuntimeRpcTypeRendering, EmitsUnderscoredPdbAggregateAndIncludesNestedFieldTypes) {
     std::map<std::string, core::DataTypeDescriptor, std::less<>> types;

@@ -49,7 +49,6 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
     std::vector<rpc_service::ListingRow> rows{{.function_index = 0U, .function_header = true}};
     std::vector<rpc_service::ListingUnknownSpan> unknown_spans;
     std::vector<std::size_t> instruction_positions;
-    std::map<core::Address, std::size_t> instruction_index_by_address;
     const std::string image_id{"image.fixture"};
     std::uint64_t listing_version{1U};
     JsonValue::Array bookmarks;
@@ -76,7 +75,6 @@ TEST(RuntimeRpcListing, RangeReturnsRowsWhenBatchXrefsUnavailable) {
         rows,
         unknown_spans,
         instruction_positions,
-        instruction_index_by_address,
         image_id,
         listing_version,
         bookmarks,
@@ -141,7 +139,6 @@ TEST(RuntimeRpcListing, UnknownBytesExpandByDefaultAndCompactAsDataRows) {
         },
     };
     std::vector<std::size_t> instruction_positions;
-    std::map<core::Address, std::size_t> instruction_index_by_address;
     const std::string image_id{"image.unknown-bytes"};
     std::uint64_t listing_version{1U};
     JsonValue::Array bookmarks;
@@ -172,7 +169,6 @@ TEST(RuntimeRpcListing, UnknownBytesExpandByDefaultAndCompactAsDataRows) {
         rows,
         unknown_spans,
         instruction_positions,
-        instruction_index_by_address,
         image_id,
         listing_version,
         bookmarks,
@@ -242,7 +238,6 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
     std::vector<rpc_service::ListingRow> rows{{.instruction_index = 0U}};
     std::vector<rpc_service::ListingUnknownSpan> unknown_spans;
     std::vector<std::size_t> instruction_positions{0U};
-    const std::map<core::Address, std::size_t> instruction_index_by_address{{address, 0U}};
     const std::string image_id{"image.fixture"};
     std::uint64_t listing_version{1U};
     JsonValue::Array bookmarks;
@@ -269,7 +264,6 @@ TEST(RuntimeRpcListing, EdgesReturnEmptyPageWhenReferenceBatchUnavailable) {
         rows,
         unknown_spans,
         instruction_positions,
-        instruction_index_by_address,
         image_id,
         listing_version,
         bookmarks,
@@ -321,7 +315,6 @@ TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable
     };
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
-    std::map<core::Address, std::size_t> instruction_positions;
     std::map<core::Address, std::size_t> function_index_by_entry;
     std::vector<std::vector<std::size_t>> function_instruction_indices;
     const std::string image_id{"image.durable-source"};
@@ -341,7 +334,6 @@ TEST(RuntimeRpcFunction, DecompilerGetPrefersCurrentArtifactBuilderWhenAvailable
     rpc_service::FunctionRpcContext context{
         .functions = functions,
         .instructions = instructions,
-        .instruction_index_by_address = instruction_positions,
         .function_index_by_entry = function_index_by_entry,
         .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,
@@ -381,7 +373,6 @@ TEST(RuntimeRpcFunction, DecompilerGetFallsBackToDurableSourceWithoutCurrentArti
     };
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
-    std::map<core::Address, std::size_t> instruction_positions;
     std::map<core::Address, std::size_t> function_index_by_entry;
     std::vector<std::vector<std::size_t>> function_instruction_indices;
     const std::string image_id{"image.durable-fallback"};
@@ -400,7 +391,6 @@ TEST(RuntimeRpcFunction, DecompilerGetFallsBackToDurableSourceWithoutCurrentArti
     rpc_service::FunctionRpcContext context{
         .functions = functions,
         .instructions = instructions,
-        .instruction_index_by_address = instruction_positions,
         .function_index_by_entry = function_index_by_entry,
         .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,
@@ -433,7 +423,6 @@ TEST(RuntimeRpcHighPcode, PhiRoutesSurviveTheJsonProjectionAndSimplification) {
     };
     std::vector<core::FunctionSnapshot> functions{function};
     std::vector<core::Instruction> instructions;
-    std::map<core::Address, std::size_t> instruction_positions;
     std::map<core::Address, std::size_t> function_index_by_entry;
     std::vector<std::vector<std::size_t>> function_instruction_indices;
     const std::string image_id = "image.phi";
@@ -556,7 +545,6 @@ TEST(RuntimeRpcHighPcode, PhiRoutesSurviveTheJsonProjectionAndSimplification) {
     rpc_service::FunctionRpcContext context{
         .functions = functions,
         .instructions = instructions,
-        .instruction_index_by_address = instruction_positions,
         .function_index_by_entry = function_index_by_entry,
         .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,

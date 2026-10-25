@@ -493,6 +493,9 @@ public:
         }
         span.attribute("recode.storage.object.namespace", object_namespace);
         span.attribute("recode.storage.object.codec", detail::codec_name(options_.codec));
+        if (options_.codec == ObjectCodec::zstd_frame)
+            span.attribute("recode.storage.object.zstd_compression_level",
+                           static_cast<std::int64_t>(options_.zstd_compression_level));
 
         const auto staging_directory = create_staging_directory();
         if (!staging_directory)

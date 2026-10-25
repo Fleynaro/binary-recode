@@ -1174,9 +1174,6 @@ public:
         std::atomic<std::uint64_t> function_convention_lookup_hits{};
         std::atomic<std::uint64_t> function_convention_lookup_catalog_misses{};
         std::atomic<std::uint64_t> function_convention_lookup_fallbacks{};
-        const GzfTableDescriptor* active_database_record_table{};
-        std::unique_ptr<SourceRecordTransformWorkers<MigrationEntity>> database_record_workers;
-        bool database_record_worker_setup_attempted{};
         std::vector<const GzfTableDescriptor*> extraction_tables;
         extraction_tables.reserve(catalog->size());
         for (const auto& table : *catalog)
@@ -1676,13 +1673,12 @@ public:
                     database_path, table, requested_record_decode_workers,
                     [&](GzfDatabaseRecord row) -> core::Result<void> {
                         try {
-                            const auto payload = build_record_payload(
-                                table, row, *address_decoder, source_index, instruction_decoder,
-                                builtin_type_widths, instruction_prototypes, &data_type_lookup);
-                            if (!payload)
-                                return std::unexpected(payload.error());
+                            // The table decoder already produced a compact, validated JSON fields array. Reusing its
+                            // bytes avoids parsing and dumping 2.95 million reference-list rows a second time.
+                            auto payload_json = serialize_raw_record_payload(table, row);
                             const auto emitted_record = emit(
-                                MigrationEntity{"reference_storage", source_id(table.name, row.key), payload->dump()},
+                                MigrationEntity{"reference_storage", source_id(table.name, row.key),
+                                                std::move(payload_json)},
                                 accept, progress);
                             if (!emitted_record)
                                 return std::unexpected(emitted_record.error());
@@ -1772,6 +1768,62 @@ public:
                 continue;
             }
 
+            const auto row_kind = entity_kind(table.name);
+            if (row_kind == "database_record" || row_kind == "reference_storage") {
+                // These source families have no normalized enrichment; keep their already-validated fields JSON
+                // verbatim so a million opaque rows do not each pay for a JSON DOM parse and dump.
+                telemetry::Span raw_record_span{"migration.ghidra.gzf.raw_record_import",
+                                                telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                "project"};
+                raw_record_span.attribute("recode.migration.source_table", table.name);
+                raw_record_span.attribute("recode.migration.entity_kind", row_kind);
+                std::uint64_t rows_completed{};
+                const auto scanned = GzfDatabaseReader::for_each_table_record(
+                    database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
+                        auto payload_json = serialize_raw_record_payload(table, row);
+                        const auto saved = emit(MigrationEntity{row_kind, source_id(table.name, row.key),
+                                                                std::move(payload_json)},
+                                                accept, progress);
+                        if (!saved)
+                            return std::unexpected(saved.error());
+                        // Ghidra's large outgoing-reference side tables contain targets absent from the inline list.
+                        if (table.name.starts_with("FromBigRefList_")) {
+                            const auto suffix = std::string_view{table.name}.substr(
+                                std::string_view{"FromBigRefList_"}.size());
+                            std::uint64_t source_key{};
+                            const auto [end, error] = std::from_chars(
+                                suffix.data(), suffix.data() + suffix.size(), source_key, 16);
+                            if (error != std::errc{} || end != suffix.data() + suffix.size())
+                                return std::unexpected(record_error(
+                                    "A GZF large source-reference table has an invalid address suffix",
+                                    table.name, row.key));
+                            const auto emitted = emit_big_reference(
+                                row, address_decoder->decode(source_key), row.key,
+                                *address_decoder, accept, progress);
+                            if (!emitted)
+                                return std::unexpected(emitted.error());
+                        }
+                        table_progress.advance(++rows_completed);
+                        return {};
+                    });
+                if (!scanned) {
+                    raw_record_span.fail(scanned.error(), "scan_source_rows");
+                    extraction_span.fail(scanned.error(), "scan_source_rows");
+                    return std::unexpected(scanned.error());
+                }
+                table_progress.finish(rows_completed);
+                raw_record_span.attribute("recode.migration.source_rows_completed",
+                                          static_cast<std::int64_t>(rows_completed));
+                raw_record_span.result("completed");
+                telemetry::log_required(
+                    telemetry::Severity::info, "project", "GZF raw-record import completed",
+                    std::array{telemetry::Field{"recode.migration.source_table", table.name},
+                               telemetry::Field{"recode.migration.entity_kind", row_kind},
+                               telemetry::Field{"recode.migration.source_rows_completed",
+                                                static_cast<std::int64_t>(rows_completed)}});
+                continue;
+            }
+
             const auto process_row = [&](const GzfDatabaseRecord& row,
                                          Json* normalized_payload) -> core::Result<void> {
                 try {
@@ -1826,23 +1878,6 @@ public:
                     if (!result)
                         return std::unexpected(result.error());
 
-                    // FROM REFS is handled by its bounded transform stage above; TO REFS only mirrors those edges.
-                    if (table.name.starts_with("FromBigRefList_")) {
-                        const auto suffix = std::string_view{table.name}.substr(
-                            std::string_view{"FromBigRefList_"}.size());
-                        std::uint64_t source_key{};
-                        const auto [end, error] = std::from_chars(
-                            suffix.data(), suffix.data() + suffix.size(), source_key, 16);
-                        if (error != std::errc{} || end != suffix.data() + suffix.size())
-                            return std::unexpected(record_error(
-                                "A GZF large source-reference table has an invalid address suffix", table.name, row.key));
-                        const auto emitted = emit_big_reference(
-                            row, address_decoder->decode(source_key), row.key,
-                            *address_decoder, accept, progress);
-                        if (!emitted)
-                            return std::unexpected(emitted.error());
-                    }
-
                     const auto is_string = table.name == "Data"
                                                ? is_string_data(row, string_types)
                                                : core::Result<bool>{false};
@@ -1877,128 +1912,6 @@ public:
                         "Unexpected row decoding error: " + std::string{error.what()}, table.name, row.key));
                 }
             };
-
-            if (entity_kind(table.name) == "database_record" && table.record_count >= 256U) {
-                telemetry::Span database_record_span{
-                    "migration.ghidra.gzf.database_record_import", telemetry::current_operation_id(),
-                    telemetry::SpanKind::internal, "project"};
-                database_record_span.attribute("recode.migration.source_table", table.name);
-                const auto requested_workers = recommended_database_record_worker_count(table.record_count);
-                if (!database_record_worker_setup_attempted) {
-                    database_record_worker_setup_attempted = true;
-                    std::vector<SourceRecordIndex> readers;
-                    readers.reserve(requested_workers);
-                    for (std::size_t index{}; index < requested_workers; ++index) {
-                        auto reader = source_index.create_reader();
-                        if (!reader) {
-                            telemetry::log_required(
-                                telemetry::Severity::warning, "project",
-                                "GZF parallel auxiliary-record import unavailable; using serial source traversal",
-                                std::array{telemetry::Field{"recode.migration.worker_readers_created",
-                                                            static_cast<std::int64_t>(readers.size())},
-                                           telemetry::Field{"recode.migration.worker_reader_failure",
-                                                            reader.error().message}});
-                            readers.clear();
-                            break;
-                        }
-                        readers.push_back(std::move(*reader));
-                    }
-                    if (readers.size() >= 2U) {
-                        const auto transform = [&](const GzfDatabaseRecord& row,
-                                                   SourceRecordIndex& worker_index)
-                            -> core::Result<MigrationEntity> {
-                            const auto* active_table = active_database_record_table;
-                            if (active_table == nullptr)
-                                return std::unexpected(core::Error::make(
-                                    core::DiagnosticCode::unknown,
-                                    "A GZF auxiliary-record worker has no active source table"));
-                            try {
-                                const auto payload = build_record_payload(
-                                    *active_table, row, *address_decoder, worker_index, instruction_decoder,
-                                    builtin_type_widths, instruction_prototypes, &data_type_lookup);
-                                if (!payload)
-                                    return std::unexpected(payload.error());
-                                return MigrationEntity{"database_record", source_id(active_table->name, row.key),
-                                                       payload->dump()};
-                            } catch (const std::exception& error) {
-                                return std::unexpected(record_error(
-                                    "Unexpected auxiliary-record decoding error: " + std::string{error.what()},
-                                    active_table->name, row.key));
-                            }
-                        };
-                        database_record_workers = std::make_unique<SourceRecordTransformWorkers<MigrationEntity>>(
-                            std::move(readers), transform);
-                    }
-                }
-                if (database_record_workers && database_record_workers->worker_count() >= 2U) {
-                    active_database_record_table = &table;
-                    database_record_span.attribute("recode.migration.worker_count",
-                                                   static_cast<std::int64_t>(
-                                                       database_record_workers->worker_count()));
-                    // Bound queued source payload bytes and row count; an unusually large row is processed alone.
-                    constexpr std::size_t maximum_batch_rows{4'096U};
-                    constexpr std::size_t maximum_batch_bytes{8U * 1024U * 1024U};
-                    std::vector<GzfDatabaseRecord> batch;
-                    batch.reserve(maximum_batch_rows);
-                    std::size_t batch_bytes{};
-                    const auto flush_batch = [&]() -> core::Result<void> {
-                        if (batch.empty())
-                            return {};
-                        const auto entities = database_record_workers->transform_batch(batch);
-                        if (!entities)
-                            return std::unexpected(entities.error());
-                        for (auto& entity : *entities) {
-                            const auto emitted = emit(std::move(entity), accept, progress);
-                            if (!emitted)
-                                return std::unexpected(emitted.error());
-                            table_progress.advance(++table_rows_scanned);
-                        }
-                        batch.clear();
-                        batch_bytes = 0U;
-                        return {};
-                    };
-                    const auto scanned = GzfDatabaseReader::for_each_table_record(
-                        database_path, table, [&](GzfDatabaseRecord row) -> core::Result<void> {
-                            const auto row_bytes = row.key.size() + row.fields_json.size();
-                            if (!batch.empty() &&
-                                (batch.size() >= maximum_batch_rows || row_bytes > maximum_batch_bytes - batch_bytes)) {
-                                const auto flushed = flush_batch();
-                                if (!flushed)
-                                    return flushed;
-                            }
-                            batch_bytes += row_bytes;
-                            batch.push_back(std::move(row));
-                            return batch_bytes >= maximum_batch_bytes || batch.size() >= maximum_batch_rows
-                                       ? flush_batch()
-                                       : core::Result<void>{};
-                        });
-                    if (!scanned) {
-                        database_record_span.fail(scanned.error(), "scan_auxiliary_records");
-                        extraction_span.fail(scanned.error(), "scan_auxiliary_records");
-                        return std::unexpected(scanned.error());
-                    }
-                    const auto flushed = flush_batch();
-                    if (!flushed) {
-                        database_record_span.fail(flushed.error(), "transform_auxiliary_records");
-                        extraction_span.fail(flushed.error(), "transform_auxiliary_records");
-                        return std::unexpected(flushed.error());
-                    }
-                    table_progress.finish(table_rows_scanned);
-                    database_record_span.attribute("recode.migration.source_rows_completed",
-                                                   static_cast<std::int64_t>(table_rows_scanned));
-                    database_record_span.result("completed");
-                    telemetry::log_required(
-                        telemetry::Severity::info, "project", "GZF auxiliary-record import completed",
-                        std::array{telemetry::Field{"recode.migration.source_table", table.name},
-                                   telemetry::Field{"recode.migration.worker_count",
-                                                    static_cast<std::int64_t>(
-                                                        database_record_workers->worker_count())},
-                                   telemetry::Field{"recode.migration.source_rows_completed",
-                                                    static_cast<std::int64_t>(table_rows_scanned)}});
-                    continue;
-                }
-                database_record_span.result("serial_fallback");
-            }
 
             if (table.name == "Data") {
                 const auto requested_workers = recommended_data_worker_count(table.record_count);
@@ -4745,6 +4658,26 @@ private:
         }
     }
 
+    /// Wraps a validated native row's compact fields array without constructing and dumping a JSON DOM.
+    /// @param table MasterTable descriptor carrying the source table name and schema version.
+    /// @param row Decoded source record whose fields array was serialized by the database reader.
+    /// @return Compact normalized raw-record payload retaining the source fields exactly.
+    [[nodiscard]] static std::string serialize_raw_record_payload(
+        const GzfTableDescriptor& table, const GzfDatabaseRecord& row) {
+        std::string payload;
+        payload.reserve(row.fields_json.size() + table.name.size() + row.key.size() + 112U);
+        payload.append("{\"fields\":");
+        payload.append(row.fields_json);
+        payload.append(",\"schema_version\":1,\"source_key\":");
+        append_json_string(payload, row.key);
+        payload.append(",\"source_schema_version\":");
+        append_json_unsigned(payload, table.schema_version);
+        payload.append(",\"source_table\":");
+        append_json_string(payload, table.name);
+        payload.push_back('}');
+        return payload;
+    }
+
     /// Builds one provider-neutral directed reference from its checked Ghidra row facts.
     /// @param source_address Decoded source address owning the FROM REFS list.
     /// @param target_key Raw AddressMapDB key stored as the opposite endpoint.
@@ -4764,62 +4697,94 @@ private:
         if (((flags & 0x04U) != 0U) && ((flags & 0x10U) != 0U))
             return std::unexpected(record_error(
                 "A GZF reference cannot carry both an offset and a shift", "FROM REFS", std::to_string(ordinal)));
+        const bool offset_reference = (flags & 0x04U) != 0U;
+        const bool shift_reference = (flags & 0x10U) != 0U;
+        if (offset_reference && !offset_or_shift)
+            return std::unexpected(record_error(
+                "A GZF offset reference has no saved offset value", "FROM REFS", std::to_string(ordinal)));
+        if (shift_reference && (!offset_or_shift || *offset_or_shift > std::numeric_limits<std::uint32_t>::max()))
+            return std::unexpected(record_error(
+                "A GZF shifted reference has no valid shift value", "FROM REFS", std::to_string(ordinal)));
         const auto target_address = address_decoder.decode(target_key);
         const auto kind = reference_kind(type_id);
         const auto origin = reference_origin(flags);
-        const bool offset_reference = (flags & 0x04U) != 0U;
-        const bool shift_reference = (flags & 0x10U) != 0U;
         const bool external = target_address.starts_with("ghidra-key:");
-        std::string location_kind = external ? "external" : offset_reference ? "offset_memory"
-                                                   : shift_reference ? "shifted_memory"
-                                                   : type_id == 110U || type_id == 111U ? "stack" : "memory";
-        Json payload{{"schema_version", 1},
-                     {"source_address", source_address},
-                     {"target_address", target_address},
-                     {"kind", core::reference_kind_name(kind)},
-                     {"origin", core::reference_origin_name(origin)},
-                     {"location_kind", location_kind},
-                     {"primary", (flags & 0x02U) != 0U},
-                     {"source_reference", false},
-                     {"external", external},
-                     {"entry_point", false},
-                     {"provenance", "ghidra_gzf"}};
-        if (operand_index >= 0)
-            payload["operand_index"] = static_cast<std::uint8_t>(operand_index);
-        if (symbol_id)
-            payload["target_entity"] = source_id("Symbols", std::to_string(*symbol_id));
-        if (offset_reference) {
-            if (!offset_or_shift)
-                return std::unexpected(record_error(
-                    "A GZF offset reference has no saved offset value", "FROM REFS", std::to_string(ordinal)));
-            payload["offset"] = std::bit_cast<std::int64_t>(*offset_or_shift);
-        }
-        if (shift_reference) {
-            if (!offset_or_shift || *offset_or_shift > std::numeric_limits<std::uint32_t>::max())
-                return std::unexpected(record_error(
-                    "A GZF shifted reference has no valid shift value", "FROM REFS", std::to_string(ordinal)));
-            payload["shift"] = *offset_or_shift;
-        }
+        const std::string_view location_kind = external ? "external" : offset_reference ? "offset_memory"
+                                                        : shift_reference ? "shifted_memory"
+                                                        : type_id == 110U || type_id == 111U ? "stack" : "memory";
+        const auto kind_name = core::reference_kind_name(kind);
+        const auto origin_name = core::reference_origin_name(origin);
+        const bool primary = (flags & 0x02U) != 0U;
+        std::string_view access{"unspecified"};
         switch (kind) {
         case core::ReferenceKind::read:
         case core::ReferenceKind::read_indirect:
-            payload["access"] = "read";
+            access = "read";
             break;
         case core::ReferenceKind::write:
         case core::ReferenceKind::write_indirect:
-            payload["access"] = "write";
+            access = "write";
             break;
         case core::ReferenceKind::read_write:
         case core::ReferenceKind::read_write_indirect:
-            payload["access"] = "read_write";
+            access = "read_write";
             break;
         default:
-            payload["access"] = "unspecified";
             break;
         }
-        const auto id = "ghidra-reference:" + std::string{source_address} + ":" + target_address + ":" +
-                        std::to_string(ordinal);
-        return MigrationEntity{"reference", id, payload.dump()};
+        std::string target_entity;
+        if (symbol_id) {
+            target_entity.reserve(24U);
+            target_entity.append("Symbols:");
+            append_json_unsigned(target_entity, *symbol_id);
+        }
+
+        // Ordered JSON preserves the previous nlohmann object encoding while avoiding millions of DOM allocations.
+        std::string payload;
+        payload.reserve(352U + source_address.size() + target_address.size() + target_entity.size());
+        payload.append("{\"access\":");
+        append_json_string(payload, access);
+        payload.append(",\"entry_point\":false,\"external\":");
+        payload.append(external ? "true" : "false");
+        payload.append(",\"kind\":");
+        append_json_string(payload, kind_name);
+        payload.append(",\"location_kind\":");
+        append_json_string(payload, location_kind);
+        if (offset_reference) {
+            payload.append(",\"offset\":");
+            append_json_signed(payload, std::bit_cast<std::int64_t>(*offset_or_shift));
+        }
+        if (operand_index >= 0) {
+            payload.append(",\"operand_index\":");
+            append_json_unsigned(payload, static_cast<std::uint8_t>(operand_index));
+        }
+        payload.append(",\"origin\":");
+        append_json_string(payload, origin_name);
+        payload.append(",\"primary\":");
+        payload.append(primary ? "true" : "false");
+        payload.append(",\"provenance\":\"ghidra_gzf\",\"schema_version\":1");
+        if (shift_reference) {
+            payload.append(",\"shift\":");
+            append_json_unsigned(payload, *offset_or_shift);
+        }
+        payload.append(",\"source_address\":");
+        append_json_string(payload, source_address);
+        payload.append(",\"source_reference\":false,\"target_address\":");
+        append_json_string(payload, target_address);
+        if (symbol_id) {
+            payload.append(",\"target_entity\":");
+            append_json_string(payload, target_entity);
+        }
+        payload.push_back('}');
+
+        std::string entity_id{"ghidra-reference:"};
+        entity_id.reserve(entity_id.size() + source_address.size() + target_address.size() + 22U);
+        entity_id.append(source_address);
+        entity_id.push_back(':');
+        entity_id.append(target_address);
+        entity_id.push_back(':');
+        append_json_unsigned(entity_id, ordinal);
+        return MigrationEntity{"reference", std::move(entity_id), std::move(payload)};
     }
 
     /// Builds and synchronously accepts one high-fan-out reference entity.
@@ -6440,28 +6405,359 @@ private:
     struct SelectedFieldSelection final {
         /// Values in the requested source-column order; absent or sparse fields remain null.
         std::array<Json, FieldCount> values{};
+        /// True when the bounded byte scanner selected values without the general SAX parser.
+        bool used_fast_path{};
         /// True when a valid but unusual field value required the established DOM selector.
         bool used_dom_fallback{};
     };
 
+    /// Skips unrequested typed-field values without creating SAX events or temporary JSON strings.
+    ///
+    /// The database reader emits compact, validated JSON field arrays. Large GZF function rows contain provenance
+    /// values that are copied unchanged later, so reparsing every nested scalar through SAX is wasted work. This
+    /// scanner extracts only selected primitive values and hands unusual shapes back to the established SAX/DOM
+    /// path before any partial result can escape.
+    /// @tparam FieldCount Number of persisted column names required by the caller.
+    template <std::size_t FieldCount>
+    class SelectedFieldJsonScanner final {
+    public:
+        /// Selects requested columns from the standard GZF field-array shape.
+        /// @param fields_json Compact validated typed-field JSON emitted by the GZF database reader.
+        /// @param names Exact source column names whose primitive values should be retained.
+        /// @return Selected values on the fast path, or no value when SAX should handle this row.
+        [[nodiscard]] static std::optional<std::array<Json, FieldCount>> select(
+            std::string_view fields_json, const std::array<std::string_view, FieldCount>& names) {
+            SelectedFieldJsonScanner scanner{fields_json, names};
+            if (!scanner.read_array())
+                return std::nullopt;
+            return std::move(scanner.values_);
+        }
+
+    private:
+        /// Binds one validated source view and the small set of names needed by the caller.
+        /// @param fields_json Compact JSON field array that remains alive for this scan.
+        /// @param names Requested column labels whose first occurrences are selected.
+        SelectedFieldJsonScanner(std::string_view fields_json,
+                                 const std::array<std::string_view, FieldCount>& names)
+            : fields_json_(fields_json), names_(names) {}
+
+        /// Reads the root array and rejects trailing or structurally unusual content for the compatibility parser.
+        /// @return True when every root item is a standard field object and the input is fully consumed.
+        [[nodiscard]] bool read_array() {
+            skip_whitespace();
+            if (!consume('['))
+                return false;
+            skip_whitespace();
+            if (consume(']')) {
+                skip_whitespace();
+                return position_ == fields_json_.size();
+            }
+            for (;;) {
+                if (!read_field_object())
+                    return false;
+                skip_whitespace();
+                if (consume(']'))
+                    break;
+                if (!consume(','))
+                    return false;
+                skip_whitespace();
+            }
+            skip_whitespace();
+            return position_ == fields_json_.size();
+        }
+
+        /// Reads one standard GZF field object while preserving first-column and first-value semantics.
+        /// @return True for a supported object shape; false delegates the complete row to SAX.
+        [[nodiscard]] bool read_field_object() {
+            if (!consume('{'))
+                return false;
+            skip_whitespace();
+            if (consume('}'))
+                return true;
+
+            bool name_seen{};
+            bool value_seen{};
+            std::size_t selected_field{FieldCount};
+            for (;;) {
+                std::string_view property;
+                if (!read_unescaped_string(property))
+                    return false;
+                skip_whitespace();
+                if (!consume(':'))
+                    return false;
+                skip_whitespace();
+
+                if (property == "name") {
+                    if (name_seen || value_seen)
+                        return false;
+                    name_seen = true;
+                    std::string_view field_name;
+                    if (!read_unescaped_string(field_name))
+                        return false;
+                    selected_field = select_column(field_name);
+                } else if (property == "value") {
+                    if (!name_seen || value_seen)
+                        return false;
+                    value_seen = true;
+                    if (selected_field != FieldCount && !value_value_seen_[selected_field]) {
+                        Json selected_value;
+                        if (!read_selected_scalar(selected_value))
+                            return false;
+                        values_[selected_field] = std::move(selected_value);
+                        value_value_seen_[selected_field] = true;
+                    } else if (!skip_value()) {
+                        return false;
+                    }
+                } else if (!skip_value()) {
+                    return false;
+                }
+
+                skip_whitespace();
+                if (consume('}'))
+                    return true;
+                if (!consume(','))
+                    return false;
+                skip_whitespace();
+            }
+        }
+
+        /// Reads a JSON string without escapes, leaving uncommon escaped keys to the general parser.
+        /// @param value Receives a view of the decoded ASCII key or field label.
+        /// @return True when one complete unescaped JSON string was consumed.
+        [[nodiscard]] bool read_unescaped_string(std::string_view& value) {
+            if (!consume('"'))
+                return false;
+            const auto begin = position_;
+            while (position_ < fields_json_.size()) {
+                const auto character = fields_json_[position_];
+                if (character == '\\')
+                    return false;
+                if (character == '"') {
+                    value = fields_json_.substr(begin, position_ - begin);
+                    ++position_;
+                    return true;
+                }
+                ++position_;
+            }
+            return false;
+        }
+
+        /// Skips one JSON value by scanning strings and balancing nested containers without constructing a DOM.
+        /// @return True after one token is consumed, or false for an incomplete value.
+        [[nodiscard]] bool skip_value() {
+            if (position_ >= fields_json_.size())
+                return false;
+            const auto first = fields_json_[position_];
+            if (first == '"') {
+                bool escaped{};
+                ++position_;
+                while (position_ < fields_json_.size()) {
+                    const auto character = fields_json_[position_++];
+                    if (escaped) {
+                        escaped = false;
+                    } else if (character == '\\') {
+                        escaped = true;
+                    } else if (character == '"') {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (first == '{' || first == '[') {
+                std::size_t nesting{};
+                bool in_string{};
+                bool escaped{};
+                for (; position_ < fields_json_.size(); ++position_) {
+                    const auto character = fields_json_[position_];
+                    if (in_string) {
+                        if (escaped)
+                            escaped = false;
+                        else if (character == '\\')
+                            escaped = true;
+                        else if (character == '"')
+                            in_string = false;
+                        continue;
+                    }
+                    if (character == '"') {
+                        in_string = true;
+                    } else if (character == '{' || character == '[') {
+                        ++nesting;
+                    } else if (character == '}' || character == ']') {
+                        if (nesting == 0U)
+                            return false;
+                        if (--nesting == 0U) {
+                            ++position_;
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            const auto begin = position_;
+            while (position_ < fields_json_.size()) {
+                const auto character = fields_json_[position_];
+                if (is_whitespace(character) || character == ',' || character == ']' || character == '}')
+                    break;
+                ++position_;
+            }
+            return position_ != begin;
+        }
+
+        /// Reads one primitive or a one-element primitive array, matching the existing SAX normalization contract.
+        /// @param value Receives the parsed scalar with the same JSON type as the compatibility path.
+        /// @return True for a valid supported scalar; complex values use SAX/DOM compatibility handling.
+        [[nodiscard]] bool read_selected_scalar(Json& value) {
+            if (position_ >= fields_json_.size())
+                return false;
+            if (fields_json_[position_] == '[') {
+                ++position_;
+                skip_whitespace();
+                if (position_ >= fields_json_.size() || fields_json_[position_] == ']')
+                    return false;
+                const auto begin = position_;
+                if (!skip_value())
+                    return false;
+                const auto end = position_;
+                skip_whitespace();
+                if (!consume(']'))
+                    return false;
+                return parse_scalar(fields_json_.substr(begin, end - begin), value);
+            }
+            const auto begin = position_;
+            if (!skip_value())
+                return false;
+            return parse_scalar(fields_json_.substr(begin, position_ - begin), value);
+        }
+
+        /// Converts one JSON primitive without initializing the general SAX parser.
+        /// @param token Exact primitive bytes selected from the validated source row.
+        /// @param value Receives the typed JSON scalar.
+        /// @return True for a fully valid string, boolean, null, or number.
+        [[nodiscard]] static bool parse_scalar(std::string_view token, Json& value) {
+            if (token.empty())
+                return false;
+            if (token.front() == '"') {
+                if (token.size() < 2U || token.back() != '"')
+                    return false;
+                const auto content = token.substr(1U, token.size() - 2U);
+                if (content.find('\\') == std::string_view::npos) {
+                    value = std::string{content};
+                    return true;
+                }
+                auto parsed = Json::parse(token.begin(), token.end(), nullptr, false);
+                if (parsed.is_discarded() || !parsed.is_string())
+                    return false;
+                value = std::move(parsed);
+                return true;
+            }
+            if (token == "null") {
+                value = nullptr;
+                return true;
+            }
+            if (token == "true") {
+                value = true;
+                return true;
+            }
+            if (token == "false") {
+                value = false;
+                return true;
+            }
+            if (token.find_first_of(".eE") != std::string_view::npos) {
+                double number{};
+                const auto [end, error] = std::from_chars(
+                    token.data(), token.data() + token.size(), number, std::chars_format::general);
+                if (error != std::errc{} || end != token.data() + token.size())
+                    return false;
+                value = number;
+                return true;
+            }
+            if (token.front() == '-') {
+                std::int64_t number{};
+                const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), number);
+                if (error != std::errc{} || end != token.data() + token.size())
+                    return false;
+                value = number;
+                return true;
+            }
+            std::uint64_t number{};
+            const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), number);
+            if (error != std::errc{} || end != token.data() + token.size())
+                return false;
+            value = number;
+            return true;
+        }
+
+        /// Marks the first matching field label so duplicate source columns cannot replace it.
+        /// @param field_name Decoded, unescaped source field label.
+        /// @return Matching caller slot, or FieldCount when the source column is not requested.
+        [[nodiscard]] std::size_t select_column(std::string_view field_name) {
+            for (std::size_t index{}; index < FieldCount; ++index) {
+                if (!column_seen_[index] && names_[index] == field_name) {
+                    column_seen_[index] = true;
+                    return index;
+                }
+            }
+            return FieldCount;
+        }
+
+        /// Advances past JSON's four whitespace characters without creating temporary strings.
+        void skip_whitespace() noexcept {
+            while (position_ < fields_json_.size() && is_whitespace(fields_json_[position_]))
+                ++position_;
+        }
+
+        /// Consumes one expected punctuation character at the current cursor.
+        /// @param character Expected JSON punctuation.
+        /// @return True when the input contains that character at the cursor.
+        [[nodiscard]] bool consume(char character) noexcept {
+            if (position_ >= fields_json_.size() || fields_json_[position_] != character)
+                return false;
+            ++position_;
+            return true;
+        }
+
+        /// Recognizes only JSON's ASCII whitespace so parsing is locale-independent.
+        /// @param character Candidate source byte.
+        /// @return True for space, tab, carriage return, or line feed.
+        [[nodiscard]] static bool is_whitespace(char character) noexcept {
+            return character == ' ' || character == '\t' || character == '\r' || character == '\n';
+        }
+
+        /// Compact validated field-array bytes supplied by the database reader for this call.
+        std::string_view fields_json_;
+        /// Ordered source column names whose first matching values should be captured.
+        std::array<std::string_view, FieldCount> names_;
+        /// One typed scalar per requested source column; absent fields remain null.
+        std::array<Json, FieldCount> values_{};
+        /// Prevents later duplicate source columns from replacing the first one.
+        std::array<bool, FieldCount> column_seen_{};
+        /// Prevents later duplicate value properties from replacing the first one.
+        std::array<bool, FieldCount> value_value_seen_{};
+        /// Current byte cursor, advanced only while source views are valid.
+        std::size_t position_{};
+    };
+
     /// Scans requested scalar fields directly and preserves the exact fallback for uncommon JSON value shapes.
     ///
-    /// GZF function records retain their complete source field arrays in provenance. This fast path avoids creating
-    /// token strings for unselected values; uncommon shapes fall back first to SAX and then to the proven DOM
-    /// implementation before any partial result can escape.
+    /// The byte scanner handles standard GZF rows first; SAX and DOM remain the compatibility paths for unusual
+    /// selected values. The existing parser still owns malformed-row diagnostics and no partial scan escapes.
     /// @tparam FieldCount Number of persisted column names required by the caller.
     /// @param fields_json Compact typed-field JSON emitted by the GZF database reader.
     /// @param names Exact source column names whose values should be retained.
     /// @param record_key Source row key used to identify malformed field arrays.
-    /// @return Selected values and a fallback marker, or the existing malformed-source diagnostic.
+    /// @return Selected values and path markers, or the existing malformed-source diagnostic.
     template <std::size_t FieldCount>
     [[nodiscard]] static core::Result<SelectedFieldSelection<FieldCount>> selected_field_values(
         std::string_view fields_json, const std::array<std::string_view, FieldCount>& names,
         std::string_view record_key) {
+        if (auto values = SelectedFieldJsonScanner<FieldCount>::select(fields_json, names))
+            return SelectedFieldSelection<FieldCount>{std::move(*values), true, false};
+
         SelectedFieldValuesSax<FieldCount> sax{names};
         const bool parsed = Json::sax_parse(fields_json.begin(), fields_json.end(), &sax);
         if (parsed && sax.complete()) {
-            SelectedFieldSelection<FieldCount> result{sax.values(), false};
+            SelectedFieldSelection<FieldCount> result{sax.values(), false, false};
             for (auto& value : result.values) {
                 if (value.is_array() && value.size() == 1U)
                     value = std::move(value.front());
@@ -6474,6 +6770,7 @@ private:
             return std::unexpected(fields.error());
         const auto selected = select_field_values(*fields, names);
         SelectedFieldSelection<FieldCount> result;
+        result.used_fast_path = false;
         result.used_dom_fallback = true;
         for (std::size_t index{}; index < FieldCount; ++index) {
             if (selected[index] != nullptr)
@@ -6537,6 +6834,18 @@ private:
         const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
         if (error != std::errc{})
             throw std::runtime_error("Unable to serialize a normalized GZF function integer");
+        output.append(digits.data(), end);
+    }
+
+    /// Appends one signed offset as canonical JSON digits without allocating an intermediate string.
+    /// @param output Destination payload buffer receiving the decimal representation.
+    /// @param value Signed memory offset retained by a normalized reference.
+    /// @throws std::runtime_error only if the fixed decimal conversion buffer is unexpectedly insufficient.
+    static void append_json_signed(std::string& output, std::int64_t value) {
+        std::array<char, 32U> digits{};
+        const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
+        if (error != std::errc{})
+            throw std::runtime_error("Unable to serialize a normalized GZF reference offset");
         output.append(digits.data(), end);
     }
 
@@ -7186,19 +7495,6 @@ private:
         if (available_threads <= 2U)
             return 1U;
         return std::min(maximum_reference_transform_workers, static_cast<std::size_t>(available_threads - 1U));
-    }
-
-    /// Selects a bounded worker count for large auxiliary manager tables whose rows normalize independently.
-    /// @param record_count Number of saved rows in a table mapped to the generic database-record family.
-    /// @return Bounded workers, or one when the batch is small or the host has at most two hardware threads.
-    [[nodiscard]] static std::size_t recommended_database_record_worker_count(std::uint64_t record_count) {
-        constexpr std::uint64_t parallel_threshold{256U};
-        if (record_count < parallel_threshold)
-            return 1U;
-        const auto available_threads = std::thread::hardware_concurrency();
-        if (available_threads <= 2U)
-            return 1U;
-        return std::min(maximum_source_transform_workers, static_cast<std::size_t>(available_threads - 1U));
     }
 
     /// Limits parallel normalization to Data tables large enough to amortize worker setup and batch synchronization.

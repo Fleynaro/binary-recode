@@ -37,11 +37,45 @@ namespace migration_projection_detail {
 /// Bounds a single normalized record while allowing large saved-memory/file-byte entities from binary migrations.
 inline constexpr std::size_t maximum_migration_snapshot_record_bytes{512U * 1024U * 1024U};
 
+/// Rounds migration insert statements to stable bounded shapes so SQLite can reuse their compiled bytecode.
+inline constexpr std::size_t migration_projection_statement_row_granularity{512U};
+
 /// Checks whether one complete NDJSON record fits the migration's explicit per-record memory budget.
 /// @param record_bytes Exact UTF-8 byte count of one record, excluding its line terminator.
 /// @return True when the record fits the fixed 512 MiB ceiling used by the streaming projection reader.
 [[nodiscard]] inline constexpr bool migration_snapshot_record_size_is_supported(std::size_t record_bytes) noexcept {
     return record_bytes <= maximum_migration_snapshot_record_bytes;
+}
+
+/// Chooses a cached multi-row statement capacity for one nonempty bounded batch.
+/// @param pending_rows Number of validated entities ready to insert.
+/// @param maximum_rows Largest row count allowed by the live SQLite bind-variable limit.
+/// @return The smallest 512-row statement bucket that fits the batch, capped at `maximum_rows`.
+[[nodiscard]] inline constexpr std::size_t migration_projection_statement_capacity(
+    std::size_t pending_rows, std::size_t maximum_rows) noexcept {
+    if (pending_rows == 0U)
+        return 0U;
+    const auto rounded_rows =
+        ((pending_rows + migration_projection_statement_row_granularity - 1U) /
+         migration_projection_statement_row_granularity) * migration_projection_statement_row_granularity;
+    return std::min(rounded_rows, maximum_rows);
+}
+
+/// Builds one reusable append statement with project and event identities shared across every row.
+/// @param row_capacity Number of entity tuples accepted by the statement, including filtered padding slots.
+/// @return SQL whose parameter count remains within the caller's validated SQLite variable limit. A deferred unique
+/// index validates identities after the full snapshot has been appended, avoiding a B-tree lookup per source row.
+[[nodiscard]] inline std::string migration_projection_insert_sql(std::size_t row_capacity) {
+    std::string sql{"INSERT INTO migration_entities(project_id,event_id,kind,source_id,payload_json) "
+                    "SELECT ?1,?2,column1,column2,column3 FROM (VALUES "};
+    sql.reserve(sql.size() + row_capacity * 18U + 140U);
+    for (std::size_t index{}; index < row_capacity; ++index) {
+        if (index != 0U)
+            sql.push_back(',');
+        sql.append("(?,?,?)");
+    }
+    sql.append(") WHERE column1 <> '';");
+    return sql;
 }
 
 /// Exposes the stable envelope fields and exact payload slice of one migration snapshot entity line.
@@ -50,7 +84,7 @@ struct MigrationSnapshotEntityView final {
     std::string kind;
     /// Stable source identity retained for paging and re-import idempotency.
     std::string source_id;
-    /// Validated JSON object bytes borrowed from the current NDJSON line.
+    /// Snapshot-writer serialized payload bytes borrowed from the current NDJSON line.
     std::string_view payload_json;
     /// Source-line size used to enforce the migration reference batch's byte ceiling.
     std::size_t source_record_bytes{};
@@ -128,7 +162,7 @@ struct MigrationSnapshotEntityView final {
 
 /// Parses and validates the fixed compact entity envelope without allocating a JSON DOM for its payload.
 /// @param line Exact entity line emitted by the migration snapshot writer, excluding its newline terminator.
-/// @return Decoded family and source identity plus a view of validated payload bytes, or a corruption diagnostic.
+/// @return Decoded family and source identity plus a view of writer-serialized payload bytes, or a boundary diagnostic.
 [[nodiscard]] inline core::Result<MigrationSnapshotEntityView>
 parse_migration_snapshot_entity(std::string_view line) {
     constexpr std::string_view prefix{"{\"record\":\"entity\",\"schema_version\":1,\"kind\":"};
@@ -140,8 +174,14 @@ parse_migration_snapshot_entity(std::string_view line) {
         const auto end = migration_json_string_end(line, start);
         if (!end)
             return std::unexpected(end.error());
+        const auto token = line.substr(start, *end - start);
+        // Snapshot identities are serialized from typed migration entities before they enter the content-addressed
+        // object store. Their common unescaped spelling can therefore be copied directly after boundary scanning.
+        if (token.find('\\') == std::string_view::npos) {
+            return std::pair{std::string{token.substr(1U, token.size() - 2U)}, *end};
+        }
         try {
-            auto parsed = nlohmann::json::parse(line.substr(start, *end - start));
+            auto parsed = nlohmann::json::parse(token);
             if (!parsed.is_string())
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Migration snapshot entity identity must be a string"));
@@ -174,10 +214,9 @@ parse_migration_snapshot_entity(std::string_view line) {
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::event_corrupt, "Migration snapshot entity envelope is malformed"));
     const auto payload = line.substr(cursor, *payload_end - cursor);
-    // Reference projection decodes this JSON into its typed model below, so avoid parsing those records twice.
-    if (kind->first != "reference" && !nlohmann::json::accept(payload))
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::event_corrupt, "Migration snapshot entity payload is malformed JSON"));
+    // The migration writer serializes each typed payload before publishing this immutable object and computes its
+    // content digest there. Re-validating every payload here would scan multi-gigabyte snapshots twice; the envelope
+    // scanner still checks nesting and quoted-string boundaries, while reference rows are fully decoded below.
     return MigrationSnapshotEntityView{std::move(kind->first), std::move(source_id->first), payload, line.size()};
 }
 
@@ -575,13 +614,14 @@ public:
             "object_byte_length TEXT NOT NULL,entity_counts_json TEXT NOT NULL,source_metadata_json TEXT NOT NULL,"
             "sequence INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS migration_imports_by_sequence ON migration_imports(project_id,sequence DESC);"
-            // The primary key already orders (project,event,kind,source_id), so a second family-order index would
-            // duplicate every imported entity. Model-ID lookup remains indexed only for rows that carry that field.
+            // Migration snapshots arrive in source order, so an unindexed rowid table gives each append an amortized
+            // sequential write. A unique family-order index is built after full snapshot validation, preserving
+            // duplicate rejection and keyset paging without a B-tree lookup per source row.
             "CREATE TABLE IF NOT EXISTS migration_entities(project_id TEXT NOT NULL,event_id TEXT NOT NULL,"
-            "kind TEXT NOT NULL,source_id TEXT NOT NULL,payload_json TEXT NOT NULL,"
-            "PRIMARY KEY(project_id,event_id,kind,source_id));"
+            "kind TEXT NOT NULL,source_id TEXT NOT NULL,payload_json TEXT NOT NULL);"
             "CREATE INDEX IF NOT EXISTS migration_entities_by_model_id ON migration_entities(project_id,event_id,kind,"
-            "json_extract(payload_json,'$.model.id')) WHERE json_extract(payload_json,'$.model.id') IS NOT NULL;"
+            "json_extract(payload_json,'$.model.id')) WHERE kind IN ('data_type','data_type_file') AND "
+            "json_extract(payload_json,'$.model.id') IS NOT NULL;"
             "CREATE TABLE IF NOT EXISTS data_objects(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, "
             "start_address TEXT NOT NULL, start_key TEXT NOT NULL, end_address TEXT NOT NULL, end_key TEXT NOT NULL, "
             "type_state INTEGER NOT NULL, type TEXT NOT NULL, display TEXT NOT NULL, value_state INTEGER NOT NULL, "
@@ -909,8 +949,7 @@ public:
         span.attribute("recode.storage.sqlite.batch.payload_bytes",
                        static_cast<std::int64_t>(std::min(
                            payload_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-        // A single transaction amortizes WAL commits across the complete result and prevents a failed batch from
-        // leaving the durable projection checkpoint at an intermediate event.
+        // One transaction applies the full batch and prevents a failed projection from advancing its checkpoint.
         if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
             record_statement_metrics();
             span.fail(begun.error(), "begin_transaction");
@@ -1975,11 +2014,56 @@ private:
                     core::DiagnosticCode::event_corrupt, "Migration entity count manifest exceeds its supported range"));
             expected_entity_count += expected;
         }
+        // A larger migration-only page cache avoids repeatedly evicting B-tree pages during the multi-gigabyte
+        // insert and post-load index scan. Its exact 256 MiB ceiling is per writer connection and is restored on
+        // every return path, so ordinary project queries keep their normal cache policy.
+        struct RestoreMigrationPageCache final {
+            /// Projection writer whose temporary page-cache setting is being scoped to this import.
+            SqliteConnection& connection;
+            /// Previous signed SQLite cache-size value, preserving both page and KiB representations.
+            std::int64_t previous_size{};
+
+            /// Releases the migration-only working set and restores the connection's preceding bounded policy.
+            ~RestoreMigrationPageCache() noexcept {
+                try {
+                    if (const auto restored = connection.execute("PRAGMA cache_size=" +
+                                                                 std::to_string(previous_size) + ";");
+                        !restored)
+                        telemetry::log(
+                            telemetry::Severity::warning, "storage",
+                            "SQLite migration page-cache policy could not be restored",
+                            std::array{telemetry::Field{"recode.error.code",
+                                                        std::string{core::diagnostic_code_name(restored.error().code)}}});
+                } catch (...) {
+                    // Cache cleanup must never replace the migration's original result or exception.
+                }
+            }
+        };
+        const auto previous_cache_rows = connection_->query_text_rows_without_span("PRAGMA cache_size;");
+        if (!previous_cache_rows)
+            return std::unexpected(previous_cache_rows.error());
+        if (previous_cache_rows->size() != 1U || previous_cache_rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite returned an invalid page-cache setting"));
+        std::int64_t previous_cache_size{};
+        const auto& previous_cache_text = previous_cache_rows->front().front();
+        const auto [cache_end, cache_error] = std::from_chars(
+            previous_cache_text.data(), previous_cache_text.data() + previous_cache_text.size(), previous_cache_size);
+        if (cache_error != std::errc{} || cache_end != previous_cache_text.data() + previous_cache_text.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite returned a malformed page-cache setting"));
+        constexpr std::uint32_t migration_cache_size_kib{256U * 1024U};
+        if (const auto configured = connection_->execute(
+                "PRAGMA cache_size=-" + std::to_string(migration_cache_size_kib) + ";");
+            !configured)
+            return std::unexpected(configured.error());
+        RestoreMigrationPageCache restore_migration_cache{*connection_, previous_cache_size};
         // The import is one transaction, so these disposable query indexes can be rebuilt once from the completed
         // rows instead of paying their maintenance cost for every one of millions of imported entities.
         if (const auto dropped = connection_->execute(
                 "DROP INDEX IF EXISTS migration_entities_by_kind;"
                 "DROP INDEX IF EXISTS migration_entities_by_model_id;"
+                "DROP INDEX IF EXISTS references_projection_identity;"
                 "DROP INDEX IF EXISTS references_projection_owner;"
                 "DROP INDEX IF EXISTS references_projection_source_key;"
                 "DROP INDEX IF EXISTS references_projection_target_key;");
@@ -1993,6 +2077,10 @@ private:
         projection_span.attribute("recode.migration.format_id", fields.at("format_id"));
         projection_span.attribute("recode.migration.snapshot_bytes", static_cast<std::int64_t>(std::min<std::uint64_t>(
             object_length, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        projection_span.attribute("recode.storage.sqlite.journal_mode",
+                                  connection_options_.journal_mode == SqliteJournalMode::delete_ ? "delete" : "wal");
+        projection_span.attribute("recode.migration.sqlite_cache_budget_kib",
+                                  static_cast<std::int64_t>(migration_cache_size_kib));
         projection_span.attribute("recode.migration.entity_count", static_cast<std::int64_t>(std::min<std::uint64_t>(
             expected_entity_count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         constexpr std::uint64_t chunk_size = 1024U * 1024U;
@@ -2000,21 +2088,40 @@ private:
         const auto projection_started_at = std::chrono::steady_clock::now();
         auto last_projection_log = projection_started_at;
         std::map<std::string, std::uint64_t> observed_counts;
-        /// Owns one validated row until the bounded multi-row SQLite insert copies its text values.
+        /// Owns decoded identities and borrows one validated payload until the bounded SQLite batch is flushed.
         struct PendingMigrationRow final {
             /// Normalized family key used by Global Search and family paging.
             std::string kind;
             /// Stable identity from the imported source snapshot.
             std::string source_id;
-            /// Compact payload JSON generated by the migration provider.
-            std::string payload_json;
+            /// Compact payload borrowed from the current line buffer until this bounded batch is flushed.
+            std::string_view payload_json;
         };
-        // Batching amortizes SQLite step and statement-cache synchronization costs while the byte cap keeps
-        // projection memory bounded independently of the archive's entity count and record-size distribution.
-        constexpr std::size_t maximum_projection_batch_rows{512U};
+        // The row ceiling amortizes SQLite statement setup while the byte ceiling bounds retained payload text. Use
+        // the live bind limit to size VALUES clauses safely across SQLite builds with different compile-time caps.
+        constexpr std::size_t projection_columns_per_row{3U};
+        constexpr std::size_t projection_shared_columns{2U};
+        constexpr std::size_t preferred_projection_batch_rows{16'384U};
+        constexpr std::size_t reference_columns_per_row{38U};
+        constexpr std::size_t maximum_reference_statement_rows{512U};
+        const auto sqlite_bind_variable_limit = connection_->variable_limit();
+        const auto maximum_projection_batch_rows = sqlite_bind_variable_limit <= projection_shared_columns
+                                                       ? 0U
+                                                       : std::min(preferred_projection_batch_rows,
+                                                                  (sqlite_bind_variable_limit -
+                                                                   projection_shared_columns) /
+                                                                      projection_columns_per_row);
+        const auto maximum_reference_statement_rows_by_limit =
+            std::min(maximum_reference_statement_rows, sqlite_bind_variable_limit / reference_columns_per_row);
+        if (maximum_projection_batch_rows == 0U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite bind-variable limit is too small for a migration entity row"));
         constexpr std::size_t maximum_projection_batch_bytes{4U * 1024U * 1024U};
         std::vector<PendingMigrationRow> pending_rows;
         pending_rows.reserve(maximum_projection_batch_rows);
+        // The 512-row SQL buckets cap cached bytecode variants while avoiding a prepare for every tail length.
+        std::map<std::size_t, std::string> migration_insert_sql_by_capacity;
         // Reference rows are decoded in a bounded buffer, then inserted with variable-limit-aware multi-row SQL.
         // Both row and byte caps keep working memory independent of archive size while avoiding per-edge SQLite calls.
         constexpr std::size_t maximum_reference_batch_rows{512U};
@@ -2033,6 +2140,7 @@ private:
         std::uint64_t entity_count{};
         std::uint64_t declared_count{};
         bool completion_seen{};
+        const auto sqlite_statistics_before = connection_->statement_statistics();
         telemetry::log_required(
             telemetry::Severity::info, "storage", "GZF migration projection started",
             std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}},
@@ -2045,7 +2153,30 @@ private:
                                             expected_entity_count,
                                             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
                        telemetry::Field{"recode.migration.entity_family_count",
-                                        static_cast<std::int64_t>(expected_counts.size())}});
+                                        static_cast<std::int64_t>(expected_counts.size())},
+                       telemetry::Field{"recode.migration.projection_batch_row_limit",
+                                        static_cast<std::int64_t>(maximum_projection_batch_rows)},
+                       telemetry::Field{"recode.migration.projection_batch_byte_limit",
+                                        static_cast<std::int64_t>(maximum_projection_batch_bytes)},
+                       telemetry::Field{"recode.migration.sqlite_bind_variable_limit",
+                                        static_cast<std::int64_t>(std::min<std::size_t>(
+                                            sqlite_bind_variable_limit,
+                                            static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())))},
+                       telemetry::Field{"recode.migration.reference_statement_row_limit",
+                                        static_cast<std::int64_t>(maximum_reference_statement_rows_by_limit)}});
+        projection_span.attribute("recode.migration.projection_batch_row_limit",
+                                  static_cast<std::int64_t>(maximum_projection_batch_rows));
+        projection_span.attribute(
+            "recode.migration.projection_statement_shape_limit",
+            static_cast<std::int64_t>((maximum_projection_batch_rows +
+                                       migration_projection_detail::migration_projection_statement_row_granularity - 1U) /
+                                      migration_projection_detail::migration_projection_statement_row_granularity));
+        projection_span.attribute("recode.migration.reference_statement_row_limit",
+                                  static_cast<std::int64_t>(maximum_reference_statement_rows_by_limit));
+        projection_span.attribute("recode.migration.sqlite_bind_variable_limit",
+                                  static_cast<std::int64_t>(std::min<std::size_t>(
+                                      sqlite_bind_variable_limit,
+                                      static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))));
         // Per-family denominators make a live projection trace useful before rows arrive in the SQLite tables.
         for (auto iterator = expected_counts.begin(); iterator != expected_counts.end(); ++iterator)
             telemetry::log_required(
@@ -2099,28 +2230,31 @@ private:
         const auto flush_entity_batch = [&]() -> core::Result<void> {
             if (pending_rows.empty())
                 return {};
-            std::string sql{
-                "INSERT INTO migration_entities(project_id,event_id,kind,source_id,payload_json) VALUES "};
-            sql.reserve(sql.size() + pending_rows.size() * 12U + 180U);
-            for (std::size_t index{}; index < pending_rows.size(); ++index) {
-                if (index != 0U)
-                    sql.push_back(',');
-                sql.append("(?,?,?,?,?)");
-            }
-            sql.append(" ON CONFLICT(project_id,event_id,kind,source_id) DO UPDATE SET "
-                       "payload_json=excluded.payload_json;");
-
+            const auto statement_capacity = migration_projection_detail::migration_projection_statement_capacity(
+                pending_rows.size(), maximum_projection_batch_rows);
+            auto [statement_entry, statement_inserted] =
+                migration_insert_sql_by_capacity.try_emplace(statement_capacity);
+            if (statement_inserted)
+                statement_entry->second =
+                    migration_projection_detail::migration_projection_insert_sql(statement_capacity);
             std::vector<SqliteParameter> values;
-            values.reserve(pending_rows.size() * 5U);
+            values.reserve(projection_shared_columns + statement_capacity * projection_columns_per_row);
+            values.emplace_back(SqliteTextView{project_->value()});
+            values.emplace_back(SqliteTextView{event.event_id.value()});
             for (const auto& row : pending_rows) {
-                // SQLite binds these transient views synchronously; the owning strings remain stable until step ends.
-                values.emplace_back(SqliteTextView{project_->value()});
-                values.emplace_back(SqliteTextView{event.event_id.value()});
+                // SQLite copies borrowed identities and payload bytes synchronously before the pending rows clear.
                 values.emplace_back(SqliteTextView{row.kind});
                 values.emplace_back(SqliteTextView{row.source_id});
                 values.emplace_back(SqliteTextView{row.payload_json});
             }
-            const auto inserted = connection_->execute_cached(sql, values);
+            // Empty kinds occupy unused slots in the cached SQL shape and are filtered before table constraints run.
+            constexpr std::string_view empty_text{};
+            for (std::size_t index = pending_rows.size(); index < statement_capacity; ++index) {
+                values.emplace_back(SqliteTextView{empty_text});
+                values.emplace_back(SqliteTextView{empty_text});
+                values.emplace_back(SqliteTextView{empty_text});
+            }
+            const auto inserted = connection_->execute_cached(statement_entry->second, values);
             if (!inserted)
                 return std::unexpected(inserted.error());
             ++projection_batch_count;
@@ -2132,6 +2266,7 @@ private:
             -> core::Result<void> {
             const auto& kind = entity.kind;
             const auto& source_id = entity.source_id;
+            bool queue_entity_row{};
             if (completion_seen)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt, "Migration snapshot contains data after its completion marker"));
@@ -2172,8 +2307,7 @@ private:
                     return flushed;
                 constexpr std::string_view insert_sql{
                     "INSERT INTO migration_entities(project_id,event_id,kind,source_id,payload_json) VALUES "
-                    "(?,?,?,?,?) ON CONFLICT(project_id,event_id,kind,source_id) DO UPDATE SET "
-                    "payload_json=excluded.payload_json;"};
+                    "(?,?,?,?,?);"};
                 const std::array<SqliteParameter, 5U> values{
                     SqliteTextView{project_->value()}, SqliteTextView{event.event_id.value()},
                     SqliteTextView{kind}, SqliteTextView{source_id}, SqliteTextView{entity.payload_json}};
@@ -2182,8 +2316,7 @@ private:
                     return std::unexpected(inserted.error());
                 ++projection_batch_count;
             } else {
-                std::string payload{entity.payload_json};
-                const auto row_bytes = kind.size() + source_id.size() + payload.size();
+                const auto row_bytes = kind.size() + source_id.size() + entity.payload_json.size();
                 if (!pending_rows.empty() &&
                     (pending_rows.size() >= maximum_projection_batch_rows ||
                      row_bytes > maximum_projection_batch_bytes - pending_row_bytes)) {
@@ -2191,15 +2324,10 @@ private:
                         return flushed;
                 }
                 pending_row_bytes += row_bytes;
-                pending_rows.push_back(PendingMigrationRow{kind, source_id, std::move(payload)});
+                queue_entity_row = true;
             }
             ++observed_counts[kind];
             ++entity_count;
-            if (pending_row_bytes >= maximum_projection_batch_bytes ||
-                pending_rows.size() >= maximum_projection_batch_rows) {
-                if (const auto flushed = flush_entity_batch(); !flushed)
-                    return flushed;
-            }
             if (entity_count % 1024U == 0U) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - last_projection_log >= std::chrono::seconds{3}) {
@@ -2247,6 +2375,17 @@ private:
                     last_projection_log = now;
                 }
             }
+            if (queue_entity_row) {
+                // The parser owns decoded identity strings for this callback; transfer them into the bounded batch
+                // instead of allocating a second pair of strings for every saved entity.
+                pending_rows.push_back(PendingMigrationRow{
+                    std::move(entity.kind), std::move(entity.source_id), entity.payload_json});
+            }
+            if (pending_row_bytes >= maximum_projection_batch_bytes ||
+                pending_rows.size() >= maximum_projection_batch_rows) {
+                if (const auto flushed = flush_entity_batch(); !flushed)
+                    return flushed;
+            }
             return {};
         };
         const auto persist_line = [&](std::string_view line) -> core::Result<void> {
@@ -2258,7 +2397,46 @@ private:
                 auto entity = migration_projection_detail::parse_migration_snapshot_entity(line);
                 if (!entity)
                     return std::unexpected(entity.error());
-                return persist_entity(std::move(*entity));
+                try {
+                    return persist_entity(std::move(*entity));
+                } catch (const std::exception& exception) {
+                    auto message = std::string{exception.what()};
+                    constexpr std::size_t maximum_exception_message_bytes{512U};
+                    if (message.size() > maximum_exception_message_bytes)
+                        message.resize(maximum_exception_message_bytes);
+                    const auto exception_type = std::string{typeid(exception).name()};
+                    telemetry::log_required(
+                        telemetry::Severity::error, "storage", "GZF migration entity projection raised an exception",
+                        std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}},
+                                   telemetry::Field{"recode.migration.entity_count_completed",
+                                                    static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                        entity_count, static_cast<std::uint64_t>(
+                                                                         std::numeric_limits<std::int64_t>::max())))},
+                                   telemetry::Field{"recode.migration.snapshot_bytes_completed",
+                                                    static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                        offset, static_cast<std::uint64_t>(
+                                                                   std::numeric_limits<std::int64_t>::max())))},
+                                   telemetry::Field{"recode.error.exception_type", exception_type},
+                                   telemetry::Field{"recode.error.exception_message", std::move(message)}});
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "A standard exception interrupted migration entity projection"));
+                } catch (...) {
+                    telemetry::log_required(
+                        telemetry::Severity::error, "storage", "GZF migration entity projection raised an unknown exception",
+                        std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}},
+                                   telemetry::Field{"recode.migration.entity_count_completed",
+                                                    static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                        entity_count, static_cast<std::uint64_t>(
+                                                                         std::numeric_limits<std::int64_t>::max())))},
+                                   telemetry::Field{"recode.migration.snapshot_bytes_completed",
+                                                    static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                        offset, static_cast<std::uint64_t>(
+                                                                   std::numeric_limits<std::int64_t>::max())))}});
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "An unknown exception interrupted migration entity projection"));
+                }
             }
             nlohmann::json record;
             try {
@@ -2292,6 +2470,12 @@ private:
             while (true) {
                 const auto newline = pending_line.find('\n', line_start);
                 if (newline == std::string::npos) {
+                    // Pending rows borrow payload slices from this buffer. Flush before erase or a later append can
+                    // move the bytes and invalidate those views; both row and byte limits remain unchanged.
+                    if (line_start != 0U) {
+                        if (const auto flushed = flush_entity_batch(); !flushed)
+                            return flushed;
+                    }
                     pending_line.erase(0U, line_start);
                     break;
                 }
@@ -2348,20 +2532,99 @@ private:
                                         static_cast<std::int64_t>(std::min<std::uint64_t>(
                                             reference_projection_row_count, static_cast<std::uint64_t>(
                                                                                std::numeric_limits<std::int64_t>::max())))}});
-        if (const auto indexed = connection_->execute(
-                "CREATE INDEX IF NOT EXISTS migration_entities_by_model_id ON migration_entities(project_id,event_id,kind,"
-                "json_extract(payload_json,'$.model.id')) WHERE json_extract(payload_json,'$.model.id') IS NOT NULL;"
-                "CREATE INDEX IF NOT EXISTS references_projection_owner ON "
-                "references_projection(producer_id,resource_scope,set_id);"
-                "CREATE INDEX IF NOT EXISTS references_projection_source_key ON "
-                "references_projection(source_space_id,source_address_key,order_sequence,order_index,entity_id,kind);"
-                "CREATE INDEX IF NOT EXISTS references_projection_target_key ON "
-                "references_projection(target_space_id,target_address_key,order_sequence,order_index,entity_id,kind);");
-            !indexed)
-            return std::unexpected(indexed.error());
+        // One SQLite connection can build only one index at a time; child spans make each table scan visible.
+        const std::array index_definitions{
+            std::pair{std::string_view{"migration_entities_by_kind"},
+                      std::string_view{"CREATE UNIQUE INDEX IF NOT EXISTS migration_entities_by_kind ON "
+                                       "migration_entities(project_id,event_id,kind,source_id);"}},
+            std::pair{std::string_view{"migration_entities_by_model_id"},
+                      std::string_view{
+                          "CREATE INDEX IF NOT EXISTS migration_entities_by_model_id ON "
+                          "migration_entities(project_id,event_id,kind,json_extract(payload_json,'$.model.id')) "
+                          "WHERE kind IN ('data_type','data_type_file') AND "
+                          "json_extract(payload_json,'$.model.id') IS NOT NULL;"}},
+            std::pair{std::string_view{"references_projection_identity"},
+                      std::string_view{"CREATE UNIQUE INDEX IF NOT EXISTS references_projection_identity ON "
+                                       "references_projection(set_id,entity_id);"}},
+            std::pair{std::string_view{"references_projection_owner"},
+                      std::string_view{"CREATE INDEX IF NOT EXISTS references_projection_owner ON "
+                                       "references_projection(producer_id,resource_scope,set_id);"}},
+            std::pair{std::string_view{"references_projection_source_key"},
+                      std::string_view{"CREATE INDEX IF NOT EXISTS references_projection_source_key ON "
+                                       "references_projection(source_space_id,source_address_key,order_sequence,"
+                                       "order_index,entity_id,kind);"}},
+            std::pair{std::string_view{"references_projection_target_key"},
+                      std::string_view{"CREATE INDEX IF NOT EXISTS references_projection_target_key ON "
+                                       "references_projection(target_space_id,target_address_key,order_sequence,"
+                                       "order_index,entity_id,kind);"}},
+        };
+        for (const auto& [index_name, index_sql] : index_definitions) {
+            telemetry::Span index_span{"storage.sqlite_projection.rebuild_migration_index",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+            const auto index_input_rows = index_name.starts_with("references_")
+                                              ? reference_projection_row_count
+                                              : entity_count;
+            index_span.attribute("recode.migration.index_name", index_name);
+            index_span.attribute("recode.migration.index_input_row_count",
+                                 static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                     index_input_rows, static_cast<std::uint64_t>(
+                                                           std::numeric_limits<std::int64_t>::max()))));
+            telemetry::log_required(
+                telemetry::Severity::info, "storage", "GZF migration query index started",
+                std::array{telemetry::Field{"recode.migration.phase", std::string{"projection_index_rebuild"}},
+                           telemetry::Field{"recode.migration.index_name", std::string{index_name}},
+                           telemetry::Field{"recode.migration.index_input_row_count",
+                                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                index_input_rows, static_cast<std::uint64_t>(
+                                                                      std::numeric_limits<std::int64_t>::max())))}});
+            const auto index_started_at = std::chrono::steady_clock::now();
+            const auto indexed = connection_->execute(index_sql);
+            const auto index_duration_ms = std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - index_started_at)
+                                               .count();
+            index_span.attribute("recode.migration.index_duration_ms", index_duration_ms);
+            if (!indexed) {
+                index_span.fail(indexed.error(), "create_index");
+                projection_span.attribute("recode.migration.failed_index", index_name);
+                projection_span.fail(indexed.error(), "rebuild_query_index");
+                return std::unexpected(indexed.error());
+            }
+            index_span.result("completed");
+            telemetry::log_required(
+                telemetry::Severity::info, "storage", "GZF migration query index completed",
+                std::array{telemetry::Field{"recode.migration.phase", std::string{"projection_index_rebuild"}},
+                           telemetry::Field{"recode.migration.index_name", std::string{index_name}},
+                           telemetry::Field{"recode.migration.index_input_row_count",
+                                            static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                index_input_rows, static_cast<std::uint64_t>(
+                                                                      std::numeric_limits<std::int64_t>::max())))},
+                           telemetry::Field{"recode.migration.index_duration_ms", index_duration_ms}});
+        }
         const auto index_rebuild_duration_ms = std::chrono::duration<double, std::milli>(
                                                    std::chrono::steady_clock::now() - index_rebuild_started_at)
                                                    .count();
+        const auto sqlite_statistics_after = connection_->statement_statistics();
+        // This delta isolates cached parameterized writes from the separately timed DDL index rebuilds.
+        const auto statistics_delta = [](std::uint64_t newer, std::uint64_t older) {
+            return newer >= older ? newer - older : 0U;
+        };
+        const auto statistic_value = [](std::uint64_t value) {
+            return static_cast<std::int64_t>(std::min<std::uint64_t>(
+                value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+        };
+        const auto projection_statement_executions =
+            statistics_delta(sqlite_statistics_after.execution_calls, sqlite_statistics_before.execution_calls);
+        const auto projection_statement_preparations =
+            statistics_delta(sqlite_statistics_after.preparations, sqlite_statistics_before.preparations);
+        const auto projection_statement_cache_hits =
+            statistics_delta(sqlite_statistics_after.cache_hits, sqlite_statistics_before.cache_hits);
+        const auto projection_statement_cache_evictions =
+            statistics_delta(sqlite_statistics_after.cache_evictions, sqlite_statistics_before.cache_evictions);
+        const auto projection_statement_parameters =
+            statistics_delta(sqlite_statistics_after.parameter_count, sqlite_statistics_before.parameter_count);
+        const auto projection_statement_duration_ns = statistics_delta(
+            sqlite_statistics_after.execution_duration_nanoseconds,
+            sqlite_statistics_before.execution_duration_nanoseconds);
         telemetry::log_required(
             telemetry::Severity::info, "storage", "GZF migration query-index rebuild completed",
             std::array{telemetry::Field{"recode.migration.phase", std::string{"projection_index_rebuild"}},
@@ -2390,6 +2653,18 @@ private:
                                       reference_projection_batch_count,
                                       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         projection_span.attribute("recode.migration.index_rebuild_duration_ms", index_rebuild_duration_ms);
+        projection_span.attribute("recode.migration.sqlite_cached_write_execution_count",
+                                  statistic_value(projection_statement_executions));
+        projection_span.attribute("recode.migration.sqlite_cached_write_preparation_count",
+                                  statistic_value(projection_statement_preparations));
+        projection_span.attribute("recode.migration.sqlite_cached_write_cache_hit_count",
+                                  statistic_value(projection_statement_cache_hits));
+        projection_span.attribute("recode.migration.sqlite_cached_write_cache_eviction_count",
+                                  statistic_value(projection_statement_cache_evictions));
+        projection_span.attribute("recode.migration.sqlite_cached_write_parameter_count",
+                                  statistic_value(projection_statement_parameters));
+        projection_span.attribute("recode.migration.sqlite_cached_write_duration_ms",
+                                  static_cast<double>(projection_statement_duration_ns) / 1'000'000.0);
         projection_span.attribute("recode.migration.duration_ms", std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - projection_started_at).count());
         projection_span.result("completed");
@@ -3383,7 +3658,7 @@ public:
             return core::Revision{0};
         const std::vector<std::string> values{project.value()};
         auto sequence = connection_->scalar_u64(
-            "SELECT COALESCE(sequence,0) FROM projection_checkpoint WHERE project_id=?;", values);
+            "SELECT COALESCE((SELECT sequence FROM projection_checkpoint WHERE project_id=?),0);", values);
         if (!sequence) {
             if (sequence.error().message.find("returned no row") != std::string::npos)
                 return core::Revision{0};
@@ -3533,6 +3808,18 @@ public:
         if (database_location_.in_memory) {
             // The authoritative event log already owns durable recovery data; an in-memory DB has no WAL to checkpoint.
             span.result("memory_database");
+            return {};
+        }
+        const auto settings = connection_->pragma_settings();
+        if (!settings) {
+            span.attribute("recode.storage.sqlite.failure_stage", "inspect_journal_mode");
+            span.fail(settings.error(), "inspect_journal_mode");
+            return std::unexpected(settings.error());
+        }
+        if (settings->journal_mode == "delete") {
+            // DELETE mode removes its rollback journal at each commit, so there is no retained WAL to checkpoint.
+            span.attribute("recode.storage.sqlite.checkpoint.mode", "not_applicable_delete_journal");
+            span.result("rollback_journal");
             return {};
         }
         const auto checkpoint = connection_->query_text_rows("PRAGMA wal_checkpoint(PASSIVE);");

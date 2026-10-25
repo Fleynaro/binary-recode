@@ -19,6 +19,7 @@ import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.service.source.tree;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
@@ -32,6 +33,7 @@ import std;
 
 namespace recode::runtime::rpc::tests {
 namespace telemetry = recode::observability::telemetry;
+namespace source = recode::runtime::rpc::service::source;
 namespace {
 /// Opens a temporary project with the integration PE but without fixture opt-in to prove filenames never enable test data.
 /// The type-file list and source manifest assertions protect ordinary onboarding from test headers and function files.
@@ -119,6 +121,43 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationProjectsSnapshotEntitiesIn
     const auto database = storage::SqliteConnection::open_readonly(projection_path);
     ASSERT_TRUE(database.has_value()) << (database ? "" : database.error().message);
     const std::array<std::string, 1U> project_id{imported.at("project").at("id").string()};
+    const std::array<std::string, 1U> migration_table{"migration_entities"};
+    const auto migration_table_without_rowid = (*database)->scalar_u64(
+        "SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?;", migration_table);
+    ASSERT_TRUE(migration_table_without_rowid.has_value())
+        << (migration_table_without_rowid ? "" : migration_table_without_rowid.error().message);
+    EXPECT_EQ(*migration_table_without_rowid, 0U);
+    const std::array<std::string, 1U> migration_unique_index{"migration_entities_by_kind"};
+    const auto migration_index_unique = (*database)->scalar_u64(
+        "SELECT \"unique\" FROM pragma_index_list('migration_entities') WHERE name=?;", migration_unique_index);
+    ASSERT_TRUE(migration_index_unique.has_value())
+        << (migration_index_unique ? "" : migration_index_unique.error().message);
+    EXPECT_EQ(*migration_index_unique, 1U);
+    const auto migration_event = (*database)->query_text_rows(
+        "SELECT event_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;", project_id);
+    ASSERT_TRUE(migration_event.has_value()) << (migration_event ? "" : migration_event.error().message);
+    ASSERT_EQ(migration_event->size(), 1U);
+    ASSERT_EQ(migration_event->front().size(), 1U);
+    const auto migration_family_plan = (*database)->query_text_rows(
+        "EXPLAIN QUERY PLAN SELECT source_id,payload_json FROM migration_entities "
+        "WHERE project_id=? AND event_id=? AND kind=? ORDER BY source_id LIMIT ?;",
+        std::array<std::string, 4U>{project_id.front(), migration_event->front().front(), "function", "64"});
+    ASSERT_TRUE(migration_family_plan.has_value())
+        << (migration_family_plan ? "" : migration_family_plan.error().message);
+    ASSERT_FALSE(migration_family_plan->empty());
+    EXPECT_TRUE(std::ranges::any_of(*migration_family_plan, [](const auto& row) {
+        return !row.empty() && row.back().find("migration_entities_by_kind") != std::string::npos;
+    }));
+    const auto page_size = (*database)->scalar_u64("PRAGMA page_size;");
+    ASSERT_TRUE(page_size.has_value()) << (page_size ? "" : page_size.error().message);
+    EXPECT_EQ(*page_size, 16U * 1024U);
+    const auto journal_mode = (*database)->query_text_rows("PRAGMA journal_mode;");
+    ASSERT_TRUE(journal_mode.has_value()) << (journal_mode ? "" : journal_mode.error().message);
+    ASSERT_EQ(journal_mode->size(), 1U);
+    ASSERT_EQ(journal_mode->front().size(), 1U);
+    EXPECT_EQ(journal_mode->front().front(), "delete");
+    EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-wal"));
+    EXPECT_FALSE(std::filesystem::exists(projection_path.string() + "-shm"));
     const auto projected_total =
         (*database)->scalar_u64("SELECT COUNT(*) FROM migration_entities WHERE project_id=?;", project_id);
     ASSERT_TRUE(projected_total.has_value()) << (projected_total ? "" : projected_total.error().message);
@@ -149,7 +188,11 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         ("recode-runtime-rpc-gzf-import-" +
          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     ScopedRpcProjectDirectory project_directory{project_root};
-    BackendService migration_service;
+    source::FunctionGenerationConfiguration migration_generation_configuration;
+    // Exercise migration above its automatic limit: import must finish with an empty function queue, while the
+    // selected decompiler requests below must still work and the explicit test sweep can opt into all functions.
+    migration_generation_configuration.automatic_full_generation_limit = 1U;
+    BackendService migration_service{migration_generation_configuration};
     telemetry::DiagnosticCaptureScope migration_logs;
     telemetry::SpanCaptureScope migration_spans;
 
@@ -290,6 +333,18 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         if (entry.is_regular_file() && entry.path().extension() == ".h")
             ++materialized_type_headers;
     EXPECT_EQ(materialized_type_headers, 4837U);
+
+    const auto workspace_tree_started = std::chrono::steady_clock::now();
+    const auto workspace_tree = migration_service.handle("workspace/initialize", object({}));
+    EXPECT_LT(std::chrono::steady_clock::now() - workspace_tree_started, std::chrono::seconds{2})
+        << "Opening a large imported type catalog must not synchronously rebuild thousands of headers";
+    EXPECT_EQ(workspace_tree.at("rootRelativePath").string(), "recode");
+    EXPECT_FALSE(workspace_tree.at("generationPending").boolean());
+    EXPECT_EQ(workspace_tree.at("generation").at("totalFunctions").integer(), 356);
+    EXPECT_TRUE(workspace_tree.at("files").array().empty())
+        << "Large migration file inventory is deferred during project initialization";
+    EXPECT_TRUE(std::filesystem::is_regular_file(generated_root / "types" / "ghidra" / "engine" / "Entity.h"))
+        << "Deferring the workspace inventory must preserve already materialized type headers";
 
     const auto metadata_directory = project_root / ".recode" / "runtime";
     const auto log_path = metadata_directory / "events.log";
@@ -560,15 +615,13 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     ASSERT_TRUE(migration_queue_status.at("backfill").at("enumerationComplete").is_boolean());
     ASSERT_TRUE(migration_queue_status.at("backfill").at("totalFunctions").is_integer());
     const auto queue_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
-    while (migration_queue_status.at("counts").at("completed").integer() == 0 &&
-           migration_queue_status.at("counts").at("running").integer() == 0 &&
+    while (!migration_queue_status.at("backfill").at("enumerationComplete").boolean() &&
            std::chrono::steady_clock::now() < queue_deadline) {
-        // A migrated queue must leave its header/backfill barrier promptly before an interactive decompiler read.
+        // Wait for the inventory pass before asserting no automatic work was admitted above the configured limit.
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
         migration_queue_status = checked_migration_rpc("initial queue status", "taskQueue/status", object({}));
     }
-    if (migration_queue_status.at("counts").at("completed").integer() == 0 &&
-        migration_queue_status.at("counts").at("running").integer() == 0) {
+    if (!migration_queue_status.at("backfill").at("enumerationComplete").boolean()) {
         const auto pending_tasks = checked_migration_rpc(
             "initial queue history", "taskQueue/list", object({{"limit", std::int64_t{8}}}));
         std::string diagnostics = "Migration task queue made no progress after header publication. Queue: " +
@@ -611,6 +664,15 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
         }
         FAIL() << diagnostics;
     }
+    EXPECT_EQ(migration_queue_status.at("counts").at("pending").integer(), 0)
+        << "Migration above the automatic function limit must leave no pending decompilation tasks: "
+        << migration_queue_status.stringify();
+    EXPECT_EQ(migration_queue_status.at("counts").at("running").integer(), 0)
+        << "Migration above the automatic function limit must not start function decompilation: "
+        << migration_queue_status.stringify();
+    EXPECT_EQ(migration_queue_status.at("counts").at("completed").integer(), 0)
+        << "Migration above the automatic function limit must not complete bulk decompilation tasks: "
+        << migration_queue_status.stringify();
     telemetry::SpanCaptureScope function_decompilation_spans;
     const auto decompiled_function = checked_migration_rpc("initial function decompilation",
         "decompiler/get", object({{"functionId", first_function_result.at("id").string()}}));

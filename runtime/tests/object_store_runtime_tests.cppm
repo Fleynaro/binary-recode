@@ -8,6 +8,7 @@ export module recode.runtime.tests.object_store;
 
 import std;
 import recode.core;
+import recode.observability.telemetry;
 import recode.runtime.storage.objects.identity;
 import recode.runtime.storage.objects.store;
 import recode.runtime.storage.retained_blob_store;
@@ -19,6 +20,7 @@ namespace {
 namespace objects = recode::runtime::storage::objects;
 namespace storage = recode::runtime::storage;
 namespace core = recode::core;
+namespace telemetry = recode::observability::telemetry;
 
 /// Resolves the deterministic immutable-pack path used by corruption tests without adding a mutable store API.
 /// @param root Root passed to `ObjectStore::open`.
@@ -98,6 +100,36 @@ TEST(RuntimeInfrastructureTest, ImmutableObjectStoreRoundTripsEveryCodecAndDedup
         std::error_code cleanup_error;
         std::filesystem::remove_all(root, cleanup_error);
     }
+}
+
+/// Verifies a configured low-compression object write exposes its effective bounded Zstandard level to telemetry.
+TEST(RuntimeInfrastructureTest, ImmutableObjectStoreReportsConfiguredZstandardLevel) {
+    const auto root = temporary_project_path("object-zstd-level-telemetry");
+    objects::ObjectStoreOptions options;
+    options.codec = objects::ObjectCodec::zstd_frame;
+    options.zstd_compression_level = 1;
+    auto opened = objects::ObjectStore::open(root, options);
+    ASSERT_TRUE(opened);
+
+    telemetry::SpanCaptureScope captured_spans;
+    std::istringstream input{"bounded zstd telemetry test", std::ios::binary};
+    const auto written = (*opened)->write_stream("migration", 1U, input);
+    ASSERT_TRUE(written);
+
+    const auto write_span = std::ranges::find_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.object_store.write_stream";
+    });
+    ASSERT_NE(write_span, captured_spans.spans().end());
+    const auto compression_level = std::ranges::find_if(write_span->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.storage.object.zstd_compression_level";
+    });
+    ASSERT_NE(compression_level, write_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(compression_level->value));
+    EXPECT_EQ(std::get<std::int64_t>(compression_level->value), 1);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
 }
 
 /// Verifies the pack reader rejects a superseded major format immediately with primary-input recreation guidance.

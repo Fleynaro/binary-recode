@@ -27,7 +27,7 @@ decompilation into generated source and mapping values. Backend
 `decompile_function` tasks keep their queue row running after the native artifact
 and dependency rows are committed to `runtime.sqlite`; the source callback then
 writes the matching function `.cpp` and `.h` files before task completion.
-Dependency-index backfill and on-demand source requests use this same task kind.
+Dependency-index backfill records all function fingerprints and admits this task kind only when the configured automatic-generation limit allows a whole-project pass. On-demand source requests still enqueue only the selected function.
 An indexed entity mutation first admits one durable `dependency_fanout` task per
 changed dependency key; the worker walks reverse-index pages of at most 500
 function IDs and atomically admits each page plus its continuation. Mutations do
@@ -115,12 +115,7 @@ request joins an in-flight task, while a new input revision or event-gated
 mutation gets a successor. Non-function refreshes continue through
 `SourceMutationCoordinator`.
 
-The task queue's project-wide dependency backfill decompiles each eligible
-function and publishes its files as part of that same task. The optional
-`RECODE_AUTO_FUNCTION_GENERATION_LIMIT` controls whether `source/tree` queues an
-additional recovery pass for missing files in already-indexed projects. A
-selected function is queued for repair on demand; the explicit
-Generate All command opts into the background recovery pass.
+The project-wide dependency backfill indexes each function in bounded keyset pages and records its current input identity. It admits startup decompilation tasks only when the configured nonzero RECODE_AUTO_FUNCTION_GENERATION_LIMIT covers the complete function inventory. Larger projects complete indexing without bulk decompilation tasks; opening a function queues only its own work. The same limit controls automatic recovery through source/tree, while the explicit Generate All command opts into the full background pass.
 The backend reads this nonnegative decimal setting from the process environment,
 then the executable-adjacent `.env`, then the working-directory `.env`; invalid
 values use the default. Restart the backend after changing the setting. Larger

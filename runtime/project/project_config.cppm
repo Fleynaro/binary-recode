@@ -22,6 +22,12 @@ struct ProjectConfig {
     core::ProjectId id;
     /// Filesystem directory that owns this project's durable data.
     std::filesystem::path directory;
+    /// Zstandard level for newly published immutable objects; migration projects may choose a faster bounded codec pass.
+    int object_store_zstd_compression_level{3};
+    /// Optional page size requested before creating the disposable SQLite projection database.
+    std::optional<std::uint32_t> sqlite_page_size_bytes;
+    /// Retains WAL reader concurrency for ordinary projects; large imported snapshots use DELETE to avoid a huge WAL.
+    bool sqlite_projection_uses_wal{true};
     /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
     /// Project-local verified materialization used to read the pinned input during this session.
@@ -40,6 +46,9 @@ struct ProjectConfig {
     bool defer_task_dispatch_until_callbacks_registered{};
     /// Makes every backend-owned decompilation task publish its generated function files before queue completion.
     bool publish_decompilation_source_files{};
+    /// Maximum project function count for automatic startup decompilation; zero disables whole-project queue admission.
+    /// The dependency registry still indexes every function and selected-function requests remain available.
+    std::size_t automatic_decompilation_function_limit{};
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};
@@ -51,6 +60,15 @@ struct ProjectConfig {
                                                          : primary_artifact_content_location;
     }
 };
+
+/// Returns whether startup may admit the project-wide decompilation pass for the current function count.
+/// @param function_count Number of function identities in the initial project inventory.
+/// @param automatic_limit Configured maximum for automatic startup decompilation; zero disables bulk admission.
+/// @return True only when a nonzero configured limit covers the complete project inventory.
+[[nodiscard]] inline constexpr bool should_queue_initial_decompilation(std::size_t function_count,
+                                                                       std::size_t automatic_limit) noexcept {
+    return automatic_limit != 0U && function_count <= automatic_limit;
+}
 
 /// Identifies the project resource set captured by one load operation.
 struct ProjectResources {

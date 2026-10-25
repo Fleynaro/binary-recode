@@ -329,7 +329,10 @@ TEST_F(BackendServiceIntegrationTest, RuntimePatchPdbDebuggingCrossesTheInjected
     }
     ASSERT_TRUE(stopped.has_value()) << "The DbgEng source breakpoint in the injected DLL was not reached";
 
-    const auto thread_id = stopped->at("currentThreadId").string();
+    // A breakpoint event may be consumed after its thread has exited. Use the debugger's current stopped snapshot
+    // before issuing thread-bound RPCs so the test follows the live thread identity rather than stale event metadata.
+    const auto stopped_state = backend.handle("debug/session/state", object({{"sessionId", session_id}}));
+    const auto thread_id = stopped_state.at("currentThreadId").string();
     const auto frames =
         backend.handle("debug/session/stackTrace", object({{"sessionId", session_id}, {"threadId", thread_id}}));
     const auto dll_frame = std::ranges::find_if(frames.array(), [](const JsonValue& frame) {

@@ -34,8 +34,6 @@ struct ListingRpcContext final {
     const std::vector<ListingUnknownSpan>& unknown_spans;
     /// Instruction locations indexed for listing lookup.
     const std::vector<std::size_t>& instruction_positions;
-    /// Instruction addresses indexed in order for logarithmic containing-instruction lookup.
-    const std::map<core::Address, std::size_t>& instruction_index_by_address;
     /// Identity of the binary image loaded into the project.
     const std::string& image_id;
     /// Version of listing state associated with this snapshot.
@@ -95,7 +93,6 @@ struct ListingRpcContext final {
     /// @param active_rows Listing rows captured for the active project revision.
     /// @param active_unknown_spans Mapped byte gaps retained as compact descriptors for bounded lazy page reads.
     /// @param active_instruction_positions Index from instruction addresses to listing positions.
-    /// @param active_instruction_index_by_address Ordered index from instruction addresses to instruction positions.
     /// @param active_image_id Identity of the binary image currently loaded in the project.
     /// @param active_listing_version Listing version captured for this request.
     /// @param active_bookmarks Bookmark values captured from the project projection.
@@ -122,7 +119,6 @@ struct ListingRpcContext final {
         const std::vector<core::MemoryRegion>& active_memory_regions, const std::vector<ListingRow>& active_rows,
         const std::vector<ListingUnknownSpan>& active_unknown_spans,
         const std::vector<std::size_t>& active_instruction_positions,
-        const std::map<core::Address, std::size_t>& active_instruction_index_by_address,
         const std::string& active_image_id, const std::uint64_t& active_listing_version,
         JsonValue::Array& active_bookmarks, JsonValue::Array& active_breakpoints, JsonValue& active_settings,
         std::uint64_t& active_marker_sequence, std::uint64_t& active_service_timestamp,
@@ -150,7 +146,7 @@ struct ListingRpcContext final {
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           memory_regions(active_memory_regions),
           listing_rows(active_rows), unknown_spans(active_unknown_spans), instruction_positions(active_instruction_positions),
-          instruction_index_by_address(active_instruction_index_by_address), image_id(active_image_id),
+          image_id(active_image_id),
           listing_version(active_listing_version), bookmarks(active_bookmarks), breakpoints(active_breakpoints),
           settings(active_settings), marker_sequence(active_marker_sequence),
           service_timestamp(active_service_timestamp), validate_image(std::move(image_validator)),
@@ -360,11 +356,18 @@ public:
             }
         }
 
-        // An in-instruction address has no exact listing row; the ordered instruction map finds its predecessor.
-        auto instruction_it = context_.instruction_index_by_address.upper_bound(address);
-        if (instruction_it == context_.instruction_index_by_address.begin()) return std::nullopt;
+        // An in-instruction address has no exact row; binary-search the canonical sorted instruction vector.
+        auto instruction_it = std::ranges::upper_bound(
+            context_.instructions, address, std::ranges::less{},
+            [](const core::Instruction& instruction) -> const core::Address& { return instruction.key.address; });
+        if (instruction_it == context_.instructions.begin()) return std::nullopt;
         --instruction_it;
-        const auto instruction_index = instruction_it->second;
+        // A legacy projection can contain duplicate addresses; the old unique map selected the first row.
+        const auto predecessor_address = instruction_it->key.address;
+        instruction_it = std::ranges::lower_bound(
+            context_.instructions, predecessor_address, std::ranges::less{},
+            [](const core::Instruction& instruction) -> const core::Address& { return instruction.key.address; });
+        const auto instruction_index = static_cast<std::size_t>(instruction_it - context_.instructions.begin());
         if (instruction_index >= context_.instructions.size() ||
             instruction_index >= context_.instruction_positions.size())
             return std::nullopt;
@@ -1100,10 +1103,15 @@ public:
             if (!reference.target || (!core::is_jump_reference(reference.kind) && !core::is_call_reference(reference.kind)) ||
                 !emitted_reference_ids.insert(reference.id.value()).second)
                 return;
-            const auto source_index_it = context_.instruction_index_by_address.find(reference.source);
-            if (source_index_it == context_.instruction_index_by_address.end())
+            const auto source_instruction = std::ranges::lower_bound(
+                context_.instructions, reference.source, std::ranges::less{},
+                [](const core::Instruction& instruction) -> const core::Address& {
+                    return instruction.key.address;
+                });
+            if (source_instruction == context_.instructions.end() ||
+                source_instruction->key.address != reference.source)
                 return;
-            const auto source_index = source_index_it->second;
+            const auto source_index = static_cast<std::size_t>(source_instruction - context_.instructions.begin());
             if (source_index >= context_.instructions.size() || source_index >= context_.instruction_positions.size())
                 return;
             const auto source_position = context_.instruction_positions[source_index];

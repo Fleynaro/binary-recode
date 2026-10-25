@@ -63,9 +63,21 @@ TEST(RuntimeInfrastructureTest, MigrationSnapshotEntityScannerKeepsRawPayloadAnd
     EXPECT_EQ(parsed->payload_json,
               R"({"name":"qsort","nested":[{"value":"brace } inside string"}]})");
 
+    // Escape-bearing identities retain the full JSON decoder path; the common unescaped path above remains byte exact.
+    constexpr std::string_view escaped_identity_line{
+        R"({"record":"entity","schema_version":1,"kind":"fun\u0063tion","source_id":"fn\u002d1","payload":{}})"};
+    const auto escaped_identity = storage::migration_projection_detail::parse_migration_snapshot_entity(
+        escaped_identity_line);
+    ASSERT_TRUE(escaped_identity) << (escaped_identity ? "" : escaped_identity.error().message);
+    EXPECT_EQ(escaped_identity->kind, "function");
+    EXPECT_EQ(escaped_identity->source_id, "fn-1");
+
     constexpr std::string_view malformed_line{
         R"({"record":"entity","schema_version":1,"kind":"function","source_id":"fn-1","payload":{"nested":[}})"};
     EXPECT_FALSE(storage::migration_projection_detail::parse_migration_snapshot_entity(malformed_line));
+    constexpr std::string_view malformed_identity_line{
+        R"({"record":"entity","schema_version":1,"kind":"fun\qction","source_id":"fn-1","payload":{}})"};
+    EXPECT_FALSE(storage::migration_projection_detail::parse_migration_snapshot_entity(malformed_identity_line));
 }
 
 /// Verifies saved-memory records larger than the former 16 MiB cap remain parseable within the explicit memory ceiling.

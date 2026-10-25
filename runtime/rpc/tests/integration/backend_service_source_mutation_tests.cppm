@@ -938,9 +938,15 @@ TEST_F(BackendServiceIntegrationTest, GlobalTypeOverlaySkipsFullListingMateriali
 /// Verifies global declarations, per-function imports, and rename propagation across every use.
 TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunctions) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto source_tree = wait_for_generated_source_tree();
-    const auto& files = source_tree.at("files").array();
+    // Publish shared headers first, then request only the three fixture functions whose global uses this case checks.
+    static_cast<void>(service().handle("source/tree", object({})));
+    const std::array<std::string_view, 3> dependent_function_names{
+        "filler_engine_a", "filler_engine_c", "filler_engine_d"};
+    for (const auto function_name : dependent_function_names)
+        static_cast<void>(decompiler_get_when_ready(service(), function_id_for_export(function_name)));
     const auto function_id = function_id_for_export("filler_engine_a");
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto& files = source_tree.at("files").array();
     const auto engine_state_symbol_id = global_id_for_export("engine_state");
     const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
         return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
@@ -1062,8 +1068,6 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
     EXPECT_NE(renamed_global_contents.find("lol"), std::string::npos) << renamed_global_contents;
     EXPECT_EQ(renamed_global_contents.find(original_name), std::string::npos) << renamed_global_contents;
     renamed_global_header.close();
-    const std::array<std::string_view, 3> dependent_function_names{
-        "filler_engine_a", "filler_engine_c", "filler_engine_d"};
     for (const auto function_name : dependent_function_names)
         static_cast<void>(wait_for_function_source_task_after(
             function_id_for_export(function_name), rename_requested_after_unix_ms));
@@ -1106,7 +1110,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedGlobalRenamePropagatesAcrossFunct
 /// Verifies generated type and bit-field width tokens resolve to exact editable identities.
 TEST_F(BackendServiceIntegrationTest, GeneratedTypeCursorResolutionUsesIdentifierBoundaries) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-    const auto tree = service().handle("source/tree", object({{"generateAll", true}}));
+    // This test only inspects generated type headers; do not explicitly queue every function's decompilation.
+    const auto tree = service().handle("source/tree", object({}));
     const auto player_file = std::ranges::find_if(tree.at("files").array(), [](const auto& file) {
         return file.at("relativePath").string() == "types/player.h";
     });

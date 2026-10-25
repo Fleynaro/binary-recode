@@ -342,8 +342,8 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesPdbMethod
 
 /// Verifies that named PE exports reach the native symbol table used by single-function report generation.
 TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesNamedExportGlobalNames) {
-    // The loader materializes PE exports before PDB analysis; a read-only entry check settles startup analysis without
-    // rebuilding unrelated PDB facts, then the queue must begin its normal backfill before this report can wait on it.
+    // The loader materializes PE exports before PDB analysis; the report below explicitly requests its selected
+    // function so this test does not depend on project-wide automatic decompilation admission.
     const auto close_shared_project = [this](void*) noexcept {
         try {
             if (service().handle("project/status", object({})).at("state").string() == "open")
@@ -364,19 +364,6 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesNamedExpo
     ASSERT_TRUE(engine_state->at("id").string().starts_with("export-")) << engine_state->stringify();
 
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
-
-    auto queue = service().handle("taskQueue/status", object({}));
-    const auto dispatch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
-    const auto queue_has_started_work = [](const JsonValue& status) {
-        const auto& counts = status.at("counts");
-        return counts.at("running").integer() != 0 || counts.at("completed").integer() != 0;
-    };
-    while (!queue_has_started_work(queue) && std::chrono::steady_clock::now() < dispatch_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{25});
-        queue = service().handle("taskQueue/status", object({}));
-    }
-    ASSERT_TRUE(queue_has_started_work(queue))
-        << "Initial dependency backfill did not release decompilation workers: " << queue.stringify();
 
     const auto target_function_id = function_id_at_entry("0x140001000");
     static_cast<void>(decompiler_get_when_ready(service(), target_function_id));

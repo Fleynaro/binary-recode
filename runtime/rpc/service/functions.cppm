@@ -32,8 +32,6 @@ struct FunctionRpcContext final {
     const std::vector<core::FunctionSnapshot>& functions;
     /// Decoded instructions that make up the represented function or range.
     const std::vector<core::Instruction>& instructions;
-    /// Instruction positions indexed by their program addresses.
-    const std::map<core::Address, std::size_t>& instruction_index_by_address;
     /// Function positions indexed by their unique entry addresses in the current model snapshot.
     const std::map<core::Address, std::size_t>& function_index_by_entry;
     /// Existing instruction ownership rows built with the model snapshot, avoiding new listing-cache admissions.
@@ -499,32 +497,63 @@ public:
         return JsonValue{};
     }
 
-    /// Returns a CFG DTO from native basic block ownership and successors.
-    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// Returns a CFG DTO, recovering omitted blocks only for the requested function.
+    /// @param params JSON-RPC parameter object containing the selected function identity.
+    /// @return Basic blocks, entry identity, and typed intra-function edges.
+    /// @throws RpcError when the requested function identity is invalid.
     [[nodiscard]] JsonValue cfg_get(const JsonValue& params) const {
         const auto& function = context_.find_function(required_string(params, "functionId"));
+        std::vector<core::BasicBlock> recovered_blocks;
+        if (function.blocks.empty() && !function.listing_state_stale) {
+            // The function reference belongs to the stable query snapshot, whose per-function instruction indices
+            // were built once during model refresh. Recovering this one CFG avoids eager work across the full project.
+            const auto function_index = static_cast<std::size_t>(std::addressof(function) - context_.functions.data());
+            if (function_index < context_.function_instruction_indices.size()) {
+                telemetry::Span cfg_recovery_span{"rpc.backend.cfg.recover_missing_blocks",
+                                                  telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                                  "project"};
+                cfg_recovery_span.attribute(
+                    "recode.cfg.candidate_instruction_count",
+                    static_cast<std::int64_t>(context_.function_instruction_indices[function_index].size()));
+                recovered_blocks = core::build_basic_blocks_from_instruction_indices(
+                    function, context_.instructions, context_.function_instruction_indices[function_index]);
+                cfg_recovery_span.attribute("recode.cfg.block_count", static_cast<std::int64_t>(recovered_blocks.size()));
+                cfg_recovery_span.result("recovered");
+            }
+        }
+        const auto& function_blocks = recovered_blocks.empty() ? function.blocks : recovered_blocks;
         JsonValue::Array blocks;
         JsonValue::Array edges;
-        const auto entry_block =
-            std::ranges::find(function.blocks, core::BasicBlockKind::entry, &core::BasicBlock::kind);
-        std::string entry_id = entry_block != function.blocks.end() ? entry_block->id.value()
-                               : function.blocks.empty()            ? "block.unknown"
-                                                                    : function.blocks.front().id.value();
+        const auto entry_block = std::ranges::find(function_blocks, core::BasicBlockKind::entry,
+                                                   &core::BasicBlock::kind);
+        std::string entry_id = entry_block != function_blocks.end() ? entry_block->id.value()
+                               : function_blocks.empty()             ? "block.unknown"
+                                                                     : function_blocks.front().id.value();
         const auto block_instruction_facts = [&](const core::BasicBlock& block)
             -> std::pair<std::size_t, const core::Instruction*> {
             std::size_t count{};
             const core::Instruction* last{};
-            // The pinned address index supplies only decoded instructions that intersect a block's durable ranges.
+            // The sorted instruction vector is the canonical address index, so range traversal avoids a duplicate tree.
             for (const auto& range : block.ranges.ranges()) {
-                for (auto current = context_.instruction_index_by_address.lower_bound(range.start);
-                     current != context_.instruction_index_by_address.end() && current->first <= range.end; ++current) {
+                auto current = std::ranges::lower_bound(
+                    context_.instructions, range.start, std::ranges::less{},
+                    [](const core::Instruction& instruction) -> const core::Address& {
+                        return instruction.key.address;
+                    });
+                while (current != context_.instructions.end() && current->key.address <= range.end) {
                     ++count;
-                    last = std::addressof(context_.instructions[current->second]);
+                    last = std::addressof(*current);
+                    const auto& current_address = current->key.address;
+                    current = std::ranges::upper_bound(
+                        context_.instructions, current_address, std::ranges::less{},
+                        [](const core::Instruction& instruction) -> const core::Address& {
+                            return instruction.key.address;
+                        });
                 }
             }
             return {count, last};
         };
-        for (const auto& block : function.blocks) {
+        for (const auto& block : function_blocks) {
             const auto start = block.ranges.ranges().empty() ? function.key.entry : block.ranges.ranges().front().start;
             const auto end = block.ranges.ranges().empty() ? start : block.ranges.ranges().back().end;
             const auto [instruction_count, terminal_instruction] = block_instruction_facts(block);
@@ -537,10 +566,10 @@ public:
             for (const auto& successor : block.successors) {
                 std::string kind = "unconditional";
                 std::string label;
-                const auto target_block = std::ranges::find(function.blocks, successor, &core::BasicBlock::id);
+                const auto target_block = std::ranges::find(function_blocks, successor, &core::BasicBlock::id);
                 if (terminal_instruction != nullptr &&
                     terminal_instruction->flow.kind == core::FlowKind::conditional_branch &&
-                    target_block != function.blocks.end() && !target_block->ranges.ranges().empty()) {
+                    target_block != function_blocks.end() && !target_block->ranges.ranges().empty()) {
                     const auto target_start = target_block->ranges.ranges().front().start;
                     if (terminal_instruction->flow.target == target_start) {
                         kind = "conditional-true";

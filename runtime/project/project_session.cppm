@@ -548,6 +548,7 @@ public:
         // segments so replayable history does not duplicate multi-gigabyte JSON snapshots on disk.
         storage_objects::ObjectStoreOptions object_store_options;
         object_store_options.codec = storage_objects::ObjectCodec::zstd_frame;
+        object_store_options.zstd_compression_level = config.object_store_zstd_compression_level;
         object_store_options.maximum_object_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL;
         auto object_store = storage_objects::ObjectStore::open(
             config.directory / "objects", object_store_options);
@@ -565,10 +566,32 @@ public:
         storage::SqliteConnectionOptions sqlite_options;
         sqlite_options.memory_database = sqlite_configuration.ram_mode;
         sqlite_options.mmap_enabled = sqlite_configuration.mmap_enabled;
+        sqlite_options.journal_mode = config.sqlite_projection_uses_wal
+                                          ? storage::SqliteJournalMode::wal
+                                          : storage::SqliteJournalMode::delete_;
+        if (config.sqlite_page_size_bytes && !sqlite_configuration.ram_mode) {
+            const auto projection_path = config.directory / "projection.sqlite";
+            std::error_code projection_status_error;
+            const bool projection_exists = std::filesystem::exists(projection_path, projection_status_error);
+            if (projection_status_error) {
+                const auto diagnostic = core::Error::make(
+                    core::DiagnosticCode::io_failure, "Unable to inspect the SQLite projection before opening it",
+                    "Verify that the project directory is readable and the projection path is accessible.");
+                return fail_open("sqlite_inspect", diagnostic);
+            }
+            // Page-size PRAGMA is only valid before a database receives schema pages; preserve existing projects.
+            if (!projection_exists)
+                sqlite_options.page_size_bytes = config.sqlite_page_size_bytes;
+        }
         auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
             config.directory / "projection.sqlite", std::move(sqlite_options), *object_store, *log);
         telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "project"};
+        if (config.sqlite_page_size_bytes)
+            sqlite_span.attribute("recode.storage.sqlite.requested_page_size_bytes",
+                                  static_cast<std::int64_t>(*config.sqlite_page_size_bytes));
+        sqlite_span.attribute("recode.storage.sqlite.requested_journal_mode",
+                              config.sqlite_projection_uses_wal ? "wal" : "delete");
         if (const auto opened = projection_store->open(config.id); !opened) {
             sqlite_span.fail(opened.error().message);
             return fail_open("sqlite_open", opened.error());
@@ -1235,7 +1258,45 @@ public:
             std::move(source_snapshot_id), stored->reference.object_namespace, stored->reference.object_id.value(),
             stored->reference.schema_version, stored->reference.byte_length, std::move(entity_counts_json),
             std::move(source_metadata_json), correlation);
-        const auto committed = commit(std::span{&event, 1U}, std::nullopt);
+        const auto committed = [&]() -> core::Result<core::contracts::AppendResult> {
+            try {
+                return commit(std::span{&event, 1U}, std::nullopt);
+            } catch (const std::exception& exception) {
+                auto message = std::string{exception.what()};
+                constexpr std::size_t maximum_exception_message_bytes{512U};
+                if (message.size() > maximum_exception_message_bytes)
+                    message.resize(maximum_exception_message_bytes);
+                const auto redact_path = [&message](const std::filesystem::path& path) {
+                    for (const auto& value : {path.string(), path.generic_string()}) {
+                        if (value.empty())
+                            continue;
+                        std::size_t position{};
+                        while ((position = message.find(value, position)) != std::string::npos) {
+                            message.replace(position, value.size(), "<path>");
+                            position += 6U;
+                        }
+                    }
+                };
+                redact_path(snapshot_path);
+                redact_path(std::filesystem::path{source_path});
+                redact_path(config_.directory);
+                telemetry::log_required(
+                    telemetry::Severity::error, "project", "Migration event projection raised an exception",
+                    std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}},
+                               telemetry::Field{"recode.error.exception_type", std::string{typeid(exception).name()}},
+                               telemetry::Field{"recode.error.exception_message", std::move(message)}});
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "A standard exception interrupted migration event projection"));
+            } catch (...) {
+                telemetry::log_required(
+                    telemetry::Severity::error, "project", "Migration event projection raised an unknown exception",
+                    std::array{telemetry::Field{"recode.migration.phase", std::string{"projection"}}});
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "An unknown exception interrupted migration event projection"));
+            }
+        }();
         if (!committed) {
             span.fail(committed.error(), "commit_migration_event");
             return std::unexpected(committed.error());
@@ -1496,6 +1557,7 @@ private:
         const auto report_error = [&](std::string_view operation, const core::Error& error) {
             telemetry::log_diagnostic(telemetry::Severity::warning, "dependency_backfill", operation, error);
         };
+        std::optional<std::uint64_t> admission_policy_logged_revision;
 
         while (!stop.stop_requested()) {
             if (!activate_decompilation_runtime_if_ready()) {
@@ -1614,6 +1676,24 @@ private:
                     const auto page = snapshot->project_model_function_text_search_page(request);
                     if (!page)
                         throw std::runtime_error(page.error().message);
+                    const bool automatic_decompilation_admission_allowed =
+                        should_queue_initial_decompilation(page->total_count,
+                                                             config_.automatic_decompilation_function_limit);
+                    if (!admission_policy_logged_revision || *admission_policy_logged_revision != revision) {
+                        telemetry::log(telemetry::Severity::info, "dependency_backfill",
+                                       automatic_decompilation_admission_allowed
+                                           ? "Initial project decompilation admission is enabled"
+                                           : "Initial project decompilation admission is deferred by the function limit",
+                                       std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                                  telemetry::Field{"recode.decompilation.function_count",
+                                                                   static_cast<std::int64_t>(page->total_count)},
+                                                  telemetry::Field{"recode.decompilation.automatic_limit",
+                                                                   static_cast<std::int64_t>(
+                                                                       config_.automatic_decompilation_function_limit)},
+                                                  telemetry::Field{"recode.decompilation.initial_admission_allowed",
+                                                                   automatic_decompilation_admission_allowed}});
+                        admission_policy_logged_revision = revision;
+                    }
 
                     std::vector<std::pair<std::string, std::string>> staged_functions;
                     staged_functions.reserve(page->rows.size());
@@ -1634,21 +1714,23 @@ private:
                     // Keep completed, unchanged functions reusable across ordinary project revisions; only changed or
                     // previously incomplete identities receive a new durable task.
                     std::vector<task_queue::TaskRequest> requests;
-                    requests.reserve(unresolved->size());
-                    for (const auto& identity : *unresolved) {
-                        requests.push_back(task_queue::TaskRequest{
-                            .queue_name = "decompilation",
-                            .task_kind = "decompile_function",
-                            .deduplication_key = identity,
-                            .function_identity = identity,
-                            .payload_json = project_session_detail::serialize_task_options(
-                                project_session_detail::DurableTaskOptions{
-                                    config_.publish_decompilation_source_files, false}),
-                            .input_fingerprint = fingerprints_by_identity.at(identity),
-                            .requested_revision = revision,
-                            .priority = 20,
-                            .gate_batch_id = std::nullopt,
-                        });
+                    if (automatic_decompilation_admission_allowed) {
+                        requests.reserve(unresolved->size());
+                        for (const auto& identity : *unresolved) {
+                            requests.push_back(task_queue::TaskRequest{
+                                .queue_name = "decompilation",
+                                .task_kind = "decompile_function",
+                                .deduplication_key = identity,
+                                .function_identity = identity,
+                                .payload_json = project_session_detail::serialize_task_options(
+                                    project_session_detail::DurableTaskOptions{
+                                        config_.publish_decompilation_source_files, false}),
+                                .input_fingerprint = fingerprints_by_identity.at(identity),
+                                .requested_revision = revision,
+                                .priority = 20,
+                                .gate_batch_id = std::nullopt,
+                            });
+                        }
                     }
                     if (!requests.empty()) {
                         const auto enqueued = task_queue_->enqueue_page(requests);
@@ -1669,6 +1751,10 @@ private:
                             lease_owner, cursor_timestamp, cursor_identity, enumeration_complete);
                         !advanced)
                         throw std::runtime_error(advanced.error().message);
+                    page_span.attribute("recode.backfill.page.total_functions",
+                                        static_cast<std::int64_t>(page->total_count));
+                    page_span.attribute("recode.backfill.page.automatic_admission_allowed",
+                                        automatic_decompilation_admission_allowed);
                     page_span.attribute("recode.backfill.page.returned_functions",
                                         static_cast<std::int64_t>(page->rows.size()));
                     page_span.attribute("recode.backfill.page.enqueued_functions",
