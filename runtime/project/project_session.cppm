@@ -608,11 +608,10 @@ public:
         if (!runtime_queue)
             return fail_open("runtime_task_queue_open", runtime_queue.error());
         // Each active decompiler pins a SQLite listing scope and a bounded instruction snapshot. Reserve up to
-        // three shared workers for interactive project work, then use the remaining capacity up to twelve workers;
-        // on the default 16-logical-processor host this raises the decompilation lane from eight to twelve while
-        // adding only four MiB to its documented per-request instruction-snapshot budget.
+        // three shared workers for interactive project work, and cap decompilation at eight workers so concurrent
+        // listing leases leave the shared cache's interactive reserve available on larger hosts.
         const auto shared_worker_count = std::max<std::size_t>(1U, workers->worker_count());
-        constexpr std::size_t maximum_decompilation_workers{12U};
+        constexpr std::size_t maximum_decompilation_workers{8U};
         const auto reserved_project_workers = std::min<std::size_t>(3U, shared_worker_count - 1U);
         const auto requested_decompilation_workers = shared_worker_count - reserved_project_workers;
         const auto decompilation_workers = std::max<std::size_t>(
@@ -1893,6 +1892,7 @@ private:
                 constexpr std::string_view no_code_result{"no_code:instruction_exceeds_function_body"};
                 const auto completed = dependency_index_->complete_no_code_task(
                     static_cast<std::uint64_t>(task.task_id), task.function_identity,
+                    task.input_fingerprint,
                     decompilation_index::DecompilationSnapshotBuilder::input_fingerprint(selected_function),
                     query_snapshot->current_revision().value, task.lease_owner, no_code_result);
                 if (!completed)

@@ -202,7 +202,7 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameI
         directory.path() / "runtime.sqlite", "project:no-code");
     ASSERT_TRUE(index) << (index ? "" : index.error().message);
     const auto completed = (*index)->complete_no_code_task(
-        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code", "input:5", 5U,
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code", "input:5", "input:5", 5U,
         claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
     ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
     EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
@@ -235,6 +235,68 @@ TEST(RuntimeDependencyIndex, NoCodeDispositionIsDurableAndDoesNotRequeueTheSameI
     const auto restored = (*reopened)->has_no_code_result("function:no-code", "input:5");
     ASSERT_TRUE(restored) << (restored ? "" : restored.error().message);
     EXPECT_TRUE(*restored);
+}
+
+/// Verifies identity-scoped refresh tasks can record no-code status using the worker's current input fingerprint.
+TEST(RuntimeDependencyIndex, NoCodeDispositionAcceptsAnUnfingerprintedRefreshTask) {
+    ScopedDependencyIndexDirectory directory{"no-code-unfingerprinted-refresh"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code-refresh",
+                                     "function:no-code-refresh", R"({"schemaVersion":1})", "", 7U, 0,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code-refresh", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code-refresh");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-refresh", "", "current:7", 7U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::published);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "completed");
+    const auto disposition = (*index)->has_no_code_result("function:no-code-refresh", "current:7");
+    ASSERT_TRUE(disposition) << (disposition ? "" : disposition.error().message);
+    EXPECT_TRUE(*disposition);
+}
+
+/// Verifies a no-code task for stale inputs is completed as superseded without storing a result for new inputs.
+TEST(RuntimeDependencyIndex, NoCodeDispositionSupersedesAStaleFingerprint) {
+    ScopedDependencyIndexDirectory directory{"no-code-stale-refresh"};
+    auto queue = queue::SqliteTaskQueue::open(directory.path() / "runtime.sqlite");
+    ASSERT_TRUE(queue) << (queue ? "" : queue.error().message);
+    ASSERT_TRUE((*queue)->configure_queue("decompilation", 1U));
+    const queue::TaskRequest request{"decompilation", "decompile_function", "function:no-code-stale",
+                                     "function:no-code-stale", R"({"schemaVersion":1})", "old:4", 4U, 0,
+                                     std::nullopt};
+    const auto enqueued = (*queue)->enqueue_page(std::span{&request, 1U});
+    ASSERT_TRUE(enqueued) << (enqueued ? "" : enqueued.error().message);
+    const auto claimed = (*queue)->claim_next("decompilation", "lease:no-code-stale", std::chrono::minutes{1});
+    ASSERT_TRUE(claimed) << (claimed ? "" : claimed.error().message);
+    ASSERT_TRUE(claimed->has_value());
+    auto index = decompilation_index::SqliteDependencyIndex::open(
+        directory.path() / "runtime.sqlite", "project:no-code-stale");
+    ASSERT_TRUE(index) << (index ? "" : index.error().message);
+
+    const auto completed = (*index)->complete_no_code_task(
+        static_cast<std::uint64_t>(enqueued->front().task_id), "function:no-code-stale", "old:4", "current:5", 5U,
+        claimed->value().lease_owner, "no_code:instruction_exceeds_function_body");
+    ASSERT_TRUE(completed) << (completed ? "" : completed.error().message);
+    EXPECT_EQ(*completed, decompilation_index::ArtifactPublicationStatus::superseded);
+    const auto stored_task = (*queue)->read_task(enqueued->front().task_id);
+    ASSERT_TRUE(stored_task) << (stored_task ? "" : stored_task.error().message);
+    EXPECT_EQ(stored_task->status, "superseded");
+    const auto disposition = (*index)->has_no_code_result("function:no-code-stale", "current:5");
+    ASSERT_TRUE(disposition) << (disposition ? "" : disposition.error().message);
+    EXPECT_FALSE(*disposition);
 }
 
 /// Verifies a newer generation queued during source publication prevents the older task from writing files.

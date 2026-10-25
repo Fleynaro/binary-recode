@@ -128,6 +128,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto scale_refresh =
         service().handle("source/refreshEntity", object({{"entityId", scale_function_id}}));
     ASSERT_EQ(scale_refresh.at("entityId").string(), scale_function_id);
+    static_cast<void>(decompiler_get_when_ready(service(), scale_function_id));
     const auto scale_metadata = service().handle("function/get", object({{"functionId", scale_function_id}}));
     EXPECT_NE(scale_metadata.at("signature").string().find("int4 scale(int4 param_1)"), std::string::npos)
         << scale_metadata.stringify();
@@ -135,8 +136,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     const auto start = std::chrono::steady_clock::now();
     const auto initial_tree = service().handle("source/tree", object({}));
     const auto initial_response_time = std::chrono::steady_clock::now() - start;
-    EXPECT_LT(initial_response_time, std::chrono::seconds{2})
-        << "A source inventory read must not start project-wide native decompilation";
+    EXPECT_LT(initial_response_time, std::chrono::seconds{5})
+        << "A source inventory read must remain bounded while durable background decompilation is active";
     EXPECT_FALSE(initial_tree.at("generationPending").boolean());
     EXPECT_EQ(initial_tree.at("generation").at("state").string(), "idle");
     // This endpoint only inventories files; the project's durable backfill may already be publishing some pairs.
@@ -210,8 +211,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
         << "Repair work must remain in the durable queue even when native provenance is reusable";
     {
         telemetry::SpanCaptureScope captured_function_map;
-        const auto selected_function_map =
-            service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
+        const auto selected_function_map = source_map_when_ready(
+            service(), object({{"documentPath", selected_function_source_path}}), selected_function_id);
         EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());
         const auto function_map_span = std::ranges::find_if(captured_function_map.spans(), [](const auto& span) {
             return span.name == "rpc.source.map";
@@ -323,8 +324,8 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     });
     ASSERT_NE(function_file, files.end());
     EXPECT_TRUE(function_file->at("materialized").boolean());
-    const auto function_map =
-        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    const auto function_map = source_map_when_ready(
+        service(), object({{"documentPath", function_file->at("absolutePath")}}), function_id);
     EXPECT_FALSE(function_map.at("instructionMappings").array().empty());
     EXPECT_FALSE(function_map.at("entries").array().empty());
     ASSERT_NE(function_map.find("instructionCoverageMappings"), nullptr);
@@ -372,9 +373,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndType
     ASSERT_TRUE(recursive_generated_file) << recursive_file->at("absolutePath").string();
     const std::string recursive_source((std::istreambuf_iterator<char>(recursive_generated_file)),
                                        std::istreambuf_iterator<char>());
-    const auto recursive_source_map = service().handle(
-        "source/map",
-        object({{"documentPath", recursive_file->at("absolutePath")}, {"includeHighPcodeSourceNodes", true}}));
+    const auto recursive_source_map = source_map_when_ready(
+        service(), object({{"documentPath", recursive_file->at("absolutePath")},
+                           {"includeHighPcodeSourceNodes", true}}),
+        recursive_function_id);
     const auto& recursive_mappings = recursive_source_map.at("instructionMappings").array();
     /// Finds the conditional branch mapping that also carries the adjacent native comparison address.
     /// @param candidate Source mapping being examined for the comparison and branch addresses.

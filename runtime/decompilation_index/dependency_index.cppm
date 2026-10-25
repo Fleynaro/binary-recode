@@ -430,17 +430,20 @@ public:
     /// Records a stable no-code disposition and completes the leased task in the same SQLite transaction.
     /// @param task_id Claimed decompilation task whose exact function generation was checked.
     /// @param function_identity Stable imported or analyzed function identity owned by the task.
-    /// @param input_fingerprint Immutable function, memory, type, and decoder input identity used for classification.
+    /// @param task_input_fingerprint Fingerprint recorded by the queued request; empty is allowed for identity-scoped
+    /// refreshes that intentionally resolve their input only after the project event commits.
+    /// @param current_input_fingerprint Immutable function, memory, type, and decoder identity classified by the worker.
     /// @param project_revision Revision whose function body was checked against the decoded instruction length.
     /// @param lease_owner Owner token that must still hold the task's running lease.
     /// @param result_key Bounded terminal reason persisted in queue history for the no-code disposition.
     /// @return Published when the no-code result is current, superseded when a newer task exists, or a diagnostic.
     [[nodiscard]] core::Result<ArtifactPublicationStatus>
     complete_no_code_task(std::uint64_t task_id, std::string_view function_identity,
-                          std::string_view input_fingerprint, std::uint64_t project_revision,
-                          std::string_view lease_owner, std::string_view result_key) {
+                          std::string_view task_input_fingerprint, std::string_view current_input_fingerprint,
+                          std::uint64_t project_revision, std::string_view lease_owner,
+                          std::string_view result_key) {
         const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-        if (task_id == 0U || task_id > maximum || function_identity.empty() || input_fingerprint.empty() ||
+        if (task_id == 0U || task_id > maximum || function_identity.empty() || current_input_fingerprint.empty() ||
             project_revision > maximum || lease_owner.empty() || result_key.empty() || result_key.size() > 512U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
@@ -455,8 +458,8 @@ public:
             "SELECT task_id FROM runtime_tasks WHERE task_id=? AND queue_name='decompilation' "
             "AND task_kind='decompile_function' AND function_identity=? AND input_fingerprint=? "
             "AND status='running' AND lease_owner=?;",
-            std::array<std::string, 4>{task_id_text, std::string(function_identity), std::string(input_fingerprint),
-                                       std::string(lease_owner)});
+            std::array<std::string, 4>{task_id_text, std::string(function_identity),
+                                       std::string(task_input_fingerprint), std::string(lease_owner)});
         if (!running)
             return std::unexpected(running.error());
         if (running->size() != 1U)
@@ -477,7 +480,8 @@ public:
         if (!latest_task_id)
             return std::unexpected(latest_task_id.error());
         const auto now = std::to_string(now_milliseconds());
-        if (*latest_task_id > task_id) {
+        if (*latest_task_id > task_id ||
+            (!task_input_fingerprint.empty() && task_input_fingerprint != current_input_fingerprint)) {
             const auto superseded = connection_->execute_cached(
                 "UPDATE runtime_tasks SET status='superseded',lease_owner=NULL,lease_expires_at_ms=NULL,"
                 "completed_at_ms=?,updated_at_ms=?,result_key='superseded' WHERE task_id=? AND status='running' "
@@ -506,8 +510,8 @@ public:
             "ON CONFLICT(project_id,function_identity) DO UPDATE SET input_fingerprint=excluded.input_fingerprint,"
             "status='no_code',last_seen_project_revision=excluded.last_seen_project_revision,"
             "updated_at_ms=excluded.updated_at_ms;",
-            std::array<std::string, 5>{project_id_, std::string(function_identity), std::string(input_fingerprint),
-                                       std::to_string(project_revision), now});
+            std::array<std::string, 5>{project_id_, std::string(function_identity),
+                                       std::string(current_input_fingerprint), std::to_string(project_revision), now});
         if (!terminal)
             return std::unexpected(terminal.error());
         const auto completed = connection_->execute_cached(

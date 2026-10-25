@@ -118,15 +118,19 @@ TEST_F(BackendServiceIntegrationTest, GeneratedFunctionParameterRenameUsesStable
     EXPECT_EQ(resolved_declaration.at("entityType").string(), "parameter");
     EXPECT_EQ(resolved_declaration.at("entityId").string(), first_parameter_id);
 
+    const auto rename_requested_after_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    std::chrono::system_clock::now().time_since_epoch())
+                                                    .count();
     const auto renamed = service().handle("source/renameSymbol",
                                           object({{"symbolId", first_parameter_id}, {"newName", "renamedObject"}}));
     EXPECT_EQ(renamed.at("entityId").string(), first_parameter_id);
+    static_cast<void>(wait_for_function_source_task_after(function_id, rename_requested_after_unix_ms));
     std::ifstream generated_source_stream(source_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(generated_source_stream);
     const std::string generated_source_text((std::istreambuf_iterator<char>(generated_source_stream)),
                                             std::istreambuf_iterator<char>());
     generated_source_stream.close();
-    const auto decompiled = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto decompiled = decompiler_get_when_ready(service(), function_id);
     const auto decompiled_source = decompiled.at("source").string();
     EXPECT_NE(decompiled_source.find("renamedObject"), std::string::npos)
         << std::format("The committed spelling must appear in generated source ({} bytes):\n{}",
@@ -186,7 +190,8 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
                entry.at("name").string() == "param_1";
     });
     ASSERT_NE(initial_parameter, initial_map.at("entries").array().end())
-        << "The generated first parameter must resolve to its stable ordinal before it can be renamed";
+        << "The generated first parameter must resolve to its stable ordinal before it can be renamed: "
+        << initial_map.stringify();
 
     recode::observability::telemetry::SpanCaptureScope captured_parameter_rename;
     const auto renamed_to_lol =
@@ -213,7 +218,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
         << "A parameter rename should invalidate only the owning function source and header";
     static_cast<void>(wait_for_function_source_files(function_id));
     const auto lol_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(lol_source.find("lol"), std::string::npos) << lol_source;
     EXPECT_EQ(lol_source.find("param_1"), std::string::npos) << lol_source;
     const auto lol_metadata = service().handle("function/get", object({{"functionId", function_id}}));
@@ -229,7 +234,7 @@ TEST_F(BackendServiceIntegrationTest, RepeatedImplicitParameterRenamePreservesCa
         << "Repeated parameter renames must retain the same narrow source invalidation";
     static_cast<void>(wait_for_function_source_files(function_id));
     const auto obj_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(obj_source.find("obj"), std::string::npos) << obj_source;
     EXPECT_EQ(obj_source.find("lol"), std::string::npos) << obj_source;
     EXPECT_EQ(obj_source.find("param_1"), std::string::npos) << obj_source;
@@ -316,7 +321,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     const std::string generated_source_text((std::istreambuf_iterator<char>(generated_source_stream)),
                                             std::istreambuf_iterator<char>());
     generated_source_stream.close();
-    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto initial_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto initial_local = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
         return entry.at("entityType").string() == "local";
     });
@@ -328,7 +333,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     EXPECT_TRUE(local_id.find(".mapped.") != std::string::npos || local_id.find(".dynamic.") != std::string::npos)
         << "Local IDs must carry HighSymbol storage or dynamic-hash identity: " << local_id;
 
-    const auto initial_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto initial_source = decompiler_get_when_ready(service(), function_id);
     const auto initial_source_text = initial_source.at("source").string();
     const auto function_name_offset = initial_source_text.find("update_entity_pointer(");
     ASSERT_NE(function_name_offset, std::string::npos) << initial_source_text;
@@ -371,7 +376,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     published_renamed_source_file.close();
     EXPECT_NE(published_renamed_source.find("resultCode"), std::string::npos) << published_renamed_source;
     EXPECT_EQ(published_renamed_source.find(original_local_name), std::string::npos) << published_renamed_source;
-    const auto rename_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto rename_source = decompiler_get_when_ready(service(), function_id);
     EXPECT_NE(rename_source.at("source").string().find("resultCode"), std::string::npos);
     EXPECT_EQ(rename_source.at("source").string().find(original_local_name), std::string::npos);
 
@@ -402,7 +407,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     // Keep the currently projected parameter IDs, types, and renamed spelling when changing only the return type.
     int4_prototype.object().insert_or_assign("parameters",
                                              prototype_after_parameter_rename.at("prototype").at("parameters"));
-    const auto preserved_abi_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto preserved_abi_source = decompiler_get_when_ready(service(), function_id);
     // Compare against the actual pre-edit declaration because PDB import can refine this fixture's return spelling.
     EXPECT_NE(preserved_abi_source.at("source").string().find(original_return_prefix + "update_entity_pointer("),
               std::string::npos)
@@ -427,7 +432,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
                << "; current function snapshot: " << function_after_prototype_assignment.stringify();
     }
     EXPECT_EQ(renamed_parameter_with_int4_prototype.at("entityId").string(), first_parameter_id);
-    const auto final_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto final_source = decompiler_get_when_ready(service(), function_id);
     EXPECT_NE(final_source.at("source").string().find("uint64_t resultCode;"), std::string::npos)
         << final_source.at("source").string();
     EXPECT_NE(final_source.at("source").string().find(original_return_prefix + "update_entity_pointer("),
@@ -437,7 +442,7 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalSymbolRenameAndTypeAssignmen
     EXPECT_NE(final_source.at("source").string().find("(int4)resultCode"), std::string::npos)
         << "The selected uint64 local must be narrowed at the function's int4 return:\n"
         << final_source.at("source").string();
-    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto final_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto resolved_local = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
                entry.at("name").string() == "resultCode";
@@ -475,10 +480,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     });
     ASSERT_NE(source_file, source_tree.at("files").array().end()) << source_tree.stringify();
     const auto source_path = source_file->at("absolutePath").string();
-    const auto source = service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+    const auto source = decompiler_get_when_ready(service(), function_id).at("source").string();
     ASSERT_NE(source.find("auStack_438"), std::string::npos) << source;
     ASSERT_NE(source.find("[62]"), std::string::npos) << source;
-    const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto initial_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto local_name_entry = std::ranges::find_if(initial_map.at("entries").array(), [](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("name").string() == "auStack_438" &&
                entry.find("editTarget") == nullptr;
@@ -486,10 +491,10 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     ASSERT_NE(local_name_entry, initial_map.at("entries").array().end())
         << "The array declaration needs a source-map rename target: " << initial_map.stringify();
     const auto name_range = local_name_entry->at("range");
-    const auto local = service().handle(
-        "source/resolveSymbol", object({{"documentPath", source_path},
-                                        {"line", name_range.at("startLine")},
-                                        {"character", name_range.at("startCharacter")}}));
+    const auto local = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", source_path},
+                           {"line", name_range.at("startLine")},
+                           {"character", name_range.at("startCharacter")}}), function_id);
     ASSERT_FALSE(local.is_null()) << "The stack array's mapped rename target must resolve";
     ASSERT_EQ(local.at("entityType").string(), "local") << local.stringify();
     const auto local_id = local.at("entityId").string();
@@ -502,17 +507,17 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     ASSERT_NE(mapped_extent, initial_map.at("entries").array().end())
         << "Every array dimension must have a local type-edit range: " << initial_map.stringify();
     const auto extent_range = mapped_extent->at("range");
-    const auto extent = service().handle("source/resolveSymbol",
-                                         object({{"documentPath", source_path},
-                                                 {"line", extent_range.at("startLine")},
-                                                 {"character", extent_range.at("startCharacter")}}));
+    const auto extent = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", source_path},
+                           {"line", extent_range.at("startLine")},
+                           {"character", extent_range.at("startCharacter")}}), function_id);
     ASSERT_FALSE(extent.is_null()) << "Every array dimension must expose a local type-edit range";
     EXPECT_EQ(extent.at("entityType").string(), "local") << extent.stringify();
     EXPECT_EQ(extent.at("entityId").string(), local_id);
     EXPECT_EQ(extent.at("editTarget").string(), "type") << extent.stringify();
 
-    const auto renamed = service().handle(
-        "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}));
+    const auto renamed = function_source_rpc_when_ready(
+        service(), "source/renameSymbol", object({{"symbolId", local_id}, {"newName", "arrayScratch"}}), function_id);
     EXPECT_EQ(renamed.at("entityId").string(), local_id);
 
     // Matching the original whole-array extent keeps the storage identity stable while testing operation-level typing.
@@ -526,13 +531,13 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
                                                  {"elementCount", std::int64_t{62}},
                                                  {"fileId", "type-file.rpc.local-array"}})},
                                 {"relativePath", "types/rpc-local-array.h"}})));
-    const auto signed_array_type = service().handle(
-        "source/setSymbolType",
+    const auto signed_array_type = function_source_rpc_when_ready(
+        service(), "source/setSymbolType",
         object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.signed_words"},
-                {"targetKind", "local"}}));
+                {"targetKind", "local"}}), function_id);
     EXPECT_EQ(signed_array_type.at("entityId").string(), local_id);
     const auto signed_array_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(signed_array_source.find("int8 arrayScratch[62];"), std::string::npos)
         << "localId=" << local_id << "\nrenameResponse=" << renamed.stringify()
         << "\ntypeResponse=" << signed_array_type.stringify() << "\n" << signed_array_source;
@@ -580,13 +585,14 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
                                                  {"elementCount", std::int64_t{31}},
                                                  {"fileId", "type-file.rpc.local-array"}})},
                                 {"relativePath", "types/rpc-local-array.h"}})));
-    const auto retyped = service().handle(
-        "source/setSymbolType",
-        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.pointer_grid"}, {"targetKind", "local"}}));
+    const auto retyped = function_source_rpc_when_ready(
+        service(), "source/setSymbolType",
+        object({{"symbolId", local_id}, {"newTypeId", "type.rpc.local_array.pointer_grid"},
+                {"targetKind", "local"}}), function_id);
     EXPECT_EQ(retyped.at("entityId").string(), local_id);
 
     const auto typed_source =
-        service().handle("decompiler/get", object({{"functionId", function_id}})).at("source").string();
+        decompiler_get_when_ready(service(), function_id).at("source").string();
     EXPECT_NE(typed_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << typed_source;
     // The mutation response must publish the changed declaration to disk immediately, even while project-wide
     // background source generation is pending; otherwise the open VS Code editor continues to show the old extent.
@@ -595,17 +601,17 @@ TEST_F(BackendServiceIntegrationTest, GeneratedLocalArrayMapsDimensionsAndAccept
     const std::string published_source{std::istreambuf_iterator<char>{published_source_file},
                                        std::istreambuf_iterator<char>{}};
     EXPECT_NE(published_source.find("uint1 *arrayScratch[31][2][1];"), std::string::npos) << published_source;
-    const auto final_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto final_map = source_map_when_ready(service(), object({{"documentPath", source_path}}), function_id);
     const auto final_type_range = std::ranges::find_if(final_map.at("entries").array(), [&](const auto& entry) {
         return entry.at("entityType").string() == "local" && entry.at("entityId").string() == local_id &&
                entry.find("editTarget") != nullptr && entry.at("editTarget").string() == "type";
     });
     ASSERT_NE(final_type_range, final_map.at("entries").array().end()) << final_map.stringify();
     const auto grid_range = final_type_range->at("range");
-    const auto resolved_grid_type = service().handle("source/resolveSymbol",
-                                                     object({{"documentPath", source_path},
-                                                             {"line", grid_range.at("startLine")},
-                                                             {"character", grid_range.at("startCharacter")}}));
+    const auto resolved_grid_type = source_resolve_symbol_when_ready(
+        service(), object({{"documentPath", source_path},
+                           {"line", grid_range.at("startLine")},
+                           {"character", grid_range.at("startCharacter")}}), function_id);
     ASSERT_FALSE(resolved_grid_type.is_null()) << final_map.stringify();
     EXPECT_EQ(resolved_grid_type.at("entityId").string(), local_id);
     EXPECT_EQ(resolved_grid_type.at("editTarget").string(), "type") << resolved_grid_type.stringify();

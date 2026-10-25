@@ -1031,7 +1031,7 @@ private:
     /// @param query Immutable project view used to resolve a callee entry to its current function identity.
     /// @return Number of callees whose complete graphs were attached; unresolved callees retain ABI-only schemas.
     /// @sideeffects Requests durable queue work for callees and records bounded telemetry for fallback cases.
-    [[nodiscard]] std::size_t attach_snapshot_callee_decompilations(
+    [[nodiscard]] core::Result<std::size_t> attach_snapshot_callee_decompilations(
         test_snapshots::HighPcodeSnapshotContext& context, const snapshot_facts::SnapshotTargetFacts& target,
         const core::Decompilation& decompilation,
         const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
@@ -1063,6 +1063,12 @@ private:
                 continue;
             auto graph = durable_decompilation(*function);
             if (!graph) {
+                if (graph.error().message == "The function snapshot is queued for asynchronous decompilation")
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Snapshot callee graph is queued for asynchronous decompilation: " +
+                            function->key.entity.value(),
+                        "Retry snapshot generation after the function task completes."));
                 telemetry::log(telemetry::Severity::warning, "rpc",
                                "Snapshot callee graph is unavailable; retaining its ABI-only schema",
                                std::array{telemetry::Field{"recode.snapshot.callee_rva",
@@ -1104,7 +1110,9 @@ private:
         auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id());
         if (!context)
             return std::unexpected(context.error());
-        static_cast<void>(attach_snapshot_callee_decompilations(*context, target, *decompiled, query));
+        const auto attached = attach_snapshot_callee_decompilations(*context, target, *decompiled, query);
+        if (!attached)
+            return std::unexpected(attached.error());
         return snapshot_service.prepare(*decompiled, std::move(*context));
     }
 

@@ -198,7 +198,7 @@ protected:
             {"functionId", JsonValue{function_id}},
             {"limit", JsonValue{std::int64_t{1}}},
         };
-        const auto result = service().handle("traceTestSnapshot/create", JsonValue{request});
+        const auto result = trace_test_snapshot_create_when_ready(service(), JsonValue{request});
         ASSERT_EQ(result.at("targets").array().size(), 1U) << result.stringify();
         const auto& target = result.at("targets").array().front();
         ASSERT_EQ(target.at("status").string(), "created") << target.stringify();
@@ -227,8 +227,8 @@ protected:
                                                    {"limit", JsonValue{std::int64_t{1}}}};
                 if (schema_file)
                     repeated_request.emplace("schemaFile", JsonValue{std::string{*schema_file}});
-                const auto repeated_result = service().handle("traceTestSnapshot/create",
-                                                               JsonValue{std::move(repeated_request)});
+                const auto repeated_result = trace_test_snapshot_create_when_ready(
+                    service(), JsonValue{std::move(repeated_request)});
                 const auto& repeated_target = repeated_result.at("targets").array().front();
                 if (repeated_target.at("status").string() != "created" ||
                     repeated_target.at("snapshotFiles").array().size() != 1U)
@@ -429,16 +429,29 @@ TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
               parsed->types.end());
 }
 
-/// Preserves the RPC-visible unknown eight-byte argument and its PDB-recovered type identity.
-TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEightAbiWidth) {
-    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+/// Preserves the RPC-visible PDB-recovered member ABI and its pointer type identity.
+TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataUsesPdbRecoveredMemberAbi) {
+    const std::array<std::string_view, 1> pdb_targets{"demangle_fixture::Calculator::add"};
+    ASSERT_TRUE(ensure_snapshot_functions_analyzed(pdb_targets)) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("demangle_fixture::Calculator::add");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
-    ASSERT_EQ(function.at("name").string(), "add");
-    const auto& parameters = function.at("prototype").at("parameters").array();
+    const auto* name = function.find("name");
+    ASSERT_NE(name, nullptr) << function.stringify();
+    ASSERT_EQ(name->string(), "add") << function.stringify();
+    const auto* prototype = function.find("prototype");
+    ASSERT_NE(prototype, nullptr)
+        << "function/get omitted the recovered ABI prototype for the PDB-backed fixture: " << function.stringify();
+    const auto* prototype_parameters = prototype->find("parameters");
+    ASSERT_NE(prototype_parameters, nullptr) << prototype->stringify();
+    ASSERT_TRUE(prototype_parameters->is_array()) << prototype->stringify();
+    const auto& parameters = prototype_parameters->array();
     ASSERT_EQ(parameters.size(), 3U);
-    EXPECT_EQ(parameters[0].at("displayType").string(), "undefined8");
-    EXPECT_EQ(parameters[0].at("typeId").string(), "type.undefined8");
+    ASSERT_NE(parameters[0].find("displayType"), nullptr) << parameters[0].stringify();
+    ASSERT_NE(parameters[0].find("typeId"), nullptr) << parameters[0].stringify();
+    ASSERT_NE(parameters[0].find("ordinal"), nullptr) << parameters[0].stringify();
+    EXPECT_EQ(parameters[0].at("displayType").string(), "demangle_fixture::Calculator*");
+    EXPECT_TRUE(parameters[0].at("typeId").string().starts_with("type.pdb.signature.pointer."))
+        << parameters[0].stringify();
     EXPECT_EQ(parameters[0].at("ordinal").integer(), 0);
     EXPECT_EQ(parameters[0].find("storage"), nullptr);
     EXPECT_EQ(parameters[1].at("displayType").string(), "int4");
@@ -446,13 +459,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEigh
     EXPECT_EQ(parameters[1].find("storage"), nullptr);
     EXPECT_EQ(parameters[2].find("storage"), nullptr);
 
-    const auto type_summaries = service().handle("types/get", object({}));
-    const auto unknown_type = std::ranges::find_if(type_summaries.array(), [](const auto& type) {
-        return type.at("id").string() == "type.undefined8";
-    });
-    ASSERT_NE(unknown_type, type_summaries.array().end());
-    EXPECT_EQ(unknown_type->at("kind").string(), "unknown");
-    EXPECT_EQ(unknown_type->at("size").integer(), 8);
+    const auto pointer_type = service().handle("type/get", object({{"typeId", parameters[0].at("typeId")}}));
+    EXPECT_EQ(pointer_type.at("kind").string(), "pointer") << pointer_type.stringify();
+    EXPECT_EQ(pointer_type.at("size").integer(), 8) << pointer_type.stringify();
 }
 
 /// Verifies the fifty historically selected native-report functions can each produce a linked snapshot/schema pair.
@@ -524,11 +533,104 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
         targets_by_id.emplace_back(function_id, *target);
     }
 
+    // The batch endpoint does not poll pending decompilation tasks, so prepare each selected target before capture.
+    for (const auto& function_id : function_ids) {
+        try {
+            static_cast<void>(decompiler_get_when_ready(service(), function_id.string()));
+        } catch (const std::exception& error) {
+            FAIL() << "Unable to prepare snapshot report function " << function_id.string() << ": " << error.what();
+            return;
+        }
+    }
     // Batch one trace invocation for every selected report row through the production High-Pcode snapshot RPC.
-    const auto result = service().handle(
-        "traceTestSnapshot/create",
-        object({{"tracePath", project_trace.string()}, {"functionIds", JsonValue{std::move(function_ids)}},
-                {"limit", std::int64_t{1}}}));
+    // The RPC leaves targets pending when a directly called function still needs its queued durable graph; retry only
+    // those targets so already captured functions do not replay the same TTD trace again.
+    const auto capture_batch = [&](const std::vector<std::string>& ids) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+        while (std::chrono::steady_clock::now() < deadline) {
+            JsonValue::Array selected_ids;
+            selected_ids.reserve(ids.size());
+            for (const auto& id : ids)
+                selected_ids.emplace_back(id);
+            try {
+                return service().handle(
+                    "traceTestSnapshot/create",
+                    object({{"tracePath", project_trace.string()}, {"functionIds", JsonValue{std::move(selected_ids)}},
+                            {"limit", std::int64_t{1}}}));
+            } catch (const std::exception& error) {
+                const auto queued_id = queued_source_function_id(error.what());
+                if (!queued_id)
+                    throw;
+                wait_for_decompilation_task(service(), *queued_id, deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds{25});
+            }
+        }
+        throw std::runtime_error("Snapshot report batch remained queued for source generation: " +
+                                 (ids.empty() ? std::string{"empty batch"} : ids.front()));
+    };
+    std::map<std::string, JsonValue, std::less<>> target_results;
+    const auto pending_targets = [&](const JsonValue& batch_result) {
+        std::set<std::string, std::less<>> retry_targets;
+        std::set<std::string, std::less<>> queued_functions;
+        constexpr std::string_view target_queued{
+            "The function snapshot is queued for asynchronous decompilation"};
+        constexpr std::string_view callee_queued{
+            "Snapshot callee graph is queued for asynchronous decompilation: "};
+        for (const auto& target : batch_result.at("targets").array()) {
+            const auto& target_id = target.at("functionId").string();
+            if (target.at("status").string() != "failed")
+                continue;
+            for (const auto& diagnostic : target.at("diagnostics").array()) {
+                const auto& message = diagnostic.at("message").string();
+                if (message.find(target_queued) != std::string::npos) {
+                    retry_targets.insert(target_id);
+                    queued_functions.insert(target_id);
+                    break;
+                }
+                if (const auto queued_id = queued_function_id(message, callee_queued)) {
+                    retry_targets.insert(target_id);
+                    queued_functions.insert(*queued_id);
+                    break;
+                }
+            }
+        }
+        return std::pair{std::move(retry_targets), std::move(queued_functions)};
+    };
+
+    JsonValue result;
+    try {
+        std::vector<std::string> ids;
+        ids.reserve(function_ids.size());
+        for (const auto& id : function_ids)
+            ids.push_back(id.string());
+        result = capture_batch(ids);
+    } catch (const std::exception& error) {
+        FAIL() << "Unable to start the snapshot report batch: " << error.what();
+        return;
+    }
+    const auto remember_targets = [&](const JsonValue& batch_result) {
+        for (const auto& target : batch_result.at("targets").array())
+            target_results.insert_or_assign(target.at("functionId").string(), target);
+    };
+    remember_targets(result);
+    auto [targets_to_retry, queued_functions] = pending_targets(result);
+    const auto retry_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{5};
+    while (!targets_to_retry.empty() && std::chrono::steady_clock::now() < retry_deadline) {
+        for (const auto& queued_function : queued_functions)
+            wait_for_decompilation_task(service(), queued_function, retry_deadline);
+        std::vector<std::string> retry_ids{targets_to_retry.begin(), targets_to_retry.end()};
+        result = capture_batch(retry_ids);
+        remember_targets(result);
+        std::tie(targets_to_retry, queued_functions) = pending_targets(result);
+    }
+    ASSERT_TRUE(targets_to_retry.empty()) << "Snapshot report targets remained queued after their dependency tasks: ";
+    JsonValue::Array complete_targets;
+    complete_targets.reserve(target_results.size());
+    for (auto& [function_id, target] : target_results) {
+        static_cast<void>(function_id);
+        complete_targets.push_back(std::move(target));
+    }
+    result = object({{"targets", JsonValue{std::move(complete_targets)}}});
     ASSERT_EQ(result.at("targets").array().size(), selected_report_entries.size()) << result.stringify();
     std::size_t validated_snapshots{};
     for (const auto& [function_id, target_identity] : targets_by_id) {
@@ -578,7 +680,7 @@ TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForP
     const auto source_name = std::format("FUN_{:X}", function_entry);
     const auto source_path =
         (project_root_ / "recode" / "functions" / source_name / (source_name + ".cpp")).string();
-    const auto initial_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
+    const auto initial_source = decompiler_get_when_ready(service(), function_id);
     ASSERT_NE(initial_source.at("source").string().find("piVar1"), std::string::npos)
         << initial_source.at("source").string();
     const auto initial_map = service().handle("source/map", object({{"documentPath", source_path}}));
@@ -604,8 +706,9 @@ TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForP
         FAIL() << "Assigning int8 to snapshot_pointer_retarget::piVar1 through RPC failed: " << error.what();
     }
     EXPECT_EQ(retyped.at("entityId").string(), local_id) << retyped.stringify();
-    const auto typed_source = service().handle("decompiler/get", object({{"functionId", function_id}}));
-    const auto typed_high_pcode = service().handle("highPcode/get", object({{"functionId", function_id}}));
+    const auto typed_source = decompiler_get_when_ready(service(), function_id);
+    const auto typed_high_pcode =
+        high_pcode_get_when_ready(service(), object({{"functionId", function_id}}));
     EXPECT_NE(typed_source.at("source").string().find("int8 piVar1;"), std::string::npos)
         << typed_source.at("source").string();
     EXPECT_EQ(typed_source.at("source").string().find("int4* piVar1;"), std::string::npos)

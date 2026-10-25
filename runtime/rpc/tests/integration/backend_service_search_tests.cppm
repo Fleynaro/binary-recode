@@ -418,7 +418,7 @@ TEST_F(BackendServiceIntegrationTest, DependentLookupFindsEngineAggregateTypesAn
     for (const auto& [type_name, function_symbol, field_names] : targets) {
         const auto function_id = function_id_for_pdb_name(function_symbol);
         // This fixture's source RPC drives the same durable artifact publication that makes dependency rows visible.
-        const auto decompilation = service().handle("decompiler/get", object({{"functionId", function_id}}));
+        const auto decompilation = decompiler_get_when_ready(service(), function_id);
         ASSERT_EQ(decompilation.at("functionId").string(), function_id) << function_symbol;
         const auto [task_completed, task_state] = wait_for_decompilation(function_id);
         ASSERT_TRUE(task_completed) << "Decompilation/index task did not complete for " << function_symbol

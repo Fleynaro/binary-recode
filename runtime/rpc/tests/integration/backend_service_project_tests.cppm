@@ -474,6 +474,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     const auto checked_migration_rpc = [&](std::string_view stage, std::string_view method,
                                            const JsonValue& params) -> JsonValue {
         try {
+            if (method == "decompiler/get")
+                return decompiler_get_when_ready(migration_service, params.at("functionId").string());
             return migration_service.handle(method, params);
         } catch (const std::exception& error) {
             throw std::runtime_error(std::string{stage} + ": " + error.what());
@@ -878,6 +880,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     }
 
     // This focused GZF fixture sweep proves the no-missing-flow requirement for every imported local function.
+    static_cast<void>(wait_for_generated_source_tree(migration_service, std::chrono::seconds{300}));
     const auto complete_function_reports = checked_migration_rpc(
         "all migrated function source generation", "function/reports/generate", object({}));
     ASSERT_EQ(complete_function_reports.at("totalLocalFunctionCount").integer(), 356)
@@ -920,9 +923,17 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     };
     for (const auto entry_prefix : {"function:0x14000b400:", "function:0x14000b420:"}) {
         const auto history = task_history_for_entry(entry_prefix);
-        ASSERT_EQ(history.at("tasks").array().size(), 1U) << history.stringify();
-        EXPECT_EQ(history.at("tasks").array().front().at("status").string(), "completed") << history.stringify();
-        EXPECT_EQ(history.at("tasks").array().front().at("resultKey").string(),
+        const auto& tasks = history.at("tasks").array();
+        ASSERT_FALSE(tasks.empty()) << history.stringify();
+        for (const auto& task : tasks)
+            EXPECT_TRUE(task.at("status").string() == "completed" || task.at("status").string() == "superseded")
+                << history.stringify();
+        const auto latest = std::ranges::max_element(tasks, {}, [](const auto& task) {
+            return task.at("taskId").integer();
+        });
+        ASSERT_NE(latest, tasks.end()) << history.stringify();
+        EXPECT_EQ(latest->at("status").string(), "completed") << history.stringify();
+        EXPECT_EQ(latest->at("resultKey").string(),
                   "no_code:instruction_exceeds_function_body")
             << history.stringify();
     }
@@ -954,12 +965,20 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
               }),
               354);
     const auto complete_one_byte_function = task_history_for_entry("function:0x140007200:");
-    ASSERT_EQ(complete_one_byte_function.at("tasks").array().size(), 1U)
+    const auto& one_byte_tasks = complete_one_byte_function.at("tasks").array();
+    ASSERT_FALSE(one_byte_tasks.empty())
         << "A saved one-byte RET must not be mistaken for a missing instruction: "
         << complete_one_byte_function.stringify();
-    EXPECT_EQ(complete_one_byte_function.at("tasks").array().front().at("status").string(), "completed")
+    for (const auto& task : one_byte_tasks)
+        EXPECT_TRUE(task.at("status").string() == "completed" || task.at("status").string() == "superseded")
+            << complete_one_byte_function.stringify();
+    const auto latest_one_byte_task = std::ranges::max_element(one_byte_tasks, {}, [](const auto& task) {
+        return task.at("taskId").integer();
+    });
+    ASSERT_NE(latest_one_byte_task, one_byte_tasks.end()) << complete_one_byte_function.stringify();
+    EXPECT_EQ(latest_one_byte_task->at("status").string(), "completed")
         << complete_one_byte_function.stringify();
-    EXPECT_NE(complete_one_byte_function.at("tasks").array().front().at("resultKey").string(),
+    EXPECT_NE(latest_one_byte_task->at("resultKey").string(),
               "no_code:instruction_exceeds_function_body")
         << complete_one_byte_function.stringify();
     for (const auto& report : complete_function_reports.at("reports").array()) {
@@ -1245,8 +1264,7 @@ TEST_F(BackendServiceIntegrationTest, ProjectMigrationImportsTheGhidraGzfArchive
     // Tag native failures from the reopened instance without treating an RPC error object as a source payload.
     const auto reopened_decompilation = [&] {
         try {
-            return reopened_service.handle("decompiler/get",
-                                           object({{"functionId", first_function_result.at("id").string()}}));
+            return decompiler_get_when_ready(reopened_service, first_function_result.at("id").string());
         } catch (const std::exception& error) {
             throw std::runtime_error(std::string{"reopened function decompilation: "} + error.what());
         }

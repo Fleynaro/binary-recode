@@ -276,8 +276,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         });
     ASSERT_NE(fclose_function, fclose_workspace.at("functions").array().end()) << fclose_workspace.stringify();
     // Prime the selected artifact so the later source-tree pass renders its declaration from the PDB-backed signature.
-    const auto fclose_decompiled =
-        pdb_service.handle("decompiler/get", object({{"functionId", fclose_function->at("id")}}));
+    const auto fclose_decompiled = decompiler_get_when_ready(pdb_service, fclose_function->at("id").string());
     EXPECT_NE(fclose_decompiled.at("source").string().find("_current_errno"), std::string::npos)
         << fclose_decompiled.at("source").string();
 
@@ -296,6 +295,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         return row.at("name").string() == "snapshot_damage";
     });
     ASSERT_NE(damage_function, damage_results.at("results").array().end()) << damage_results.stringify();
+    static_cast<void>(decompiler_get_when_ready(pdb_service, damage_function->at("id").string()));
     const auto damage_reports = pdb_service.handle(
         "function/reports/generate",
         object({{"functionIds", JsonValue::Array{damage_function->at("id")}}}));
@@ -311,7 +311,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesFixtureFunctionAndGlob
         << fclose_workspace.stringify();
     // Prime this function too, because the source tree only materializes cached function artifacts synchronously.
     const auto exception_spec_decompiled =
-        pdb_service.handle("decompiler/get", object({{"functionId", exception_spec_function->at("id")}}));
+        decompiler_get_when_ready(pdb_service, exception_spec_function->at("id").string());
     EXPECT_NE(exception_spec_decompiled.at("source").string().find("_s_ESTypeList"), std::string::npos)
         << exception_spec_decompiled.at("source").string();
 
@@ -602,6 +602,7 @@ TEST_F(BackendServiceIntegrationTest, PdbUniversalResolvesDynamicGlobalArraysAnd
         EXPECT_NE(selected, image.at("functions").array().end()) << image.stringify();
         if (selected == image.at("functions").array().end())
             return std::string{};
+        static_cast<void>(decompiler_get_when_ready(pdb_service, selected->at("id").string()));
         const auto generated = pdb_service.handle(
             "function/reports/generate",
             object({{"functionIds", JsonValue::Array{selected->at("id")}}}));
