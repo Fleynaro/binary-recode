@@ -3930,8 +3930,9 @@ private:
             .generated_function_artifact = [this](const core::FunctionSnapshot& function)
                 -> source::GeneratedArtifactHandle { return source_rpc_.generated_function_artifact(function); },
             .generated_function_source_map =
-                [this](const core::FunctionSnapshot& function, std::string_view path) {
-                    return source_rpc_.generated_function_source_map(function, path);
+                [this](const core::FunctionSnapshot& function, std::string_view path,
+                       const source::GeneratedArtifactHandle& artifact) {
+                    return source_rpc_.generated_function_source_map(function, path, artifact);
                 },
             .is_generated_global_symbol =
                 [this](std::string_view id) {

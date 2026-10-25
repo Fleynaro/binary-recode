@@ -143,14 +143,17 @@ public:
 
     /// Converts one canonical descriptor into the complete type summary DTO.
     /// @param type Data type descriptor to validate, persist, or render.
-    [[nodiscard]] JsonValue type_summary(const core::DataTypeDescriptor& type) const {
+    template <typename TypeNameResolver>
+    [[nodiscard]] JsonValue type_summary(const core::DataTypeDescriptor& type,
+                                         const TypeNameResolver& resolve_type_name,
+                                         std::uint64_t last_modified) const {
         JsonValue::Array fields;
         for (const auto& field : type.fields)
             fields.push_back(
                 object({{"id", field.id.empty() ? type.id + ".field." + std::to_string(field.ordinal) : field.id},
                         {"name", field.name},
                         {"typeId", field.type_id},
-                        {"typeName", context_.type_name(field.type_id)},
+                        {"typeName", resolve_type_name(field.type_id)},
                         {"offset", static_cast<std::int64_t>(field.offset)}}));
         auto result =
             object({{"id", type.id},
@@ -168,7 +171,7 @@ public:
                     {"parameterCount", static_cast<std::int64_t>(
                                            type.function_signature ? type.function_signature->parameters.size() : 0)},
                     {"revision", static_cast<std::int64_t>(type.revision)},
-                    {"lastModified", static_cast<std::int64_t>(context_.last_modified(type.id))}})
+                    {"lastModified", static_cast<std::int64_t>(last_modified)}})
                 .object();
         if (!type.element_type.empty()) {
             if (type.kind == core::DataTypeKind::pointer || type.kind == core::DataTypeKind::typedef_type)
@@ -179,6 +182,12 @@ public:
         if (type.element_count != 0)
             result.emplace("elementCount", static_cast<std::int64_t>(type.element_count));
         return JsonValue{std::move(result)};
+    }
+
+    /// Converts one canonical descriptor with the endpoint's ordinary point resolvers.
+    /// @param type Data type descriptor to validate, persist, or render.
+    [[nodiscard]] JsonValue type_summary(const core::DataTypeDescriptor& type) const {
+        return type_summary(type, context_.type_name, context_.last_modified(type.id));
     }
 
     /// Converts one canonical descriptor into the editor detail DTO.
@@ -265,11 +274,61 @@ public:
 
     /// Returns currently projected type summaries, including native seeded/PDB types.
     [[nodiscard]] JsonValue types_get() const {
+        telemetry::Span span{"rpc.types.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "rpc"};
         JsonValue::Array result;
-        if (!context_.facade)
+        if (!context_.facade) {
+            span.result("no_project");
             return result;
-        for (const auto& type : context_.facade->query()->data_types())
-            result.push_back(type_summary(type));
+        }
+        const auto live_query = context_.facade->query();
+        if (!live_query) {
+            span.fail("No project query is available for the type catalog");
+            throw RpcError{-32001, "No project query is available for the type catalog"};
+        }
+        const auto query = live_query->pinned_snapshot();
+        if (!query) {
+            span.fail("Unable to capture the current type catalog snapshot");
+            throw RpcError{-32001, "Unable to capture the current type catalog snapshot"};
+        }
+        const auto types = query->data_types();
+        span.attribute("recode.rpc.types_get.type_count", static_cast<std::int64_t>(types.size()));
+        const auto find_type = [&types](std::string_view id) -> const core::DataTypeDescriptor* {
+            const auto found = std::lower_bound(
+                types.begin(), types.end(), id,
+                [](const core::DataTypeDescriptor& type, std::string_view target) { return type.id < target; });
+            return found != types.end() && found->id == id ? &*found : nullptr;
+        };
+        const auto resolve_type_name = [&find_type](std::string_view id) {
+            return TypeRendering::display_name(id, find_type);
+        };
+        result.reserve(types.size());
+        constexpr auto timestamp_batch_limit =
+            core::contracts::maximum_entity_last_modified_batch_size;
+        std::vector<std::string> identities;
+        identities.reserve(std::min(types.size(), timestamp_batch_limit));
+        std::size_t timestamp_batch_count{};
+        for (std::size_t offset = 0U; offset < types.size(); offset += timestamp_batch_limit) {
+            const auto count = std::min(timestamp_batch_limit, types.size() - offset);
+            identities.clear();
+            for (std::size_t index = 0U; index < count; ++index)
+                identities.push_back(types[offset + index].id);
+            const auto timestamps = query->last_modified_at_batch(identities, "type");
+            if (!timestamps) {
+                span.fail(timestamps.error(), "load_timestamps");
+                throw RpcError{-32001, "Unable to load type timestamps: " + timestamps.error().message};
+            }
+            if (timestamps->size() != count) {
+                span.fail("Type timestamp batch returned an inconsistent result count");
+                throw RpcError{-32001, "Type timestamp batch returned an inconsistent result count"};
+            }
+            for (std::size_t index = 0U; index < count; ++index)
+                result.push_back(type_summary(types[offset + index], resolve_type_name, (*timestamps)[index]));
+            ++timestamp_batch_count;
+        }
+        span.attribute("recode.rpc.types_get.timestamp_batch_count",
+                       static_cast<std::int64_t>(timestamp_batch_count));
+        span.result("ok");
         return result;
     }
 

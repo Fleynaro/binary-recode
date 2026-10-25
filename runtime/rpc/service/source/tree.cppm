@@ -259,6 +259,8 @@ struct SourceTreeContext final {
     std::filesystem::path project_root;
     /// Canonical/project revision reported to editor clients.
     std::uint64_t source_version{};
+    /// True when the current type model and every readonly header's filesystem fingerprint match the last publish.
+    bool type_files_are_current{};
     /// Type-file inputs whose span remains valid for this publication call.
     std::span<const SourceTreeTypeFile> type_files;
     /// Canonical functions whose span remains valid for this publication call.
@@ -298,6 +300,7 @@ public:
         const auto started_at = std::chrono::steady_clock::now();
         span.attribute("recode.source_tree.source_version", static_cast<std::int64_t>(context.source_version));
         span.attribute("recode.source_tree.type_file_count", static_cast<std::int64_t>(context.type_files.size()));
+        span.attribute("recode.source_tree.type_headers_reused", context.type_files_are_current);
         span.attribute("recode.source_tree.function_count", static_cast<std::int64_t>(context.functions.size()));
         span.attribute("recode.source_tree.generation_state", context.function_generation.state);
         span.attribute("recode.source_tree.generation_pending", context.function_materialization_pending);
@@ -362,20 +365,22 @@ public:
             }
             active_type_paths.insert(binding.relative_path);
             const auto source_path = root / binding.relative_path;
-            // Separate deterministic C++ rendering from filesystem publication so one slow boundary cannot hide the
-            // actual source-tree bottleneck inside the aggregate type stage.
-            const auto render_started_at = std::chrono::steady_clock::now();
-            const auto source_text = context.render_type_file(file.types, binding.relative_path);
-            type_render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                                          std::chrono::steady_clock::now() - render_started_at)
-                                          .count();
-            type_content_bytes += static_cast<std::int64_t>(source_text.size());
-            const auto write_started_at = std::chrono::steady_clock::now();
-            GeneratedSourceRepository::write_generated(source_path, source_text, error);
-            type_write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                                         std::chrono::steady_clock::now() - write_started_at)
-                                         .count();
-            ++type_write_file_count;
+            if (!context.type_files_are_current) {
+                // Separate deterministic C++ rendering from filesystem publication so one slow boundary cannot hide
+                // the actual source-tree bottleneck inside the aggregate type stage.
+                const auto render_started_at = std::chrono::steady_clock::now();
+                const auto source_text = context.render_type_file(file.types, binding.relative_path);
+                type_render_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - render_started_at)
+                                              .count();
+                type_content_bytes += static_cast<std::int64_t>(source_text.size());
+                const auto write_started_at = std::chrono::steady_clock::now();
+                GeneratedSourceRepository::write_generated(source_path, source_text, error);
+                type_write_elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                             std::chrono::steady_clock::now() - write_started_at)
+                                             .count();
+                ++type_write_file_count;
+            }
             JsonValue::Array type_ids;
             for (const auto& type : file.types)
                 type_ids.emplace_back(type.id);

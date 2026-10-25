@@ -72,6 +72,14 @@ struct SqliteMigrationEntityKeysetPage final {
     std::vector<contracts::MigrationEntity> entities;
 };
 
+/// Holds imported-function fallback rows selected for one bounded identity batch.
+struct SqliteMigrationEntityBatch final {
+    /// Provider format needed to decode every selected entity payload.
+    std::string format_id;
+    /// Matching imported entities ordered by stable source identity.
+    std::vector<contracts::MigrationEntity> entities;
+};
+
 /// Serves indexed current-entity pages from one SQLite read transaction and hydrates selected rows from the event log.
 /// The connection must already be pinned to the same committed projection revision as the owning query snapshot.
 class SqliteEntityQuery final {
@@ -204,6 +212,103 @@ public:
         return std::optional<std::pair<std::string, contracts::MigrationEntity>>{
             std::pair{imports->front()[1], contracts::MigrationEntity{std::string{kind}, rows->front()[0],
                                                                        rows->front()[1]}}};
+    }
+
+    /// Resolves a bounded set of imported entities with one indexed source-ID query.
+    /// @param kind Normalized source family containing the records, such as `function`.
+    /// @param source_ids Stable source identities used by the bounded caller page.
+    /// @return Import format and matching entities, or an argument/index/storage diagnostic.
+    [[nodiscard]] core::Result<SqliteMigrationEntityBatch>
+    migration_entities_by_source_ids(std::string_view kind, std::span<const std::string> source_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.migration_entities_by_source_ids",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.migration.entity_kind", kind);
+        span.attribute("recode.migration.requested_count", static_cast<std::int64_t>(source_ids.size()));
+        if (!connection_ || kind.empty() || kind.size() > 128U ||
+            source_ids.size() > contracts::function_identity_metadata_read_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Migration source-ID batch exceeds its supported bounds");
+            span.fail(error, "validate_source_batch");
+            return std::unexpected(error);
+        }
+        SqliteMigrationEntityBatch batch;
+        if (source_ids.empty()) {
+            span.result("empty_batch");
+            return batch;
+        }
+
+        std::vector<std::string> unique_ids;
+        unique_ids.reserve(source_ids.size());
+        std::unordered_set<std::string> requested_ids;
+        requested_ids.reserve(source_ids.size());
+        for (const auto& source_id : source_ids) {
+            if (source_id.empty() || source_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Migration source identity is outside its supported bounds");
+                span.fail(error, "validate_source_identity");
+                return std::unexpected(error);
+            }
+            if (requested_ids.insert(source_id).second)
+                unique_ids.push_back(source_id);
+        }
+        if (unique_ids.empty()) {
+            span.result("empty_batch");
+            return batch;
+        }
+
+        const auto imports = connection_->query_text_rows_without_span(
+            "SELECT event_id,format_id FROM migration_imports WHERE project_id=? ORDER BY sequence DESC LIMIT 1;",
+            std::array<std::string, 1>{project_.value()});
+        if (!imports) {
+            span.fail(imports.error(), "select_latest_migration");
+            return std::unexpected(imports.error());
+        }
+        if (imports->empty()) {
+            span.result("no_migration_import");
+            return batch;
+        }
+        if (imports->size() != 1U || imports->front().size() != 2U || imports->front()[0].empty() ||
+            imports->front()[1].empty()) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Latest migration import metadata has an invalid row shape");
+            span.fail(error, "validate_latest_migration");
+            return std::unexpected(error);
+        }
+
+        std::string sql{"SELECT source_id,payload_json FROM migration_entities WHERE project_id=? AND event_id=? "
+                        "AND kind=? AND source_id IN ("};
+        std::vector<std::string> parameters;
+        parameters.reserve(unique_ids.size() + 3U);
+        parameters.push_back(project_.value());
+        parameters.push_back(imports->front()[0]);
+        parameters.emplace_back(kind);
+        for (std::size_t index{}; index < unique_ids.size(); ++index) {
+            if (index != 0U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(unique_ids[index]);
+        }
+        sql += ") ORDER BY source_id;";
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_source_batch");
+            return std::unexpected(rows.error());
+        }
+        batch.format_id = imports->front()[1];
+        batch.entities.reserve(rows->size());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U || !requested_ids.contains(row[0]) || row[1].empty()) {
+                const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Migration source-ID query returned an invalid row");
+                span.fail(error, "validate_source_batch_rows");
+                return std::unexpected(error);
+            }
+            batch.entities.push_back(contracts::MigrationEntity{std::string{kind}, row[0], row[1]});
+        }
+        span.attribute("recode.migration.returned_count", static_cast<std::int64_t>(batch.entities.size()));
+        span.result(batch.entities.empty() ? "not_found" : "loaded_batch");
+        return batch;
     }
     /// Reads a stable page of provider-neutral records from the latest committed migration snapshot.
     /// @param kind Normalized entity family selected by the caller.
@@ -1557,6 +1662,61 @@ public:
         return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
+    /// Selects a bounded function identity set and loads its authoritative events in one batch.
+    /// @param entity_ids Stable function identities selected by the caller's bounded page.
+    /// @return Matching current function events in stable identity order, or a query/history diagnostic.
+    [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
+    functions_by_identity(std::span<const std::string> entity_ids) const {
+        telemetry::Span span{"storage.sqlite_entity_query.functions_by_identity", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.project_query.requested_count", static_cast<std::int64_t>(entity_ids.size()));
+        if (!connection_ || entity_ids.size() > contracts::function_identity_metadata_read_batch_size) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Function identity lookup exceeds its 64-identity batch limit");
+            span.fail(error, "validate_identity_batch");
+            return std::unexpected(error);
+        }
+        std::vector<std::string> parameters{project_.value()};
+        parameters.reserve(entity_ids.size() + 1U);
+        std::unordered_set<std::string> unique_ids;
+        unique_ids.reserve(entity_ids.size());
+        std::string sql{"SELECT event_id,entity_id FROM current_entity_events WHERE project_id=? "
+                        "AND aggregate_kind='function' AND entity_id IN ("};
+        for (const auto& entity_id : entity_ids) {
+            if (entity_id.empty() || entity_id.size() > 4096U) {
+                const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Function identity is outside its supported bounds");
+                span.fail(error, "validate_function_identity");
+                return std::unexpected(error);
+            }
+            if (!unique_ids.insert(entity_id).second)
+                continue;
+            if (!parameters.empty() && parameters.size() > 1U)
+                sql.push_back(',');
+            sql.push_back('?');
+            parameters.push_back(entity_id);
+        }
+        if (unique_ids.empty()) {
+            span.result("empty_batch");
+            return std::vector<core::events::EventEnvelope>{};
+        }
+        sql += ") ORDER BY entity_id;";
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_function_rows");
+            return std::unexpected(rows.error());
+        }
+        auto events = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_function_events");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "empty" : "loaded_batch");
+        return events;
+    }
+
     /// Loads every exact-entry function identity without collapsing distinct active candidates.
     /// @param address Entry address whose active function candidates are requested.
     /// @return Verified events in entity-ID order, or a resource/index/history diagnostic.
@@ -1579,17 +1739,33 @@ public:
     /// @return At most 4,096 stable-identity-ordered candidate events, or a resource/integrity diagnostic.
     [[nodiscard]] core::Result<std::vector<core::events::EventEnvelope>>
     functions_containing(core::Address address) const {
+        telemetry::Span span{"storage.sqlite_entity_query.functions_containing", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
         const auto rows = connection_->query_text_rows(
             "SELECT DISTINCT event_id,entity_id FROM function_current_by_range WHERE project_id=? AND space=? "
             "AND start_key<=? AND end_key>=? ORDER BY entity_id LIMIT 4097;",
             std::array<std::string, 4>{project_.value(), address.space.name(), padded_decimal(address.offset),
                                        padded_decimal(address.offset)});
-        if (!rows)
+        if (!rows) {
+            span.fail(rows.error(), "select_containment_candidates");
             return std::unexpected(rows.error());
-        if (rows->size() > 4096U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                     "Function containment query exceeds its 4,096-candidate safety limit"));
-        return read_verified_events(*rows, "function", "FunctionStateChanged");
+        }
+        if (rows->size() > 4096U) {
+            const auto error = core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "Function containment query exceeds its 4,096-candidate safety limit");
+            span.fail(error, "enforce_candidate_limit");
+            return std::unexpected(error);
+        }
+        auto events = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!events) {
+            span.fail(events.error(), "hydrate_containment_candidates");
+            return std::unexpected(events.error());
+        }
+        span.attribute("recode.project_query.returned_count", static_cast<std::int64_t>(events->size()));
+        span.result(events->empty() ? "no_candidates" : "candidates_loaded");
+        return events;
     }
 
     /// Finds one direct instruction event at an address; chunk publications remain owned by the listing provider.
@@ -1710,6 +1886,82 @@ public:
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "Aggregate timestamp index contains an invalid value"));
         return std::optional<std::uint64_t>{parsed};
+    }
+
+    /// Reads latest event timestamps for one bounded identity batch with a single indexed SQLite statement.
+    /// @param entity_ids Entity identities in the order expected in the result.
+    /// @param aggregate_kind Stable event kind that leads the target-history index.
+    /// @return One timestamp per input identity, with zero for identities without durable history.
+    [[nodiscard]] core::Result<std::vector<std::uint64_t>>
+    last_modified_at_batch(std::span<const std::string> entity_ids, std::string_view aggregate_kind) const {
+        telemetry::Span span{"storage.sqlite_entity_query.last_modified_at_batch",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.storage.sqlite.batch.count", static_cast<std::int64_t>(entity_ids.size()));
+        if (!connection_ || entity_ids.size() > contracts::maximum_entity_last_modified_batch_size ||
+            aggregate_kind.empty() || aggregate_kind.size() > 64U) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Entity timestamp batch is outside its supported size or aggregate kind, or has no SQLite reader");
+            span.fail(error, "validate_batch");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.storage.sqlite.aggregate_kind", std::string{aggregate_kind});
+        if (entity_ids.empty()) {
+            span.result("empty");
+            return std::vector<std::uint64_t>{};
+        }
+        std::string sql{"WITH requested(ordinal,entity_id) AS (VALUES "};
+        std::vector<std::string> parameters;
+        parameters.reserve(entity_ids.size() + 2U);
+        for (std::size_t index = 0U; index < entity_ids.size(); ++index) {
+            const auto& entity_id = entity_ids[index];
+            if (entity_id.empty() || entity_id.size() > 4096U) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Entity timestamp batch contains an identity outside its supported bounds");
+                span.fail(error, "validate_identity");
+                return std::unexpected(error);
+            }
+            if (index != 0U)
+                sql.push_back(',');
+            sql += "(" + std::to_string(index) + ",?)";
+            parameters.push_back(entity_id);
+        }
+        sql += ") SELECT COALESCE((SELECT created_key FROM event_history WHERE project_id=? AND aggregate_kind=? "
+                "AND aggregate_id=requested.entity_id ORDER BY sequence_key DESC LIMIT 1),'0') "
+                "FROM requested ORDER BY ordinal;";
+        parameters.push_back(project_.value());
+        parameters.emplace_back(aggregate_kind);
+        const auto rows = connection_->query_text_rows(sql, parameters);
+        if (!rows) {
+            span.fail(rows.error(), "select_timestamps");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() != entity_ids.size() ||
+            std::ranges::any_of(*rows, [](const auto& row) { return row.size() != 1U; })) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Entity timestamp batch returned an invalid result shape");
+            span.fail(error, "validate_result");
+            return std::unexpected(error);
+        }
+        std::vector<std::uint64_t> timestamps;
+        timestamps.reserve(rows->size());
+        for (const auto& row : *rows) {
+            std::uint64_t parsed{};
+            const auto& text = row.front();
+            const auto [end, parse_error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+            if (parse_error != std::errc{} || end != text.data() + text.size()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Entity timestamp index contains an invalid value in a batch result");
+                span.fail(error, "decode_timestamp");
+                return std::unexpected(error);
+            }
+            timestamps.push_back(parsed);
+        }
+        span.attribute("recode.storage.sqlite.batch.returned_count", static_cast<std::int64_t>(timestamps.size()));
+        span.result("timestamps_loaded");
+        return timestamps;
     }
 
 private:

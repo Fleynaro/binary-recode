@@ -22,6 +22,25 @@ export namespace recode::core::contracts {
 /// Maximum number of distinct type identities accepted by one generated-file dependency lookup.
 inline constexpr std::size_t maximum_project_model_type_file_path_lookup_count{4096U};
 
+/// Maximum number of function identities a caller may resolve in one bounded metadata request.
+inline constexpr std::size_t maximum_function_identity_metadata_batch_size{500U};
+
+/// Maximum number of entity identities accepted by one batched last-modified lookup.
+inline constexpr std::size_t maximum_entity_last_modified_batch_size{500U};
+
+/// Maximum number of authoritative event payloads retained while resolving function metadata.
+inline constexpr std::size_t function_identity_metadata_read_batch_size{64U};
+
+/// Carries only the function fields needed for identity-based navigation and list displays.
+struct FunctionIdentityMetadata final {
+    /// Stable project identity used to correlate the metadata with its request.
+    EntityId identity;
+    /// Current display name.
+    std::string name;
+    /// Function entry used by Listing navigation.
+    Address entry;
+};
+
 /// Selects one exact canonical row or scoped query family that an analyzer can observe in the project model.
 enum class ProjectModelPartitionKind : std::uint8_t {
     /// One deterministic function selection returned by `IProjectQuery::function_at` for its exact entry address.
@@ -1190,6 +1209,24 @@ public:
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] virtual std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const = 0;
 
+    /// Returns latest persisted timestamps for a bounded ordered set of one aggregate kind.
+    /// @param entity_ids Entity identities in the order expected in the result.
+    /// @param aggregate_kind Stable project-event kind used to seek the target index.
+    /// @return One timestamp per input identity, with zero for identities without durable history.
+    [[nodiscard]] virtual Result<std::vector<std::uint64_t>>
+    last_modified_at_batch(std::span<const std::string> entity_ids, std::string_view aggregate_kind) const {
+        if (entity_ids.size() > maximum_entity_last_modified_batch_size || aggregate_kind.empty() ||
+            aggregate_kind.size() > 64U)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Project-model last-modified batch is outside its supported identity or aggregate-kind limits"));
+        std::vector<std::uint64_t> timestamps;
+        timestamps.reserve(entity_ids.size());
+        for (const auto& entity_id : entity_ids)
+            timestamps.push_back(last_modified_at(entity_id).value_or(0U));
+        return timestamps;
+    }
+
     /// Returns one instruction at an exact address.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] virtual std::optional<Instruction> instruction_at(Address address) const = 0;
@@ -1285,6 +1322,35 @@ public:
         static_cast<void>(entity_id);
         return std::unexpected(Error::make(DiagnosticCode::unsupported,
                                            "This project query provider cannot resolve functions by identity"));
+    }
+
+    /// Resolves a bounded set of function identities into navigation metadata without retaining function bodies.
+    /// @param entity_ids Stable identities selected by a bounded caller page; repeated identities are collapsed.
+    /// @return Existing functions in stable identity order, or an argument/storage diagnostic.
+    [[nodiscard]] virtual Result<std::vector<FunctionIdentityMetadata>>
+    function_metadata_by_identity(std::span<const std::string> entity_ids) const {
+        if (entity_ids.size() > maximum_function_identity_metadata_batch_size)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function metadata request exceeds its 500-identity limit"));
+        std::unordered_set<std::string> seen;
+        seen.reserve(entity_ids.size());
+        std::vector<FunctionIdentityMetadata> result;
+        result.reserve(entity_ids.size());
+        for (const auto& entity_id : entity_ids) {
+            if (entity_id.empty())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Function metadata request contains an empty identity"));
+            if (!seen.insert(entity_id).second)
+                continue;
+            const auto function = function_by_identity(entity_id);
+            if (!function)
+                return std::unexpected(function.error());
+            if (function->has_value())
+                result.push_back(FunctionIdentityMetadata{function->value().key.entity, function->value().name,
+                                                          function->value().key.entry});
+        }
+        std::ranges::sort(result, {}, [](const auto& metadata) { return metadata.identity.value(); });
+        return result;
     }
 
     /// Returns the function containing an address, if known.

@@ -18,6 +18,7 @@ import recode.runtime.rpc.transport;
 import recode.runtime.rpc.high_pcode_simplifier;
 import recode.runtime.rpc.service.runtime_patch;
 import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.service.source.generated_source_repository;
 import recode.runtime.rpc.tests.pdb_symbol_resolver;
 import recode.core;
 import recode.core.debugger;
@@ -321,14 +322,34 @@ TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePa
     std::ifstream type_input(type_file->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(type_input) << "Unable to read generated custom type header";
     const std::string type_source((std::istreambuf_iterator<char>(type_input)), std::istreambuf_iterator<char>());
+    type_input.close();
     EXPECT_NE(type_source.find("#include \"types/primitives.h\""), std::string::npos) << type_source;
 
     std::ifstream function_input(function_header->at("absolutePath").string(), std::ios::binary);
     ASSERT_TRUE(function_input) << "Unable to read generated function header";
     const std::string function_source((std::istreambuf_iterator<char>(function_input)),
                                       std::istreambuf_iterator<char>());
+    function_input.close();
     EXPECT_NE(function_source.find("#include \"types/rpc-rooted.h\""), std::string::npos) << function_source;
     EXPECT_EQ(function_source.find("../"), std::string::npos) << function_source;
+
+    JsonValue repeated_tree;
+    repeated_tree = service().handle("source/tree", object({}));
+    const auto type_header_paths = [](const JsonValue& tree) {
+        std::vector<std::string> paths;
+        for (const auto& file : tree.at("files").array())
+            if (file.at("kind").string() == "type-header")
+                paths.push_back(file.at("fileId").string() + ":" + file.at("relativePath").string());
+        return paths;
+    };
+    EXPECT_EQ(type_header_paths(repeated_tree), type_header_paths(source_tree));
+
+    const std::filesystem::path cached_type_header{type_file->at("absolutePath").string()};
+    ASSERT_TRUE(recode::runtime::rpc::service::source::GeneratedSourceRepository::remove_generated_file(
+        cached_type_header));
+    static_cast<void>(service().handle("source/tree", object({})));
+    EXPECT_TRUE(std::filesystem::is_regular_file(cached_type_header))
+        << "A missing generated type header should be restored during tree publication";
 }
 
 /// Verifies generated headers map parameter names for rename and type-change actions as well as importing primitive

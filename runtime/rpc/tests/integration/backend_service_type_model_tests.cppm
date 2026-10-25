@@ -24,11 +24,14 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.observability.telemetry;
 import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+namespace telemetry = recode::observability::telemetry;
+
 /// Verifies all editable type families, complete details, stale revisions, impact, and deletion dependencies.
 TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -113,8 +116,30 @@ TEST_F(BackendServiceIntegrationTest, DataTypeFamiliesCrudAndImpact) {
                                 [](const auto& value) { return value.string(); }),
               impact.at("affectedTypeIds").array().end());
 
-    const auto types = service().handle("types/get", object({}));
+    JsonValue types{JsonValue::Array{}};
+    std::size_t type_timestamp_batch_count{};
+    std::size_t type_snapshot_count{};
+    std::size_t individual_type_event_read_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        types = service().handle("types/get", object({}));
+        type_timestamp_batch_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_entity_query.last_modified_at_batch";
+        });
+        type_snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "storage.sqlite_projection.query_snapshot";
+        });
+        individual_type_event_read_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+            return span.name == "event_store.read_event";
+        });
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
     EXPECT_FALSE(types.array().empty());
+    EXPECT_EQ(type_timestamp_batch_count,
+              (types.array().size() + core::contracts::maximum_entity_last_modified_batch_size - 1U) /
+                  core::contracts::maximum_entity_last_modified_batch_size);
+    EXPECT_EQ(type_snapshot_count, 1U);
+    EXPECT_EQ(individual_type_event_read_count, 0U);
     EXPECT_EQ(find_type_summary(types, "type.rpc.struct").at("name").string(), "RpcStructRenamed");
     expect_rpc_error([&] { return service().handle("type/delete", object({{"typeId", "type.rpc.struct"}})); }, -32602,
                      "dependents");
