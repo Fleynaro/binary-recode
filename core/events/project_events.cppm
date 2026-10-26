@@ -7,6 +7,7 @@ import std;
 import recode.core.binary;
 import recode.core.events.event;
 import recode.core.events.schema_registry;
+import recode.core.digest;
 import recode.core.identifiers;
 
 export namespace recode::core::events {
@@ -31,6 +32,15 @@ inline constexpr std::uint32_t project_inputs_event_schema_version{event_schema_
 /// @param correlation Correlation identity used to associate this request with its result.
 [[nodiscard]] inline EventDraft project_inputs_changed(const ProjectId& project, const BinaryArtifact& artifact,
                                                        const CorrelationId& correlation) {
+    auto payload = encode_fields({{"artifact", artifact.id.value()},
+                                  {"name", artifact.display_name},
+                                  {"format", artifact.format},
+                                  {"locator", artifact.locator},
+                                  {"sha256", artifact.sha256},
+                                  {"size", std::to_string(artifact.byte_size)}});
+    // The event contains reproducibility metadata as well as the binary digest. A path/name change is a distinct
+    // input-manifest update even when the PE bytes are identical, so idempotency must cover the complete payload.
+    const auto idempotency_key = "inputs-v2-" + sha256_digest_hex(payload);
     return EventDraft{project,
                       "project",
                       project.value(),
@@ -39,13 +49,8 @@ inline constexpr std::uint32_t project_inputs_event_schema_version{event_schema_
                       correlation,
                       std::nullopt,
                       "pe_loader",
-                      "inputs-" + artifact.sha256,
-                      encode_fields({{"artifact", artifact.id.value()},
-                                     {"name", artifact.display_name},
-                                     {"format", artifact.format},
-                                     {"locator", artifact.locator},
-                                     {"sha256", artifact.sha256},
-                                     {"size", std::to_string(artifact.byte_size)}})};
+                      idempotency_key,
+                      std::move(payload)};
 }
 
 } // namespace recode::core::events

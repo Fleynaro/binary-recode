@@ -179,6 +179,46 @@ public:
         return model_query::SoftwareModelQuery::checkpoint(query_context());
     }
 
+    /// Adopts a verified SQLite checkpoint as the live read head without rebuilding duplicate project-wide RAM maps.
+    /// @param checkpoint Exact durable checkpoint already validated against the authoritative log and object manifest.
+    /// @return True when this SQLite-backed projection can serve reads directly from the durable entity tables.
+    [[nodiscard]] core::Result<bool>
+    restore_verified_checkpoint(const core::contracts::ProjectionCheckpoint& checkpoint) override {
+        telemetry::Span span{"projection.restore_verified_checkpoint", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "projections"};
+        if (checkpoint.project != project_) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "A durable projection checkpoint belongs to another project");
+            span.fail(error, "validate_project_identity");
+            return std::unexpected(error);
+        }
+        // Detached test models have no durable entity reader and must retain their event-replay behavior.
+        if (!reference_store_) {
+            span.result("durable_reader_unavailable");
+            return false;
+        }
+        std::unique_lock lock{mutex_};
+        if (revision_ == checkpoint.revision && last_event_id_ == checkpoint.last_event_id) {
+            span.attribute("recode.projection.restore.reused_current_memory_head", true);
+            span.result("already_current");
+            return true;
+        }
+        const bool has_materialized_rows =
+            !instructions_.empty() || !instruction_sequences_.empty() || !instruction_override_addresses_.empty() ||
+            !listing_chunk_scopes_.empty() || !functions_.empty() || !data_objects_.empty() || !regions_.empty() ||
+            !symbols_.empty() || !types_.empty() || !type_files_.empty() || !last_modified_at_.empty();
+        if (revision_.value != 0U || last_event_id_ || has_materialized_rows) {
+            span.result("in_memory_state_requires_replay");
+            return false;
+        }
+        revision_ = checkpoint.revision;
+        last_event_id_ = checkpoint.last_event_id;
+        span.attribute("recode.projection.restore.revision", static_cast<std::int64_t>(checkpoint.revision.value));
+        span.attribute("recode.projection.restore.project_wide_rows_loaded", false);
+        span.result("restored_from_sqlite_checkpoint");
+        return true;
+    }
+
     /// Clears all current rows and applies history in sequence order.
     /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] core::Result<void> rebuild(std::span<const core::events::EventEnvelope> events) override {

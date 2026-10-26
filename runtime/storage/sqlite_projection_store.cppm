@@ -202,6 +202,7 @@ public:
             "CREATE TABLE IF NOT EXISTS event_history_fts_v2_keys(project_id TEXT NOT NULL,event_id TEXT NOT NULL,"
             "PRIMARY KEY(project_id,event_id));"
             "CREATE TABLE IF NOT EXISTS project_metadata(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS projection_runtime_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS instructions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, address "
             "INTEGER NOT NULL, length INTEGER NOT NULL, mnemonic TEXT NOT NULL, assembly TEXT NOT NULL, bytes TEXT "
             "NOT NULL, instruction_mask TEXT NOT NULL, flow_kind INTEGER NOT NULL, flow_fallthrough INTEGER NOT NULL, "
@@ -377,15 +378,44 @@ public:
                 search_index_rebuilt = true;
             }
         }
-        // FTS5 does not index its UNINDEXED identity columns. Mirror existing identities into a B-tree so writes can
-        // test idempotency without scanning the entire virtual table once for every event.
-        const auto indexed_keys = connection_->execute(
-            "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) "
-            "SELECT project_id,event_id FROM event_history_fts_v2;");
-        if (!indexed_keys) {
-            span.attribute("recode.storage.sqlite.failure_stage", "backfill_search_index_keys");
-            span.fail(indexed_keys.error(), "backfill_search_index_keys");
-            return std::unexpected(indexed_keys.error());
+        // FTS5 does not index its UNINDEXED identity columns. Backfill their B-tree once; normal writes maintain both
+        // indexes together, so an up-to-date projection must not rescan all history on every open.
+        const auto search_keys_marker = connection_->query_text_rows(
+            "SELECT value FROM projection_runtime_metadata WHERE key='event_history_fts_v2_keys_v1' LIMIT 1;", {});
+        if (!search_keys_marker) {
+            span.attribute("recode.storage.sqlite.failure_stage", "inspect_search_index_keys");
+            span.fail(search_keys_marker.error(), "inspect_search_index_keys");
+            return std::unexpected(search_keys_marker.error());
+        }
+        if (search_keys_marker->size() > 1U ||
+            (!search_keys_marker->empty() &&
+             (search_keys_marker->front().size() != 1U || search_keys_marker->front().front() != "complete"))) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite search-index backfill metadata is malformed");
+            span.attribute("recode.storage.sqlite.failure_stage", "validate_search_index_keys");
+            span.fail(error, "validate_search_index_keys");
+            return std::unexpected(error);
+        }
+        bool search_keys_backfilled{};
+        if (search_keys_marker->empty()) {
+            const auto indexed_keys = connection_->execute(
+                "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) "
+                "SELECT project_id,event_id FROM event_history_fts_v2;");
+            if (!indexed_keys) {
+                span.attribute("recode.storage.sqlite.failure_stage", "backfill_search_index_keys");
+                span.fail(indexed_keys.error(), "backfill_search_index_keys");
+                return std::unexpected(indexed_keys.error());
+            }
+            const auto recorded = connection_->execute(
+                "INSERT INTO projection_runtime_metadata(key,value) "
+                "VALUES('event_history_fts_v2_keys_v1','complete') "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value;");
+            if (!recorded) {
+                span.attribute("recode.storage.sqlite.failure_stage", "record_search_index_keys_backfill");
+                span.fail(recorded.error(), "record_search_index_keys_backfill");
+                return std::unexpected(recorded.error());
+            }
+            search_keys_backfilled = true;
         }
         if (const auto versioned = connection_->execute(
                 "PRAGMA user_version=" + std::to_string(format_versions::sqlite_projection_schema) + ";");
@@ -403,6 +433,7 @@ public:
             return std::unexpected(metadata.error());
         }
         span.attribute("recode.storage.sqlite.search_index_rebuilt", search_index_rebuilt);
+        span.attribute("recode.storage.sqlite.search_keys_backfilled", search_keys_backfilled);
         span.result("opened");
         return {};
     }
@@ -2593,9 +2624,11 @@ public:
         return std::optional<core::contracts::ProjectionCheckpoint>{std::move(checkpoint)};
     }
 
-    /// Confirms this checkpoint uses active reducers and exactly matches verified current listing objects.
+    /// Confirms this checkpoint uses active reducers and matches the current listing-object manifest metadata.
+    /// Object payloads are content-addressed and checked by ObjectStore when a listing query reads them. Verifying
+    /// every immutable pack here would decompress the entire listing store on each project open.
     /// @param checkpoint Persisted metadata selected by checkpoint_state.
-    /// @return True only when versions and all active immutable object references agree; false selects a rebuild.
+    /// @return True when versions and the active manifest identity agree; false selects a rebuild.
     [[nodiscard]] core::Result<bool> checkpoint_state_is_current(
         const core::contracts::ProjectionCheckpoint& checkpoint) const override {
         if (!connection_ || !project_)
@@ -2604,7 +2637,9 @@ public:
         if (checkpoint.project != *project_ || checkpoint.schema_version != format_versions::sqlite_projection_schema ||
             checkpoint.resolver_version != format_versions::sqlite_projection_resolver)
             return false;
-        const auto manifest_identity = current_object_manifest_identity(true);
+        // Verify the SQLite scope-to-object manifest without touching object payload bytes. SQLite commits the active
+        // manifest and its checkpoint atomically; ObjectStore performs segment checksums when each chunk is read.
+        const auto manifest_identity = current_object_manifest_identity(false);
         if (!manifest_identity)
             return std::unexpected(manifest_identity.error());
         return *manifest_identity == checkpoint.object_manifest_identity;

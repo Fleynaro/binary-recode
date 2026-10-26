@@ -1436,6 +1436,17 @@ private:
         std::size_t batch_frame_count{};
         std::size_t retained_payload_count{};
         std::uint64_t retained_payload_bytes{};
+        std::size_t retained_payload_verified_count{};
+        std::size_t retained_payload_verification_batch_count{};
+        std::size_t retained_payload_verification_max_workers{};
+        std::vector<core::events::RetainedPayloadRef> pending_retained_payloads;
+        std::uint64_t pending_retained_payload_bytes{};
+        std::optional<core::Error> retained_payload_verification_error;
+        constexpr std::uint64_t retained_payload_verification_memory_budget_bytes{
+            storage::maximum_retained_payload_bytes};
+        constexpr std::size_t maximum_retained_payload_verification_batch_count{128U};
+        constexpr std::size_t maximum_retained_payload_verification_workers{4U};
+        pending_retained_payloads.reserve(maximum_retained_payload_verification_batch_count);
         std::size_t idempotency_index_candidates_examined{};
         std::size_t idempotency_hash_collisions{};
         const auto fail_recovery = [&](std::string_view stage, std::uint64_t offset,
@@ -1520,6 +1531,90 @@ private:
                                                        static_cast<std::int64_t>(event_count_)}});
             return {};
         };
+        const auto verify_retained_payload_batch = [&]() -> core::Result<void> {
+            if (pending_retained_payloads.empty())
+                return {};
+            telemetry::Span verify_span{"event_store.recover.verify_retained_payload_batch",
+                                        telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                        "event_store"};
+            const auto reported_concurrency = std::thread::hardware_concurrency();
+            const auto hardware_concurrency = static_cast<std::size_t>(reported_concurrency == 0U ? 4U
+                                                                                                  : reported_concurrency);
+            const auto worker_count = std::min({pending_retained_payloads.size(),
+                                                maximum_retained_payload_verification_workers,
+                                                hardware_concurrency});
+            verify_span.attribute("recode.storage.retained_payload.verification.batch_count",
+                                  static_cast<std::int64_t>(pending_retained_payloads.size()));
+            verify_span.attribute("recode.storage.retained_payload.verification.batch_bytes",
+                                  static_cast<std::int64_t>(pending_retained_payload_bytes));
+            verify_span.attribute("recode.storage.retained_payload.verification.worker_count",
+                                  static_cast<std::int64_t>(worker_count));
+            verify_span.attribute("recode.storage.retained_payload.verification.memory_budget_bytes",
+                                  static_cast<std::int64_t>(retained_payload_verification_memory_budget_bytes));
+
+            const auto operation_id = telemetry::current_operation_id();
+            const auto operation_context = telemetry::capture_context(operation_id);
+            std::mutex verification_mutex;
+            std::condition_variable verification_ready;
+            std::size_t next_reference{};
+            std::uint64_t in_flight_bytes{};
+            std::optional<core::Error> verification_error;
+            const auto verify_worker = [&] {
+                telemetry::ContextScope context{operation_context};
+                while (true) {
+                    std::size_t reference_index{};
+                    {
+                        std::unique_lock lock{verification_mutex};
+                        verification_ready.wait(lock, [&] {
+                            return verification_error.has_value() || next_reference >= pending_retained_payloads.size() ||
+                                   in_flight_bytes == 0U ||
+                                   pending_retained_payloads[next_reference].byte_length <=
+                                       retained_payload_verification_memory_budget_bytes - in_flight_bytes;
+                        });
+                        if (verification_error || next_reference >= pending_retained_payloads.size())
+                            return;
+                        reference_index = next_reference++;
+                        in_flight_bytes += pending_retained_payloads[reference_index].byte_length;
+                    }
+
+                    std::optional<core::Error> read_error;
+                    {
+                        const auto payload = blob_store_->read(pending_retained_payloads[reference_index], operation_id);
+                        if (!payload)
+                            read_error = payload.error();
+                    }
+                    {
+                        const std::scoped_lock lock{verification_mutex};
+                        in_flight_bytes -= pending_retained_payloads[reference_index].byte_length;
+                        if (read_error && !verification_error)
+                            verification_error = std::move(read_error);
+                    }
+                    verification_ready.notify_all();
+                }
+            };
+
+            std::vector<std::jthread> verification_workers;
+            verification_workers.reserve(worker_count);
+            for (std::size_t worker_index{}; worker_index < worker_count; ++worker_index)
+                verification_workers.emplace_back(verify_worker);
+            for (auto& worker : verification_workers)
+                worker.join();
+
+            if (verification_error) {
+                verify_span.fail(*verification_error, "verify_retained_payload_integrity");
+                return std::unexpected(*verification_error);
+            }
+            retained_payload_verified_count += pending_retained_payloads.size();
+            ++retained_payload_verification_batch_count;
+            retained_payload_verification_max_workers =
+                std::max(retained_payload_verification_max_workers, worker_count);
+            verify_span.attribute("recode.storage.retained_payload.verification.verified_count",
+                                  static_cast<std::int64_t>(pending_retained_payloads.size()));
+            pending_retained_payloads.clear();
+            pending_retained_payload_bytes = 0U;
+            verify_span.result("verified");
+            return {};
+        };
         std::uint64_t offset{};
         while (offset < log_size) {
             const auto frame_start = offset;
@@ -1570,11 +1665,28 @@ private:
             const auto consume = [&](core::events::EventEnvelope event,
                                      const EventLocation& location) -> core::Result<void> {
                 if (event.payload_reference) {
+                    const auto& reference = *event.payload_reference;
+                    if (!pending_retained_payloads.empty() &&
+                        (pending_retained_payloads.size() >= maximum_retained_payload_verification_batch_count ||
+                         reference.byte_length >
+                             retained_payload_verification_memory_budget_bytes - pending_retained_payload_bytes)) {
+                        if (const auto verified = verify_retained_payload_batch(); !verified) {
+                            retained_payload_verification_error = verified.error();
+                            return std::unexpected(verified.error());
+                        }
+                    }
                     ++retained_payload_count;
-                    retained_payload_bytes += event.payload_reference->byte_length;
+                    retained_payload_bytes += reference.byte_length;
+                    pending_retained_payload_bytes += reference.byte_length;
+                    pending_retained_payloads.push_back(reference);
+                    if (pending_retained_payloads.size() >= maximum_retained_payload_verification_batch_count ||
+                        pending_retained_payload_bytes >= retained_payload_verification_memory_budget_bytes) {
+                        if (const auto verified = verify_retained_payload_batch(); !verified) {
+                            retained_payload_verification_error = verified.error();
+                            return std::unexpected(verified.error());
+                        }
+                    }
                 }
-                if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
-                    return std::unexpected(hydrated.error());
                 if (const auto sequence = validate_next_event(event); !sequence)
                     return std::unexpected(sequence.error());
                 if (frame.event_count == 0U)
@@ -1601,8 +1713,12 @@ private:
                 return {};
             };
             const auto decoded = decode_frame_events(input, frame, consume);
-            if (!decoded)
+            if (!decoded) {
+                if (retained_payload_verification_error)
+                    return fail_recovery("retained_payload_integrity", frame_start,
+                                         *retained_payload_verification_error);
                 return fail_recovery("batch_decode", frame_start, decoded.error());
+            }
             if (frame.event_count == 0U)
                 return fail_recovery("empty_frame", frame_start,
                                      core::Error::make(core::DiagnosticCode::event_corrupt,
@@ -1612,6 +1728,17 @@ private:
             ++frame_count;
             ++batch_frame_count;
         }
+
+        if (const auto verified = verify_retained_payload_batch(); !verified)
+            return fail_recovery("retained_payload_integrity", log_size, verified.error());
+        span.attribute("recode.event_store.recovery.retained_payload_verified_count",
+                       static_cast<std::int64_t>(retained_payload_verified_count));
+        span.attribute("recode.event_store.recovery.retained_payload_verification_batch_count",
+                       static_cast<std::int64_t>(retained_payload_verification_batch_count));
+        span.attribute("recode.event_store.recovery.retained_payload_verification_max_workers",
+                       static_cast<std::int64_t>(retained_payload_verification_max_workers));
+        span.attribute("recode.event_store.recovery.retained_payload_verification_memory_budget_bytes",
+                       static_cast<std::int64_t>(retained_payload_verification_memory_budget_bytes));
         const auto last_sequence = last_global_sequence_;
         span.attribute("recode.event_store.recovery.frame_count", static_cast<std::int64_t>(frame_count));
         span.attribute("recode.event_store.recovery.batch_frame_count",

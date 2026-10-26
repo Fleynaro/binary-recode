@@ -496,6 +496,47 @@ private:
             span.result("cancelled_before_materialization");
             return std::unexpected(cancelled());
         }
+        if (checkpoint_is_current && checkpoint->revision.value == head->value) {
+            auto restored = projection_->restore_verified_checkpoint(*checkpoint);
+            if (!restored) {
+                span.attribute("recode.projection.recovery.failure_stage", "restore_verified_checkpoint");
+                span.fail(restored.error(), "restore_verified_checkpoint");
+                return std::unexpected(restored.error());
+            }
+            if (*restored) {
+                const auto durable_head = projection_store_->checkpoint(project);
+                if (!durable_head || durable_head->value != head->value) {
+                    const auto error = durable_head
+                                           ? core::Error::make(
+                                                 core::DiagnosticCode::projection_failure,
+                                                 "Durable SQLite projection checkpoint changed during restoration")
+                                           : durable_head.error();
+                    span.fail(error, "validate_restored_checkpoint");
+                    return std::unexpected(error);
+                }
+                ProjectionRecoverySummary summary;
+                summary.strategy = ProjectionRecoveryStrategy::verified_projection;
+                summary.final_revision = *head;
+                span.attribute("recode.projection.recovery.events_read_for_memory", std::int64_t{0});
+                span.attribute("recode.projection.recovery.events_persisted_to_sqlite", std::int64_t{0});
+                span.attribute("recode.projection.recovery.batch_count", std::int64_t{0});
+                span.attribute("recode.projection.recovery.fast_path", true);
+                span.attribute("recode.project.revision.checkpoint_after",
+                               static_cast<std::int64_t>(summary.final_revision.value));
+                span.result("verified_projection_restored_without_history_replay");
+                telemetry::log(
+                    telemetry::Severity::info, "projections",
+                    "Project read model restored from the verified SQLite checkpoint without replaying history",
+                    std::array{telemetry::Field{"recode.project.id", project.value()},
+                               telemetry::Field{"recode.projection.recovery.strategy",
+                                                std::string{"verified_projection"}},
+                               telemetry::Field{"recode.projection.recovery.events_read_for_memory", std::int64_t{0}},
+                               telemetry::Field{"recode.projection.recovery.fast_path", true},
+                               telemetry::Field{"recode.project.revision.checkpoint_after",
+                                                static_cast<std::int64_t>(summary.final_revision.value)}});
+                return summary;
+            }
+        }
         if (!checkpoint_is_current) {
             const auto reset = projection_store_->reset_for_rebuild(project);
             if (!reset) {

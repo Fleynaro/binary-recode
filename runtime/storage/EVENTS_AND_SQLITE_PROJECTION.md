@@ -87,7 +87,7 @@ Before append, an event is an EventDraft. After append, it is an EventEnvelope w
 
 Most built-in payloads use a deterministic compact key=value; encoding. Backslash, semicolon, and equals signs inside values are escaped. Lists and nested structures use indexed keys such as field.0.name or block.1.range.0.start. AnalyzerReferenceSet uses the same low-level field encoding but has its own schema validation and row/byte limits. The event-log envelope is separately encoded as length-delimited binary fields; it does not serialize C++ object layout.
 
-Large payloads may be referenced by SHA-256 in the log while the bytes live in an immutable retained-blob store. The payload is read and verified before reduction. SQLite event_history stores only bounded search and presentation metadata. An inspector resolves a selected event by stable event ID through the event log's recovered local identity index, verifies its containing frame and retained payload, and returns the complete canonical payload; no physical offset is persisted in SQLite. Only the decoded field sample remains bounded.
+Large payloads may be referenced by SHA-256 in the log while the bytes live in an immutable retained-blob store. Recovery verifies every committed reference before the event store opens. It batches at most 128 references at a time, dispatches at most four concurrent readers, and caps their combined payload buffers at 64 MiB (the maximum size of one retained payload); each returned buffer is released as soon as its digest check finishes. Read-only blob verification uses independent file handles and can overlap safely because published payload objects are immutable. SQLite event_history stores only bounded search and presentation metadata. An inspector resolves a selected event by stable event ID through the event log's recovered local identity index, verifies its containing frame and retained payload, and returns the complete canonical payload; no physical offset is persisted in SQLite. Only the decoded field sample remains bounded.
 
 correlation_id connects an event to its request or run. causation_id optionally identifies an earlier cause; they are distinct. operation_id is optional in event history: the presenter reads it from a payload field when a writer supplies one. It is not automatically the same as correlation_id.
 
@@ -215,6 +215,7 @@ The tables have different roles: envelope/audit tables support recovery and even
 | projection_checkpoint | PK project_id; sequence | SQLite projection sequence. Upsert takes the maximum old/new sequence |
 | applied_events | PK event_id; sequence; event_type | Records application of each envelope ID and its order/type |
 | project_metadata | PK project_id; state | Project bootstrap row; open() creates state=ready independently of ProjectCreated |
+| projection_runtime_metadata | PK key; value | Small idempotent markers for one-time repair/backfill of disposable projection accelerators |
 
 applied_events records application, not payload. event_history stores searchable summary metadata without payload bytes. Event details are resolved on demand from the authoritative event log by stable event identity.
 
@@ -269,7 +270,7 @@ event_history has one card per (project_id,event_id). Its columns are project_id
 
 The event_history_recent, event_history_kind_recent, event_history_source_recent, event_history_target_recent, and event_history_operation_recent B-tree indexes support newest-first pages and exact filters. sequence_key and created_key are zero-padded decimal text, preserving exact unsigned 64-bit ordering without relying on signed SQLite INTEGER range.
 
-event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text.
+event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text. A projection_runtime_metadata marker makes the key-table backfill idempotent across crashes and prevents reopening an already indexed history from scanning the full FTS table again; ordinary event writes maintain the key table with each FTS row.
 
 data_type_search_fts is a separate FTS5 trigram index because event-history search text intentionally omits nested type-field names and should not dictate current-catalog search semantics. Its rowids match data_type_search_documents rowids. Both the document rows and FTS entries are replaceable projections rebuilt from authoritative current type events.
 

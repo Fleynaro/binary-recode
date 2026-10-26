@@ -72,6 +72,17 @@ public:
     /// Returns the last event sequence applied to the projection.
     [[nodiscard]] virtual Revision checkpoint() const = 0;
 
+    /// Restores a queryable projection from an already verified durable checkpoint without replaying its full history.
+    /// @param checkpoint Exact checkpoint whose schema, event-log prefix, and objects were verified by the store.
+    /// @return True when this implementation can serve its reads from the durable projection, false when it must
+    ///         rebuild its own state from history.
+    /// The default preserves in-memory-only projection behavior. Durable implementations may restore only the small
+    /// checkpoint cursor and query current rows directly from their persistent store.
+    [[nodiscard]] virtual Result<bool> restore_verified_checkpoint(const ProjectionCheckpoint& checkpoint) {
+        static_cast<void>(checkpoint);
+        return false;
+    }
+
     /// Rebuilds the projection from an empty state and supplied history.
     /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] virtual Result<void> rebuild(std::span<const events::EventEnvelope> events) = 0;
@@ -144,9 +155,11 @@ public:
     [[nodiscard]] virtual Result<std::optional<ProjectionCheckpoint>>
     checkpoint_state(const ProjectId& project) const = 0;
 
-    /// Verifies active schema/resolver versions, current object references, and object contents for a checkpoint.
+    /// Verifies active schema/resolver versions and that the checkpoint's object manifest matches current projection
+    /// metadata. Immutable object contents are validated when a query reads their requested ranges, not by scanning
+    /// every object during project startup.
     /// @param checkpoint Persisted metadata to compare with this store's current materialized object manifest.
-    /// @return True only when all version and object-integrity conditions match; false selects a safe rebuild.
+    /// @return True only when the checkpoint and active projection metadata match; false selects a safe rebuild.
     [[nodiscard]] virtual Result<bool>
     checkpoint_state_is_current(const ProjectionCheckpoint& checkpoint) const = 0;
 

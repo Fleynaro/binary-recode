@@ -297,6 +297,85 @@ TEST(RuntimeInfrastructureTest, ListingStateChangesAllowDistinctSnapshotsForSame
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies the history-FTS identity index is backfilled once and skipped on subsequent projection opens.
+TEST(RuntimeInfrastructureTest, ProjectionOpenBackfillsSearchIdentityKeysOnlyOnce) {
+    const auto directory = temporary_project_path("projection-search-key-backfill");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"projection-search-key-backfill-project"};
+
+    {
+        storage::SqliteProjectionStore initial_store{database_path};
+        ASSERT_TRUE(initial_store.open(project));
+    }
+    {
+        const auto seed = storage::SqliteConnection::open(database_path);
+        ASSERT_TRUE(seed);
+        ASSERT_TRUE((*seed)->execute(
+            "INSERT INTO event_history(project_id,event_id,sequence_key,created_key,aggregate_kind,aggregate_id,"
+            "event_type,schema_version,correlation_id,causation_id,source_service,idempotency_key,payload_length,"
+            "checksum,search_text,title,summary,description,operation_id) VALUES("
+            "'projection-search-key-backfill-project','event-1','00000000000000000001','00000000000000000001',"
+            "'project','projection-search-key-backfill-project','ProjectCreated','1','correlation','','test',"
+            "'project-created','0','0','indexed phrase','Project','Created','', 'operation');"
+            "INSERT INTO event_history_fts_v2(project_id,event_id,search_text) VALUES("
+            "'projection-search-key-backfill-project','event-1','indexed phrase');"
+            "DELETE FROM event_history_fts_v2_keys;"
+            "DELETE FROM projection_runtime_metadata WHERE key='event_history_fts_v2_keys_v1';"));
+    }
+
+    bool backfill_reported{};
+    {
+        telemetry::SpanCaptureScope captured_backfill;
+        storage::SqliteProjectionStore legacy_store{database_path};
+        ASSERT_TRUE(legacy_store.open(project));
+        const auto open_span = std::ranges::find(captured_backfill.spans(), "storage.sqlite_projection.open",
+                                                 &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(open_span, captured_backfill.spans().end());
+        const auto backfill_attribute = std::ranges::find(open_span->attributes,
+                                                          "recode.storage.sqlite.search_keys_backfilled",
+                                                          &telemetry::Field::key);
+        ASSERT_NE(backfill_attribute, open_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(backfill_attribute->value));
+        backfill_reported = std::get<bool>(backfill_attribute->value);
+    }
+    EXPECT_TRUE(backfill_reported);
+
+    {
+        const auto reader = storage::SqliteConnection::open_readonly(database_path);
+        ASSERT_TRUE(reader);
+        const auto indexed_keys = (*reader)->scalar_u64("SELECT COUNT(*) FROM event_history_fts_v2_keys;");
+        ASSERT_TRUE(indexed_keys);
+        EXPECT_EQ(*indexed_keys, 1U);
+        const auto marker = (*reader)->query_text_rows(
+            "SELECT value FROM projection_runtime_metadata WHERE key='event_history_fts_v2_keys_v1';");
+        ASSERT_TRUE(marker);
+        ASSERT_EQ(marker->size(), 1U);
+        ASSERT_EQ(marker->front().size(), 1U);
+        EXPECT_EQ(marker->front().front(), "complete");
+    }
+
+    bool redundant_backfill_reported{true};
+    {
+        telemetry::SpanCaptureScope captured_reopen;
+        storage::SqliteProjectionStore current_store{database_path};
+        ASSERT_TRUE(current_store.open(project));
+        const auto open_span = std::ranges::find(captured_reopen.spans(), "storage.sqlite_projection.open",
+                                                 &telemetry::CapturedSpanRecord::name);
+        ASSERT_NE(open_span, captured_reopen.spans().end());
+        const auto backfill_attribute = std::ranges::find(open_span->attributes,
+                                                          "recode.storage.sqlite.search_keys_backfilled",
+                                                          &telemetry::Field::key);
+        ASSERT_NE(backfill_attribute, open_span->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<bool>(backfill_attribute->value));
+        redundant_backfill_reported = std::get<bool>(backfill_attribute->value);
+    }
+    EXPECT_FALSE(redundant_backfill_reported);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    ASSERT_FALSE(cleanup_error);
+}
+
 /// Verifies typed-data candidates coexist with code and retain facts, tombstones, and complete memory-range identity.
 /// Both projected range endpoints must preserve their address space so listing traversal can validate mapped bytes.
 TEST(RuntimeInfrastructureTest, TypedDataCandidatesPersistPageAndReplayRemovalTombstones) {
@@ -895,6 +974,22 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     ASSERT_TRUE(recovered_coordinator.rebuild(project));
     ASSERT_EQ(recovered_projection->instructions().size(), 1U);
     EXPECT_EQ(recovered_projection->instruction_at(replacement.key.address)->mnemonic, "ret");
+    const auto recovered_checkpoint = recovered_store->checkpoint_state(project);
+    ASSERT_TRUE(recovered_checkpoint);
+    ASSERT_TRUE(*recovered_checkpoint);
+    bool active_listing_manifest_verified_without_payload_scan{};
+    {
+        telemetry::SpanCaptureScope captured_manifest_validation;
+        const auto current = recovered_store->checkpoint_state_is_current(**recovered_checkpoint);
+        ASSERT_TRUE(current);
+        EXPECT_TRUE(*current);
+        active_listing_manifest_verified_without_payload_scan = std::ranges::none_of(
+            captured_manifest_validation.spans(), [](const auto& span) {
+                return span.name == "storage.object_store.verify";
+            });
+    }
+    EXPECT_TRUE(active_listing_manifest_verified_without_payload_scan)
+        << "Checkpoint validation must not decompress every immutable listing object on project open";
     auto recovered_connection = storage::SqliteConnection::open_readonly(directory / "recovered-projection.sqlite");
     ASSERT_TRUE(recovered_connection);
     direct_flow_rows = (*recovered_connection)->scalar_u64(
@@ -2200,7 +2295,20 @@ TEST(RuntimeInfrastructureTest, ProjectionRecoveryReusesCurrentCheckpointAndRepl
     ASSERT_TRUE(current_recovery);
     EXPECT_EQ(current_recovery->strategy, projections::ProjectionRecoveryStrategy::verified_projection);
     EXPECT_EQ(current_recovery->events_persisted_to_sqlite, 0U);
-    EXPECT_EQ(current_recovery->events_read_for_memory, 1U);
+    EXPECT_EQ(current_recovery->events_read_for_memory, 0U);
+
+    // A fresh process has no materialized RAM rows. Its query snapshot must adopt SQLite's verified checkpoint and
+    // resolve current entities directly from the persistent projection instead of replaying all prior events.
+    auto reopened_projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+    auto reopened_coordinator = projections::ProjectionCoordinator{*log, reopened_projection, projection_store, bus};
+    const auto reopened_recovery = reopened_coordinator.recover(project);
+    ASSERT_TRUE(reopened_recovery);
+    EXPECT_EQ(reopened_recovery->strategy, projections::ProjectionRecoveryStrategy::verified_projection);
+    EXPECT_EQ(reopened_recovery->events_read_for_memory, 0U);
+    EXPECT_EQ(reopened_projection->checkpoint(), first_commit->committed_revision);
+    const auto restored_symbol = reopened_projection->symbol_by_identity("fast-open-first");
+    ASSERT_TRUE(restored_symbol);
+    EXPECT_EQ(restored_symbol->name, "First");
     auto history = projection_store->event_history_page(core::events::EventHistoryFilter{.page_size = 16U});
     ASSERT_TRUE(history);
     ASSERT_EQ(history->items.size(), 1U);
