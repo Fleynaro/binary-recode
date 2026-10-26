@@ -7,16 +7,17 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v21-0d4ab612f3c11c4d857bb80522aa08b1b1543a1efee924908691dcd54d377602` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-0d1e4e814eda342be1ddb3c50faf1f9e2a6673d948fd9ed4774c7ea3a49cac67` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 28 / 36 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 8 / 10 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 45 / 8 / 34 / 15 |
+| Relations / fields / type uses / frontiers | 45 / 8 / 34 / 16 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-15f4d4a5b0094ca1...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-387c096f425008f7...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-be1e1fe0d467068f...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-99aad8abaf237516...` |
 | Derived complete image-set identity | `unavailable` |
@@ -388,7 +389,7 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / late_may_target_mutator_B / G0 +0x0 / 4 bytes / operation late_may_target_mutator_B O2 / constant address / original guard C0 `true` | — | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4)))` |
+| field #0 / local observation / late_may_target_mutator_B / G0 +0x0 / 4 bytes / operation late_may_target_mutator_B O2 / constant address / original guard C0 `true` | вЂ” | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4)))` |
 
 ## Typed guard atoms
 
@@ -576,6 +577,7 @@ flowchart LR
 - **static_dispatch_runtime_memory_incomplete** at `late_may_target_driver/O13`: Static image traversal retained its known candidates but could not resolve every target-expression path.
 - **call_target_residual_unknown** at `late_may_target_driver/O13`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `late_may_target_driver/V1` / context C11 / bits [0,64): Callee return binding includes an unresolved target, clobber, or execution path.
+- **unclassified_local_discriminator_guard** at `late_may_target_driver/V24` / G4 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
 - **unknown_memory_endianness** at `late_may_target_driver/O3` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **local_store_not_proven_reaching** at `late_may_target_driver/O7` / G3 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **unknown_call_or_memory_history** at `late_may_target_driver/O20` / G4 / context C4: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

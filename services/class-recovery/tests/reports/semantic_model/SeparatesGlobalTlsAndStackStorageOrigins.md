@@ -7,16 +7,17 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v21-8d644e07f825a630ed661484b6d2f93ea3516e27744f6728fb253c65803bdfe5` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-6b2973082d38585782b763b23c71d4ea12e36de8fc8bbb4367028a9e3b3b1903` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 8 / 28 / 51 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 8 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 57 / 8 / 29 / 4 |
+| Relations / fields / type uses / frontiers | 58 / 8 / 29 / 4 |
 | Source instructions / exact encodings / observed bytes | 26 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -572,6 +573,7 @@ flowchart LR
   O39 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O35| O40
   O39 -->|subobject / delta +56 bytes / address calculation / unspecified to unspecified / c4 / boundary O37| O42
   O63 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c6 / boundary O57| O64
+  O23 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O30
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -633,6 +635,7 @@ flowchart LR
 | subobject / delta +24 bytes | address calculation | O39 | unspecified | O40 | unspecified | 4 | `true` | must | 35 |
 | subobject / delta +56 bytes | address calculation | O39 | unspecified | O42 | unspecified | 4 | `true` | must | 37 |
 | subobject / delta +32 bytes | address calculation | O63 | unspecified | O64 | unspecified | 6 | `true` | must | 57 |
+| compatible type | unspecified | O23 | unspecified | O30 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

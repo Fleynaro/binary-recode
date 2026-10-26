@@ -7,16 +7,17 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Item | Value |
 |---|---|
 | Program identity | `unaligned-bit-fields-v1` |
-| Model identity | `psm-model-sha256-v21-584e4d17500a0c496fd94ae184e075d31bb968bd47350bd8b0fabc7e4dd1e32b` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-90158edef45cdd2a7d227ed28c899f512028d9e54026e6b03c4220d415e92a8a` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 14 / 27 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 62 / 8 / 26 / 5 |
+| Relations / fields / type uses / frontiers | 65 / 8 / 29 / 5 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -116,9 +117,9 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 3 | 2 bytes | memory[0,3) |  | read | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 | G0 | 3 | 2 bytes | value[0,7) -> memory[3,10) |  | read | integer (7 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 | G0 | 3 | 2 bytes | value[0,6) -> memory[10,16) |  | read | integer (6 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | memory[0,3) |  | write | integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 3 | 2 bytes | value[0,7) -> memory[3,10) |  | write | integer (7 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | whole access |  | write | integer (16 bits, may) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | memory[0,3) |  | write | integer (3 logical bits, 16-bit carrier, may)<br/>integer (3 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 3 | 2 bytes | value[0,7) -> memory[3,10) |  | write | integer (7 logical bits, 16-bit carrier, may)<br/>integer (7 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 | G0 | 3 | 2 bytes | value[0,6) -> memory[10,16) |  | write | integer (6 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -178,6 +179,9 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O14 (unaligned_bit_fields / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O12 (unaligned_bit_fields / op13)` |
 | `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
 | `O26 (unaligned_bit_fields / V13)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (unaligned_bit_fields / op2)` |
+| `O25 (unaligned_bit_fields / V12)` | integer | 16 bits | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
+| `O17 (unaligned_bit_fields / V4)` | integer | 16 bits | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
+| `O20 (unaligned_bit_fields / V7)` | integer | 16 bits | upper requirement | none | may | - | `O1 (unaligned_bit_fields / op2)` |
 
 ## Typed guard atoms
 
@@ -282,6 +286,9 @@ flowchart LR
   O26 -->|subobject / delta +3 bytes / address calculation / unspecified to unspecified / c0 / boundary O12| O14
   O26 -->|address expression / delta +3 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O14
   O26 -->|subobject / delta +3 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O14
+  O25 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O15
+  O17 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O16
+  O20 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O19
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -348,6 +355,9 @@ flowchart LR
 | subobject / delta +3 bytes | address calculation | O26 | unspecified | O14 | unspecified | 0 | `true` | must | 12 |
 | address expression / delta +3 bytes | address calculation | O26 | unspecified | O14 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +3 bytes | address calculation | O26 | unspecified | O14 | unspecified | 0 | `true` | must | 0 |
+| type assignability | unspecified | O25 | unspecified | O15 | unspecified | - | `true` | may | - |
+| type assignability | unspecified | O17 | unspecified | O16 | unspecified | - | `true` | may | - |
+| type assignability | unspecified | O20 | unspecified | O19 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

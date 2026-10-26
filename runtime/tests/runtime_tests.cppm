@@ -2703,6 +2703,63 @@ TEST(RuntimeTelemetryTest, WorkerPoolRestoresCapturedTraceAndOperationContext) {
     EXPECT_EQ(worker_trace_id, parent_trace_id);
 }
 
+/// Verifies synchronized span snapshots remain safe while propagated worker spans finish concurrently.
+TEST(RuntimeTelemetryTest, SpanCaptureSnapshotIncludesConcurrentWorkerCompletions) {
+    telemetry::initialize("runtime-test");
+    telemetry::SpanCaptureScope capture;
+    const core::OperationId operation_id{"op_concurrent_span_capture"};
+    telemetry::Span parent{"test.concurrent_capture.parent", operation_id, telemetry::SpanKind::internal, "test"};
+    ASSERT_TRUE(parent.valid());
+    const auto snapshot = telemetry::capture_context(operation_id);
+    ASSERT_TRUE(snapshot.valid());
+
+    constexpr std::size_t worker_task_count = 32U;
+    workers::WorkerPool pool(workers::WorkerPoolConfig{4U, worker_task_count});
+    std::vector<core::contracts::Task<std::size_t>> tasks;
+    tasks.reserve(worker_task_count);
+    for (std::size_t index = 0U; index < worker_task_count; ++index) {
+        auto task = pool.submit(
+            core::ProjectId{"telemetry-capture-project"}, core::contracts::WorkPriority::interactive,
+            [index](core::contracts::CancellationToken) {
+                telemetry::Span child{std::format("test.concurrent_capture.worker_{}", index)};
+                return index;
+            },
+            snapshot);
+        ASSERT_TRUE(task);
+        tasks.push_back(std::move(*task));
+    }
+
+    // Concurrent snapshots exercise the same shared buffer lock as worker-side span completion.
+    for (std::size_t attempt = 0U; attempt < 64U; ++attempt)
+        static_cast<void>(capture.snapshot_spans());
+    for (auto& task : tasks)
+        static_cast<void>(task.get());
+
+    const auto completed_spans = capture.snapshot_spans();
+    const auto worker_span_count = std::ranges::count_if(completed_spans, [](const auto& span) {
+        return span.name.starts_with("test.concurrent_capture.worker_");
+    });
+    EXPECT_EQ(worker_span_count, worker_task_count);
+}
+
+/// Verifies test-only mandatory-log and typed-event capture stay bounded and report every omitted record.
+TEST(RuntimeTelemetryTest, DiagnosticCaptureBoundsRecordsAndCountsOmissions) {
+    telemetry::DiagnosticCaptureScope capture;
+    constexpr std::size_t maximum_captured_records{4096U};
+    constexpr std::size_t attempted_records{maximum_captured_records + 17U};
+    const std::span<const telemetry::Field> no_fields;
+
+    for (std::size_t index = 0U; index < attempted_records; ++index) {
+        capture.capture_log(telemetry::Severity::info, "runtime-test", "bounded capture log", no_fields);
+        capture.capture_span_event("bounded.capture.event", no_fields);
+    }
+
+    EXPECT_EQ(capture.logs().size(), maximum_captured_records);
+    EXPECT_EQ(capture.truncated_log_count(), attempted_records - maximum_captured_records);
+    EXPECT_EQ(capture.span_events().size(), maximum_captured_records);
+    EXPECT_EQ(capture.truncated_span_event_count(), attempted_records - maximum_captured_records);
+}
+
 /// Verifies nested span and captured-context teardown restores the active parent before later sibling spans start.
 TEST(RuntimeTelemetryTest, NestedSpanAndContextScopesRestoreTheirParentContext) {
     telemetry::initialize("runtime-test");

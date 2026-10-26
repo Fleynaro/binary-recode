@@ -7,12 +7,13 @@ One object address receives a base-construction vptr and dispatches an Entity qu
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v21-4d1aa4719e057dce415465b9e851c5272089854a1ce1beeb3d3d947c91826c94` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-5309c388a96c97239472a7ac511738fe75aeb92057ef989db71ce6fd2786c379` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 9 / 66 / 83 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 23 / 22 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 7 / 0 |
@@ -42,7 +43,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-5dc7ea04688f488b...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-028d6a502e7c711c...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-051a90fc1a2333a4...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-613b050b012117f7...` |
 | Derived complete image-set identity | `unavailable` |

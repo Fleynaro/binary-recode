@@ -7,16 +7,17 @@ Distinct same-shaped Account and Car origins each have a typed +0x10 read and al
 | Item | Value |
 |---|---|
 | Program identity | `S1.16_generic_helper_and_phi_keep_origins_separate` |
-| Model identity | `psm-model-sha256-v21-3c8234ca83a80ad5558147a1971062efeeb900ab167c03be13c8cf6733360bcb` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-f59aecb2bbc236d0b3bb7e1e0522436e202deec3d82ea1794d9db39ec1dccffa` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 5 / 31 / 45 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 5 / 0 |
-| Relations / fields / type uses / frontiers | 60 / 8 / 50 / 0 |
+| Relations / fields / type uses / frontiers | 62 / 8 / 50 / 0 |
 | Source instructions / exact encodings / observed bytes | 27 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -560,6 +561,8 @@ flowchart LR
   O29 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O22| O26
   O40 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O33| O37
   O51 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O44| O48
+  O27 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O49
+  O38 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O49
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -624,6 +627,8 @@ flowchart LR
 | subobject / delta +16 bytes | address calculation | O29 | unspecified | O26 | unspecified | 0 | `true` | must | 22 |
 | subobject / delta +16 bytes | address calculation | O40 | unspecified | O37 | unspecified | 1 | `true` | must | 33 |
 | subobject / delta +16 bytes | address calculation | O51 | unspecified | O48 | unspecified | 2 | `true` | must | 44 |
+| compatible type | unspecified | O27 | unspecified | O49 | unspecified | - | `true` | may | - |
+| compatible type | unspecified | O38 | unspecified | O49 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

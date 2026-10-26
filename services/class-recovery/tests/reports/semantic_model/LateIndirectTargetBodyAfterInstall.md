@@ -7,16 +7,17 @@ The function body matching the pending CALLIND address is now installed. The ana
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v21-174e9b164bfc975f8f5718e6c5d36f01fc74fdbee9e108b23cd04289d07c7acd` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-75c6805ba8f28af34ea5f3cafed4ce0960526a1efcd30ae03fae05030e03050a` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 7 / 10 |
+| Symbolic implicit-entry ports | 1 |
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 10 / 1 / 7 / 1 |
+| Relations / fields / type uses / frontiers | 13 / 2 / 10 / 1 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -163,6 +164,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O2 / actual O9223372036854775825 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -170,7 +172,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x20/4B / R | F0 |
+| S0 | G0, G2 | 1 | yes | +0x20/4B / R | F0, F1 |
 
 ## Object origin evidence
 
@@ -180,6 +182,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 |---:|---|---|---|---|
 | G0 | unknown origin | - | - | unknown |
 | G1 | unknown origin | - | - | unknown |
+| G2 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -201,7 +204,18 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O10 (late_body_field_target / V1)` | data pointer | 64 bits | upper requirement | none | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
 | `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (late_body_dispatch_caller / op2)` |
 | `O10 (late_body_field_target / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
+| `O17 (late_body_dispatch_caller / V9223372036854775825)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-5a8d9a95b56d025744ca2fb9fe98b9a11588229c9b239a7a3e256b3d3262cfdf,op=2) && (true)` | `O1 (late_body_dispatch_caller / op2)` |
 | `O13 (late_body_field_target / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O7 (late_body_field_target / op2)` |
+| `O17 (late_body_dispatch_caller / V9223372036854775825)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-5a8d9a95b56d025744ca2fb9fe98b9a11588229c9b239a7a3e256b3d3262cfdf,op=2) && (true)` | `O1 (late_body_dispatch_caller / op2)` |
+| `O4 (late_body_dispatch_caller / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O0 (late_body_dispatch_caller / op1)` |
+
+## Invocation-context field views
+
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
+|---|---|---|---|
+| field #0 / local observation / late_body_field_target / G0 +0x20 / 4 bytes / operation late_body_field_target O2 / constant address / original guard C0 `true` | field #1 / late_body_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | late_body_dispatch_caller O9223372036854775825 -> late_body_field_target O4 | C1 / late_body_dispatch_caller / `callsite(psm-function-sha256-v1-5a8d9a95b56d025744ca2fb9fe98b9a11588229c9b239a7a3e256b3d3262cfdf,op=2) && (true)` |
 
 ## Typed guard atoms
 
@@ -209,12 +223,20 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
-| - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+| C1 | 0 | yes | F0 | O13 | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O17 | F0 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O3["F0 / V1"]
@@ -225,6 +247,7 @@ flowchart LR
   O13["F1 / V4"]
   O14["F1 / V5"]
   O15["F1 / V6"]
+  O17["F0 / implicit input register:0x8:8"]
   O13 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O7| O10
   O4 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O0| O3
   O13 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O6| O10
@@ -232,6 +255,9 @@ flowchart LR
   O15 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O7| O11
   O10 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O7| O11
   O11 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O8| O12
+  O17 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1 / boundary O1| O13
+  O17 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1 / boundary O1| O13
+  O17 -.->|same object / call argument transfer / 0..64 to 0..64 / c1 / boundary O1| O13
   O13 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O7| O10
   O13 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O6| O10
   O13 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O6| O10
@@ -246,6 +272,9 @@ flowchart LR
 | computed dependency | memory load | O15 | unspecified | O11 | unspecified | - | `true` | may | 7 |
 | computed dependency | memory load | O10 | unspecified | O11 | unspecified | - | `true` | may | 7 |
 | exact bits | exact identity | O11 | [0,32) | O12 | [0,32) | - | `true` | must | 8 |
+| call argument | call argument transfer | O17 | [0,64) | O13 | [0,64) | 1 | `true` | may | 1 |
+| exact bits | call argument transfer | O17 | [0,64) | O13 | [0,64) | 1 | `true` | may | 1 |
+| same object | call argument transfer | O17 | [0,64) | O13 | [0,64) | 1 | `true` | may | 1 |
 | subobject / delta +32 bytes | address calculation | O13 | unspecified | O10 | unspecified | 0 | `true` | must | 7 |
 | address expression / delta +32 bytes | address calculation | O13 | unspecified | O10 | unspecified | 0 | `true` | must | 6 |
 | subobject / delta +32 bytes | address calculation | O13 | unspecified | O10 | unspecified | 0 | `true` | must | 6 |
@@ -267,4 +296,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **call_target_residual_unknown** at `late_body_dispatch_caller/O2`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **call_target_residual_unknown** at `late_body_dispatch_caller/O2` / context C1: The call has an unresolved target alternative; known targets remain indexed separately.

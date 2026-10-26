@@ -7,12 +7,13 @@ The complete client hypothesis set is removed from the immutable projection. The
 | Item | Value |
 |---|---|
 | Program identity | `client-hypothesis-replacement-v1` |
-| Model identity | `psm-model-sha256-v21-a47472e6150106f12eadf82d460350d9c113a6d4ab365aed553b08943e2633a1` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-c1fbf938407974fc89d47cf69d61621c52a77aaba731d99390f8ebd9457f6014` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 2 / 8 / 14 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

@@ -7,12 +7,13 @@ The original body had two independent four-byte reads at +0x20. Its replacement 
 | Item | Value |
 |---|---|
 | Program identity | `independent-field-support-v1` |
-| Model identity | `psm-model-sha256-v21-04e43780ed89143e02c8d317f422e002a70d0138078b715cba3eb5caaa5ad9a1` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-df194979eb9b35311bc2ebd8d7047a487ff210df283d5f747c0a6e5e6a4ec782` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 1 / 7 / 11 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

@@ -152,6 +152,36 @@ TEST(HypothesisIdentity, Sha256DigestMatchesKnownVectors) {
               "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
+/// Verifies chunked hashing is byte-for-byte equivalent to hashing one complete durable snapshot buffer.
+TEST(HypothesisIdentity, IncrementalSha256MatchesOneShotAcrossTextAndBinaryChunks) {
+    const std::string first{"semantic\0facts", 14U};
+    const std::array<std::uint8_t, 5U> middle{0x00U, 0x7fU, 0x80U, 0xfeU, 0xffU};
+    const std::string last{"\nend", 4U};
+    std::string complete = first;
+    complete.append(reinterpret_cast<const char*>(middle.data()), middle.size());
+    complete += last;
+
+    HypothesisDigestBuilder builder;
+    builder.update(first);
+    builder.update(middle);
+    builder.update(std::string_view{});
+    builder.update(last);
+    EXPECT_EQ(builder.finish(), hypothesis_digest_hex(complete));
+    EXPECT_THROW(static_cast<void>(builder.finish()), std::logic_error);
+    EXPECT_THROW(builder.update("late"), std::logic_error);
+
+    HypothesisDigestBuilder transfer_source;
+    transfer_source.update("prefix");
+    HypothesisDigestBuilder transfer_target{std::move(transfer_source)};
+    EXPECT_THROW(static_cast<void>(transfer_source.finish()), std::logic_error);
+    transfer_target.update("suffix");
+
+    HypothesisDigestBuilder assigned_target;
+    assigned_target.update("discarded state");
+    assigned_target = std::move(transfer_target);
+    EXPECT_EQ(assigned_target.finish(), hypothesis_digest_hex("prefixsuffix"));
+}
+
 /// Verifies that the shared decoder snapshot preserves native p-code metadata while using canonical storage values.
 TEST(CoreDomainTest, DecodedInstructionRetainsSharedPcodeFacts) {
     const StorageLocation register_value{"register", 8, 8};

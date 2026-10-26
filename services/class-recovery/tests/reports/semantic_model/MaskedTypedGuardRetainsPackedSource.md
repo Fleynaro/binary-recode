@@ -7,12 +7,13 @@ The payload read is guarded by a mask comparison over the packed flags field. Th
 | Item | Value |
 |---|---|
 | Program identity | `masked-guard-operand-v1` |
-| Model identity | `psm-model-sha256-v21-93fabb165b026893445af9d514ac08fd2524115a1581f10017b7aed30f8363cb` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-a9792077c9eb85cd6b3a5825424afdf5b8d004149278bf9b69ae685a0c1fb660` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 11 / 17 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

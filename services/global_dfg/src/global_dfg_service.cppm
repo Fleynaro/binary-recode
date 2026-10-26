@@ -169,7 +169,7 @@ private:
     const std::map<std::string, std::vector<GlobalDfgMachineDataRegion>, std::less<>>& regions,
     const std::map<std::string, std::vector<GlobalDfgMachineDataRelocation>, std::less<>>& relocations) {
     GlobalDfgMachineDataManifest manifest;
-    std::string identity_material{"recode.global_dfg.machine_data_manifest.v2"};
+    std::string identity_material{"recode.global_dfg.machine_data_manifest.v3"};
     for (const auto& [space_name, space_regions] : regions) {
         const auto relocation_group = relocations.find(space_name);
         const std::span<const GlobalDfgMachineDataRelocation> space_relocations =
@@ -184,7 +184,7 @@ private:
             const auto size_bytes = static_cast<std::uint64_t>(region.bytes.size());
             manifest.regions.push_back(GlobalDfgMachineDataRegionIdentity{
                 region.start, size_bytes, content_id, relocation_normalized_content_id,
-                region.read_only, region.executable, region.memory_big_endian});
+                region.read_only, region.executable, region.memory_big_endian, region.readable});
             manifest.mapped_byte_count += size_bytes;
 
             append_machine_data_identity_component(identity_material, space_name);
@@ -196,6 +196,7 @@ private:
             append_machine_data_identity_integer(identity_material, region.executable ? 1U : 0U);
             append_machine_data_identity_integer(
                 identity_material, region.memory_big_endian ? (*region.memory_big_endian ? 2U : 1U) : 0U);
+            append_machine_data_identity_integer(identity_material, region.readable ? 1U : 0U);
         }
     }
     for (const auto& [space_name, space_relocations] : relocations) {
@@ -213,7 +214,7 @@ private:
             append_machine_data_identity_component(identity_material, std::to_string(relocation.addend));
         }
     }
-    manifest.content_id = std::string{"gdf-machine-data-inventory-sha256-v2-"} +
+    manifest.content_id = std::string{"gdf-machine-data-inventory-sha256-v3-"} +
                           hypothesis_digest_hex(identity_material);
     return manifest;
 }
@@ -634,8 +635,8 @@ struct FunctionCallComponentSnapshot final {
     std::unordered_map<std::string, std::size_t> component_by_function;
     /// Sorted entry-reachable local call operation IDs keyed sparsely by functions that own call sites.
     std::unordered_map<std::string, std::vector<GlobalDfgId>> reachable_call_operations_by_function;
-    /// Members of bounded multi-function recursive components, stored as identities so the index pins no graph bodies.
-    /// Acyclic singletons and components above the return proof cap allocate no member vector.
+    /// Members of bounded recursive components, including singleton functions with a proved self edge.
+    /// Acyclic singletons and components above the cap allocate no member vector.
     std::unordered_map<std::size_t, std::vector<std::string>> recursive_component_functions;
 };
 
@@ -2076,7 +2077,7 @@ public:
     /// Immutable handle returned by each graph acquisition.
     using GraphHandle = std::shared_ptr<const GlobalDfgLocalGraph>;
     /// Rebuilds one body after a cache miss using revision-checked canonical source input.
-    using Loader = std::function<Result<GraphHandle>(std::string_view, const Metadata&)>;
+    using Loader = std::function<Result<GraphHandle>(std::string_view, const Metadata&, bool)>;
 
 private:
     /// Catalog entry keeps revision metadata even when its derived graph body has been evicted.
@@ -2233,7 +2234,8 @@ public:
     /// @param expected_graph_version Optional inventory revision that must remain installed at acquisition start.
     /// @return Owning immutable graph body or the typed missing, stale, or reload diagnostic.
     [[nodiscard]] Result<GraphHandle> acquire_by_key(
-        std::string_view key, std::optional<std::uint64_t> expected_graph_version = {}) const {
+        std::string_view key, std::optional<std::uint64_t> expected_graph_version = {},
+        bool aggregate_telemetry = false) const {
         std::optional<Metadata> metadata;
         {
             std::shared_lock lock{catalog_mutex_};
@@ -2253,7 +2255,7 @@ public:
                 "Refresh the graph; expected revision " + std::to_string(*expected_graph_version) +
                     ", current revision is " + std::to_string(metadata->graph_version) + "."));
         }
-        return acquire(key, *metadata, true);
+        return acquire(key, *metadata, true, aggregate_telemetry);
     }
 
     /// Checks for an exact graph body already resident or externally pinned without starting a reload.
@@ -2504,7 +2506,8 @@ private:
     /// @param metadata Immutable expected revision and reconstruction facts.
     /// @return Owning graph handle or the revision-specific loader error.
     [[nodiscard]] Result<GraphHandle> acquire(std::string_view key, const Metadata& metadata,
-                                               bool service_lock_released = false) const {
+                                               bool service_lock_released = false,
+                                               bool aggregate_telemetry = false) const {
         const std::string owned_key{key};
         const auto flight_key = std::pair{owned_key, metadata.graph_version};
         std::shared_future<Result<GraphHandle>> shared_load;
@@ -2538,13 +2541,13 @@ private:
         }
 
         telemetry::Span span{"global_dfg.service.graph_body_reload", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, !aggregate_telemetry};
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(metadata.graph_version));
         span.attribute("recode.global_dfg.graph_body.service_lock_released", service_lock_released);
         Result<GraphHandle> loaded = std::unexpected(Error::make(
             DiagnosticCode::resource_unavailable, "Global DFG graph body could not be reloaded"));
         try {
-            loaded = loader_(owned_key, metadata);
+            loaded = loader_(owned_key, metadata, aggregate_telemetry);
         } catch (const std::exception&) {
             loaded = std::unexpected(Error::make(
                 DiagnosticCode::resource_unavailable, "Global DFG graph body reload raised an exception"));
@@ -2938,8 +2941,9 @@ public:
         // The directory callback is bound only after all constructor-owned catalogs are initialized. Reload facts
         // live in body-free metadata or the separately synchronized no-store input map, so body I/O can run unlocked.
         functions_.configure(
-            [this](std::string_view key, const GlobalDfgFunctionGraphDirectory::Metadata& metadata) {
-                return load_function_graph_body_unlocked(key, metadata);
+            [this](std::string_view key, const GlobalDfgFunctionGraphDirectory::Metadata& metadata,
+                   bool aggregate_telemetry) {
+                return load_function_graph_body_unlocked(key, metadata, aggregate_telemetry);
             },
             options_.maximum_resident_graph_body_bytes);
     }
@@ -3321,7 +3325,7 @@ public:
         std::vector<GlobalDfgFunctionInput> dependent_inputs;
         dependent_inputs.reserve(dependent_keys_to_rebuild.size());
         for (const auto& dependent_key : dependent_keys_to_rebuild) {
-            auto source = load_published_function_input_for_rebuild(dependent_key);
+            auto source = load_published_function_input_for_rebuild(dependent_key, true);
             if (!source) {
                 span.fail(source.error(), "direct_caller_input_reload");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
@@ -3375,7 +3379,7 @@ public:
         std::map<std::string, std::string, std::less<>> body_records_to_publish;
         const auto persist_staged_body = [&](const GlobalDfgFunctionInput& staged_input,
                                              const GlobalDfgLocalGraph& staged_graph) -> Result<void> {
-            auto locator = persist_function_body_record(staged_input, staged_graph);
+            auto locator = persist_function_body_record(staged_input, staged_graph, true);
             if (!locator)
                 return std::unexpected(locator.error());
             if (*locator)
@@ -3529,7 +3533,7 @@ public:
         std::vector<GlobalDfgFunctionInput> dependent_inputs;
         dependent_inputs.reserve(dependent_keys_to_rebuild.size());
         for (const auto& dependent_key : dependent_keys_to_rebuild) {
-            auto source = load_published_function_input_for_rebuild(dependent_key);
+            auto source = load_published_function_input_for_rebuild(dependent_key, true);
             if (!source) {
                 span.fail(source.error(), "direct_caller_input_reload");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
@@ -3563,7 +3567,7 @@ public:
         std::map<std::string, std::string, std::less<>> body_records_to_publish;
         for (std::size_t index = 0U; index < revised_dependent_graphs.size(); ++index) {
             auto locator = persist_function_body_record(revised_dependent_inputs[index],
-                                                        *revised_dependent_graphs[index]);
+                                                        *revised_dependent_graphs[index], true);
             if (!locator) {
                 span.fail(locator.error(), "dependent_body_record_persist");
                 telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
@@ -3666,14 +3670,17 @@ public:
     ///         same external pin budgets but do not consume an explicit-lease permit.
     [[nodiscard]] Result<GlobalDfgLocalGraphLease>
     lease_local_graph(const FunctionKey& function,
-                      std::optional<std::uint64_t> expected_graph_version = {}) const override {
+                      std::optional<std::uint64_t> expected_graph_version = {},
+                      GlobalDfgGraphLeasePolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.service.lease_local_graph", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr,
+                             !policy.aggregate_telemetry};
         annotate_query_identity(span, function);
 
         // The catalog returns a revision-pinned owning handle before loading starts, so slow store I/O and graph
         // reconstruction never hold the service graph-state lock or consume a lease permit while they wait.
-        auto acquired = functions_.acquire_by_key(function_key(function), expected_graph_version);
+        auto acquired = functions_.acquire_by_key(function_key(function), expected_graph_version,
+                                                  policy.aggregate_telemetry);
         if (!acquired) {
             span.fail(acquired.error(), "graph_acquire");
             telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg", "lease_local_graph",
@@ -4180,7 +4187,7 @@ public:
     /// @param start First byte requested in one address space.
     /// @param size Nonzero byte count bounded by the caller's policy and a service hard limit.
     /// @param policy Optional snapshot pin and client allocation bound.
-    /// @return Ordered mapped chunks plus relocation records; complete is true only for total coverage.
+    /// @return Ordered mapped chunks plus relocation records; complete requires total coverage and read permission.
     /// @errors Returns invalid_argument for invalid bounds and conflict for a stale pinned image revision.
     [[nodiscard]] Result<GlobalDfgMachineDataReadResult> read_machine_data(
         const Address& start, std::uint32_t size, GlobalDfgMachineDataReadPolicy policy = {}) const override {
@@ -4208,6 +4215,8 @@ public:
         result.requested_size = size;
         result.snapshot_version = machine_data_snapshot_version_;
         const auto request_end = start.offset + size;
+        bool all_readable = true;
+        std::size_t unreadable_chunk_count{};
         const auto regions = machine_data_regions_by_space_.find(start.space.name());
         if (regions != machine_data_regions_by_space_.end()) {
             auto candidate = std::lower_bound(regions->second.begin(), regions->second.end(), start.offset,
@@ -4231,6 +4240,11 @@ public:
                 chunk.read_only = candidate->read_only;
                 chunk.executable = candidate->executable;
                 chunk.memory_big_endian = candidate->memory_big_endian;
+                chunk.readable = candidate->readable;
+                if (!chunk.readable) {
+                    all_readable = false;
+                    ++unreadable_chunk_count;
+                }
                 result.chunks.push_back(std::move(chunk));
                 result.mapped_byte_count += static_cast<std::uint32_t>(chunk_size);
             }
@@ -4245,7 +4259,8 @@ public:
                     result.relocations.push_back(relocation);
             }
         }
-        result.complete = result.mapped_byte_count == size;
+        // Mapped bytes from a no-read page remain visible as provenance, but cannot satisfy a runtime read query.
+        result.complete = result.mapped_byte_count == size && all_readable;
         span.attribute("recode.global_dfg.machine_data_snapshot_version",
                        static_cast<std::int64_t>(result.snapshot_version));
         span.attribute("recode.global_dfg.machine_data.requested_bytes", static_cast<std::int64_t>(size));
@@ -4253,6 +4268,8 @@ public:
                        static_cast<std::int64_t>(result.mapped_byte_count));
         span.attribute("recode.global_dfg.machine_data.relocation_count",
                        static_cast<std::int64_t>(result.relocations.size()));
+        span.attribute("recode.global_dfg.machine_data.unreadable_chunk_count",
+                       static_cast<std::int64_t>(unreadable_chunk_count));
         span.result(result.complete ? "complete" : (result.mapped_byte_count == 0U ? "unmapped" : "partial"));
         return result;
     }
@@ -4604,7 +4621,8 @@ public:
     [[nodiscard]] Result<GlobalDfgCallTargetSnapshot> get_call_targets(
         std::string_view call_site, GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.service.get_call_targets", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr,
+                             !policy.aggregate_call_boundary_query_telemetry};
         std::shared_lock lock{mutex_};
         const auto site_key = std::string{call_site};
         const auto call = call_site_facts_.find(site_key);
@@ -4691,7 +4709,8 @@ public:
     [[nodiscard]] Result<GlobalDfgCallSiteSnapshot> get_call_site_snapshot(
         std::string_view call_site, GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.service.get_call_site_snapshot", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr,
+                             !policy.aggregate_call_boundary_query_telemetry};
         span.attribute("recode.global_dfg.query.target_environment_pinned",
                        policy.target_environment != nullptr);
         if (policy.target_environment) {
@@ -5064,7 +5083,8 @@ public:
     resolve_value_at(const FunctionKey& function, GlobalDfgProgramPoint point, GlobalDfgLocation location,
                      GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.query.resolve_value_at", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr,
+                             !policy.aggregate_call_boundary_query_telemetry};
         annotate_query_identity(span, function);
         span.attribute("recode.global_dfg.query.operation_id", static_cast<std::int64_t>(point.operation));
         span.attribute("recode.global_dfg.query.position",
@@ -5089,7 +5109,8 @@ public:
         // Resolve the immutable root body before entering the service snapshot lock. Nested interprocedural
         // resolution still uses that coherent snapshot, but a cold root must never make publication wait on disk I/O.
         const auto root_revision = policy.expected_graph_version ? policy.expected_graph_version : point.graph_version;
-        const auto root_graph = functions_.acquire_by_key(function_key(function), root_revision);
+        const auto root_graph = functions_.acquire_by_key(
+            function_key(function), root_revision, policy.aggregate_call_boundary_query_telemetry);
         if (!root_graph) {
             span.fail(root_graph.error(), "resolve_value_at_graph_acquire");
             return std::unexpected(root_graph.error());
@@ -5232,7 +5253,8 @@ public:
     resolve_call_input(std::string_view call_site, GlobalDfgLocation callee_location,
                        GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.query.resolve_call_input", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr,
+                             !policy.aggregate_call_boundary_query_telemetry};
         span.attribute("recode.global_dfg.query.memory_contents", callee_location.memory_contents);
         span.attribute("recode.global_dfg.query.storage_space", callee_location.storage.space.name());
         span.attribute("recode.global_dfg.query.storage_size", static_cast<std::int64_t>(callee_location.storage.size));
@@ -5250,7 +5272,8 @@ public:
             return std::unexpected(error);
         }
         // Copy the body-free owner revision first, then allow a cold body reload before holding query snapshot state.
-        const auto call_owner = acquire_call_owner_body_before_query_lock(call_site, policy.expected_graph_version);
+        const auto call_owner = acquire_call_owner_body_before_query_lock(
+            call_site, policy.expected_graph_version, policy.aggregate_call_boundary_query_telemetry);
         if (!call_owner) {
             span.fail(call_owner.error(), "resolve_call_input_graph_acquire");
             return std::unexpected(call_owner.error());
@@ -5334,7 +5357,8 @@ public:
     resolve_call_output(std::string_view call_site, GlobalDfgLocation caller_location,
                         GlobalDfgQueryPolicy policy = {}) const override {
         telemetry::Span span{"global_dfg.query.resolve_call_output", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr,
+                             !policy.aggregate_call_boundary_query_telemetry};
         span.attribute("recode.global_dfg.query.memory_contents", caller_location.memory_contents);
         span.attribute("recode.global_dfg.query.storage_space", caller_location.storage.space.name());
         span.attribute("recode.global_dfg.query.storage_size", static_cast<std::int64_t>(caller_location.storage.size));
@@ -5352,7 +5376,8 @@ public:
             return std::unexpected(error);
         }
         // Reuse the compact call-site index to pin the correct caller revision before taking the query lock.
-        const auto call_owner = acquire_call_owner_body_before_query_lock(call_site, policy.expected_graph_version);
+        const auto call_owner = acquire_call_owner_body_before_query_lock(
+            call_site, policy.expected_graph_version, policy.aggregate_call_boundary_query_telemetry);
         if (!call_owner) {
             span.fail(call_owner.error(), "resolve_call_output_graph_acquire");
             return std::unexpected(call_owner.error());
@@ -8335,7 +8360,8 @@ private:
     /// @return The opaque record locator, or an empty optional when no body store is configured.
     /// @errors Returns the codec or store diagnostic; callers must not publish the graph after a persistence failure.
     [[nodiscard]] Result<std::optional<std::string>> persist_function_body_record(
-        const GlobalDfgFunctionInput& input, const GlobalDfgLocalGraph& graph) const {
+        const GlobalDfgFunctionInput& input, const GlobalDfgLocalGraph& graph,
+        bool aggregate_telemetry = false) const {
         if (!body_store_)
             return std::optional<std::string>{};
 
@@ -8347,7 +8373,7 @@ private:
             return std::unexpected(encoded_record.error());
 
         const auto locator = function_body_record_locator(graph.function, graph.graph_version);
-        const auto stored = body_store_->write_function_body_record(locator, *encoded_record);
+        const auto stored = body_store_->write_function_body_record(locator, *encoded_record, aggregate_telemetry);
         if (!stored)
             return std::unexpected(stored.error());
         return std::optional<std::string>{locator};
@@ -8362,14 +8388,15 @@ private:
     [[nodiscard]] Result<GlobalDfgFunctionInput> read_persisted_function_input(
         std::string_view locator, std::string_view key,
         const GlobalDfgFunctionGraphDirectory::Metadata& metadata,
-        const std::shared_ptr<IGlobalDfgFunctionBodyStore>& body_store) const {
+        const std::shared_ptr<IGlobalDfgFunctionBodyStore>& body_store,
+        bool aggregate_telemetry = false) const {
         if (!body_store) {
             return std::unexpected(Error::make(
                 DiagnosticCode::resource_unavailable,
                 "Global DFG canonical body store is not configured",
                 "Configure an immutable function-body store before releasing canonical Low P-code inputs."));
         }
-        const auto encoded = body_store->read_function_body_record(locator);
+        const auto encoded = body_store->read_function_body_record(locator, aggregate_telemetry);
         if (!encoded)
             return std::unexpected(encoded.error());
         auto decoded = decode_global_dfg_function_input(*encoded);
@@ -8393,7 +8420,7 @@ private:
     /// @errors Returns resource_unavailable when neither retained input nor an exact body record is available.
     /// @pre Callers that publish graphs hold `publication_mutex_`, keeping the locator and revision stable.
     [[nodiscard]] Result<GlobalDfgFunctionInput> load_published_function_input_for_rebuild(
-        std::string_view key) const {
+        std::string_view key, bool aggregate_telemetry = false) const {
         std::optional<std::string> locator;
         std::optional<GlobalDfgFunctionGraphDirectory::Metadata> metadata;
         std::shared_ptr<IGlobalDfgFunctionBodyStore> body_store;
@@ -8421,7 +8448,7 @@ private:
                 "Global DFG canonical function record is unavailable",
                 "Republish the exact function revision with its configured body store before rebuilding callers."));
         }
-        return read_persisted_function_input(*locator, key, *metadata, body_store);
+        return read_persisted_function_input(*locator, key, *metadata, body_store, aggregate_telemetry);
     }
 
     /// Retains source inputs only when no durable body store can reconstruct them on demand.
@@ -8446,9 +8473,10 @@ private:
     /// @return Immutable graph rebuilt for exactly the installed revision.
     /// @errors Returns resource_unavailable or conflict when neither source can reconstruct the installed revision.
     [[nodiscard]] Result<GlobalDfgFunctionGraphDirectory::GraphHandle> load_function_graph_body_unlocked(
-        std::string_view key, const GlobalDfgFunctionGraphDirectory::Metadata& metadata) const {
+        std::string_view key, const GlobalDfgFunctionGraphDirectory::Metadata& metadata,
+        bool aggregate_telemetry = false) const {
         telemetry::Span span{"global_dfg.service.reload_function_body", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "global_dfg"};
+                             telemetry::SpanKind::internal, "global_dfg", nullptr, !aggregate_telemetry};
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(metadata.graph_version));
         span.attribute("recode.global_dfg.body_store_configured", body_store_ != nullptr);
 
@@ -8470,7 +8498,8 @@ private:
                     "Global DFG function has no persisted body locator",
                     "Republish the function with a configured body store before evicting its graph body.");
             } else {
-                auto decoded = read_persisted_function_input(metadata.body_record_locator, key, metadata, body_store_);
+                auto decoded = read_persisted_function_input(metadata.body_record_locator, key, metadata, body_store_,
+                                                              aggregate_telemetry);
                 if (!decoded)
                     body_record_error = decoded.error();
                 else {
@@ -9181,7 +9210,8 @@ private:
                 last_prefetched_body->second->graph_version == metadata->graph_version) {
                 loaded = last_prefetched_body->second;
             } else {
-                loaded = functions_.acquire_by_key(targets.front(), metadata->graph_version);
+                loaded = functions_.acquire_by_key(
+                    targets.front(), metadata->graph_version, policy.aggregate_call_boundary_query_telemetry);
             }
             service_lock = std::shared_lock<std::shared_mutex>{mutex_};
             const bool snapshot_still_current = target_snapshot_version_ == target_snapshot_version;
@@ -9207,7 +9237,8 @@ private:
     /// @return Immutable owner graph body, or a typed missing, stale, or body-store diagnostic.
     [[nodiscard]] Result<GlobalDfgFunctionGraphDirectory::GraphHandle>
     acquire_call_owner_body_before_query_lock(std::string_view site,
-                                              std::optional<std::uint64_t> expected_graph_version) const {
+                                              std::optional<std::uint64_t> expected_graph_version,
+                                              bool aggregate_telemetry = false) const {
         std::string owner_key;
         std::uint64_t owner_revision{};
         {
@@ -9221,7 +9252,7 @@ private:
         // Reject stale callers before disk I/O; the service lock is intentionally gone during this acquisition.
         if (expected_graph_version && *expected_graph_version != owner_revision)
             return std::unexpected(stale_revision_error("graph", *expected_graph_version, owner_revision));
-        return functions_.acquire_by_key(owner_key, owner_revision);
+        return functions_.acquire_by_key(owner_key, owner_revision, aggregate_telemetry);
     }
 
     /// Revalidates a pre-acquired owner body against the current call-site row while the query snapshot is locked.
@@ -9332,7 +9363,8 @@ private:
             return std::unexpected(*error);
         const auto pinned_target_snapshot = target_snapshot_version_;
         query_lock->unlock();
-        const auto reloaded = functions_.acquire_by_key(owner_key, owner_revision);
+        const auto reloaded = functions_.acquire_by_key(
+            owner_key, owner_revision, policy.aggregate_call_boundary_query_telemetry);
         query_lock->lock();
 
         // The reverse caller row and query's already-consumed target facts belong to one epoch; discard the reload
@@ -9383,7 +9415,8 @@ private:
 
         const auto pinned_target_snapshot = target_snapshot_version_;
         query_lock->unlock();
-        const auto reloaded = functions_.acquire_by_key(stable_key, metadata->graph_version);
+        const auto reloaded = functions_.acquire_by_key(
+            stable_key, metadata->graph_version, policy.aggregate_call_boundary_query_telemetry);
         query_lock->lock();
         if (target_snapshot_version_ != pinned_target_snapshot ||
             query_overlay_validation_error_locked(policy).has_value())
@@ -12130,6 +12163,336 @@ private:
         return result;
     }
 
+    /// Solves a grounded one-member recursive memory equation when every recursive return is killed by one exact
+    /// constant STORE after the self-call.
+    /// @param graph Immutable candidate self-recursive function selected by the pinned call-target snapshot.
+    /// @param location Exact absolute memory byte range whose post-call contents are requested.
+    /// @param policy Target view used to reject open, retargeted, or otherwise non-self recursive edges.
+    /// @param maximum_work_items Remaining shared query-state budget for proof and fixed-point work.
+    /// @return Partial summary with the grounded entry route, the exact overwrite, and a cycle frontier, or no value
+    ///         when the local proof is outside this deliberately narrow transfer shape.
+    /// @post The equation starts from an independently reachable normal exit; recursive values cannot ground it.
+    [[nodiscard]] std::optional<GlobalDfgResolutionResult> solve_grounded_recursive_memory_overwrite_locked(
+        const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location,
+        const GlobalDfgQueryPolicy& policy, std::size_t maximum_work_items) const {
+        constexpr std::size_t maximum_proof_items = 256U;
+        constexpr std::size_t maximum_fixed_point_iterations = 32U;
+        if (!location.memory_contents || !location.memory_space || location.memory_base || location.memory_offset ||
+            location.semantic_memory_range || location.storage.space.name() != "const" ||
+            location.storage.size == 0U || graph.cfg_incomplete || graph.has_unmodeled_control_flow ||
+            graph.blocks.empty() || graph.call_boundaries.size() != 1U || maximum_work_items == 0U)
+            return std::nullopt;
+
+        // This bounded proof recognizes the common recursive writer equation only when one grounded base route
+        // returns incoming memory and the sole recursive continuation overwrites the complete queried range.
+        std::size_t proof_work_items{};
+        const auto add_work = [&](std::size_t amount) {
+            if (amount > maximum_proof_items - std::min(maximum_proof_items, proof_work_items) ||
+                amount > maximum_work_items - std::min(maximum_work_items, proof_work_items))
+                return false;
+            proof_work_items += amount;
+            return true;
+        };
+        if (!add_work(graph.blocks.size()) || !add_work(graph.cfg_edges.size()) ||
+            !add_work(graph.operations.size()) || !add_work(graph.values.size()))
+            return std::nullopt;
+
+        const auto& boundary = graph.call_boundaries.front();
+        if (boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target)
+            return std::nullopt;
+        const auto [recursive_targets, residual_target, target_revision] =
+            target_keys_locked(boundary.id, boundary, &policy);
+        static_cast<void>(target_revision);
+        const auto owner_key = function_key(graph.function);
+        if (residual_target || recursive_targets.size() != 1U || recursive_targets.front() != owner_key)
+            return std::nullopt;
+
+        telemetry::Span span{"global_dfg.solve_grounded_recursive_memory_component",
+                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.recursive_memory.component_member_count", std::int64_t{1});
+        span.attribute("recode.global_dfg.recursive_memory.recursive_edge_count", std::int64_t{1});
+        span.attribute("recode.global_dfg.recursive_memory.range_size_bytes",
+                       static_cast<std::int64_t>(location.storage.size));
+        span.attribute("recode.global_dfg.recursive_memory.proof_work_item_count",
+                       static_cast<std::int64_t>(proof_work_items));
+
+        const auto finish = [&](std::string_view outcome, std::string_view reason,
+                                std::size_t base_exit_count, std::size_t iterations,
+                                std::size_t abstract_state_count) {
+            span.attribute("recode.global_dfg.recursive_memory.base_exit_count",
+                           static_cast<std::int64_t>(base_exit_count));
+            span.attribute("recode.global_dfg.recursive_memory.fixed_point_iteration_count",
+                           static_cast<std::int64_t>(iterations));
+            span.attribute("recode.global_dfg.recursive_memory.grounded_state_count",
+                           static_cast<std::int64_t>(abstract_state_count));
+            span.attribute("recode.global_dfg.recursive_memory.outcome", outcome);
+            span.attribute("recode.global_dfg.recursive_memory.incomplete_reason", reason);
+            span.result(outcome);
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Grounded recursive memory equation completed",
+                           std::array{telemetry::Field{"recode.global_dfg.recursive_memory.outcome",
+                                                       std::string{outcome}},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.incomplete_reason",
+                                                       std::string{reason}},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.base_exit_count",
+                                                       static_cast<std::int64_t>(base_exit_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.fixed_point_iteration_count",
+                                                       static_cast<std::int64_t>(iterations)},
+                                      telemetry::Field{"recode.global_dfg.recursive_memory.grounded_state_count",
+                                                       static_cast<std::int64_t>(abstract_state_count)}});
+        };
+
+        std::unordered_map<GlobalDfgId, const GlobalDfgBlock*> blocks_by_id;
+        std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations_by_id;
+        std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> successors;
+        std::unordered_map<GlobalDfgId, std::size_t> indegree;
+        blocks_by_id.reserve(graph.blocks.size());
+        operations_by_id.reserve(graph.operations.size());
+        successors.reserve(graph.blocks.size());
+        indegree.reserve(graph.blocks.size());
+        for (const auto& block : graph.blocks) {
+            if (!blocks_by_id.emplace(block.id, &block).second)
+                return std::nullopt;
+            indegree.emplace(block.id, 0U);
+        }
+        for (const auto& operation : graph.operations)
+            if (!operations_by_id.emplace(operation.id, &operation).second)
+                return std::nullopt;
+
+        std::optional<GlobalDfgId> entry_block;
+        for (const auto& edge : graph.cfg_edges) {
+            if (edge.transfer_kind != GlobalDfgControlTransferKind::normal)
+                return std::nullopt;
+            if (edge.source == 0U) {
+                if (entry_block || !edge.destination || edge.external_target)
+                    return std::nullopt;
+                entry_block = edge.destination;
+                continue;
+            }
+            if (!edge.destination || edge.external_target || !blocks_by_id.contains(edge.source) ||
+                !blocks_by_id.contains(*edge.destination))
+                return std::nullopt;
+            successors[edge.source].push_back(*edge.destination);
+            ++indegree[*edge.destination];
+        }
+        if (!entry_block || !blocks_by_id.contains(*entry_block) ||
+            reachable_block_ids(graph).size() != graph.blocks.size())
+            return std::nullopt;
+
+        // Reject local loops so this fixed point accounts only for call recursion, not an unmodeled CFG recurrence.
+        std::deque<GlobalDfgId> ready;
+        for (const auto& [block_id, degree] : indegree)
+            if (degree == 0U)
+                ready.push_back(block_id);
+        std::size_t topologically_visited{};
+        while (!ready.empty()) {
+            const auto block_id = ready.front();
+            ready.pop_front();
+            ++topologically_visited;
+            for (const auto successor : successors[block_id])
+                if (--indegree[successor] == 0U)
+                    ready.push_back(successor);
+        }
+        if (topologically_visited != graph.blocks.size())
+            return std::nullopt;
+
+        const auto call_operation = operations_by_id.find(boundary.operation);
+        const auto call_block = blocks_by_id.find(boundary.block);
+        if (call_operation == operations_by_id.end() || call_block == blocks_by_id.end() ||
+            call_operation->second->low_pcode.opcode != PcodeOpcode::call ||
+            call_block->second->operations.empty() || call_block->second->operations.back() != boundary.operation ||
+            call_block->second->successors.size() != 1U)
+            return std::nullopt;
+        const auto continuation_edge_id = call_block->second->successors.front();
+        if (continuation_edge_id == 0U || continuation_edge_id > graph.cfg_edges.size())
+            return std::nullopt;
+        const auto& continuation_edge = graph.cfg_edges[static_cast<std::size_t>(continuation_edge_id - 1U)];
+        if (continuation_edge.source != boundary.block || !continuation_edge.destination)
+            return std::nullopt;
+        const auto continuation = blocks_by_id.find(*continuation_edge.destination);
+        if (continuation == blocks_by_id.end() || !continuation->second->successors.empty() ||
+            continuation->second->predecessors.size() != 1U ||
+            continuation->second->predecessors.front() != continuation_edge_id ||
+            continuation->second->operations.size() != 2U)
+            return std::nullopt;
+        const auto store_operation = operations_by_id.find(continuation->second->operations.front());
+        const auto return_operation = operations_by_id.find(continuation->second->operations.back());
+        if (store_operation == operations_by_id.end() || return_operation == operations_by_id.end() ||
+            store_operation->second->low_pcode.opcode != PcodeOpcode::store ||
+            return_operation->second->low_pcode.opcode != PcodeOpcode::return_op ||
+            store_operation->second->low_pcode.inputs.size() < 3U ||
+            store_operation->second->low_pcode.memory_space != location.memory_space)
+            return std::nullopt;
+        const auto& store_low = store_operation->second->low_pcode;
+        const auto& store_address = store_low.inputs[1];
+        if (store_address.space.name() != "const" || store_address.offset != location.storage.offset ||
+            store_low.inputs[2].size != location.storage.size)
+            return std::nullopt;
+        const auto stored_value = find_value(graph, store_operation->second->inputs.size() >= 3U
+                                                         ? store_operation->second->inputs[2]
+                                                         : GlobalDfgId{});
+        if (stored_value == graph.values.end() || stored_value->kind != GlobalDfgValueKind::constant ||
+            !stored_value->constant_value)
+            return std::nullopt;
+
+        // The sole recursive continuation is an exact overwrite. Any other observable effect would make the
+        // transfer depend on state that this small memory lattice does not model.
+        for (const auto& operation : graph.operations) {
+            if (operation.id == boundary.operation || operation.id == store_operation->first ||
+                operation.low_pcode.opcode == PcodeOpcode::return_op ||
+                operation.low_pcode.opcode == PcodeOpcode::branch ||
+                operation.low_pcode.opcode == PcodeOpcode::cbranch)
+                continue;
+            const auto semantics = recode::core::pcode_operation_semantics(operation.low_pcode.opcode);
+            if (semantics.effects.unknown_effect || semantics.effects.writes_memory || semantics.effects.may_call ||
+                operation.low_pcode.volatile_access || operation.low_pcode.atomic_access)
+                return std::nullopt;
+        }
+
+        // Cutting the self-call edge must expose at least one independent base RETURN. Every operation on this
+        // base subgraph is effect-free for the queried memory, so it contributes the function-entry memory fact.
+        std::unordered_set<GlobalDfgId> base_reachable{*entry_block};
+        std::deque<GlobalDfgId> base_worklist{*entry_block};
+        while (!base_worklist.empty()) {
+            const auto block_id = base_worklist.front();
+            base_worklist.pop_front();
+            if (block_id == boundary.block)
+                continue;
+            if (!add_work(1U))
+                return std::nullopt;
+            const auto block = blocks_by_id.find(block_id);
+            if (block == blocks_by_id.end())
+                return std::nullopt;
+            for (const auto operation_id : block->second->operations) {
+                const auto operation = operations_by_id.find(operation_id);
+                if (operation == operations_by_id.end() || operation_id == store_operation->first)
+                    return std::nullopt;
+                const auto semantics = recode::core::pcode_operation_semantics(operation->second->low_pcode.opcode);
+                if (semantics.effects.unknown_effect || semantics.effects.writes_memory || semantics.effects.may_call ||
+                    operation->second->low_pcode.volatile_access || operation->second->low_pcode.atomic_access)
+                    return std::nullopt;
+            }
+            for (const auto successor : successors[block_id])
+                if (base_reachable.insert(successor).second)
+                    base_worklist.push_back(successor);
+        }
+        std::vector<const GlobalDfgOperation*> base_returns;
+        for (const auto block_id : base_reachable) {
+            const auto block = blocks_by_id.find(block_id);
+            if (block == blocks_by_id.end())
+                return std::nullopt;
+            if (block->second->successors.empty()) {
+                if (block->second->operations.empty())
+                    return std::nullopt;
+                const auto operation = operations_by_id.find(block->second->operations.back());
+                if (operation == operations_by_id.end() || operation->second->low_pcode.opcode != PcodeOpcode::return_op)
+                    return std::nullopt;
+                base_returns.push_back(operation->second);
+            }
+        }
+        if (base_returns.empty())
+            return std::nullopt;
+
+        const auto exact_guard = [&](GlobalDfgId operation_id) -> const GlobalDfgGuardResult* {
+            const auto guard = graph.operation_guards.find(operation_id);
+            return guard != graph.operation_guards.end() && guard->second.complete &&
+                           !guard->second.expression.empty() && !guard->second.expression.starts_with("unknown")
+                       ? &guard->second
+                       : nullptr;
+        };
+        const auto* call_guard = exact_guard(boundary.operation);
+        const auto* store_guard = exact_guard(store_operation->first);
+        if (!call_guard || !store_guard)
+            return std::nullopt;
+        std::vector<std::pair<const GlobalDfgOperation*, const GlobalDfgGuardResult*>> guarded_base_returns;
+        guarded_base_returns.reserve(base_returns.size());
+        for (const auto* base_return : base_returns) {
+            const auto* guard = exact_guard(base_return->id);
+            if (!guard)
+                return std::nullopt;
+            guarded_base_returns.emplace_back(base_return, guard);
+        }
+
+        // Solve the grounded equation from the independent entry route. The recursive transfer maps every grounded
+        // child state to the same exact stored constant, so the finite set stabilizes without self-seeding.
+        enum class AbstractMemoryStateKind : std::uint8_t { function_entry, constant };
+        struct AbstractMemoryState final {
+            AbstractMemoryStateKind kind{AbstractMemoryStateKind::function_entry};
+            std::uint64_t bits{};
+        };
+        std::vector<AbstractMemoryState> approximation{{AbstractMemoryStateKind::function_entry, 0U}};
+        std::size_t fixed_point_iterations{};
+        bool changed = true;
+        while (changed && fixed_point_iterations < maximum_fixed_point_iterations) {
+            changed = false;
+            ++fixed_point_iterations;
+            const auto current = approximation;
+            for (const auto& child_state : current) {
+                static_cast<void>(child_state);
+                const AbstractMemoryState overwritten{AbstractMemoryStateKind::constant,
+                                                      *stored_value->constant_value};
+                const bool already_present = std::ranges::any_of(approximation, [&](const auto& existing) {
+                    return existing.kind == overwritten.kind && existing.bits == overwritten.bits;
+                });
+                if (!already_present) {
+                    approximation.push_back(overwritten);
+                    changed = true;
+                }
+            }
+        }
+        if (changed || approximation.size() > maximum_work_items -
+                                               std::min(maximum_work_items, proof_work_items + fixed_point_iterations))
+            return std::nullopt;
+        const auto constant_state = std::ranges::find_if(approximation, [](const auto& state) {
+            return state.kind == AbstractMemoryStateKind::constant;
+        });
+        if (constant_state == approximation.end())
+            return std::nullopt;
+
+        GlobalDfgResolutionResult result;
+        result.graph_version = graph.graph_version;
+        result.target_snapshot_version = target_snapshot_version_;
+        result.visited_states = proof_work_items + fixed_point_iterations;
+        result.has_unresolved_remainder = true;
+        result.incomplete_reason = "recursive_memory_cycle_frontier";
+        for (const auto& [base_return, guard] : guarded_base_returns) {
+            auto entry = unknown_alternative(graph.function, location.storage,
+                                             "memory state enters the function without a local store");
+            entry.guard = guard->expression;
+            entry.certainty = GlobalDfgProofState::may;
+            entry.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                        base_return->id, true});
+            append_alternative(result, std::move(entry));
+        }
+
+        GlobalDfgResolutionAlternative stored;
+        stored.value = symbolic_value(graph, *stored_value);
+        stored.guard = store_guard->expression;
+        if (stored.guard != "true" && call_guard->expression != "true" &&
+            stored.guard.find(call_guard->expression) == std::string::npos)
+            stored.guard = conjoin_guard_expressions(call_guard->expression + " && " + stored.guard);
+        stored.certainty = GlobalDfgProofState::may;
+        stored.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                     boundary.operation, true});
+        stored.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                     store_operation->first, true});
+        stored.call_context_guards.push_back(GlobalDfgInvocationGuard{boundary.id, call_guard->expression});
+        append_alternative(result, std::move(stored));
+
+        auto frontier = unknown_alternative(
+            graph.function, location.storage,
+            "recursive memory SCC has an unbounded activation frontier beyond the grounded finite effects");
+        frontier.guard = call_guard->expression;
+        frontier.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                       boundary.operation, true});
+        frontier.call_context_guards.push_back(GlobalDfgInvocationGuard{boundary.id, call_guard->expression});
+        append_alternative(result, std::move(frontier));
+
+        finish("partial_frontier", result.incomplete_reason, base_returns.size(), fixed_point_iterations,
+               approximation.size());
+        return result;
+    }
+
     /// Solves whether a complete known call closure can change the requested memory contents.
     /// A descending function worklist proves either whole-space preservation or, for an exact absolute query,
     /// preservation of that one byte interval while allowing independently proven disjoint constant stores.
@@ -12933,37 +13296,44 @@ private:
                                  static_cast<std::uint64_t>(route_work_item_count), std::move(post_call_guard)};
     }
 
-    /// Carries every recursive call edge proven to relay the requested return register unchanged.
+    /// Records every exact recursive call edge and its proved identity or computed return equation.
     struct ProvenGroundedRecursiveReturn final {
         /// One exact internal direct call and its pinned SCC successor.
         struct RecursiveCall final {
-            /// Boundary whose CALL effect is returned unchanged on its local continuation.
+            /// Boundary whose result is either relayed unchanged or consumed by a supported symbolic chain.
             const GlobalDfgCallBoundary* boundary{};
             /// Exact component member reached by this call under the pinned target snapshot.
             std::string callee_key;
+            /// Final operation in the exact, ordered transform chain over this call's full-width return.
+            std::optional<GlobalDfgId> computed_transform_operation;
+            /// Ordered full-width literal transforms, retained so provenance and solver work count every operation.
+            std::vector<GlobalDfgId> computed_transform_chain;
         };
-        /// Exact recursive call routes whose unchanged return values are enumerated independently by exit queries.
+        /// Exact recursive call routes whose returned values are analyzed as independent SCC equation terms.
         std::vector<RecursiveCall> recursive_calls;
         /// Bounded graph rows inspected by the structural proof and reserved from the query work budget.
         std::size_t proof_work_item_count{};
         /// True when some RETURN is reachable without executing any recursive component call in this member.
         bool has_independent_return{};
+        /// Exact RETURN blocks reachable after deleting every internal recursive-call block.
+        std::unordered_set<GlobalDfgId> independent_return_blocks;
     };
 
-    /// Recognizes a bounded recursive component member whose recursive return routes relay call results unchanged.
+    /// Proves supported unchanged or computed return equations for a bounded recursive component member.
     /// @param graph Immutable candidate function body with one or more direct calls to SCC members.
     /// @param location Exact register slice requested as the function's return state.
     /// @param policy Pinned call-target view used to reject residual or retargeted recursion edges.
     /// @param component_member_keys Exact function identities allowed as recursive targets for this component.
-    /// @return A proof record only when the local CFG is complete, acyclic, and every component call is an exact
-    ///         return route that relays that call's value unchanged. Routes may converge at a shared RETURN because
-    ///         the path-sensitive exit resolver enumerates each predecessor route separately.
-    /// @post Every recursive continuation returns the call's same register state; base exits remain independently
-    ///       resolvable when present, so a component solver can reject cycles without grounded values.
+    /// @return A proof record only when the local CFG is complete and acyclic, every call target is a closed member
+    ///         of the pinned component, and each continuation is either an identity relay or an explicitly permitted
+    ///         straight-line full-width integer transform chain rooted at its exact call result and using literals.
+    /// @post Transform operations remain explicit rather than becoming copies. Branches may select distinct proved
+    ///       call routes, but branch-dependent post-call expressions and unsupported memory/alias effects fall back.
     [[nodiscard]] std::optional<ProvenGroundedRecursiveReturn> proven_grounded_recursive_return_locked(
         const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location,
         const GlobalDfgQueryPolicy& policy,
-        const std::unordered_set<std::string>& component_member_keys) const {
+        const std::unordered_set<std::string>& component_member_keys,
+        bool allow_symbolic_transforms = false) const {
         constexpr std::size_t maximum_recursive_return_proof_items = 256U;
         if (location.memory_contents || location.storage.space.name() != "register" || graph.cfg_incomplete ||
             graph.has_unmodeled_control_flow || graph.call_boundaries.empty() || graph.blocks.empty())
@@ -13004,10 +13374,12 @@ private:
 
         std::unordered_map<GlobalDfgId, const GlobalDfgBlock*> blocks_by_id;
         std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations_by_id;
+        std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values_by_id;
         std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> successors;
         std::unordered_map<GlobalDfgId, std::size_t> indegree;
         blocks_by_id.reserve(graph.blocks.size());
         operations_by_id.reserve(graph.operations.size());
+        values_by_id.reserve(graph.values.size());
         successors.reserve(graph.blocks.size());
         indegree.reserve(graph.blocks.size());
         for (const auto& block : graph.blocks) {
@@ -13017,6 +13389,9 @@ private:
         }
         for (const auto& operation : graph.operations)
             if (!operations_by_id.emplace(operation.id, &operation).second)
+                return std::nullopt;
+        for (const auto& value : graph.values)
+            if (!values_by_id.emplace(value.id, &value).second)
                 return std::nullopt;
 
         std::optional<GlobalDfgId> entry_block;
@@ -13089,6 +13464,7 @@ private:
         recursive_calls.reserve(graph.call_boundaries.size());
         std::unordered_set<GlobalDfgId> recursive_call_blocks;
         std::unordered_set<GlobalDfgId> recursive_continuation_blocks;
+        std::unordered_set<GlobalDfgId> computed_transform_operations;
         for (const auto& boundary : graph.call_boundaries) {
             const auto call_operation = operations_by_id.find(boundary.operation);
             const auto call_block = blocks_by_id.find(boundary.block);
@@ -13136,10 +13512,132 @@ private:
                 }))
                 return std::nullopt;
 
+            // Computed recursive equations are represented by their real output operations. This proof accepts a
+            // straight-line chain of full-width integer arithmetic, bitwise, or shift operations with one literal
+            // operand each. Shift counts may use a narrower integer constant than the returned value, as Low P-code
+            // commonly does. The first value input must be this call's exact return effect, and each later value
+            // input must be the prior chain output; the computation is never folded or rewritten as an identity copy.
+            const auto supports_literal_transform = [](PcodeOpcode opcode) noexcept {
+                switch (opcode) {
+                case PcodeOpcode::int_add:
+                case PcodeOpcode::int_sub:
+                case PcodeOpcode::int_mult:
+                case PcodeOpcode::int_xor:
+                case PcodeOpcode::int_and:
+                case PcodeOpcode::int_or:
+                case PcodeOpcode::int_left:
+                case PcodeOpcode::int_right:
+                case PcodeOpcode::int_sright:
+                    return true;
+                default:
+                    return false;
+                }
+            };
+            std::vector<GlobalDfgId> computed_transform_chain;
+            for (const auto block_id : this_continuation_blocks) {
+                const auto block = blocks_by_id.find(block_id);
+                if (block == blocks_by_id.end())
+                    return std::nullopt;
+                for (const auto operation_id : block->second->operations) {
+                    const auto operation = operations_by_id.find(operation_id);
+                    if (operation == operations_by_id.end())
+                        return std::nullopt;
+                    const auto& low = operation->second->low_pcode;
+                    if (low.opcode == PcodeOpcode::branch || low.opcode == PcodeOpcode::cbranch ||
+                        low.opcode == PcodeOpcode::return_op)
+                        continue;
+                    if (!allow_symbolic_transforms || !supports_literal_transform(low.opcode) ||
+                        low.output != std::optional<StorageLocation>{location.storage} || low.inputs.size() != 2U ||
+                        operation->second->inputs.size() != 2U)
+                        return std::nullopt;
+                    computed_transform_chain.push_back(operation_id);
+                }
+            }
+            std::optional<GlobalDfgId> computed_transform_operation;
+            if (!computed_transform_chain.empty()) {
+                // A chain is accepted only when one straight-line continuation owns every transform and RETURN.
+                // This avoids merging separate branch expressions into a fictitious ordered computation.
+                if (this_continuation_blocks.size() != 1U)
+                    return std::nullopt;
+                const auto block = blocks_by_id.find(*this_continuation_blocks.begin());
+                if (block == blocks_by_id.end() || block->second->operations.size() !=
+                        computed_transform_chain.size() + 1U ||
+                    !std::ranges::equal(computed_transform_chain,
+                                        std::span{block->second->operations}.first(computed_transform_chain.size())) ||
+                    operations_by_id.at(block->second->operations.back())->low_pcode.opcode !=
+                        PcodeOpcode::return_op)
+                    return std::nullopt;
+
+                std::optional<GlobalDfgId> previous_operation;
+                std::optional<GlobalDfgId> previous_output_value;
+                for (const auto operation_id : computed_transform_chain) {
+                    const auto operation = operations_by_id.find(operation_id);
+                    if (operation == operations_by_id.end())
+                        return std::nullopt;
+                    const auto& low = operation->second->low_pcode;
+                    std::optional<std::size_t> value_operand;
+                    std::optional<std::size_t> literal_operand;
+                    for (std::size_t ordinal = 0U; ordinal < low.inputs.size(); ++ordinal) {
+                        if (low.inputs[ordinal] == location.storage) {
+                            if (value_operand)
+                                return std::nullopt;
+                            value_operand = ordinal;
+                        } else if (low.inputs[ordinal].space.name() == "const" &&
+                                   (low.opcode == PcodeOpcode::int_left ||
+                                            low.opcode == PcodeOpcode::int_right ||
+                                            low.opcode == PcodeOpcode::int_sright
+                                        ? low.inputs[ordinal].size != 0U &&
+                                              low.inputs[ordinal].size <= sizeof(std::uint64_t)
+                                        : low.inputs[ordinal].size == location.storage.size)) {
+                            if (literal_operand)
+                                return std::nullopt;
+                            literal_operand = ordinal;
+                        } else {
+                            return std::nullopt;
+                        }
+                    }
+                    const bool left_operand_is_value = low.opcode == PcodeOpcode::int_sub ||
+                                                       low.opcode == PcodeOpcode::int_left ||
+                                                       low.opcode == PcodeOpcode::int_right ||
+                                                       low.opcode == PcodeOpcode::int_sright;
+                    if (!value_operand || !literal_operand || *value_operand == *literal_operand ||
+                        (left_operand_is_value && *value_operand != 0U))
+                        return std::nullopt;
+                    const auto value = values_by_id.find(operation->second->inputs[*value_operand]);
+                    const auto literal = values_by_id.find(operation->second->inputs[*literal_operand]);
+                    if (value == values_by_id.end() || literal == values_by_id.end() ||
+                        literal->second->kind != GlobalDfgValueKind::constant || !literal->second->constant_value)
+                        return std::nullopt;
+                    if (!previous_operation) {
+                        if (value->second->kind != GlobalDfgValueKind::call_effect ||
+                            value->second->call_site != std::optional<GlobalDfgCallSiteId>{boundary.id} ||
+                            value->second->storage != std::optional<StorageLocation>{location.storage})
+                            return std::nullopt;
+                    } else if (value->second->kind != GlobalDfgValueKind::operation_output ||
+                               value->second->id != previous_output_value ||
+                               value->second->defining_operation != previous_operation ||
+                               value->second->storage != std::optional<StorageLocation>{location.storage}) {
+                        return std::nullopt;
+                    }
+                    if (!operation->second->output)
+                        return std::nullopt;
+                    const auto output = values_by_id.find(*operation->second->output);
+                    if (output == values_by_id.end() || output->second->kind != GlobalDfgValueKind::operation_output ||
+                        output->second->defining_operation != std::optional<GlobalDfgId>{operation_id} ||
+                        output->second->storage != std::optional<StorageLocation>{location.storage})
+                        return std::nullopt;
+                    previous_operation = operation_id;
+                    previous_output_value = output->first;
+                    computed_transform_operations.insert(operation_id);
+                }
+                computed_transform_operation = computed_transform_chain.back();
+            }
+
             recursive_call_blocks.insert(boundary.block);
             recursive_continuation_blocks.insert(this_continuation_blocks.begin(), this_continuation_blocks.end());
             recursive_calls.push_back(ProvenGroundedRecursiveReturn::RecursiveCall{
-                &boundary, recursive_targets.front()});
+                &boundary, recursive_targets.front(), computed_transform_operation,
+                std::move(computed_transform_chain)});
         }
 
         // A base path can share the same final RETURN block as recursive call paths. Prove grounding by asking
@@ -13168,8 +13666,8 @@ private:
         if (!has_recursive_return)
             return std::nullopt;
 
-        // Every recursive suffix must consist solely of local control routing and RETURN; therefore no selected
-        // callee value can be transformed before it reaches the function's return state.
+        // Identity suffixes cannot overwrite the returned slice. The only permitted write is the exact arithmetic
+        // output recorded for its owning recursive call above; all such outputs remain symbolic operation nodes.
         for (const auto block_id : recursive_continuation_blocks) {
             const auto block = blocks_by_id.find(block_id);
             if (block == blocks_by_id.end())
@@ -13179,17 +13677,22 @@ private:
                 if (operation == operations_by_id.end())
                     return std::nullopt;
                 const auto opcode = operation->second->low_pcode.opcode;
-                if (opcode != PcodeOpcode::branch && opcode != PcodeOpcode::cbranch &&
+                const bool is_computed_transform = computed_transform_operations.contains(operation_id);
+                if (!is_computed_transform && opcode != PcodeOpcode::branch && opcode != PcodeOpcode::cbranch &&
                     opcode != PcodeOpcode::return_op)
                     return std::nullopt;
-                if (operation->second->low_pcode.output &&
+                if (!is_computed_transform && operation->second->low_pcode.output &&
                     storage_overlaps(*operation->second->low_pcode.output, location.storage))
                     return std::nullopt;
             }
         }
 
+        std::unordered_set<GlobalDfgId> independent_return_blocks;
+        for (const auto return_block : return_blocks)
+            if (independently_reachable_blocks.contains(return_block))
+                independent_return_blocks.insert(return_block);
         return ProvenGroundedRecursiveReturn{std::move(recursive_calls), proof_work_item_count,
-                                             has_independent_return};
+                                             has_independent_return, std::move(independent_return_blocks)};
     }
 
     /// Solves one grounded self-recursive return equation with a finite least fixed point over terminal values.
@@ -13405,7 +13908,7 @@ private:
         return result;
     }
 
-    /// Solves a bounded multi-function identity-return SCC by grounding all members at the same fixed point.
+    /// Solves a bounded recursive SCC, including a singleton computed-return equation with one self-call route.
     /// @param root_graph Function whose return value is requested by the enclosing call boundary.
     /// @param location Exact ABI register slice requested from every member.
     /// @param policy Pinned call-target snapshot and public depth/alias policy for this query.
@@ -13413,8 +13916,8 @@ private:
     /// @param call_depth Explicit call depth already consumed before entering this component.
     /// @param maximum_visited_states Remaining shared query-state allowance for proof and exit enumeration.
     /// @param query_lock Active service snapshot lock released only when a selected SCC body is cold.
-    /// @return Complete grounded return alternatives only when every member relays all exact exclusive recursive
-    ///         call routes and the component is reachable from the requested member.
+    /// @return A bounded grounded or explicitly unresolved summary when the proved component is reachable from the
+    ///         requested member; an empty result means the component shape needs the general resolver.
     /// @post A recursive edge cannot support itself: each emitted value comes from a literal or exact full-width
     ///       constant COPY in an SCC member, and only exact internal-cycle Unknown frontiers are removed.
     [[nodiscard]] std::optional<GlobalDfgResolutionResult> solve_grounded_recursive_return_component_locked(
@@ -13428,22 +13931,21 @@ private:
             call_depth + 1U >= recursive_call_depth_limit(policy))
             return std::nullopt;
 
-        // A member can now have mutually exclusive internal call sites, but a graph with no possible cross-function
-        // target still cannot be a multi-function SCC and should avoid consulting the program-wide component index.
+        // Recursive component lookup is needed for both multi-member SCCs and real singleton self-edges.
         const auto root_key = function_key(root_graph.function);
-        bool may_reach_another_function{};
+        bool has_resolved_call_target{};
         for (const auto& boundary : root_graph.call_boundaries) {
             const auto [candidate_targets, residual, revision] = target_keys_locked(boundary.id, boundary, &policy);
             static_cast<void>(residual);
             static_cast<void>(revision);
             if (std::ranges::any_of(candidate_targets, [&](const std::string& candidate) {
-                    return candidate != root_key;
+                    return !candidate.empty();
                 })) {
-                may_reach_another_function = true;
+                has_resolved_call_target = true;
                 break;
             }
         }
-        if (!may_reach_another_function)
+        if (!has_resolved_call_target)
             return std::nullopt;
 
         const auto components = function_call_components_locked(policy);
@@ -13452,8 +13954,34 @@ private:
             return std::nullopt;
         const auto component_functions = components->recursive_component_functions.find(root_component->second);
         if (component_functions == components->recursive_component_functions.end() ||
-            component_functions->second.size() < 2U)
+            component_functions->second.empty())
             return std::nullopt;
+
+        std::optional<ProvenGroundedRecursiveReturn> preproved_singleton_transform;
+        if (component_functions->second.size() == 1U) {
+            // Preserve the established one-edge identity-relay solver. A one-call computed equation can use this
+            // component solver only after the same bounded local proof has confirmed its exact recursive result,
+            // literal transform chain, and independently reachable return shape.
+            std::size_t self_call_site_count{};
+            for (const auto& boundary : root_graph.call_boundaries) {
+                const auto [candidate_targets, residual, revision] = target_keys_locked(
+                    boundary.id, boundary, &policy);
+                static_cast<void>(residual);
+                static_cast<void>(revision);
+                if (std::ranges::contains(candidate_targets, root_key))
+                    ++self_call_site_count;
+            }
+            if (self_call_site_count < 2U) {
+                const std::unordered_set<std::string> singleton_member_keys{root_key};
+                auto proof = proven_grounded_recursive_return_locked(
+                    root_graph, location, policy, singleton_member_keys, true);
+                if (!proof || std::ranges::none_of(proof->recursive_calls, [](const auto& recursive_call) {
+                        return recursive_call.computed_transform_operation.has_value();
+                    }))
+                    return std::nullopt;
+                preproved_singleton_transform = std::move(proof);
+            }
+        }
 
         constexpr std::size_t maximum_recursive_component_proof_items = 256U;
         telemetry::Span span{"global_dfg.solve_grounded_recursive_return_component",
@@ -13468,6 +13996,13 @@ private:
         std::size_t recursive_edge_count{};
         std::size_t grounded_alternative_count{};
         std::size_t recursive_frontier_count{};
+        std::size_t symbolic_transform_count{};
+        std::size_t symbolic_identity_route_count{};
+        std::size_t symbolic_identity_route_state_count{};
+        std::size_t symbolic_identity_cycle_frontier_count{};
+        std::size_t fixed_point_iteration_count{};
+        std::size_t grounded_member_count{};
+        std::string_view summary_kind{"grounded_constant_relay"};
         std::size_t estimated_peer_body_bytes{};
         std::size_t acquired_peer_body_bytes{};
         std::size_t peer_body_acquisition_count{};
@@ -13486,6 +14021,19 @@ private:
                            static_cast<std::int64_t>(grounded_alternative_count));
             span.attribute("recode.global_dfg.recursive_return.recursive_frontier_count",
                            static_cast<std::int64_t>(recursive_frontier_count));
+            span.attribute("recode.global_dfg.recursive_return.symbolic_transform_count",
+                           static_cast<std::int64_t>(symbolic_transform_count));
+            span.attribute("recode.global_dfg.recursive_return.symbolic_identity_route_count",
+                           static_cast<std::int64_t>(symbolic_identity_route_count));
+            span.attribute("recode.global_dfg.recursive_return.symbolic_identity_route_state_count",
+                           static_cast<std::int64_t>(symbolic_identity_route_state_count));
+            span.attribute("recode.global_dfg.recursive_return.symbolic_identity_cycle_frontier_count",
+                           static_cast<std::int64_t>(symbolic_identity_cycle_frontier_count));
+            span.attribute("recode.global_dfg.recursive_return.fixed_point_iteration_count",
+                           static_cast<std::int64_t>(fixed_point_iteration_count));
+            span.attribute("recode.global_dfg.recursive_return.grounded_member_count",
+                           static_cast<std::int64_t>(grounded_member_count));
+            span.attribute("recode.global_dfg.recursive_return.summary_kind", summary_kind);
             span.attribute("recode.global_dfg.recursive_return.estimated_peer_body_bytes",
                            static_cast<std::int64_t>(std::min<std::size_t>(
                                estimated_peer_body_bytes,
@@ -13515,6 +14063,20 @@ private:
                                                        static_cast<std::int64_t>(grounded_alternative_count)},
                                       telemetry::Field{"recode.global_dfg.recursive_return.recursive_frontier_count",
                                                        static_cast<std::int64_t>(recursive_frontier_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_return.symbolic_transform_count",
+                                                       static_cast<std::int64_t>(symbolic_transform_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_return.symbolic_identity_route_count",
+                                                       static_cast<std::int64_t>(symbolic_identity_route_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_return.symbolic_identity_route_state_count",
+                                                       static_cast<std::int64_t>(symbolic_identity_route_state_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_return.symbolic_identity_cycle_frontier_count",
+                                                       static_cast<std::int64_t>(symbolic_identity_cycle_frontier_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_return.fixed_point_iteration_count",
+                                                       static_cast<std::int64_t>(fixed_point_iteration_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_return.grounded_member_count",
+                                                       static_cast<std::int64_t>(grounded_member_count)},
+                                      telemetry::Field{"recode.global_dfg.recursive_return.summary_kind",
+                                                       std::string{summary_kind}},
                                        telemetry::Field{"recode.global_dfg.recursive_return.estimated_peer_body_bytes",
                                                         static_cast<std::int64_t>(std::min<std::size_t>(
                                                             estimated_peer_body_bytes,
@@ -13610,8 +14172,10 @@ private:
                 component_graph_handles.push_back(std::move(acquired));
                 member_graph = component_graph_handles.back().get();
             }
-            const auto proof = proven_grounded_recursive_return_locked(
-                *member_graph, location, policy, component_member_keys);
+            auto proof = key == root_key && preproved_singleton_transform
+                ? std::move(preproved_singleton_transform)
+                : proven_grounded_recursive_return_locked(
+                      *member_graph, location, policy, component_member_keys, true);
             if (!proof) {
                 record_outcome("member_shape_unproven", "recursive_component_member_shape_unproven");
                 return std::nullopt;
@@ -13628,7 +14192,7 @@ private:
             ComponentMember member;
             member.key = key;
             member.graph = member_graph;
-            member.proof = *proof;
+            member.proof = std::move(*proof);
             for (const auto& recursive_call : proof->recursive_calls)
                 member.recursive_call_sites.insert(recursive_call.boundary->id);
             for (const auto& value : member_graph->values)
@@ -13639,9 +14203,467 @@ private:
             members.push_back(std::move(member));
         }
         total_work_item_count = proof_work_item_count;
-        if (!member_index_by_key.contains(function_key(root_graph.function)) || independent_return_member_count == 0U) {
-            record_outcome("ungrounded_component", "recursive_component_has_no_independent_return");
+        if (!member_index_by_key.contains(function_key(root_graph.function))) {
+            record_outcome("component_route_unproven", "recursive_component_root_member_missing");
             return std::nullopt;
+        }
+        bool has_computed_recursive_route{};
+        for (const auto& member : members) {
+            for (const auto& recursive_call : member.proof.recursive_calls) {
+                const bool computed = recursive_call.computed_transform_operation.has_value();
+                has_computed_recursive_route = has_computed_recursive_route || computed;
+                if (!computed)
+                    ++symbolic_identity_route_count;
+            }
+        }
+        if (has_computed_recursive_route)
+            summary_kind = symbolic_identity_route_count == 0U
+                ? "symbolic_recursive_transform_equations"
+                : "symbolic_recursive_mixed_identity_transform_equations";
+
+        if (independent_return_member_count == 0U) {
+            record_outcome("ungrounded_component", "recursive_component_has_no_independent_return");
+            if (!has_computed_recursive_route)
+                return std::nullopt;
+            // A computed SCC with no nonrecursive return is not merely an unsupported summary shape: falling back to
+            // a local arithmetic output would incorrectly present a self-dependent expression as a complete return.
+            // Preserve uncertainty only for this new transform path and leave established identity-cycle behavior
+            // unchanged for its existing cache and provenance contract.
+            GlobalDfgResolutionResult unresolved;
+            unresolved.graph_version = root_graph.graph_version;
+            unresolved.target_snapshot_version = target_snapshot_version_;
+            unresolved.visited_states = total_work_item_count;
+            unresolved.has_unresolved_remainder = true;
+            unresolved.incomplete_reason = "recursive_component_has_no_independent_return";
+            append_alternative(unresolved, unknown_alternative(
+                root_graph.function, location.storage,
+                "computed recursive component has no independent return producer"));
+            return unresolved;
+        }
+
+        if (has_computed_recursive_route) {
+            /// One local producer retained by the finite symbolic SCC equation system.
+            struct SymbolicTerminal final {
+                /// Exact base or computed producer and its local CFG guard.
+                GlobalDfgResolutionAlternative alternative;
+                /// Component member whose immutable graph owns the producer.
+                std::string source_member_key;
+                /// Exact recursive transform operation when the producer depends on a call equation variable.
+                std::optional<GlobalDfgId> transform_operation;
+            };
+            /// One exact unchanged-return edge whose caller-side guard stays attached to its own activation.
+            struct SymbolicIdentityRoute final {
+                /// Component member whose recursive call returns the child value unchanged.
+                std::string caller_member_key;
+                /// Exact component member supplying the unchanged call-result value.
+                std::string callee_member_key;
+                /// Proven call boundary and stable invocation-context identity.
+                const GlobalDfgCallBoundary* boundary{};
+                /// Complete local predicate for this call in its caller activation.
+                std::string caller_guard;
+            };
+
+            std::set<std::string> cycle_calls = active_calls;
+            for (const auto& member : members)
+                for (const auto& recursive_call : member.proof.recursive_calls)
+                    cycle_calls.insert(recursive_call.boundary->id);
+
+            std::vector<SymbolicTerminal> symbolic_terminals;
+            symbolic_terminals.reserve(members.size() * 2U);
+            std::vector<SymbolicIdentityRoute> symbolic_identity_routes;
+            symbolic_identity_routes.reserve(symbolic_identity_route_count);
+            std::unordered_set<std::string> members_with_independent_base;
+            std::unordered_map<std::string, std::unordered_set<GlobalDfgId>> observed_transform_operations;
+            for (const auto& member : members) {
+                const auto remaining_states = maximum_visited_states -
+                    std::min(total_work_item_count, maximum_visited_states);
+                if (remaining_states == 0U) {
+                    record_outcome("state_budget", "call_summary_state_budget");
+                    return std::nullopt;
+                }
+                auto terminal_policy = policy;
+                terminal_policy.maximum_visited_states = remaining_states;
+                const auto terminal_result = resolve_function_exit_locked(
+                    *member.graph, location, terminal_policy, cycle_calls, call_depth + 1U);
+                total_work_item_count += std::min(terminal_result.visited_states, remaining_states);
+                if (terminal_result.visited_states > remaining_states ||
+                    (terminal_result.has_unresolved_remainder &&
+                     terminal_result.incomplete_reason != "call_depth_or_cycle") ||
+                    (!terminal_result.has_unresolved_remainder && !terminal_result.incomplete_reason.empty())) {
+                    record_outcome(terminal_result.visited_states > remaining_states ? "state_budget"
+                                                                                    : "member_exit_unproven",
+                                   terminal_result.visited_states > remaining_states
+                                       ? "call_summary_state_budget"
+                                       : terminal_result.incomplete_reason.empty()
+                                           ? "computed_recursive_exit_incomplete_state"
+                                           : terminal_result.incomplete_reason);
+                    return std::nullopt;
+                }
+                if (terminal_result.alternatives.empty()) {
+                    record_outcome("member_exit_unproven", "computed_recursive_member_has_no_return_producer");
+                    return std::nullopt;
+                }
+
+                /// Identifies a copied literal that is returned on a CFG path proven independent of every SCC call.
+                /// @param candidate Local exit producer returned by the bounded exit resolver.
+                /// @param owner Component member whose graph and independent RETURN blocks own the evidence.
+                /// @return The COPY operation ID when it is an exact independent base producer; otherwise no value.
+                const auto independent_base_copy = [&](const GlobalDfgResolutionAlternative& candidate,
+                                                       const ComponentMember& owner)
+                    -> std::optional<GlobalDfgId> {
+                    if (candidate.value.kind != GlobalDfgValueKind::operation_output ||
+                        candidate.value.function != std::optional<FunctionKey>{owner.graph->function} ||
+                        candidate.value.graph_version != owner.graph->graph_version || !candidate.value.value_id)
+                        return std::nullopt;
+                    const auto value = owner.values_by_id.find(*candidate.value.value_id);
+                    if (value == owner.values_by_id.end() || value->second->storage !=
+                            std::optional<StorageLocation>{location.storage} || !value->second->defining_operation)
+                        return std::nullopt;
+                    const auto definition = owner.operations_by_id.find(*value->second->defining_operation);
+                    if (definition == owner.operations_by_id.end() ||
+                        !owner.proof.independent_return_blocks.contains(definition->second->parent_block) ||
+                        definition->second->low_pcode.opcode != PcodeOpcode::copy ||
+                        definition->second->low_pcode.output != std::optional<StorageLocation>{location.storage} ||
+                        definition->second->low_pcode.inputs.size() != 1U ||
+                        definition->second->low_pcode.inputs.front().space.name() != "const" ||
+                        definition->second->low_pcode.inputs.front().size != location.storage.size ||
+                        definition->second->inputs.size() != 1U)
+                        return std::nullopt;
+                    const auto literal = owner.values_by_id.find(definition->second->inputs.front());
+                    if (literal == owner.values_by_id.end() || literal->second->kind != GlobalDfgValueKind::constant ||
+                        !literal->second->constant_value)
+                        return std::nullopt;
+                    return definition->first;
+                };
+
+                /// Matches a returned SSA output to the exact computed recursive edge proved for this member.
+                /// @param candidate Local exit producer returned by the bounded exit resolver.
+                /// @param owner Component member whose recursive operation and value tables are authoritative.
+                /// @return The exact transform operation ID when the output is a proved SCC equation term.
+                const auto computed_transform = [&](const GlobalDfgResolutionAlternative& candidate,
+                                                    const ComponentMember& owner)
+                    -> std::optional<GlobalDfgId> {
+                    if (candidate.value.kind != GlobalDfgValueKind::operation_output ||
+                        candidate.value.function != std::optional<FunctionKey>{owner.graph->function} ||
+                        candidate.value.graph_version != owner.graph->graph_version || !candidate.value.value_id)
+                        return std::nullopt;
+                    const auto value = owner.values_by_id.find(*candidate.value.value_id);
+                    if (value == owner.values_by_id.end() || value->second->storage !=
+                            std::optional<StorageLocation>{location.storage} || !value->second->defining_operation)
+                        return std::nullopt;
+                    const auto definition_id = *value->second->defining_operation;
+                    const auto matched_call = std::ranges::find(owner.proof.recursive_calls, definition_id,
+                        &ProvenGroundedRecursiveReturn::RecursiveCall::computed_transform_operation);
+                    if (matched_call == owner.proof.recursive_calls.end())
+                        return std::nullopt;
+                    return definition_id;
+                };
+
+                bool member_recursive_frontier{};
+                for (const auto& alternative : terminal_result.alternatives) {
+                    if (alternative.value.kind == GlobalDfgValueKind::unknown) {
+                        const auto identity_frontier = std::ranges::find_if(
+                            member.proof.recursive_calls, [&](const auto& recursive_call) {
+                                if (recursive_call.computed_transform_operation)
+                                    return false;
+                                const GlobalDfgNodeRef call_ref{
+                                    member.graph->function, member.graph->graph_version,
+                                    recursive_call.boundary->operation, true};
+                                return std::ranges::find(alternative.provenance, call_ref) !=
+                                       alternative.provenance.end();
+                            });
+                        if (identity_frontier == member.proof.recursive_calls.end()) {
+                            record_outcome("unsupported_unknown", "computed_recursive_component_has_unknown_exit");
+                            return std::nullopt;
+                        }
+                        ++recursive_frontier_count;
+                        member_recursive_frontier = true;
+                        continue;
+                    }
+                    if (const auto base_operation = independent_base_copy(alternative, member)) {
+                        members_with_independent_base.insert(member.key);
+                        symbolic_terminals.push_back(SymbolicTerminal{alternative, member.key, std::nullopt});
+                        static_cast<void>(base_operation);
+                        continue;
+                    }
+                    if (const auto transform_operation = computed_transform(alternative, member)) {
+                        const auto transform_call = std::ranges::find(
+                            member.proof.recursive_calls, transform_operation,
+                            &ProvenGroundedRecursiveReturn::RecursiveCall::computed_transform_operation);
+                        if (transform_call == member.proof.recursive_calls.end()) {
+                            record_outcome("member_shape_unproven", "computed_recursive_chain_owner_missing");
+                            return std::nullopt;
+                        }
+                        observed_transform_operations[member.key].insert(
+                            transform_call->computed_transform_chain.begin(),
+                            transform_call->computed_transform_chain.end());
+                        symbolic_terminals.push_back(
+                            SymbolicTerminal{alternative, member.key, transform_operation});
+                        continue;
+                    }
+                    record_outcome("member_shape_unproven", "computed_recursive_terminal_not_supported");
+                    return std::nullopt;
+                }
+                if (terminal_result.has_unresolved_remainder && !member_recursive_frontier) {
+                    record_outcome("recursive_frontier_missing", "computed_recursive_edge_not_observed");
+                    return std::nullopt;
+                }
+
+                bool member_has_identity_route{};
+                for (const auto& recursive_call : member.proof.recursive_calls) {
+                    if (recursive_call.computed_transform_operation) {
+                        if (observed_transform_operations[member.key].contains(
+                                *recursive_call.computed_transform_operation))
+                            continue;
+                        record_outcome("member_exit_unproven", "computed_recursive_edge_has_no_return_term");
+                        return std::nullopt;
+                    }
+                    member_has_identity_route = true;
+                    const auto guard = member.graph->operation_guards.find(recursive_call.boundary->operation);
+                    if (guard == member.graph->operation_guards.end() || !guard->second.complete ||
+                        guard->second.expression.starts_with("unknown")) {
+                        record_outcome("member_shape_unproven", "mixed_identity_call_guard_incomplete");
+                        return std::nullopt;
+                    }
+                    symbolic_identity_routes.push_back(SymbolicIdentityRoute{
+                        member.key, recursive_call.callee_key, recursive_call.boundary, guard->second.expression});
+                }
+                if (member_has_identity_route && !member_recursive_frontier) {
+                    record_outcome("recursive_frontier_missing", "identity_recursive_edge_not_observed");
+                    return std::nullopt;
+                }
+            }
+
+            // Grounding is a monotone least fixed point over member equations: only an independent literal-copy
+            // producer seeds a member, and a computed expression becomes grounded only when its exact callee is.
+            std::vector<bool> grounded_members(members.size());
+            for (std::size_t index = 0U; index < members.size(); ++index)
+                grounded_members[index] = members_with_independent_base.contains(members[index].key);
+            while (true) {
+                if (++fixed_point_iteration_count > members.size() + 1U ||
+                    ++total_work_item_count > maximum_visited_states ||
+                    total_work_item_count > maximum_recursive_component_proof_items) {
+                    record_outcome("state_budget", "symbolic_recursive_fixed_point_budget");
+                    return std::nullopt;
+                }
+                bool changed{};
+                for (std::size_t index = 0U; index < members.size(); ++index) {
+                    if (grounded_members[index])
+                        continue;
+                    for (const auto& recursive_call : members[index].proof.recursive_calls) {
+                        const auto callee = member_index_by_key.find(recursive_call.callee_key);
+                        if (callee == member_index_by_key.end()) {
+                            record_outcome("component_route_unproven", "computed_recursive_target_missing");
+                            return std::nullopt;
+                        }
+                        if (grounded_members[callee->second]) {
+                            grounded_members[index] = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!changed)
+                    break;
+            }
+            grounded_member_count = static_cast<std::size_t>(
+                std::ranges::count(grounded_members, true));
+            if (grounded_member_count != members.size()) {
+                record_outcome("ungrounded_component", "symbolic_recursive_equations_have_no_grounded_base");
+                return std::nullopt;
+            }
+
+            std::vector<std::vector<std::size_t>> identity_routes_by_caller(members.size());
+            for (std::size_t route_index = 0U; route_index < symbolic_identity_routes.size(); ++route_index) {
+                const auto& route = symbolic_identity_routes[route_index];
+                const auto caller = member_index_by_key.find(route.caller_member_key);
+                const auto callee = member_index_by_key.find(route.callee_member_key);
+                if (caller == member_index_by_key.end() || callee == member_index_by_key.end()) {
+                    record_outcome("component_route_unproven", "identity_route_member_missing");
+                    return std::nullopt;
+                }
+                identity_routes_by_caller[caller->second].push_back(route_index);
+            }
+
+            GlobalDfgResolutionResult result;
+            result.graph_version = root_graph.graph_version;
+            result.target_snapshot_version = target_snapshot_version_;
+            const auto attach_computed_provenance = [&](SymbolicTerminal& terminal) {
+                if (!terminal.transform_operation)
+                    return true;
+                const auto owner = member_index_by_key.find(terminal.source_member_key);
+                if (owner == member_index_by_key.end())
+                    return false;
+                const auto& owner_member = members[owner->second];
+                const auto call = std::ranges::find(owner_member.proof.recursive_calls,
+                    terminal.transform_operation,
+                    &ProvenGroundedRecursiveReturn::RecursiveCall::computed_transform_operation);
+                if (call == owner_member.proof.recursive_calls.end())
+                    return false;
+                const GlobalDfgNodeRef recursive_call_ref{
+                    owner_member.graph->function, owner_member.graph->graph_version,
+                    call->boundary->operation, true};
+                if (std::ranges::find(terminal.alternative.provenance, recursive_call_ref) ==
+                    terminal.alternative.provenance.end())
+                    terminal.alternative.provenance.push_back(recursive_call_ref);
+                for (const auto operation_id : call->computed_transform_chain) {
+                    const GlobalDfgNodeRef transform_ref{
+                        owner_member.graph->function, owner_member.graph->graph_version,
+                        operation_id, true};
+                    if (std::ranges::find(terminal.alternative.provenance, transform_ref) ==
+                        terminal.alternative.provenance.end())
+                        terminal.alternative.provenance.push_back(transform_ref);
+                }
+                return true;
+            };
+
+            struct IdentityRouteState final {
+                /// Member whose local producer/identity successors are being expanded.
+                std::size_t member_index{};
+                /// Identity routes from the root to this member, used to preserve distinct call contexts.
+                std::vector<std::size_t> route_indices;
+                /// Members already on this simple path; revisiting one is an explicit recursive frontier.
+                std::vector<std::size_t> member_path;
+            };
+            std::deque<IdentityRouteState> identity_route_worklist;
+            const auto root_member_index = member_index_by_key.find(root_key);
+            if (root_member_index == member_index_by_key.end()) {
+                record_outcome("component_route_unproven", "recursive_component_root_member_missing");
+                return std::nullopt;
+            }
+            // Count states when they enter the queue, rather than after they leave it. A DAG can still have
+            // exponentially many distinct invocation paths, so bounding only completed states would allow the
+            // pending path vectors to grow beyond the solver's proof budget.
+            symbolic_identity_route_state_count = 1U;
+            identity_route_worklist.push_back(
+                IdentityRouteState{root_member_index->second, {}, {root_member_index->second}});
+            while (!identity_route_worklist.empty()) {
+                auto route_state = std::move(identity_route_worklist.front());
+                identity_route_worklist.pop_front();
+                if (++total_work_item_count > maximum_visited_states ||
+                    total_work_item_count > maximum_recursive_component_proof_items) {
+                    record_outcome("state_budget", "symbolic_recursive_identity_route_budget");
+                    return std::nullopt;
+                }
+
+                const auto& source_member = members[route_state.member_index];
+                for (auto& terminal : symbolic_terminals) {
+                    if (terminal.source_member_key != source_member.key)
+                        continue;
+                    if (!attach_computed_provenance(terminal)) {
+                        record_outcome("component_route_unproven", "computed_terminal_call_missing");
+                        return std::nullopt;
+                    }
+                    auto alternative = terminal.alternative;
+                    if (!route_state.route_indices.empty()) {
+                        if (alternative.certainty == GlobalDfgProofState::must)
+                            alternative.certainty = GlobalDfgProofState::may;
+                        // The producer's guard remains in its own callee activation. Caller predicates are kept as
+                        // separate invocation records because identical register slices need not denote the same
+                        // value before and after recursive parameter substitution.
+                        for (auto route = route_state.route_indices.rbegin();
+                             route != route_state.route_indices.rend(); ++route) {
+                            const auto& identity_route = symbolic_identity_routes[*route];
+                            const auto owner = member_index_by_key.find(identity_route.caller_member_key);
+                            if (owner == member_index_by_key.end()) {
+                                record_outcome("component_route_unproven", "identity_route_owner_missing");
+                                return std::nullopt;
+                            }
+                            const auto& owner_member = members[owner->second];
+                            const GlobalDfgNodeRef call_ref{
+                                owner_member.graph->function, owner_member.graph->graph_version,
+                                identity_route.boundary->operation, true};
+                            if (std::ranges::find(alternative.provenance, call_ref) ==
+                                alternative.provenance.end())
+                                alternative.provenance.push_back(call_ref);
+                            const GlobalDfgInvocationGuard invocation{
+                                identity_route.boundary->id, identity_route.caller_guard};
+                            if (std::ranges::find(alternative.call_context_guards, invocation) ==
+                                alternative.call_context_guards.end())
+                                alternative.call_context_guards.push_back(invocation);
+                        }
+                    }
+                    append_alternative(result, std::move(alternative));
+                    if (++total_work_item_count > maximum_visited_states ||
+                        total_work_item_count > maximum_recursive_component_proof_items) {
+                        record_outcome("state_budget", "symbolic_recursive_identity_terminal_budget");
+                        return std::nullopt;
+                    }
+                }
+
+                for (const auto route_index : identity_routes_by_caller[route_state.member_index]) {
+                    const auto callee = member_index_by_key.find(
+                        symbolic_identity_routes[route_index].callee_member_key);
+                    if (callee == member_index_by_key.end()) {
+                        record_outcome("component_route_unproven", "identity_route_member_missing");
+                        return std::nullopt;
+                    }
+                    auto next_state = route_state;
+                    next_state.member_index = callee->second;
+                    next_state.route_indices.push_back(route_index);
+                    if (std::ranges::find(route_state.member_path, callee->second) !=
+                        route_state.member_path.end()) {
+                        // The concrete producers on this simple prefix remain useful, but repeating an identity
+                        // cycle would accumulate invocation predicates across unbounded recursive activations.
+                        // Keep the exact cycle-closing call path as Unknown instead of claiming a complete summary.
+                        auto frontier = unknown_alternative(
+                            source_member.graph->function, location.storage,
+                            "identity recursive route revisits a member; invocation context requires widening");
+                        for (auto path_route = next_state.route_indices.rbegin();
+                             path_route != next_state.route_indices.rend(); ++path_route) {
+                            const auto& identity_route = symbolic_identity_routes[*path_route];
+                            const auto owner = member_index_by_key.find(identity_route.caller_member_key);
+                            if (owner == member_index_by_key.end()) {
+                                record_outcome("component_route_unproven", "identity_route_owner_missing");
+                                return std::nullopt;
+                            }
+                            const auto& owner_member = members[owner->second];
+                            const GlobalDfgNodeRef call_ref{
+                                owner_member.graph->function, owner_member.graph->graph_version,
+                                identity_route.boundary->operation, true};
+                            if (std::ranges::find(frontier.provenance, call_ref) == frontier.provenance.end())
+                                frontier.provenance.push_back(call_ref);
+                            const GlobalDfgInvocationGuard invocation{
+                                identity_route.boundary->id, identity_route.caller_guard};
+                            if (std::ranges::find(frontier.call_context_guards, invocation) ==
+                                frontier.call_context_guards.end())
+                                frontier.call_context_guards.push_back(invocation);
+                        }
+                        append_alternative(result, std::move(frontier));
+                        result.has_unresolved_remainder = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "identity_route_cycle_context_widening_required";
+                        ++recursive_frontier_count;
+                        ++symbolic_identity_cycle_frontier_count;
+                        if (++total_work_item_count > maximum_visited_states ||
+                            total_work_item_count > maximum_recursive_component_proof_items) {
+                            record_outcome("state_budget", "symbolic_recursive_identity_frontier_budget");
+                            return std::nullopt;
+                        }
+                        continue;
+                    }
+                    next_state.member_path.push_back(callee->second);
+                    if (symbolic_identity_route_state_count >= maximum_recursive_component_proof_items) {
+                        record_outcome("state_budget", "symbolic_recursive_identity_route_budget");
+                        return std::nullopt;
+                    }
+                    ++symbolic_identity_route_state_count;
+                    identity_route_worklist.push_back(std::move(next_state));
+                }
+            }
+            result.visited_states = total_work_item_count;
+            if (result.alternatives.empty()) {
+                record_outcome("member_exit_unproven", "root_member_has_no_symbolic_return_producer");
+                return std::nullopt;
+            }
+            symbolic_transform_count = observed_transform_operations[root_key].size();
+            grounded_alternative_count = static_cast<std::size_t>(std::ranges::count_if(
+                result.alternatives, [](const auto& alternative) {
+                    return alternative.value.kind != GlobalDfgValueKind::unknown;
+                }));
+            record_outcome(result.has_unresolved_remainder ? "partial" : "complete",
+                           result.has_unresolved_remainder ? result.incomplete_reason : "none");
+            return result;
         }
 
         // Select one deterministic root-to-member call path for provenance. The component may branch or have
@@ -14678,6 +15700,71 @@ private:
                         "recursive memory effects exceeded the shared call-summary state budget"));
                     continue;
                 }
+                const auto remaining_recursive_memory_states = policy.maximum_visited_states -
+                    std::min(result.visited_states, policy.maximum_visited_states);
+                if (remaining_recursive_memory_states != 0U) {
+                    auto recursive_memory_summary = solve_grounded_recursive_memory_overwrite_locked(
+                        *target, location, policy, remaining_recursive_memory_states);
+                    if (recursive_memory_summary) {
+                        accumulate_nested_cost(recursive_memory_summary->visited_states);
+                        const auto target_guard = "target(" + target_key + ")";
+                        for (auto alternative : recursive_memory_summary->alternatives) {
+                            if (alternative.value.kind == GlobalDfgValueKind::unknown &&
+                                alternative.value.detail ==
+                                    "memory state enters the function without a local store") {
+                                const auto remaining_caller_states = policy.maximum_visited_states -
+                                    std::min(result.visited_states, policy.maximum_visited_states);
+                                if (remaining_caller_states != 0U) {
+                                    auto caller_policy = policy;
+                                    caller_policy.maximum_visited_states = remaining_caller_states;
+                                    std::set<std::string> caller_calls = active_calls;
+                                    auto caller_input = resolve_local_locked(
+                                        *call.graph,
+                                        GlobalDfgProgramPoint{call.boundary->operation,
+                                                              GlobalDfgPointPosition::before,
+                                                              call.graph->graph_version},
+                                        location, caller_policy, caller_calls, call_depth, query_lock);
+                                    if (caller_input) {
+                                        accumulate_nested_cost(caller_input->visited_states);
+                                        result.summary_cache_hits += caller_input->summary_cache_hits;
+                                        for (auto preserved : caller_input->alternatives) {
+                                            preserved.guard = combine_call_guard(
+                                                combine_call_guard(target_guard, alternative.guard),
+                                                preserved.guard);
+                                            preserved.provenance.insert(preserved.provenance.end(),
+                                                                        alternative.provenance.begin(),
+                                                                        alternative.provenance.end());
+                                            preserved.provenance.push_back(GlobalDfgNodeRef{
+                                                call.graph->function, call.graph->graph_version,
+                                                call.boundary->operation, true});
+                                            preserved.call_context_guards.insert(
+                                                preserved.call_context_guards.end(),
+                                                alternative.call_context_guards.begin(),
+                                                alternative.call_context_guards.end());
+                                            append_alternative(result, std::move(preserved));
+                                        }
+                                        result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                                          caller_input->has_unresolved_remainder;
+                                        if (result.incomplete_reason.empty() &&
+                                            !caller_input->incomplete_reason.empty())
+                                            result.incomplete_reason = caller_input->incomplete_reason;
+                                        continue;
+                                    }
+                                }
+                            }
+                            alternative.guard = combine_call_guard(target_guard, alternative.guard);
+                            alternative.provenance.push_back(GlobalDfgNodeRef{
+                                call.graph->function, call.graph->graph_version, call.boundary->operation, true});
+                            append_alternative(result, std::move(alternative));
+                        }
+                        result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                          recursive_memory_summary->has_unresolved_remainder;
+                        if (result.incomplete_reason.empty() &&
+                            !recursive_memory_summary->incomplete_reason.empty())
+                            result.incomplete_reason = recursive_memory_summary->incomplete_reason;
+                        continue;
+                    }
+                }
                 if (call_depth >= recursive_call_depth_limit(policy)) {
                     result.has_unresolved_remainder = true;
                     if (result.incomplete_reason.empty())
@@ -15638,6 +16725,29 @@ private:
                             result.incomplete_reason = caller_state->incomplete_reason;
                         continue;
                     }
+                    if (alternative.value.kind == GlobalDfgValueKind::unknown &&
+                        alternative.value.detail.starts_with("identity recursive route revisits a member")) {
+                        // This SCC summary already carries a precise cycle-closing call path. Preserve that typed
+                        // frontier across its outer call boundary before the generic may-clobber frontier below is
+                        // added, so clients can distinguish the known identity loop and inspect its call contexts.
+                        every_exit_value_is_known = false;
+                        alternative.guard = alternative.guard == "true"
+                                                ? "target(" + target_key + ")"
+                                                : "(target(" + target_key + ") && " + alternative.guard + ")";
+                        alternative.provenance.push_back(GlobalDfgNodeRef{
+                            call.graph->function, call.graph->graph_version, call.boundary->operation, true});
+                        const auto call_guard = call.graph->operation_guards.find(call.boundary->operation);
+                        const GlobalDfgInvocationGuard invocation{
+                            call.boundary->id,
+                            call_guard != call.graph->operation_guards.end() && call_guard->second.complete
+                                ? call_guard->second.expression
+                                : "unknown"};
+                        if (std::ranges::find(alternative.call_context_guards, invocation) ==
+                            alternative.call_context_guards.end())
+                            alternative.call_context_guards.push_back(invocation);
+                        append_alternative(result, std::move(alternative));
+                        continue;
+                    }
                     const bool is_resolved_definition = alternative.value.kind != GlobalDfgValueKind::unknown &&
                                                         alternative.value.kind != GlobalDfgValueKind::local_entry &&
                                                         alternative.value.function && alternative.value.value_id;
@@ -15878,8 +16988,11 @@ private:
                 snapshot->reachable_call_operations_by_function.emplace(
                     function_keys[index], std::move(reachable_operations));
             }
-            if (component_sizes[component_by_index[index]] > 1U &&
-                component_sizes[component_by_index[index]] <= 256U)
+            const auto component_size = component_sizes[component_by_index[index]];
+            const bool has_self_edge = std::ranges::find(callees[index], index) != callees[index].end();
+            // Kosaraju reports self-recursive functions as singleton SCCs; retain them only when a real self edge
+            // was proved from the pinned call target snapshot.
+            if ((component_size > 1U || has_self_edge) && component_size <= 256U)
                 snapshot->recursive_component_functions[component_by_index[index]].push_back(function_keys[index]);
         }
         span.attribute("recode.global_dfg.function_count", static_cast<std::int64_t>(function_keys.size()));

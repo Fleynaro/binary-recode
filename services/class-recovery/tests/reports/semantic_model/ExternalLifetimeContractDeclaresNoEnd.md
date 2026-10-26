@@ -7,16 +7,17 @@ An exact-address external effect contract states that the call cannot end an exi
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-no-end-v1` |
-| Model identity | `psm-model-sha256-v21-b15004848f187ea1467353884e2daf92c70de548553cadab0a7cd508c231de74` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-9540eb141916f1c4359437de8fc061feaf6a082cc042a81c9a16bb5fdca7dd97` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 9 / 12 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 20 / 2 / 15 / 3 |
+| Relations / fields / type uses / frontiers | 21 / 2 / 15 / 3 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -208,6 +209,7 @@ flowchart LR
   O9 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O5| O13
   O9 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O10
   O9 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O5| O13
+  O11 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O14
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -232,6 +234,7 @@ flowchart LR
 | address expression / delta +32 bytes | address calculation | O9 | unspecified | O13 | unspecified | 0 | `true` | must | 5 |
 | subobject / delta +32 bytes | address calculation | O9 | unspecified | O10 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +32 bytes | address calculation | O9 | unspecified | O13 | unspecified | 0 | `true` | must | 5 |
+| compatible type | unspecified | O11 | unspecified | O14 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

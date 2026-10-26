@@ -7,12 +7,13 @@ A runtime shift selector can choose different source bits on different execution
 | Item | Value |
 |---|---|
 | Program identity | `dynamic-shift-packed-reader-v1` |
-| Model identity | `psm-model-sha256-v21-05886595a277bee6d3f08e74018ae1ed12110f3fe8c274fe69fbfb76bc238587` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-cc73cfcfd0501dfd0c6f63b854af1b2266628c977ac08c8e0cfe75d76b5eb278` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 1 / 6 / 10 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 1 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

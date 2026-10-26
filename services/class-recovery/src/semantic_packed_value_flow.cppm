@@ -38,8 +38,9 @@ export struct PackedValueFlowDemand final {
 /// @pre The graph is a validated immutable Global DFG snapshot and maximum_states is nonzero.
 /// @post Only exact-width COPY/CAST and source-preserving zero/sign extensions are crossed; arithmetic remains a
 ///       consumer boundary so an influence edge is never reclassified as copied bits.
-export [[nodiscard]] PackedValueFlowDemand discover_packed_value_flow_demand(
-    const GlobalDfgLocalGraph& graph, std::size_t maximum_states) {
+export template <typename Graph>
+[[nodiscard]] PackedValueFlowDemand discover_packed_value_flow_demand(
+    const Graph& graph, std::size_t maximum_states) {
     PackedValueFlowDemand result;
     if (maximum_states == 0U) {
         result.complete = false;

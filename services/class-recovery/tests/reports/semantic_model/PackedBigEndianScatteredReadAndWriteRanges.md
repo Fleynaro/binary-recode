@@ -7,16 +7,17 @@ A big-endian 16-bit read-modify-write selects an eight-bit logical field across 
 | Item | Value |
 |---|---|
 | Program identity | `packed-big-endian-scatter-v1` |
-| Model identity | `psm-model-sha256-v21-8bf53296add75aac990cec88b7d644137087fff494422ad28056c05431a93454` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-973f74fcab723460f6f4f3b42c1c58141f2fcd509fd5262e62813cfb87ac54fb` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 8 / 15 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 33 / 8 / 18 / 4 |
+| Relations / fields / type uses / frontiers | 36 / 8 / 20 / 4 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -112,10 +113,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 2 bytes | whole access |  | read | integer (16 bits, must) | `true` | must | machine observation |
 | G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | read | integer (8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | write | integer (8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | read | integer (4 logical bits, 16-bit carrier, may) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | read | integer (4 logical bits, 16-bit carrier, may) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | whole access |  | write | integer (16 bits, may) | `true` | must | machine observation |
+| G0 | 32 | 2 bytes | value[0,4) -> memory[12,16); value[4,8) -> memory[0,4) |  | write | integer (8 logical bits, 16-bit carrier, may)<br/>integer (8 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 | G0 | 32 | 2 bytes | value[12,16) -> memory[4,8) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 | G0 | 32 | 2 bytes | value[0,4) -> memory[8,12) |  | write | integer (4 logical bits, 16-bit carrier, must) | `true` | must | machine observation |
 
@@ -168,6 +169,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O8 (big_endian_scattered_field_update / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O6 (big_endian_scattered_field_update / op7)` |
 | `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
 | `O14 (big_endian_scattered_field_update / V7)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (big_endian_scattered_field_update / op2)` |
+| `O13 (big_endian_scattered_field_update / V6)` | integer | 16 bits | upper requirement | none | may | - | `O1 (big_endian_scattered_field_update / op2)` |
+| `O12 (big_endian_scattered_field_update / V5)` | integer | 16 bits | upper requirement | none | may | - | `O1 (big_endian_scattered_field_update / op2)` |
 
 ## Typed guard atoms
 
@@ -231,6 +234,9 @@ flowchart LR
   O14 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O6| O8
   O14 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O8
   O14 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O8
+  O13 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O9
+  O12 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O11
+  O9 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O13
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -268,6 +274,9 @@ flowchart LR
 | subobject / delta +32 bytes | address calculation | O14 | unspecified | O8 | unspecified | 0 | `true` | must | 6 |
 | address expression / delta +32 bytes | address calculation | O14 | unspecified | O8 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +32 bytes | address calculation | O14 | unspecified | O8 | unspecified | 0 | `true` | must | 0 |
+| type assignability | unspecified | O13 | unspecified | O9 | unspecified | - | `true` | may | - |
+| type assignability | unspecified | O12 | unspecified | O11 | unspecified | - | `true` | may | - |
+| type assignability | unspecified | O9 | unspecified | O13 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

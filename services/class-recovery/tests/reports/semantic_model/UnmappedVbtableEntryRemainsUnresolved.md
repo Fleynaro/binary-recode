@@ -7,12 +7,13 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-vbtable-entry-v1` |
-| Model identity | `psm-model-sha256-v21-098f792d6714082ed39f3c230732cce5da6eb90b98501f002e66065de0f4e285` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-381666a2c5cfcab26e34eb1629b4b2f068f388d0dee71cba3db3376d42a80156` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 10 / 14 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
@@ -34,7 +35,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-32c08786b5acf49e...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-459c2e401bc9cd81...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-ebf63437fa2473f6...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-7b40cc5de2dfed04...` |
 | Derived complete image-set identity | `unavailable` |

@@ -7,16 +7,17 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Item | Value |
 |---|---|
 | Program identity | `S2.11_direct_indirect_inline_field_equivalence` |
-| Model identity | `psm-model-sha256-v21-6fa531bb9507a0f0751ada3f389b1e9f592bece17e099194b3182473f6f712e3` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-761b2e46cd655e639862646fcfe9c5a956260a2b5925869d2979f4c7870a092c` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 20 / 29 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 5 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 47 / 7 / 39 / 5 |
+| Relations / fields / type uses / frontiers | 48 / 7 / 39 / 5 |
 | Source instructions / exact encodings / observed bytes | 20 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-3a4bff8506a98a4b...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-e1ad190fa68c5bc6...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-6a309a5cb602c35d...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-c1892cf6fdeed6da...` |
 | Derived complete image-set identity | `unavailable` |
@@ -482,6 +483,7 @@ flowchart LR
   O7 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
   O23 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O19| O29
   O45 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O38| O42
+  O5 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O43
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -533,6 +535,7 @@ flowchart LR
 | subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +16 bytes | address calculation | O23 | unspecified | O29 | unspecified | 1 | `true` | must | 19 |
 | subobject / delta +16 bytes | address calculation | O45 | unspecified | O42 | unspecified | 2 | `true` | must | 38 |
+| compatible type | unspecified | O5 | unspecified | O43 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

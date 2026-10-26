@@ -19,6 +19,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.class_recovery;
+import recode.service.class_recovery.service_call_test_helpers;
 import recode.service.class_recovery.tests;
 import recode.service.global_dfg;
 import global_dfg.test_support;
@@ -217,7 +218,8 @@ TEST(ClassRecoveryOpaqueCallbackIntegration, KeepsRegistryUnknownUntilOneScopedR
     ASSERT_NE(dispatch_call, nullptr);
     ASSERT_NE(guarded_payload_load, nullptr);
 
-    const auto default_model_result = class_recovery->build(*global_dfg, "S3.3_opaque_callback_registry");
+    const auto default_model_result = recode::services::class_recovery::tests::build_semantic_model_for_test(
+        *class_recovery, *global_dfg, "S3.3_opaque_callback_registry");
     ASSERT_TRUE(default_model_result) << default_model_result.error().message;
     const auto& default_model = **default_model_result;
     const auto default_registration_index = function_index_for(default_model, graphs[0]->function);
@@ -359,7 +361,7 @@ TEST(ClassRecoveryOpaqueCallbackIntegration, KeepsRegistryUnknownUntilOneScopedR
     // Schema 25 must retain provider provenance because these edges have no synchronous machine call frame.
     const auto encoded_callback_model = class_recovery->encode_snapshot(contracted_model);
     ASSERT_TRUE(encoded_callback_model) << encoded_callback_model.error().message;
-    EXPECT_NE(encoded_callback_model->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded_callback_model->find("\"schema\":53"), std::string::npos);
     const auto decoded_callback_model = class_recovery->decode_snapshot(*encoded_callback_model);
     ASSERT_TRUE(decoded_callback_model) << decoded_callback_model.error().message;
     for (const auto kind : {SemanticRelationKind::external_callback_capture,

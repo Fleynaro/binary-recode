@@ -7,16 +7,17 @@ One CALLIND follows an active vptr slot that has two branch-local reaching STORE
 | Item | Value |
 |---|---|
 | Program identity | `s3-11-known-plus-external-vptr-v1` |
-| Model identity | `psm-model-sha256-v21-6f9226c5bab60341160f501742383dc6c91e4167bfaf8ed7b82a1dedb55ebce4` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-1907681ce38481482fb9a90de947fabfe44783d94fb1c71f0f196008852df9ad` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 14 / 19 |
+| Symbolic implicit-entry ports | 1 |
 | Memory accesses / transparent queries | 5 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 20 / 5 / 21 / 6 |
+| Relations / fields / type uses / frontiers | 26 / 7 / 25 / 6 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -35,7 +36,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-5a199328fc1d311f...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-65e785c9cf667eb3...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-a880418ae41297ad...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-f2b146d791fea20f...` |
 | Derived complete image-set identity | `unavailable` |
@@ -234,10 +235,12 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C3: ((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)))<br/>data pointer (64 bits, must, C6: ((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)))<br/>data pointer (unspecified width, must, C3: ((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))) | `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | must | machine observation |
+| G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C3: ((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)))<br/>data pointer (64 bits, must, C8: ((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)))<br/>data pointer (unspecified width, must, C3: ((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))) | `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `(true && register:16:8 != const:1:8)` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `(true && register:16:8 == const:1:8)` | must | machine observation |
 | G2 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | must | machine observation |
+| G5 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `(((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8)` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O10 / actual O9223372036854775841 / delta 0 |
+| G5 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `(((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8)` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O10 / actual O9223372036854775841 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -245,7 +248,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x20/8B / R | F0 |
+| S0 | G0, G5 | 1 | yes | +0x20/8B / R | F0, F5, F6 |
 | S1 | G1 | 1 | yes | +0x0/8B / RW / data pointer | F1, F2, F3 |
 | S2 | G2 | 1 | yes | +0x8/8B / R / code pointer | F4 |
 
@@ -260,6 +263,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G2 | unknown origin | - | - | unknown |
 | G3 | unknown origin | - | - | unknown |
 | G4 | unknown origin | - | - | unknown |
+| G5 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -289,13 +293,26 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O20 (fx_known_or_external_vptr_dispatch / V1)` | boolean | 8 bits | upper requirement | none | must | - | `O10 (fx_known_or_external_vptr_dispatch / op2)` |
 | `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
 | `O23 (fx_known_or_external_vptr_dispatch / V4)` | code pointer | unspecified | upper requirement | none | must | - | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
+| `O33 (fx_known_or_external_vptr_dispatch / V9223372036854775841)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8))` | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
+| `O33 (fx_known_or_external_vptr_dispatch / V9223372036854775841)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8))` | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
 | `O5 (fx_known_vehicle_method / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_known_vehicle_method / op2)` |
 | `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O17 (fx_known_or_external_vptr_dispatch / op9)` |
-| `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | lower alternative | none | must | C6 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
-| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | none | must | C6 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
-| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C6 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
+| `O33 (fx_known_or_external_vptr_dispatch / V9223372036854775841)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8))` | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
+| `O33 (fx_known_or_external_vptr_dispatch / V9223372036854775841)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8))` | `O18 (fx_known_or_external_vptr_dispatch / op10)` |
+| `O22 (fx_known_or_external_vptr_dispatch / V3)` | data pointer | 64 bits | lower alternative | none | must | C8 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
+| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | none | must | C8 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
+| `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C8 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O16 (fx_known_or_external_vptr_dispatch / op8)` |
 | `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | unspecified | lower alternative | none | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O15 (fx_known_or_external_vptr_dispatch / op7)` |
 | `O21 (fx_known_or_external_vptr_dispatch / V2)` | data pointer | unspecified | upper requirement | none | must | C3 / `((true && register:16:8 != const:1:8) &#124;&#124; (true && register:16:8 == const:1:8))` | `O15 (fx_known_or_external_vptr_dispatch / op7)` |
+
+## Invocation-context field views
+
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
+|---|---|---|---|
+| field #0 / local observation / fx_known_vehicle_method / G0 +0x20 / 8 bytes / operation fx_known_vehicle_method O2 / constant address / original guard C0 `true` | field #5 / fx_known_or_external_vptr_dispatch / G5 +0x20 / 8 bytes (delta +0x0, may; constant address) | fx_known_or_external_vptr_dispatch O9223372036854775841 -> fx_known_vehicle_method O3 | C4 / fx_known_or_external_vptr_dispatch / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8))` |
+| field #0 / local observation / fx_known_vehicle_method / G0 +0x20 / 8 bytes / operation fx_known_vehicle_method O2 / constant address / original guard C0 `true` | field #6 / fx_known_or_external_vptr_dispatch / G5 +0x20 / 8 bytes (delta +0x0, may; constant address) | fx_known_or_external_vptr_dispatch O9223372036854775841 -> fx_known_vehicle_method O3 | C5 / fx_known_or_external_vptr_dispatch / `callsite(psm-function-sha256-v1-e3c3c8cfc5f5d1c1c579c95e6ff81e6b5d9070ef93e1d30f3b5018160f5ba982,op=10) && ((((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8))` |
 
 ## Typed guard atoms
 
@@ -307,19 +324,31 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | C2 | 0 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
 | C3 | 0 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
 | C3 | 1 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
-| C5 | 0 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
-| C5 | 1 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
-| C6 | 0 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
-| C6 | 1 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
-| C6 | 1 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
-| C6 | 2 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
-| C6 | 2 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
-| C6 | 3 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
+| C4 | 0 | yes | F1 | O24 | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
+| C4 | 1 | yes | F1 | O24 | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
+| C5 | 0 | yes | F1 | O24 | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
+| C5 | 1 | yes | F1 | O24 | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
+| C7 | 0 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
+| C7 | 1 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
+| C8 | 0 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
+| C8 | 1 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
+| C8 | 1 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
+| C8 | 2 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
+| C8 | 2 | yes | F1 | - | B1 | e3 | `!=` | O24 (64) | O25 (64) | O9 | may |
+| C8 | 3 | yes | F1 | - | B1 | e2 | `==` | O24 (64) | O25 (64) | O9 | may |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O33 | F1 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O3["F0 / V1"]
@@ -335,6 +364,7 @@ flowchart LR
   O25["F1 / V6"]
   O27["F1 / V8"]
   O31["F1 / V12"]
+  O33["F1 / implicit input register:0x8:8"]
   O5 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
   O21 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O17| O22
   O5 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O3
@@ -349,12 +379,18 @@ flowchart LR
   O31 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O16| O22
   O25 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O17| O23
   O22 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O17| O23
+  O33 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4 / boundary O18| O5
+  O33 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4 / boundary O18| O5
+  O33 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5 / boundary O18| O5
+  O33 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5 / boundary O18| O5
+  O33 -.->|same object / call argument transfer / 0..64 to 0..64 / c4 / boundary O18| O5
+  O33 -.->|same object / call argument transfer / 0..64 to 0..64 / c5 / boundary O18| O5
   O5 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
   O21 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O17| O22
   O5 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
-  O21 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O16| O22
+  O21 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c8 / boundary O16| O22
   O5 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O3
-  O21 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c6 / boundary O16| O22
+  O21 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c8 / boundary O16| O22
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -373,12 +409,18 @@ flowchart LR
 | computed dependency | address calculation | O31 | unspecified | O22 | unspecified | - | `true` | may | 16 |
 | computed dependency | address calculation | O25 | unspecified | O23 | unspecified | - | `true` | may | 17 |
 | computed dependency | address calculation | O22 | unspecified | O23 | unspecified | - | `true` | may | 17 |
+| call argument | call argument transfer | O33 | [0,64) | O5 | [0,64) | 4 | `(((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8)` | may | 18 |
+| exact bits | call argument transfer | O33 | [0,64) | O5 | [0,64) | 4 | `(((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8)` | may | 18 |
+| call argument | call argument transfer | O33 | [0,64) | O5 | [0,64) | 5 | `(((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8)` | may | 18 |
+| exact bits | call argument transfer | O33 | [0,64) | O5 | [0,64) | 5 | `(((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8)` | may | 18 |
+| same object | call argument transfer | O33 | [0,64) | O5 | [0,64) | 4 | `(((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 == const:1:8)` | may | 18 |
+| same object | call argument transfer | O33 | [0,64) | O5 | [0,64) | 5 | `(((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8)) && register:16:8 != const:1:8)` | may | 18 |
 | subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +8 bytes | address calculation | O21 | unspecified | O22 | unspecified | 3 | `((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8))` | must | 17 |
 | address expression / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +8 bytes | address calculation | O21 | unspecified | O22 | unspecified | 6 | `((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8))` | must | 16 |
+| address expression / delta +8 bytes | address calculation | O21 | unspecified | O22 | unspecified | 8 | `((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8))` | must | 16 |
 | subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +8 bytes | address calculation | O21 | unspecified | O22 | unspecified | 6 | `((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8))` | must | 16 |
+| subobject / delta +8 bytes | address calculation | O21 | unspecified | O22 | unspecified | 8 | `((true && register:16:8 != const:1:8) || (true && register:16:8 == const:1:8))` | must | 16 |
 
 ## Independent machine oracle
 

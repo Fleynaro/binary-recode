@@ -7,12 +7,13 @@ Two static callsites pass distinct object addresses through one pointer-return b
 | Item | Value |
 |---|---|
 | Program identity | `s2-3-returned-pointer-dispatch-feedback-v1` |
-| Model identity | `psm-model-sha256-v21-c28d397ee50d77a950ffd921a3e48789a31eaf5d6c89dea5ae5287b64c343428` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-9e13a52c4bc4cda282c8af10b7304b700733525d4a757d77052f30fd79b3ca61` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 29 / 41 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 4 |
@@ -37,7 +38,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-449cdbc364afdc3c...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-34407644514322d3...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-215fa67e888ee7e8...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-aab8d1da6f214388...` |
 | Derived complete image-set identity | `unavailable` |
@@ -543,10 +544,10 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 |---|---|---|---|
 | field #0 / local observation / ped_virtual_update / G0 +0x18 / 4 bytes / operation ped_virtual_update O2 / constant address / original guard C0 `true` | field #6 / dispatch_returned_receivers / G9 +0x18 / 4 bytes (delta +0x0, may; constant address) | dispatch_returned_receivers O14 -> ped_virtual_update O4 | C10 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=18) && (true)` |
 | field #1 / local observation / vehicle_virtual_update / G1 +0x10 / 8 bytes / operation vehicle_virtual_update O2 / constant address / original guard C1 `true` | field #7 / dispatch_returned_receivers / G8 +0x10 / 8 bytes (delta +0x0, may; constant address) | dispatch_returned_receivers O9 -> vehicle_virtual_update O4 | C8 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (true)` |
-| field #2 / local observation / dispatch_returned_receivers / G2 +0x0 / 8 bytes / operation dispatch_returned_receivers O9 / constant address / original guard C2 `true` | — | dispatch_returned_receivers O6 -> dispatch_returned_receivers O3 | C7 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` |
-| field #4 / local observation / dispatch_returned_receivers / G4 +0x0 / 8 bytes / operation dispatch_returned_receivers O15 / constant address / original guard C2 `true` | — | dispatch_returned_receivers O8 -> dispatch_returned_receivers O4 | C9 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` |
-| field #6 / immediate parent #0 / dispatch_returned_receivers / G9 +0x18 / 4 bytes / operation ped_virtual_update O2 / constant address / original guard C0 `true` | — | return_virtual_receiver O1 -> dispatch_returned_receivers O2 | C6 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` |
-| field #7 / immediate parent #1 / dispatch_returned_receivers / G8 +0x10 / 8 bytes / operation vehicle_virtual_update O2 / constant address / original guard C1 `true` | — | return_virtual_receiver O1 -> dispatch_returned_receivers O1 | C4 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` |
+| field #2 / local observation / dispatch_returned_receivers / G2 +0x0 / 8 bytes / operation dispatch_returned_receivers O9 / constant address / original guard C2 `true` | вЂ” | dispatch_returned_receivers O6 -> dispatch_returned_receivers O3 | C7 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696) && true)` |
+| field #4 / local observation / dispatch_returned_receivers / G4 +0x0 / 8 bytes / operation dispatch_returned_receivers O15 / constant address / original guard C2 `true` | вЂ” | dispatch_returned_receivers O8 -> dispatch_returned_receivers O4 | C9 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=12) && (target(vehicle_virtual_update@ram:14237952) && true)` |
+| field #6 / immediate parent #0 / dispatch_returned_receivers / G9 +0x18 / 4 bytes / operation ped_virtual_update O2 / constant address / original guard C0 `true` | вЂ” | return_virtual_receiver O1 -> dispatch_returned_receivers O2 | C6 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=5) && (target(return_virtual_receiver@ram:14237696))` |
+| field #7 / immediate parent #1 / dispatch_returned_receivers / G8 +0x10 / 8 bytes / operation vehicle_virtual_update O2 / constant address / original guard C1 `true` | вЂ” | return_virtual_receiver O1 -> dispatch_returned_receivers O1 | C4 / dispatch_returned_receivers / `callsite(psm-function-sha256-v1-e43d29294bce30c6f15f7da8b3b66d63eefab2a9b4e55c4215b362545da5ebcd,op=2) && (target(return_virtual_receiver@ram:14237696))` |
 
 ## Typed guard atoms
 

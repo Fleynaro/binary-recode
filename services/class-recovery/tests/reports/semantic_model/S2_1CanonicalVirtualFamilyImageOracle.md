@@ -7,12 +7,13 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v21-b2d45d544fdc51fa9f90b68fa48736678082e3db9aaf8e8f90b295aa568fb59a` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-9b4eea641bfeb51ff185c9b90be19d5b8a7f8061830a50592d5781391d700a9e` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 21 / 31 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
@@ -37,7 +38,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-9f8c48f3bc9412fa...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-42db08a6c7deba4c...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-55ff2851b8ab2b8d...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-6c72597bb51debe7...` |
 | Derived complete image-set identity | `unavailable` |

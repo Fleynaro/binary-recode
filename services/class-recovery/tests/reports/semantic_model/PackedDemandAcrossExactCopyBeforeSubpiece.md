@@ -7,12 +7,13 @@ One eight-byte LOAD reaches two independent SUBPIECE consumers only after a widt
 | Item | Value |
 |---|---|
 | Program identity | `packed-copy-demand-v1` |
-| Model identity | `psm-model-sha256-v21-d8d0b28f11eee8624f27a4a56d56a040a9934cbf754449d147f103943bff189d` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-4b4779716dc35505b133a199a6dad1f1b5afc1dc88fa2697cd8370e1ab20d36f` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 1 / 9 / 15 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 1 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

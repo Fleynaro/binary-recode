@@ -50,6 +50,12 @@ also carries a digest-only source-body manifest captured before the builder
 releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
 encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
+Bulk consumers such as Class Recovery set `GlobalDfgGraphLeasePolicy::aggregate_telemetry` when the enclosing analysis
+records function and duration totals, avoiding one exported lease span and nested cold-body reload spans per function.
+Standalone leases retain detailed spans by default. Bulk call-boundary queries can use
+`GlobalDfgQueryPolicy::aggregate_call_boundary_query_telemetry`; this also suppresses nested cold-body reload and
+per-record body-store spans. Storage behavior and failure diagnostics remain unchanged; standalone I/O stays detailed.
+
 The directory's keyed acquisition reloads a body without holding the service graph-state lock and revalidates the
 requested graph revision before exposing the handle. Local input summaries, local guards, and discriminator roots
 use this two-phase handoff for their single owner graph. Call-target reads, call-site snapshots, address-based target
@@ -158,10 +164,13 @@ recovered local successors has a tail-transfer boundary for this same late targe
 explicit local successors stays local control flow.
 
 `replace_machine_data` and `read_machine_data` expose a separate revision-pinned view of loader-mapped bytes. Reads
-return covered chunks only, preserve unmapped gaps, and carry relocation formulas plus optional region byte order;
-they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v6 persists the
+return covered chunks only, preserve unmapped gaps, and carry relocation formulas, read/write/execute permissions,
+and optional region byte order; a chunk from a no-read region remains provenance but makes the read incomplete. The
+inventory digest includes all three access permissions. Reads do not zero-fill holes or infer pointers from relocation
+placeholders. Portable snapshot schema v6 persists the
 image map, typed successor routes, function no-return metadata, digest-only source-body coverage, and atomic P-code
-access annotations while the decoder continues to accept schema-v1/v2/v3/v4/v5/v6 snapshots. Older snapshots retain
+access annotations; the optional machine-data `readable` field defaults to true for older snapshots. The decoder
+continues to accept schema-v1/v2/v3/v4/v5/v6 snapshots. Older snapshots retain
 their graph facts and default the unavailable atomic annotation to false; schemas before v5 explicitly lack source
 byte provenance. Graphs also derive a typed non-returning call edge when an exact direct `CALL` target is
 installed, every function identity
@@ -448,7 +457,10 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   `INT_SUB` SP expressions when incoming `PHI` alternatives agree. It does not interpret arbitrary stack-pointer
   arithmetic, path-dependent SP values, stack realignment, or dynamic-SP expressions.
 - Memory queries do not implement general points-to/alias analysis, symbolic range disambiguation, or arbitrary
-  interprocedural MemorySSA. Exact pointer chasing follows a bounded, acyclic subset of constant `COPY`/integer
+  interprocedural MemorySSA. One exact recursive-memory subset recognizes a complete acyclic function with a single
+  exhaustive direct self-call, an independent effect-free base return, and an exact constant `STORE` immediately
+  after that call; it returns the caller entry-memory alternative, the overwrite, and a partial Unknown cycle frontier.
+  Exact pointer chasing follows a bounded, acyclic subset of constant `COPY`/integer
   arithmetic. Partial byte-fragment-to-scalar mapping requires an explicit data byte order; unknown order produces a
   dotted unresolved route. Dynamic selector mappings remain conservative, and unequal-width call-effect ranges
   without a reviewed ABI bit map remain unresolved rather than exact.
@@ -460,7 +472,9 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   have several direct calls, including identity-return paths that converge at a shared RETURN; the path-sensitive exit
   resolver enumerates each incoming route before the component solver unions grounded alternatives. Computed operations
   after a recursive call, open or indirect targets, local loops, and other general output SCCs remain on bounded
-  fallback. Other recursive call-summary expansion retains its stack-safe ceiling of 256. Explicit slices can follow
+  fallback. Recursive memory SCCs with symbolic ranges, variable stores, multiple recursive calls, local loops, or
+  other transfer shapes remain unsupported. Other recursive call-summary expansion retains its stack-safe ceiling of
+  256. Explicit slices can follow
   deeper parent-linked routes. Backward and forward slices pair call frames, but this is not yet a universal
   matched-return engine for every query family. A same-service source-revision regression verifies that replacing one
   recursive component member discards its old return producer from the next fixed point and traversal.

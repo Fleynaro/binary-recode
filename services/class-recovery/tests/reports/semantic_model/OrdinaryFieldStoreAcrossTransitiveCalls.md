@@ -7,16 +7,17 @@ A reader calls a forwarding helper, which calls a leaf writer. The reader then l
 | Item | Value |
 |---|---|
 | Program identity | `ordinary-transitive-call-field-v1` |
-| Model identity | `psm-model-sha256-v21-5a3db8d2c0162b75494dba9801ef8a39d20893779c04cab8372bea738cfd7f3e` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-56f78c27bb4ef640aac182a000a9df328d9e3d7aced59b913410eb3083c31cdd` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 3 / 11 / 18 |
+| Symbolic implicit-entry ports | 1 |
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 1 |
-| Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 16 / 2 / 14 / 0 |
+| Call input / return queries | 2 / 1 |
+| Relations / fields / type uses / frontiers | 23 / 4 / 20 / 0 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -191,6 +192,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G4 | 16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #2 / original machine field #1 / source guard context C1 `true` via call O2 / actual O2 / delta 0 |
+| G6 | 16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O1 / actual O9223372036854775837 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -199,7 +202,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x10/4B / R | F0 |
-| S1 | G1 | 1 | yes | +0x10/4B / W | F1 |
+| S1 | G1, G4, G6 | 1 | yes | +0x10/4B / W | F1, F2, F3 |
 
 ## Object origin evidence
 
@@ -211,6 +214,9 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G1 | unknown origin | - | - | unknown |
 | G2 | unknown origin | - | - | unknown |
 | G3 | unknown origin | - | - | unknown |
+| G4 | unknown origin | - | - | unknown |
+| G5 | unknown origin | - | - | unknown |
+| G6 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -226,8 +232,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O5 (ordinary_transitive_memory_reader / op2)` | `true` | C4 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
-| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O0 (ordinary_transitive_memory_relay / op1)` | `true` | C5 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | - | memory base `register:0x8:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address) | yes | yes |
+| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O5 (ordinary_transitive_memory_reader / op2)` | `true` | C6 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | - | memory base `register:0x38:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address)<br>R12: `O11 (ordinary_transitive_memory_reader / V2)` &rarr; `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` / may | yes | yes |
+| `O7 (ordinary_transitive_memory_reader / op4)` | `O21 (ordinary_transitive_memory_writer / op2)` | `O0 (ordinary_transitive_memory_relay / op1)` | `true` | C7 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | - | memory base `register:0x8:8` + +0x10 &rarr; `register:0x8:8` + +0x10 (same exact address)<br>R10: `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` &rarr; `O24 (ordinary_transitive_memory_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -247,8 +253,23 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O12 (ordinary_transitive_memory_reader / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O7 (ordinary_transitive_memory_reader / op4)` |
 | `O16 (ordinary_transitive_memory_reader / V7)` | code pointer | unspecified | upper requirement | none | must | - | `O5 (ordinary_transitive_memory_reader / op2)` |
 | `O23 (ordinary_transitive_memory_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O21 (ordinary_transitive_memory_writer / op2)` |
+| `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | `O0 (ordinary_transitive_memory_relay / op1)` |
 | `O10 (ordinary_transitive_memory_reader / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O7 (ordinary_transitive_memory_reader / op4)` |
 | `O24 (ordinary_transitive_memory_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C1 / `true` | `O21 (ordinary_transitive_memory_writer / op2)` |
+| `O11 (ordinary_transitive_memory_reader / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | `O5 (ordinary_transitive_memory_reader / op2)` |
+| `O29 (ordinary_transitive_memory_relay / V9223372036854775837)` | data pointer | 64 bits | upper requirement | write pointee | may | C2 / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` | `O0 (ordinary_transitive_memory_relay / op1)` |
+| `O15 (ordinary_transitive_memory_reader / V6)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | `O4 (ordinary_transitive_memory_reader / op1)` |
+| `O11 (ordinary_transitive_memory_reader / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | `O5 (ordinary_transitive_memory_reader / op2)` |
+| `O15 (ordinary_transitive_memory_reader / V6)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` | `O4 (ordinary_transitive_memory_reader / op1)` |
+
+## Invocation-context field views
+
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
+|---|---|---|---|
+| field #1 / local observation / ordinary_transitive_memory_writer / G1 +0x10 / 4 bytes / operation ordinary_transitive_memory_writer O2 / constant address / original guard C1 `true` | field #2 / ordinary_transitive_memory_relay / G6 +0x10 / 4 bytes (delta +0x0, may; constant address) | ordinary_transitive_memory_relay O9223372036854775837 -> ordinary_transitive_memory_writer O2 | C2 / ordinary_transitive_memory_relay / `callsite(psm-function-sha256-v1-6172530f06edaff6d4cebb57c3719d8b54fc8f97067ab7817733db7fbe8e1eb0,op=1) && (true)` |
+| field #2 / immediate parent #1 / ordinary_transitive_memory_relay / G6 +0x10 / 4 bytes / operation ordinary_transitive_memory_writer O2 / constant address / original guard C1 `true` | field #3 / ordinary_transitive_memory_reader / G4 +0x10 / 4 bytes (delta +0x0, may; constant address) | ordinary_transitive_memory_reader O2 -> ordinary_transitive_memory_relay O9223372036854775837 | C3 / ordinary_transitive_memory_reader / `callsite(psm-function-sha256-v1-c204074c5df740c6264bc8d4c31c32f63d668c243f1ed99a3506d557d01168f4,op=2) && (true)` |
 
 ## Typed guard atoms
 
@@ -256,13 +277,23 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
-| C4 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
-| C5 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
+| C2 | 0 | yes | F0 | O24 | - | - | No typed atoms | - | - | - | - |
+| C3 | 0 | yes | F1 | O29 | - | - | No typed atoms | - | - | - | - |
+| C6 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
+| C7 | 0 | yes | F0 | - | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O29 | F0 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O10["F1 / V1"]
@@ -276,6 +307,7 @@ flowchart LR
   O23["F2 / V1"]
   O24["F2 / V2"]
   O25["F2 / V3"]
+  O29["F0 / implicit input register:0x8:8"]
   O10 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O7| O12
   O24 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O21| O23
   O15 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O4| O11
@@ -286,6 +318,13 @@ flowchart LR
   O13 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O8| O14
   O24 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O20| O23
   O25 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O20| O23
+  O29 -.->|call argument / call argument transfer / 0..64 to 0..64 / c2 / boundary O0| O24
+  O29 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c2 / boundary O0| O24
+  O11 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3 / boundary O5| O29
+  O11 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3 / boundary O5| O29
+  O15 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O4| O11
+  O29 -.->|same object / call argument transfer / 0..64 to 0..64 / c2 / boundary O0| O24
+  O11 -.->|same object / call argument transfer / 0..64 to 0..64 / c3 / boundary O5| O29
   O10 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O7| O12
   O24 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O21| O23
   O10 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O6| O12
@@ -306,6 +345,13 @@ flowchart LR
 | exact bits | exact identity | O13 | [0,32) | O14 | [0,32) | - | `true` | must | 8 |
 | computed dependency | address calculation | O24 | unspecified | O23 | unspecified | - | `true` | may | 20 |
 | computed dependency | address calculation | O25 | unspecified | O23 | unspecified | - | `true` | may | 20 |
+| call argument | call argument transfer | O29 | [0,64) | O24 | [0,64) | 2 | `true` | may | 0 |
+| exact bits | call argument transfer | O29 | [0,64) | O24 | [0,64) | 2 | `true` | may | 0 |
+| call argument | call argument transfer | O11 | [0,64) | O29 | [0,64) | 3 | `true` | may | 5 |
+| exact bits | call argument transfer | O11 | [0,64) | O29 | [0,64) | 3 | `true` | may | 5 |
+| same object | exact identity | O15 | [0,64) | O11 | [0,64) | - | `true` | must | 4 |
+| same object | call argument transfer | O29 | [0,64) | O24 | [0,64) | 2 | `true` | may | 0 |
+| same object | call argument transfer | O11 | [0,64) | O29 | [0,64) | 3 | `true` | may | 5 |
 | subobject / delta +16 bytes | address calculation | O10 | unspecified | O12 | unspecified | 0 | `true` | must | 7 |
 | subobject / delta +16 bytes | address calculation | O24 | unspecified | O23 | unspecified | 1 | `true` | must | 21 |
 | address expression / delta +16 bytes | address calculation | O10 | unspecified | O12 | unspecified | 0 | `true` | must | 6 |

@@ -7,12 +7,13 @@ The same relocation formulas are present in a writable image region. The analyze
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v21-300e20034ca211a53baf130e1c0ff51b785871086da3137a320de0e88dd9eb0d` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-cb6b0492d3735ec092755909e862aef6cf657245b1e90c283fa3f27c12e7f567` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 3 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 18 / 28 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
@@ -37,7 +38,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-01b530b1b9e44da2...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-619c6eb5ce2e3fb8...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-8ae4f4fec8de3bd9...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-35678f9145ea3567...` |
 | Derived complete image-set identity | `unavailable` |

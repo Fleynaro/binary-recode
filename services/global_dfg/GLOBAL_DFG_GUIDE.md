@@ -240,6 +240,15 @@ graph values, symbolic entry values, memory fragments, or explicit unknowns. A s
 `has_unresolved_remainder == true`: that is a sound query result with incomplete knowledge. A failed `Result` means
 the requested graph/call/node is invalid or absent. Callers should handle these two cases separately.
 
+Standalone call-boundary snapshots, target queries, and `resolve_call_input`/`resolve_call_output` calls emit one
+detailed span by default. A high-volume batch caller may set
+`GlobalDfgQueryPolicy::aggregate_call_boundary_query_telemetry` to suppress those per-call spans and nested cold
+graph-body reload/body-store spans only when it emits an enclosing batch span and aggregate query/outcome counters;
+query behavior, storage behavior, and returned provenance are unchanged. Standalone body-store operations remain
+detailed by default.
+Class Recovery switches to this mode for builds containing more than 256 call boundaries and reports the selected
+mode and pointer-formal query count on its aggregate telemetry.
+
 Each call-output alternative also carries `call_context_guards`, a list of exact call-site IDs and the caller CFG
 predicate that selected each invocation. This structured context remains available when the combined display `guard`
 must stay `unknown` because a callee effect or alias is unresolved. An incomplete caller CFG records an explicit

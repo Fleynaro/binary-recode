@@ -7,12 +7,13 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v21-a8b820e91e53c2fd6aebf6e58dbb8610cb7f4274bb708903f3862922fa3bec34` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-fb7804564a190e0dcbaa3164e5a965cae448efcfe0e35ef787214a8047ded876` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 29 / 40 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 10 / 8 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-d63e9f07f4823fc0...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-4c79c92f9a704008...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-cebe96cf4ba201a0...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-9f76090f7ba6adcc...` |
 | Derived complete image-set identity | `unavailable` |

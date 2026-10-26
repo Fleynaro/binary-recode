@@ -7,12 +7,13 @@ The same external target has a complete summary that permits lifetime terminatio
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-may-end-v1` |
-| Model identity | `psm-model-sha256-v21-eacaaef75327f3b42959d764ef19899d461b8ed16ac96a7bde5e5b7ebddfd7c4` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-cbec9891a7280f7d59e12e0354abb7162151cb5cc552637853d0b707ce5bdb1d` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 9 / 12 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

@@ -17,6 +17,9 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.class_recovery;
+import recode.service.class_recovery.service_call_test_helpers;
+import recode.service.class_recovery.snapshot_codec;
+import recode.service.class_recovery.snapshot_store;
 import recode.service.global_dfg;
 import global_dfg.test_support;
 
@@ -30,6 +33,31 @@ using recode::core::StorageLocation;
 using recode::core::contracts::GlobalDfgFunctionInput;
 using recode::core::contracts::ProgramSemanticModel;
 namespace telemetry = recode::runtime::telemetry;
+
+/// Owns a unique filesystem root so the compact-codec durability check cannot reuse another test generation.
+class ScopedCompactSnapshotDirectory final {
+public:
+    /// Creates a task-specific temporary repository path without creating files before the store publishes bytes.
+    /// @param suffix Short scenario label used only to make a failed local run inspectable.
+    explicit ScopedCompactSnapshotDirectory(std::string_view suffix)
+        : path_(std::filesystem::temp_directory_path() /
+                ("recode-psm-compact-snapshot-" + std::string{suffix} + "-" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {}
+
+    /// Removes only the unique root created for this fixture after every store object has left scope.
+    ~ScopedCompactSnapshotDirectory() {
+        std::error_code ignored_error;
+        std::filesystem::remove_all(path_, ignored_error);
+    }
+
+    /// Returns the private path passed to the store under test.
+    /// @return Stable owned repository path.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    /// Unique repository root whose lifetime matches the test fixture.
+    std::filesystem::path path_;
+};
 
 /// Builds one legal Low P-code function with enough independent semantic rows to exercise both codec batch limits.
 /// Independent copies are a compact machine-backed stressor: each COPY creates a distinct occurrence and value,
@@ -295,39 +323,52 @@ TEST(ClassRecoverySnapshotCodec, EnforcesSingleRowAndNestingBudgetsWithoutBreaki
     EXPECT_NE(deep_decode.error().message.find("nesting depth"), std::string::npos);
 }
 
-/// Rejects duplicate schema properties, incorrect field types, and truncated input before partial rows can escape.
-/// @post Each malformed input returns a typed invalid-argument result and no partially reconstructed model.
-TEST(ClassRecoverySnapshotCodec, RejectsDuplicatePropertiesWrongTypesAndTruncatedDocuments) {
+/// Verifies the service's whole-build publication path from Low P-code to a fresh-store decoded generation.
+/// This protects the contract that callers can retain a compact locator and bounded metadata after model tables,
+/// source graph bodies, and the temporary encoded buffer leave the publication operation.
+TEST(ClassRecoverySnapshotPublication, BuildsAndPublishesCompactGenerationEndToEnd) {
+    telemetry::SpanCaptureScope spans;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
-    const auto model = semantic_service->build(*global_dfg, "snapshot-codec-malformed-input-v1");
-    ASSERT_TRUE(model) << model.error().message;
-    const auto encoded = semantic_service->encode_snapshot(**model);
-    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto graph = global_dfg->build_function(large_snapshot_codec_fixture(24U));
+    ASSERT_TRUE(graph) << graph.error().message;
 
-    auto duplicate_property = *encoded;
-    ASSERT_FALSE(duplicate_property.empty());
-    duplicate_property.insert(1U, "\"model_id\":\"shadow\",");
-    const auto duplicate_result = semantic_service->decode_snapshot(duplicate_property);
-    ASSERT_FALSE(duplicate_result);
-    EXPECT_EQ(duplicate_result.error().code, DiagnosticCode::invalid_argument);
+    ScopedCompactSnapshotDirectory repository{"build-and-publish"};
+    recode::services::class_recovery::FileSemanticSnapshotStore publisher{repository.path()};
+    const auto publication = recode::services::class_recovery::tests::build_and_publish_semantic_snapshot_for_test(
+        *semantic_service, *global_dfg, "snapshot-publication-whole-build-v1", publisher);
+    ASSERT_TRUE(publication) << publication.error().message;
+    EXPECT_FALSE(publication->model_id.empty());
+    EXPECT_FALSE(publication->locator.empty());
+    EXPECT_GT(publication->encoded_byte_count, 0U);
+    EXPECT_EQ(publication->function_count, 1U);
+    EXPECT_GT(publication->occurrence_count, 0U);
 
-    auto wrong_table_type = *encoded;
-    const auto empty_function_table = wrong_table_type.find("\"functions\":[]");
-    ASSERT_NE(empty_function_table, std::string::npos)
-        << "The empty-program fixture should encode a recognized empty function table.";
-    wrong_table_type.replace(empty_function_table, std::string_view{"\"functions\":[]"}.size(),
-                             "\"functions\":false");
-    const auto wrong_type_result = semantic_service->decode_snapshot(wrong_table_type);
-    ASSERT_FALSE(wrong_type_result);
-    EXPECT_EQ(wrong_type_result.error().code, DiagnosticCode::invalid_argument);
+    // A new store instance demonstrates that the locator resolves committed bytes without publisher state.
+    recode::services::class_recovery::FileSemanticSnapshotStore reloader{repository.path()};
+    const auto durable_bytes = reloader.load_snapshot(publication->locator);
+    ASSERT_TRUE(durable_bytes) << durable_bytes.error().message;
+    EXPECT_EQ(durable_bytes->size(), publication->encoded_byte_count);
+    const auto restored = semantic_service->decode_snapshot(*durable_bytes);
+    ASSERT_TRUE(restored) << restored.error().message;
+    EXPECT_EQ((*restored)->model_id, publication->model_id);
+    EXPECT_EQ((*restored)->functions.size(), publication->function_count);
+    EXPECT_EQ((*restored)->occurrences.size(), publication->occurrence_count);
+    EXPECT_EQ((*restored)->complete, publication->complete);
 
-    auto truncated = *encoded;
-    ASSERT_FALSE(truncated.empty());
-    truncated.pop_back();
-    const auto truncated_result = semantic_service->decode_snapshot(truncated);
-    ASSERT_FALSE(truncated_result);
-    EXPECT_EQ(truncated_result.error().code, DiagnosticCode::invalid_argument);
+    const auto captured = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const auto& span) {
+        return span.name == "class_recovery.build_and_publish_snapshot" && span.outcome == "ok";
+    })) << "The combined build-to-store boundary should report its own successful outcome.";
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_store.publish_stream" && span.outcome == "ok";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_codec.encode_compact_stream" && span.outcome == "ok";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const auto& span) {
+        return span.name == "class_recovery.snapshot_store.load" && span.outcome == "ok";
+    }));
 }
 
 /// Rejects exceptions thrown by codec cancellation callbacks without leaking exception payloads into diagnostics.

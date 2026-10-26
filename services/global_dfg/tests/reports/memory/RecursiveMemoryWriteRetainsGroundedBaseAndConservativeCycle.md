@@ -1,6 +1,6 @@
 # Global DFG Integration Report: RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle
 
-The caller seeds one shared RAM slot with 0x77, then calls a function that returns unchanged when RCX is zero. On the other branch the function recursively calls itself with unchanged RCX, writes 0x99 after that call, and returns. The result therefore includes a grounded base value, a known returning write, and an explicit unresolved recursive frontier.
+The caller seeds one shared RAM slot with 0x77, then calls a function that returns unchanged when RCX is zero. On the other branch the function recursively calls itself with unchanged RCX, writes 0x99 after that call, and returns. The bounded SCC equation starts from the independent entry-memory base, derives the constant overwrite to a fixed point, and keeps an explicit Unknown frontier for the unbounded recursive activation.
 
 ## Call graph
 
@@ -42,9 +42,10 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 ## Query observations
 
 - The recursive function has a real RCX == 0 exit and a self-call path with no ranking/decrement evidence.
-- The caller's 0x77 STORE reaches the recursive function's base exit without being replaced.
-- A normally returning recursive route executes the exact four-byte 0x99 STORE after the nested call.
-- resolve_call_output returns constant 0x99 / target(recursive_memory_update@ram:79872) && (true && register:8:8 != const:0:8); constant 0x77 / target(recursive_memory_update@ram:79872) && true; its completeness is partial (`no_dominating_exact_store`), so the concrete alternatives are not claimed exhaustive.
+- The independent base grounds the memory equation with the caller's 0x77 bytes.
+- The exact post-call four-byte STORE maps every grounded recursive child state to 0x99; the fixed point stabilizes in two iterations.
+- The cycle frontier remains Unknown, so the concrete values are not claimed to exhaust every recursive execution.
+- resolve_call_output returns constant 0x77 / (target(recursive_memory_update@ram:79872) && register:8:8 == const:0:8); constant 0x99 / (target(recursive_memory_update@ram:79872) && register:8:8 != const:0:8); Unknown / (target(recursive_memory_update@ram:79872) && register:8:8 != const:0:8); its completeness is partial (`recursive_memory_cycle_frontier`), so the concrete alternatives are not claimed exhaustive.
 - The shared-memory backward traversal reaches both the caller seed and recursive writer; the forward traversal reaches the caller's post-call LOAD.
 
 ## Function recursive_memory_update

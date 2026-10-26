@@ -7,16 +7,17 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Item | Value |
 |---|---|
 | Program identity | `loop-lifetime-history-v1` |
-| Model identity | `psm-model-sha256-v21-c74afaa6991675176ae4f2d00ea6291ef441d69880de6e996ccaa24b2d166d29` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-d884cd780c670f8708143b17b4312b3a7b6fa2459fa84aa9a1492b654fa9eadb` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 11 / 18 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 24 / 2 / 17 / 5 |
+| Relations / fields / type uses / frontiers | 24 / 2 / 17 / 6 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -284,5 +285,6 @@ flowchart LR
 - **lifetime_history_join_is_ambiguous** at `loop_carried_lifetime_history/O3` / G0 / context C0: The CFG merge combines paths with different possible lifetime-boundary histories. This field view keeps their observations queryable, but object-instance continuity is unknown.
 - **call_target_unresolved** at `loop_carried_lifetime_history/O5`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `loop_carried_lifetime_history/V1` / context C2: Callee return binding includes an unresolved target, clobber, or execution path.
+- **unclassified_local_discriminator_guard** at `loop_carried_lifetime_history/V10` / G0 / bits [0,64): Same-object discriminator and caller-context analysis returned an open frontier.
 - **unknown_call_or_memory_history** at `loop_carried_lifetime_history/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **unknown_call_or_memory_history** at `loop_carried_lifetime_history/O7` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

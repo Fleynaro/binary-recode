@@ -17,6 +17,7 @@ if(BUILD_TESTING)
             type_aggregate_tests.cppm
             type_aggregate_materializer_tests.cppm
             pcode_semantics_tests.cppm
+            semantic_page_access_tests.cppm
     )
     target_link_libraries(core_domain_tests PRIVATE ReCode::Core GTest::gtest_main)
     target_compile_features(core_domain_tests PRIVATE cxx_std_23)

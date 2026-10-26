@@ -5,6 +5,7 @@
 module;
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 export module recode.service.class_recovery.tests;
 
@@ -38,6 +39,37 @@ using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
 namespace telemetry = recode::runtime::telemetry;
 
+/// Reads a model type-use row through the checked access path used by spilled fact pages.
+/// @param model Semantic model owning the immutable evidence table.
+/// @param row_index Table-local ordinal of the fact to inspect.
+/// @return A copied evidence row, or throws a diagnostic if storage reports an I/O or bounds error.
+[[nodiscard]] SemanticTypeEvidence read_type_evidence_row(const ProgramSemanticModel& model,
+                                                          std::uint32_t row_index) {
+    const auto row = model.type_evidence.read(row_index);
+    if (!row)
+        throw std::runtime_error{"Cannot read type-evidence test row: " + row.error().message};
+    return *row;
+}
+
+/// Reads a semantic report row without assuming that the immutable model kept its tables contiguous.
+/// @param table Row table, compact fact table, or ordinary vector owned by the model.
+/// @param row_index Dense row ordinal used by the report section.
+/// @return A stable reference for vector-backed data or an owning row for compact/page-backed tables.
+/// @errors Throws std::out_of_range or std::runtime_error when the selected fact is unavailable.
+template <typename Table> [[nodiscard]] decltype(auto) semantic_report_row(const Table& table, std::size_t row_index) {
+    if constexpr (requires { table.get(row_index); }) {
+        return table.get(row_index);
+    } else if constexpr (requires { table.read(row_index); }) {
+        auto row = table.read(row_index);
+        if (!row)
+            throw std::runtime_error{"Cannot read semantic report fact row: " + row.error().message};
+        using Row = typename Table::value_type;
+        return Row{std::move(*row)};
+    } else {
+        return (table[row_index]);
+    }
+}
+
 /// Renders the contract relation category with a stable, readable label for fixture reports.
 /// @param kind Typed relation category retained in the immutable semantic model.
 /// @return English relation name that preserves the distinction between identity, influence, and type claims.
@@ -60,6 +92,7 @@ namespace telemetry = recode::runtime::telemetry;
         case SemanticRelationKind::semantic_quantity: return "semantic quantity";
         case SemanticRelationKind::external_callback_capture: return "external callback context capture";
         case SemanticRelationKind::external_callback_event: return "external callback event binding";
+        case SemanticRelationKind::type_assignability: return "type assignability";
     }
     return "unknown relation";
 }
@@ -324,7 +357,7 @@ export [[nodiscard]] std::vector<fixture_oracle::FixtureOracleFunctionGraph> ora
     std::uint32_t occurrence_index) {
     if (occurrence_index >= model.occurrences.size())
         return "invalid occurrence " + std::to_string(occurrence_index);
-    const auto& occurrence = model.occurrences[occurrence_index];
+    const auto& occurrence = semantic_report_row(model.occurrences, occurrence_index);
     std::string function_label = "F" + std::to_string(occurrence.function_index);
     if (occurrence.function_index < model.functions.size()) {
         const auto& key = model.functions[occurrence.function_index].function;
@@ -394,7 +427,7 @@ export [[nodiscard]] std::vector<fixture_oracle::FixtureOracleFunctionGraph> ora
         }
         label += ", " + std::string{strength_name(evidence.strength)};
         if (evidence.context_id < model.contexts.size()) {
-            const auto& context = model.contexts[evidence.context_id];
+            const auto& context = semantic_report_row(model.contexts, evidence.context_id);
             label += ", C" + std::to_string(evidence.context_id) + ": " + context.predicate;
         }
         label += ")";
@@ -474,11 +507,12 @@ export [[nodiscard]] std::string render_semantic_model_report(
     std::uint64_t source_exact_instruction_count{};
     std::uint64_t source_observed_byte_count{};
     std::uint64_t source_body_range_count{};
-    for (const auto& function : model.functions) {
+    for (std::size_t function_index = 0U; function_index < model.functions.size(); ++function_index) {
+        const auto& function = model.functions[function_index];
         source_instruction_count += function.source_instruction_count;
         source_exact_instruction_count += function.source_exact_instruction_count;
         source_observed_byte_count += function.source_observed_byte_count;
-        source_body_range_count += function.source_body_ranges.size();
+        source_body_range_count += model.source_body_range_count(function_index);
     }
     output << "# " << case_id << "\n\n" << description << "\n\n";
     output << "## Analysis manifest\n\n"
@@ -491,6 +525,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
            << "| Completeness | " << (model.complete ? "complete" : "partial") << " |\n"
            << "| Functions / operations / values | " << model.statistics.functions_scanned << " / "
            << model.statistics.operations_scanned << " / " << model.statistics.values_scanned << " |\n"
+           << "| Symbolic implicit-entry ports | " << model.implicit_entry_ports.size() << " |\n"
            << "| Memory accesses / transparent queries | " << model.statistics.memory_accesses_scanned << " / "
            << model.statistics.value_flow_queries << " |\n"
            << "| Current memory-state facts | " << model.memory_state_facts.size() << " |\n"
@@ -563,14 +598,14 @@ export [[nodiscard]] std::string render_semantic_model_report(
                    << (function.source_body_bytes_complete ? "complete" : "partial") << " | `"
                    << (function.source_body_content_id
                            ? escape_markdown_table_cell(*function.source_body_content_id) : "unavailable")
-                   << "` | " << function.source_body_ranges.size() << " |\n";
+                   << "` | " << model.source_body_range_count(source_body_functions[selected_index]) << " |\n";
         }
         emit_sampling_note(source_body_functions.size(), sampled_functions.size());
 
         std::vector<std::pair<std::size_t, std::size_t>> source_ranges;
         for (const auto function_index : source_body_functions)
             for (std::size_t range_index = 0U;
-                 range_index < model.functions[function_index].source_body_ranges.size(); ++range_index)
+                 range_index < model.source_body_range_count(function_index); ++range_index)
                 source_ranges.emplace_back(function_index, range_index);
         if (!source_ranges.empty()) {
             output << "\n| Function | Mapped start | Byte size | Instructions | Range digest | Stability |\n"
@@ -579,14 +614,16 @@ export [[nodiscard]] std::string render_semantic_model_report(
             for (const auto selected_index : sampled_ranges) {
                 const auto [function_index, range_index] = source_ranges[selected_index];
                 const auto& function = model.functions[function_index];
-                const auto& range = function.source_body_ranges[range_index];
-                const auto start = range.module_identity && range.module_relative_start
-                                       ? *range.module_identity + "+0x" +
+                const auto range = model.source_body_range(function_index, range_index);
+                const auto start = range.has_module_identity && range.module_relative_start
+                                       ? std::string{range.module_identity} + "+0x" +
                                              std::format("{:x}", *range.module_relative_start)
-                                       : recode::core::format_address(range.absolute_start);
+                                       : recode::core::format_address(recode::core::Address{
+                                             recode::core::AddressSpaceId{std::string{range.address_space}},
+                                             range.absolute_start});
                 output << "| `" << escape_markdown_table_cell(function.function.entity.value()) << "` | `"
                        << escape_markdown_table_cell(start) << "` | " << range.size_bytes << " | "
-                       << range.instruction_count << " | `" << escape_markdown_table_cell(range.content_id) << "` | "
+                       << range.instruction_count << " | `" << escape_markdown_table_cell(std::string{range.content_id}) << "` | "
                        << (range.stability == SemanticIdentityStability::canonical
                                ? "module-relative" : "absolute fallback") << " |\n";
             }
@@ -926,7 +963,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         for (const auto& target : model.indirect_call_targets) {
             if (target.call_occurrence >= model.occurrences.size())
                 continue;
-            const auto& call = model.occurrences[target.call_occurrence];
+            const auto& call = semantic_report_row(model.occurrences, target.call_occurrence);
             output << "| F" << call.function_index << "/O" << call.local_id << " | ";
             if (target.candidate_function_indexes.empty()) {
                 output << "-";
@@ -966,21 +1003,21 @@ export [[nodiscard]] std::string render_semantic_model_report(
                          "|---|---|---|---:|---:|---|---|---|---|\n"
                        : "\n| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |\n"
                          "|---|---|---|---:|---:|---|---|---|---|\n");
-        for (const auto& read : model.machine_data_reads) {
+        for (std::uint32_t read_index = 0U; read_index < model.machine_data_reads.size(); ++read_index) {
+            const auto read = semantic_report_row(model.machine_data_reads, read_index);
             if (read.load_occurrence >= model.occurrences.size())
                 continue;
-            const auto& load = model.occurrences[read.load_occurrence];
+            const auto& load = semantic_report_row(model.occurrences, read.load_occurrence);
             output << "| F" << load.function_index << "/O" << load.local_id << " | ";
             bool has_call = false;
             for (const auto& target : model.indirect_call_targets) {
-                if (std::ranges::find(target.image_read_indexes,
-                                      static_cast<std::uint32_t>(&read - model.machine_data_reads.data())) ==
+                if (std::ranges::find(target.image_read_indexes, read_index) ==
                     target.image_read_indexes.end())
                     continue;
                 if (has_call)
                     output << ", ";
                 if (target.call_occurrence < model.occurrences.size()) {
-                    const auto& call = model.occurrences[target.call_occurrence];
+                    const auto& call = semantic_report_row(model.occurrences, target.call_occurrence);
                     output << "F" << call.function_index << "/O" << call.local_id;
                 }
                 has_call = true;
@@ -1013,12 +1050,12 @@ export [[nodiscard]] std::string render_semantic_model_report(
         if (!model.indirect_call_targets.empty())
             output << "\n```mermaid\nflowchart LR\n";
         for (std::size_t call_index = 0; call_index < model.indirect_call_targets.size(); ++call_index) {
-            const auto& target = model.indirect_call_targets[call_index];
+            const auto& target = semantic_report_row(model.indirect_call_targets, call_index);
             const auto call_id = "STATIC_CALL_" + std::to_string(call_index);
             const auto operation_label = [&](std::uint32_t occurrence_index) {
                 if (occurrence_index >= model.occurrences.size())
                     return std::string{"invalid operation occurrence"};
-                const auto& occurrence = model.occurrences[occurrence_index];
+                const auto& occurrence = semantic_report_row(model.occurrences, occurrence_index);
                 if (occurrence.kind != SemanticNodeKind::operation ||
                     occurrence.function_index >= model.functions.size())
                     return std::string{"non-operation occurrence"};
@@ -1039,7 +1076,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
             };
             std::string call_label = "CALLIND";
             if (target.call_occurrence < model.occurrences.size()) {
-                const auto& call = model.occurrences[target.call_occurrence];
+                const auto& call = semantic_report_row(model.occurrences, target.call_occurrence);
                 call_label += " F" + std::to_string(call.function_index) + "/O" +
                               std::to_string(call.local_id);
             }
@@ -1065,7 +1102,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 const auto read_index = target.image_read_indexes[read_ordinal];
                 if (read_index >= model.machine_data_reads.size())
                     continue;
-                const auto& read = model.machine_data_reads[read_index];
+                const auto& read = semantic_report_row(model.machine_data_reads, read_index);
                 const auto read_id = "STATIC_READ_" + std::to_string(call_index) + "_" +
                                      std::to_string(read_ordinal);
                 const auto read_label = recode::core::format_address(read.address) + " / " +
@@ -1144,8 +1181,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                     output << ", ";
                 const auto occurrence = fact.call_occurrences[call_index];
                 if (occurrence < model.occurrences.size())
-                    output << "F" << model.occurrences[occurrence].function_index << "/O"
-                           << model.occurrences[occurrence].local_id;
+                    output << "F" << semantic_report_row(model.occurrences, occurrence).function_index << "/O"
+                           << semantic_report_row(model.occurrences, occurrence).local_id;
                 else
                     output << "invalid occurrence " << occurrence;
             }
@@ -1183,7 +1220,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                   "in the semantic model.\n\n| Fact | Read address | Width | Mapped | Permissions | Relocation | "
                   "Resolution | Content digest |\n|---|---|---:|---:|---|---|---|---|\n";
         for (std::size_t fact_index = 0U; fact_index < model.virtual_table_metadata.size(); ++fact_index) {
-            const auto& fact = model.virtual_table_metadata[fact_index];
+            const auto& fact = semantic_report_row(model.virtual_table_metadata, fact_index);
             for (const auto& read : fact.reads) {
                 output << "| metadata " << fact_index << " | " << static_cast<char>(96)
                        << recode::core::format_address(read.address) << static_cast<char>(96) << " | "
@@ -1231,7 +1268,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         output << "\n### Address-point metadata routes\n\n";
         output << std::string(3U, static_cast<char>(96)) << "mermaid\nflowchart LR\n";
         for (std::size_t index = 0U; index < model.virtual_table_metadata.size(); ++index) {
-            const auto& fact = model.virtual_table_metadata[index];
+            const auto& fact = semantic_report_row(model.virtual_table_metadata, index);
             const auto call_id = "META_CALL_" + std::to_string(index);
             const auto point_id = "META_POINT_" + std::to_string(index);
             const auto slot_id = "META_SLOT_" + std::to_string(index);
@@ -1239,9 +1276,9 @@ export [[nodiscard]] std::string render_semantic_model_report(
             if (!fact.call_occurrences.empty() &&
                 fact.call_occurrences.front() < model.occurrences.size()) {
                 const auto occurrence = fact.call_occurrences.front();
-                const auto function_index = model.occurrences[occurrence].function_index;
+                const auto function_index = semantic_report_row(model.occurrences, occurrence).function_index;
                 call_label += " F" + std::to_string(function_index) + "/O" +
-                              std::to_string(model.occurrences[occurrence].local_id);
+                              std::to_string(semantic_report_row(model.occurrences, occurrence).local_id);
                 if (function_index < model.functions.size()) {
                     const auto fixture_function = std::ranges::find_if(
                         functions, [&](const SemanticReportFunction& candidate) {
@@ -1374,16 +1411,16 @@ export [[nodiscard]] std::string render_semantic_model_report(
               "not become bit equality.\n\n| Group | Members |\n|---:|---|\n";
     const auto exact_group_indexes = sample_indexes(model.exact_value_groups.size());
     for (const auto index : exact_group_indexes) {
-        const auto& group = model.exact_value_groups[index];
+        const auto& group = semantic_report_row(model.exact_value_groups, index);
         output << "| " << group.id << " | ";
         const auto members = semantic_exact_value_group_members(model, group);
         for (std::size_t index = 0; index < members.size(); ++index) {
             if (index != 0U)
                 output << ", ";
             output << "O" << members[index] << " (F"
-                   << model.occurrences[members[index]].function_index << "/"
-                   << (model.occurrences[members[index]].kind == SemanticNodeKind::operation ? "op" : "V")
-                   << model.occurrences[members[index]].local_id << ")";
+                   << semantic_report_row(model.occurrences, members[index]).function_index << "/"
+                   << (semantic_report_row(model.occurrences, members[index]).kind == SemanticNodeKind::operation ? "op" : "V")
+                   << semantic_report_row(model.occurrences, members[index]).local_id << ")";
         }
         output << " |\n";
     }
@@ -1391,7 +1428,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
     output << "\n## Semantic quantity domains\n\n| Domain | Members | Rules |\n|---:|---|---|\n";
     const auto domain_indexes = sample_indexes(model.semantic_domains.size());
     for (const auto index : domain_indexes) {
-        const auto& domain = model.semantic_domains[index];
+        const auto& domain = semantic_report_row(model.semantic_domains, index);
         output << "| " << domain.id << " | ";
         const auto members = semantic_domain_members(model, domain);
         for (std::size_t index = 0; index < members.size(); ++index) {
@@ -1481,11 +1518,11 @@ export [[nodiscard]] std::string render_semantic_model_report(
             output << "prior row #" << *field.projection_source_field << " / original machine field ";
             auto original_source_index = *field.projection_source_field;
             while (original_source_index < model.fields.size() &&
-                   model.fields[original_source_index].projection_source_field &&
-                   *model.fields[original_source_index].projection_source_field < original_source_index)
-                original_source_index = *model.fields[original_source_index].projection_source_field;
+                   semantic_report_row(model.fields, original_source_index).projection_source_field &&
+                   *semantic_report_row(model.fields, original_source_index).projection_source_field < original_source_index)
+                original_source_index = *semantic_report_row(model.fields, original_source_index).projection_source_field;
             if (original_source_index < model.fields.size()) {
-                const auto& original_source = model.fields[original_source_index];
+                const auto& original_source = semantic_report_row(model.fields, original_source_index);
                 output << "#" << original_source_index << " / source guard context ";
                 if (original_source.context_id == std::numeric_limits<std::uint32_t>::max())
                     output << "any";
@@ -1496,8 +1533,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 output << "invalid field provenance chain";
             }
             output << " via call O"
-                   << model.occurrences[*field.projection_call_occurrence].local_id << " / actual O"
-                   << model.occurrences[*field.projection_actual_occurrence].local_id << " / delta "
+                   << semantic_report_row(model.occurrences, *field.projection_call_occurrence).local_id << " / actual O"
+                   << semantic_report_row(model.occurrences, *field.projection_actual_occurrence).local_id << " / delta "
                    << *field.projection_byte_displacement;
         } else {
             output << "machine observation";
@@ -1514,7 +1551,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
               "|---:|---|---:|---|---|---|\n";
     const auto shape_indexes = sample_indexes(model.observed_layout_shapes.size());
     for (const auto index : shape_indexes) {
-        const auto& shape = model.observed_layout_shapes[index];
+        const auto& shape = semantic_report_row(model.observed_layout_shapes, index);
         output << "| S" << shape.id << " | ";
         for (std::size_t member_index = 0U; member_index < shape.object_groups.size(); ++member_index) {
             if (member_index != 0U)
@@ -1584,7 +1621,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
               "|---:|---|---|---|---|\n";
     const auto object_origin_indexes = sample_indexes(model.object_groups.size());
     for (const auto index : object_origin_indexes) {
-        const auto& group = model.object_groups[index];
+        const auto& group = semantic_report_row(model.object_groups, index);
         output << "| G" << group.id << " | ";
         if (!group.origin) {
             output << "unknown origin | - | - | unknown |\n";
@@ -1623,7 +1660,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                   "| Object view | Function scope | Observed fields | Alias certainty |\n"
                   "|---:|---|---:|---|\n";
         for (const auto index : object_origin_indexes) {
-            const auto& group = model.object_groups[index];
+            const auto& group = semantic_report_row(model.object_groups, index);
             if (!group.stack_activation_ambiguous)
                 continue;
             output << "| G" << group.id << " | ";
@@ -1645,7 +1682,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         emit_sampling_note(std::ranges::count_if(
                                model.object_groups, &SemanticObjectGroup::stack_activation_ambiguous),
                            std::ranges::count_if(object_origin_indexes, [&](std::size_t index) {
-                               return model.object_groups[index].stack_activation_ambiguous;
+                               return semantic_report_row(model.object_groups, index).stack_activation_ambiguous;
                            }));
     }
     output << "\n## Current memory state at access points\n\n"
@@ -1658,7 +1695,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
               "|---:|---|---|---|---|---|---|\n";
     const auto memory_state_indexes = sample_indexes(model.memory_state_facts.size());
     for (const auto index : memory_state_indexes) {
-        const auto& fact = model.memory_state_facts[index];
+        const auto& fact = semantic_report_row(model.memory_state_facts, index);
         output << "| G" << fact.owner_group << " | +0x" << std::format("{:x}", fact.byte_offset)
                << " / " << fact.access_width_bytes << " bytes | `"
                << escape_markdown_table_cell(semantic_occurrence_label(
@@ -1718,7 +1755,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         output << " | ";
         if (fact.context_id < model.contexts.size())
             output << "C" << fact.context_id << " / `"
-                   << escape_markdown_table_cell(model.contexts[fact.context_id].predicate) << "`";
+                   << escape_markdown_table_cell(semantic_report_row(model.contexts, fact.context_id).predicate) << "`";
         else
             output << "-";
         output << " | " << (fact.complete ? "yes" : "no") << " |\n";
@@ -1841,7 +1878,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                     if (route.caller_context_id && *route.caller_context_id < model.contexts.size())
                         output << "C" << *route.caller_context_id << " / `"
                                << escape_markdown_table_cell(
-                                      model.contexts[*route.caller_context_id].predicate) << "`";
+                                      semantic_report_row(model.contexts, *route.caller_context_id).predicate) << "`";
                     else
                         output << "unresolved";
                     output << " | ";
@@ -1857,7 +1894,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                                 output << "invalid field proof";
                                 continue;
                             }
-                            const auto& field = model.fields[binding.field_observation_index];
+                            const auto& field = semantic_report_row(model.fields, binding.field_observation_index);
                             output << "A" << binding.guard_alternative_index << ".P" << binding.predicate_index
                                    << (binding.is_left_operand ? " left" : " right") << ": G" << field.owner_group
                                    << " +0x" << std::format("{:x}", field.byte_offset) << "/"
@@ -1889,7 +1926,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                             emitted_binding = true;
                             continue;
                         }
-                        const auto& relation = model.relations[relation_index];
+                        const auto& relation = semantic_report_row(model.relations, relation_index);
                         output << "R" << relation_index << ": `"
                                << escape_markdown_table_cell(semantic_occurrence_label(
                                       model, functions, relation.source_occurrence))
@@ -1923,7 +1960,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
               "|---|---|---:|---|---|---|---|---|\n";
     const auto type_evidence_indexes = sample_indexes(model.type_evidence.size());
     for (const auto index : type_evidence_indexes) {
-        const auto& evidence = model.type_evidence[index];
+        const auto evidence = read_type_evidence_row(model, index);
         output << "| `"
                << escape_markdown_table_cell(
                       semantic_occurrence_label(model, functions, evidence.subject_occurrence))
@@ -1935,7 +1972,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << " | " << strength_name(evidence.strength) << " | ";
         if (evidence.context_id < model.contexts.size())
             output << "C" << evidence.context_id << " / `"
-                   << escape_markdown_table_cell(model.contexts[evidence.context_id].predicate) << "`";
+                   << escape_markdown_table_cell(semantic_report_row(model.contexts, evidence.context_id).predicate) << "`";
         else
             output << "-";
         output << " | `"
@@ -1949,7 +1986,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
     // Index incoming calls once so long projection chains do not rescan the whole relation table for each view.
     std::map<std::uint32_t, std::vector<std::uint32_t>> incoming_call_relation_indexes;
     for (std::uint32_t relation_index = 0U; relation_index < model.relations.size(); ++relation_index) {
-        const auto& relation = model.relations[relation_index];
+        const auto& relation = semantic_report_row(model.relations, relation_index);
         if ((relation.kind == SemanticRelationKind::call_argument ||
              relation.kind == SemanticRelationKind::call_return) &&
             relation.destination_occurrence < model.occurrences.size() &&
@@ -1959,7 +1996,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t>
         projected_field_by_parent_call_context;
     for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
-        const auto& field = model.fields[field_index];
+        const auto& field = semantic_report_row(model.fields, field_index);
         if (field.projection_source_field && field.projection_call_occurrence &&
             *field.projection_source_field < field_index)
             projected_field_by_parent_call_context.try_emplace(
@@ -1967,10 +2004,10 @@ export [[nodiscard]] std::string render_semantic_model_report(
     }
     std::vector<std::pair<std::uint32_t, std::uint32_t>> contextual_field_bindings;
     for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
-        const auto& field = model.fields[field_index];
+        const auto& field = semantic_report_row(model.fields, field_index);
         if (field.owner_group >= model.object_groups.size())
             continue;
-        const auto& owner = model.object_groups[field.owner_group];
+        const auto& owner = semantic_report_row(model.object_groups, field.owner_group);
         for (const auto root_occurrence : owner.root_occurrences) {
             const auto incoming = incoming_call_relation_indexes.find(root_occurrence);
             if (incoming == incoming_call_relation_indexes.end())
@@ -2009,12 +2046,12 @@ export [[nodiscard]] std::string render_semantic_model_report(
         const auto binding_indexes = sample_indexes(contextual_field_bindings.size());
         for (const auto binding_index : binding_indexes) {
             const auto& [field_index, relation_index] = contextual_field_bindings[binding_index];
-            const auto& field = model.fields[field_index];
-            const auto& relation = model.relations[relation_index];
-            const auto& operation = model.occurrences[field.operation_occurrence];
-            const auto& source = model.occurrences[relation.source_occurrence];
-            const auto& destination = model.occurrences[relation.destination_occurrence];
-            const auto& context = model.contexts[relation.context_id];
+            const auto& field = semantic_report_row(model.fields, field_index);
+            const auto& relation = semantic_report_row(model.relations, relation_index);
+            const auto& operation = semantic_report_row(model.occurrences, field.operation_occurrence);
+            const auto& source = semantic_report_row(model.occurrences, relation.source_occurrence);
+            const auto& destination = semantic_report_row(model.occurrences, relation.destination_occurrence);
+            const auto& context = semantic_report_row(model.contexts, relation.context_id);
             const auto signed_offset_text = [](std::int64_t offset) {
                 const auto magnitude = offset < 0
                                            ? static_cast<std::uint64_t>(-(offset + 1)) + 1U
@@ -2034,7 +2071,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                     // through the exact report graph so readers see an ABI name such as RDX beside the model handle.
                     std::string index_label = semantic_occurrence_label(model, functions, term.index_occurrence);
                     if (term.index_occurrence < model.occurrences.size()) {
-                        const auto& index_occurrence = model.occurrences[term.index_occurrence];
+                        const auto& index_occurrence = semantic_report_row(model.occurrences, term.index_occurrence);
                         if (index_occurrence.kind == SemanticNodeKind::value &&
                             index_occurrence.function_index < model.functions.size()) {
                             const auto& key = model.functions[index_occurrence.function_index].function;
@@ -2062,15 +2099,15 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 ? projected_field_by_parent_call_context.find(
                       {field_index, *relation.boundary_occurrence, relation.context_id})
                 : projected_field_by_parent_call_context.end();
-            std::string caller_view{"—"};
+            std::string caller_view{"вЂ”"};
             if (projected_field != projected_field_by_parent_call_context.end() &&
                 projected_field->second < model.fields.size() &&
-                model.fields[projected_field->second].owner_group < model.object_groups.size()) {
-                const auto& projected = model.fields[projected_field->second];
-                const auto& caller_owner = model.object_groups[projected.owner_group];
+                semantic_report_row(model.fields, projected_field->second).owner_group < model.object_groups.size()) {
+                const auto& projected = semantic_report_row(model.fields, projected_field->second);
+                const auto& caller_owner = semantic_report_row(model.object_groups, projected.owner_group);
                 const auto caller_function = caller_owner.root_occurrences.empty()
                     ? source.function_index
-                    : model.occurrences[caller_owner.root_occurrences.front()].function_index;
+                    : semantic_report_row(model.occurrences, caller_owner.root_occurrences.front()).function_index;
                 const auto displacement = projected.projection_byte_displacement
                     ? signed_offset_text(*projected.projection_byte_displacement)
                     : std::string{"unknown"};
@@ -2094,11 +2131,11 @@ export [[nodiscard]] std::string render_semantic_model_report(
                    << " / " << affine_terms_text(field) << " / original guard ";
             auto original_source_index = field_index;
             while (original_source_index < model.fields.size() &&
-                   model.fields[original_source_index].projection_source_field &&
-                   *model.fields[original_source_index].projection_source_field < original_source_index)
-                original_source_index = *model.fields[original_source_index].projection_source_field;
+                   semantic_report_row(model.fields, original_source_index).projection_source_field &&
+                   *semantic_report_row(model.fields, original_source_index).projection_source_field < original_source_index)
+                original_source_index = *semantic_report_row(model.fields, original_source_index).projection_source_field;
             if (original_source_index < model.fields.size()) {
-                const auto& original_source = model.fields[original_source_index];
+                const auto& original_source = semantic_report_row(model.fields, original_source_index);
                 if (original_source.context_id == std::numeric_limits<std::uint32_t>::max())
                     output << "any";
                 else
@@ -2125,7 +2162,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
     std::size_t typed_guard_count = 0U;
     const auto context_indexes = sample_indexes(model.contexts.size());
     for (const auto context_index : context_indexes) {
-        const auto& context = model.contexts[context_index];
+        const auto& context = semantic_report_row(model.contexts, context_index);
         const auto emit_predicate = [&](const SemanticGuardPredicate& predicate,
                                         std::string_view path, std::string_view path_complete) {
             ++typed_guard_count;
@@ -2203,6 +2240,28 @@ export [[nodiscard]] std::string render_semantic_model_report(
         return std::string{" / delta "} + (*displacement >= 0 ? "+" : "") +
                std::to_string(*displacement) + " bytes";
     };
+    if (!model.implicit_entry_ports.empty()) {
+        output << "\n## Symbolic function input ports\n\n"
+                  "These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA "
+                  "value node. Their identities belong to this semantic model and do not fabricate local graph IDs.\n\n"
+                  "| Semantic node | Function | Exact storage |\n|---|---|---|\n";
+        const auto port_indexes = sample_indexes(model.implicit_entry_ports.size());
+        for (const auto index : port_indexes) {
+            const auto port = semantic_report_row(model.implicit_entry_ports, index);
+            if (port.occurrence_index >= model.occurrences.size())
+                continue;
+            const auto& occurrence = semantic_report_row(model.occurrences, port.occurrence_index);
+            const auto storage = semantic_implicit_entry_port_storage(model, port.occurrence_index);
+            output << "| O" << port.occurrence_index << " | F" << occurrence.function_index << " | `";
+            if (storage)
+                output << storage->space.name() << ":0x" << std::format("{:x}", storage->offset) << ":"
+                       << storage->size;
+            else
+                output << "unavailable";
+            output << "` |\n";
+        }
+        emit_sampling_note(model.implicit_entry_ports.size(), port_indexes.size());
+    }
     /// Names the machine boundary so parallel observations of one value pair remain distinguishable in the graph.
     const auto render_relation_boundary = [](std::optional<std::uint32_t> boundary) {
         return boundary ? std::string{"O"} + std::to_string(*boundary) : std::string{"none"};
@@ -2215,17 +2274,30 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << "and assertions.\n\n";
     output << "```mermaid\nflowchart LR\n";
     for (const auto index : relation_indexes) {
-        const auto& relation = model.relations[index];
+        const auto& relation = semantic_report_row(model.relations, index);
         relation_nodes.insert(relation.source_occurrence);
         relation_nodes.insert(relation.destination_occurrence);
     }
     for (const auto occurrence : relation_nodes) {
-        const auto& item = model.occurrences[occurrence];
-        output << "  O" << occurrence << "[\"F" << item.function_index << " / "
-               << (item.kind == SemanticNodeKind::operation ? "op" : "V") << item.local_id << "\"]\n";
+        const auto& item = semantic_report_row(model.occurrences, occurrence);
+        output << "  O" << occurrence << "[\"F" << item.function_index << " / ";
+        if (item.kind == SemanticNodeKind::operation) {
+            output << "op" << item.local_id;
+        } else if (item.kind == SemanticNodeKind::implicit_entry_port) {
+            const auto storage = semantic_implicit_entry_port_storage(model, occurrence);
+            output << "implicit input ";
+            if (storage)
+                output << storage->space.name() << ":0x" << std::format("{:x}", storage->offset) << ":"
+                       << storage->size;
+            else
+                output << "storage unavailable";
+        } else {
+            output << "V" << item.local_id;
+        }
+        output << "\"]\n";
     }
     for (const auto index : relation_indexes) {
-        const auto& relation = model.relations[index];
+        const auto& relation = semantic_report_row(model.relations, index);
         output << "  O" << relation.source_occurrence
                << ((relation.kind == SemanticRelationKind::exact_bits &&
                     relation.strength == SemanticEvidenceStrength::must) ||
@@ -2243,7 +2315,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << relation.destination_occurrence << "\n";
     }
     const bool has_environment_contract = std::ranges::any_of(relation_indexes, [&](std::size_t index) {
-        return !model.relations[index].environment_contract_id.empty();
+        return !semantic_report_row(model.relations, index).environment_contract_id.empty();
     });
     output << "```\n\n| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary";
     if (has_environment_contract)
@@ -2253,7 +2325,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         output << "---|";
     output << "\n";
     for (const auto index : relation_indexes) {
-        const auto& relation = model.relations[index];
+        const auto& relation = semantic_report_row(model.relations, index);
         output << "| " << relation_name(relation.kind)
                << render_byte_displacement(relation.byte_displacement) << " | "
                << transformation_name(relation.transformation) << " | O" << relation.source_occurrence
@@ -2296,7 +2368,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         const auto render_frontier_source = [&](std::uint32_t occurrence_index) {
             if (occurrence_index >= model.occurrences.size())
                 return std::string{"occurrence#"} + std::to_string(occurrence_index);
-            const auto& occurrence = model.occurrences[occurrence_index];
+            const auto& occurrence = semantic_report_row(model.occurrences, occurrence_index);
             if (occurrence.function_index >= model.functions.size())
                 return std::string{"occurrence#"} + std::to_string(occurrence_index);
             const auto& manifest = model.functions[occurrence.function_index];
@@ -2313,7 +2385,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
         };
         const auto frontier_indexes = sample_indexes(model.frontiers.size());
         for (const auto index : frontier_indexes) {
-            const auto& frontier = model.frontiers[index];
+            const auto& frontier = semantic_report_row(model.frontiers, index);
             output << "- **" << frontier.reason << "**"
                    << (frontier.occurrence ? " at `" + render_frontier_source(*frontier.occurrence) + "`" : "")
                    << (frontier.object_group ? " / G" + std::to_string(*frontier.object_group) : "")
@@ -2355,7 +2427,7 @@ export void verify_semantic_reports(
     std::vector<std::string> dfg_observations = {},
     std::size_t semantic_report_row_limit = std::numeric_limits<std::size_t>::max(),
     GlobalDfgValueFlowPolicy value_flow_policy = {}, bool trim_global_report_terminal_blank_line = false,
-    std::string additional_semantic_markdown = {}) {
+    std::string additional_semantic_markdown = {}, GlobalDfgQueryPolicy report_query_policy = {}) {
     std::vector<recode::services::global_dfg::report::GlobalDfgReportFunction> dfg_functions;
     std::vector<recode::services::global_dfg::report::GlobalDfgCallInputReportObservation> call_input_observations;
     dfg_functions.reserve(functions.size());
@@ -2373,7 +2445,7 @@ export void verify_semantic_reports(
     // traversal diagrams explain the same candidate edges that the semantic model records.
     for (const auto& target_fact : model.indirect_call_targets) {
         ASSERT_LT(target_fact.call_occurrence, model.occurrences.size());
-        const auto& occurrence = model.occurrences[target_fact.call_occurrence];
+        const auto& occurrence = semantic_report_row(model.occurrences, target_fact.call_occurrence);
         ASSERT_EQ(occurrence.kind, SemanticNodeKind::operation);
         ASSERT_LT(occurrence.function_index, model.functions.size());
         const auto& caller_key = model.functions[occurrence.function_index].function;
@@ -2404,7 +2476,7 @@ export void verify_semantic_reports(
                                       overlay_fact.candidates.end());
         analysis_target_overlay->facts_by_call_site.insert_or_assign(call->id, std::move(overlay_fact));
     }
-    GlobalDfgQueryPolicy semantic_query_policy;
+    GlobalDfgQueryPolicy semantic_query_policy = std::move(report_query_policy);
     semantic_query_policy.expected_target_snapshot_version = model.target_snapshot_version;
     semantic_query_policy.analysis_target_overlay = analysis_target_overlay;
     if (!model.external_memory_no_write_contracts.empty()) {
@@ -2619,6 +2691,34 @@ export void verify_semantic_reports(
         }, return_flow()),
     });
     return input;
+}
+
+/// Builds one body whose first-use ordering differs while its unique-space coordinates overlap another function.
+/// @param entry Function entry that keeps this graph's durable owner identity distinct from its sibling fixture.
+/// @param reverse_first_use True to encounter the higher temporary offset before the lower one in P-code order.
+/// @return Low P-code function with two exact unique ranges shared numerically by a sibling function.
+[[nodiscard]] GlobalDfgFunctionInput shared_unique_slot_order_fixture(std::uint64_t entry,
+                                                                      bool reverse_first_use) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const auto lower_temporary = storage("unique", 0x7000U, 4U);
+    const auto higher_temporary = storage("unique", 0x7004U, 4U);
+    const auto& first_temporary = reverse_first_use ? higher_temporary : lower_temporary;
+    const auto& second_temporary = reverse_first_use ? lower_temporary : higher_temporary;
+    constexpr std::string_view function_name{"shared_unique_slot_order"};
+    return function_input(std::string{function_name}, "ram", entry, {
+        instruction(std::string{function_name}, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::copy, first_temporary,
+                      {storage("register", 0x20U, 4U)}),
+            operation(recode::core::PcodeOpcode::copy, second_temporary,
+                      {storage("register", 0x24U, 4U)}),
+            operation(recode::core::PcodeOpcode::int_add, storage("register", 0x28U, 4U),
+                      {first_temporary, second_temporary}),
+        }, return_flow()),
+    });
 }
 
 /// Builds a guarded field reader whose payload block contains an opaque call between two reads of one pointer.
@@ -3501,6 +3601,195 @@ guarded_callee_memory_state_fixture(
     return false;
 }
 
+/// Recreates the schema-v48 duplicate occurrence array from schema-v49's unified identity/fact directory.
+/// @param snapshot Deterministic schema-v49 bytes containing a dense canonical node directory.
+/// @return A valid schema-v48 snapshot with one occurrence row per dense handle, or no value for malformed input.
+/// @sideeffects Removes schema-v49-only membership fields from identity rows after copying them to legacy rows.
+[[nodiscard]] std::optional<std::string> schema_v48_snapshot_from_v49(std::string snapshot) {
+    using Json = nlohmann::json;
+    auto document = Json::parse(snapshot, nullptr, false);
+    if (document.is_discarded() || !document.is_object() ||
+        document.value("schema", 0U) != 49U || !document.contains("node_index") ||
+        !document.at("node_index").is_array())
+        return std::nullopt;
+
+    auto& node_index = document["node_index"];
+    std::vector<Json> occurrences(node_index.size());
+    std::vector<bool> assigned(node_index.size());
+    for (auto& node : node_index) {
+        if (!node.is_object() || !node.contains("function") || !node.contains("kind") ||
+            !node.contains("local_id") || !node.contains("occurrence") ||
+            !node.contains("exact_group") || !node.contains("semantic_domain"))
+            return std::nullopt;
+        const auto ordinal = node.at("occurrence").get<std::uint32_t>();
+        if (ordinal >= occurrences.size() || assigned[ordinal])
+            return std::nullopt;
+        occurrences[ordinal] = Json{{"function", node.at("function")},
+                                    {"kind", node.at("kind")},
+                                    {"local_id", node.at("local_id")},
+                                    {"exact_group", node.at("exact_group")},
+                                    {"semantic_domain", node.at("semantic_domain")}};
+        assigned[ordinal] = true;
+        node.erase("exact_group");
+        node.erase("semantic_domain");
+    }
+    if (std::ranges::any_of(assigned, [](bool value) { return !value; }))
+        return std::nullopt;
+    document["occurrences"] = std::move(occurrences);
+    document["schema"] = 48U;
+    return document.dump();
+}
+
+/// Creates a policy for tests that intentionally serialize through a pre-v52 schema adapter.
+/// @return Default semantic limits with only the schema-v52 projection-byte cap disabled.
+/// @sideeffects None; the returned policy is an independent value.
+export [[nodiscard]] ClassRecoveryBuildPolicy schema_migration_uncapped_build_policy() {
+    ClassRecoveryBuildPolicy policy;
+    policy.maximum_estimated_graph_projection_bytes = 0U;
+    return policy;
+}
+
+/// Removes schema-v53 symbolic input-port facts to recreate a schema-v52 snapshot without losing source facts.
+/// @param snapshot Deterministic schema-v53 JSON emitted by the current encoder.
+/// @return Schema-v52 JSON only when no implicit-entry port is represented by the model.
+/// @sideeffects Removes the two v53-only port tables and rewrites the schema marker.
+[[nodiscard]] std::optional<std::string> schema_v52_snapshot_from_v53(std::string snapshot) {
+    using Json = nlohmann::json;
+    auto document = Json::parse(snapshot, nullptr, false);
+    if (document.is_discarded() || !document.is_object() || document.value("schema", 0U) != 53U ||
+        !document.contains("implicit_entry_ports") || !document.at("implicit_entry_ports").is_array() ||
+        !document.at("implicit_entry_ports").empty() ||
+        !document.contains("implicit_entry_port_address_spaces") ||
+        !document.at("implicit_entry_port_address_spaces").is_array() ||
+        !document.at("implicit_entry_port_address_spaces").empty() ||
+        !document.contains("node_index") || !document.at("node_index").is_array())
+        return std::nullopt;
+    if (std::ranges::any_of(document.at("node_index"), [](const Json& node) {
+            return !node.is_object() || !node.contains("kind") || !node.at("kind").is_number_unsigned() ||
+                   node.at("kind").get<std::uint8_t>() >
+                       std::to_underlying(SemanticNodeKind::global_memory);
+        }))
+        return std::nullopt;
+    document.erase("implicit_entry_port_address_spaces");
+    document.erase("implicit_entry_ports");
+    document["schema"] = 52U;
+    return document.dump();
+}
+
+/// Recreates the schema-v51 boundary when the newer projection-byte cap is absent or disabled.
+/// @param snapshot Deterministic schema-v52 JSON emitted by the current encoder with an uncapped policy manifest.
+/// @return A valid schema-v51 JSON snapshot, or no value if the schema-v52-only cap is present.
+/// @sideeffects Rewrites only the schema marker after verifying the legacy policy digest has no new cap field.
+[[nodiscard]] std::optional<std::string> schema_v51_snapshot_from_v52(std::string snapshot) {
+    using Json = nlohmann::json;
+    auto document = Json::parse(snapshot, nullptr, false);
+    if (document.is_discarded() || !document.is_object() || document.value("schema", 0U) != 52U)
+        return std::nullopt;
+    if (document.contains("build_policy_manifest")) {
+        const auto& policy = document.at("build_policy_manifest");
+        if (!policy.is_object() || policy.contains("maximum_estimated_graph_projection_bytes") ||
+            !policy.contains("policy_id") || !policy.at("policy_id").is_string() ||
+            !policy.at("policy_id").get_ref<const std::string&>().starts_with("psm-build-policy-sha256-v1-"))
+            return std::nullopt;
+    }
+    document["schema"] = 51U;
+    return document.dump();
+}
+
+/// Removes v51-only directed slot constraints to recreate a schema-v50 snapshot for legacy migration tests.
+/// @param snapshot Deterministic schema-v51 JSON emitted by the current encoder.
+/// @param omit_v51_only_relations Whether this explicitly lossy fixture may drop assignability derivations.
+/// @return A schema-v50 snapshot without directed slot-rule rows, or no value when omission is not authorized.
+/// @sideeffects Filters rule-17 producer bundles and their relation when no older derivation remains.
+[[nodiscard]] std::optional<std::string> schema_v50_snapshot_from_v51(
+    std::string snapshot, bool omit_v51_only_relations = false) {
+    using Json = nlohmann::json;
+    auto document = Json::parse(snapshot, nullptr, false);
+    if (document.is_discarded() || !document.is_object() || document.value("schema", 0U) != 51U)
+        return std::nullopt;
+    if (document.contains("relations") && document.at("relations").is_array()) {
+        Json retained_relations = Json::array();
+        for (auto& relation : document["relations"]) {
+            if (!relation.is_object() || !relation.contains("support_bundles") ||
+                !relation.at("support_bundles").is_array()) {
+                retained_relations.push_back(std::move(relation));
+                continue;
+            }
+            Json retained_bundles = Json::array();
+            bool removed_assignability{};
+            for (auto& bundle : relation["support_bundles"]) {
+                const bool is_assignability = bundle.is_object() && bundle.contains("rule_id") &&
+                    bundle.at("rule_id").is_number_unsigned() &&
+                    bundle.at("rule_id").get<std::uint16_t>() ==
+                        std::to_underlying(SemanticRelationRuleId::field_slot_type_assignability);
+                if (is_assignability) {
+                    removed_assignability = true;
+                    continue;
+                }
+                // Keep the source row intact unless a v51-only bundle actually requires replacement.
+                retained_bundles.push_back(bundle);
+            }
+            if (removed_assignability && !omit_v51_only_relations)
+                return std::nullopt;
+            if (removed_assignability && retained_bundles.empty())
+                continue;
+            if (removed_assignability) {
+                relation["support_bundles"] = std::move(retained_bundles);
+                Json supports = Json::array();
+                std::set<std::uint32_t> unique_supports;
+                for (const auto& bundle : relation["support_bundles"])
+                    if (bundle.contains("occurrences") && bundle.at("occurrences").is_array())
+                        for (const auto& occurrence : bundle.at("occurrences"))
+                            if (occurrence.is_number_unsigned())
+                                unique_supports.insert(occurrence.get<std::uint32_t>());
+                for (const auto occurrence : unique_supports)
+                    supports.push_back(occurrence);
+                relation["supports"] = std::move(supports);
+            }
+            retained_relations.push_back(std::move(relation));
+        }
+        document["relations"] = std::move(retained_relations);
+    }
+    document["schema"] = 50U;
+    return document.dump();
+}
+
+/// Downgrades a schema-v50 snapshot to schema v49 when its v50-only relation rules can be omitted safely.
+/// @param snapshot Deterministic schema-v50 JSON emitted by the compatibility adapter.
+/// @param omit_v50_only_relations Whether a deliberately lossy historical fixture may drop rule-16 relations.
+/// @return A schema-v49 snapshot, or no value when new relations are present and omission is not authorized.
+/// @sideeffects May remove complete v50-only relation facts, then rewrites only the schema marker.
+[[nodiscard]] std::optional<std::string> schema_v49_snapshot_from_v50(
+    std::string snapshot, bool omit_v50_only_relations = false) {
+    using Json = nlohmann::json;
+    auto document = Json::parse(snapshot, nullptr, false);
+    if (document.is_discarded() || !document.is_object() || document.value("schema", 0U) != 50U)
+        return std::nullopt;
+    if (document.contains("relations") && document.at("relations").is_array()) {
+        Json retained_relations = Json::array();
+        for (auto& relation : document["relations"]) {
+            bool has_v50_rule{};
+            if (!relation.is_object() || !relation.contains("support_bundles") ||
+                !relation.at("support_bundles").is_array()) {
+                retained_relations.push_back(std::move(relation));
+                continue;
+            }
+            has_v50_rule = std::ranges::any_of(relation.at("support_bundles"), [](const Json& bundle) {
+                return bundle.is_object() && bundle.contains("rule_id") && bundle.at("rule_id").is_number_unsigned() &&
+                       bundle.at("rule_id").get<std::uint16_t>() ==
+                           std::to_underlying(SemanticRelationRuleId::field_slot_type_compatibility);
+            });
+            if (has_v50_rule && !omit_v50_only_relations)
+                return std::nullopt;
+            if (!has_v50_rule)
+                retained_relations.push_back(std::move(relation));
+        }
+        document["relations"] = std::move(retained_relations);
+    }
+    document["schema"] = 49U;
+    return document.dump();
+}
+
 /// Clears optional observed-layout shape handles when a newer snapshot is downgraded to a schema without coordinate maps.
 /// @param document Compact JSON snapshot with object-group shape references.
 /// @param property_name Exact scalar/null property name, without JSON quotes.
@@ -3527,10 +3816,62 @@ guarded_callee_memory_state_fixture(
 }
 
 /// Removes schema-v32 value-to-memory mappings to recreate the schema-v31 compatibility boundary.
-/// @param snapshot Deterministic schema-v46 JSON emitted by the current encoder, or an older snapshot passed through
-///        by a chained migration helper. This fixture only downgrades models with no memory-state facts or queued work.
+/// @param snapshot Deterministic schema-v53 JSON emitted by the current encoder, or an older snapshot passed through
+///        by a chained migration helper. This fixture only downgrades models with no symbolic entry ports, memory-state
+///        facts, or queued work.
 /// @return Schema-v31 bytes without fabricated bit-coordinate mappings or address offsets, or no value for malformed metadata.
 export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std::string snapshot) {
+    if (snapshot.find("\"schema\":53") != std::string::npos) {
+        auto schema_v52 = schema_v52_snapshot_from_v53(std::move(snapshot));
+        if (!schema_v52)
+            return std::nullopt;
+        snapshot = std::move(*schema_v52);
+    }
+    if (snapshot.find("\"schema\":52") != std::string::npos) {
+        auto schema_v51 = schema_v51_snapshot_from_v52(std::move(snapshot));
+        if (!schema_v51)
+            return std::nullopt;
+        snapshot = std::move(*schema_v51);
+    }
+    if (snapshot.find("\"schema\":51") != std::string::npos) {
+        auto schema_v50 = schema_v50_snapshot_from_v51(std::move(snapshot), true);
+        if (!schema_v50)
+            return std::nullopt;
+        snapshot = std::move(*schema_v50);
+    }
+    if (snapshot.find("\"schema\":50") != std::string::npos) {
+        auto schema_v49 = schema_v49_snapshot_from_v50(std::move(snapshot), true);
+        if (!schema_v49)
+            return std::nullopt;
+        snapshot = std::move(*schema_v49);
+    }
+    if (snapshot.find("\"schema\":49") != std::string::npos) {
+        auto schema_v48 = schema_v48_snapshot_from_v49(std::move(snapshot));
+        if (!schema_v48)
+            return std::nullopt;
+        snapshot = std::move(*schema_v48);
+    }
+    constexpr std::string_view schema_v48_marker{"\"schema\":48"};
+    if (const auto current_schema = snapshot.find(schema_v48_marker); current_schema != std::string::npos) {
+        // Schema v48 stores explicit rule premises. First emulate v47, whose support grouping lacked a premise list.
+        if (!erase_json_property(snapshot, "premises"))
+            return std::nullopt;
+        const auto marker_after_premise_erasure = snapshot.find(schema_v48_marker);
+        if (marker_after_premise_erasure == std::string::npos)
+            return std::nullopt;
+        snapshot.replace(marker_after_premise_erasure, schema_v48_marker.size(), "\"schema\":47");
+    }
+    constexpr std::string_view schema_v47_marker{"\"schema\":47"};
+    if (const auto previous_schema = snapshot.find(schema_v47_marker); previous_schema != std::string::npos) {
+        // Schema v47 grouped producer evidence but used that evidence as a logical-premise list. Preserve grouping
+        // while making its unaudited composition claim unknown in the schema-v46 fixture.
+        const std::regex derivation_object{R"(\{[^{}]*\"occurrences\":(\[[0-9,]*\])[^{}]*\})"};
+        snapshot = std::regex_replace(snapshot, derivation_object, "$1");
+        const auto marker_after_downgrade = snapshot.find(schema_v47_marker);
+        if (marker_after_downgrade == std::string::npos)
+            return std::nullopt;
+        snapshot.replace(marker_after_downgrade, schema_v47_marker.size(), "\"schema\":46");
+    }
     constexpr std::string_view schema_v46_marker{"\"schema\":46"};
     if (const auto current_schema = snapshot.find(schema_v46_marker); current_schema != std::string::npos) {
         // Schema v46 adds producer grouping. The v45 fixture must retain only the old union and mark its grouping lost.
@@ -3654,6 +3995,61 @@ export [[nodiscard]] std::optional<std::string> schema_v31_snapshot_from_v32(std
         "\"rule_set_version\":\"program-semantic-model.rules.v27\""};
     constexpr std::string_view latest_rules_marker_v28{
         "\"rule_set_version\":\"program-semantic-model.rules.v28\""};
+    constexpr std::string_view latest_rules_marker_v29{
+        "\"rule_set_version\":\"program-semantic-model.rules.v29\""};
+    constexpr std::string_view latest_rules_marker_v30{
+        "\"rule_set_version\":\"program-semantic-model.rules.v30\""};
+    constexpr std::string_view latest_rules_marker_v31{
+        "\"rule_set_version\":\"program-semantic-model.rules.v31\""};
+    constexpr std::string_view latest_rules_marker_v39{
+        "\"rule_set_version\":\"program-semantic-model.rules.v39\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v39); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v39.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v38\"");
+    constexpr std::string_view latest_rules_marker_v38{
+        "\"rule_set_version\":\"program-semantic-model.rules.v38\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v38); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v38.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v37\"");
+    constexpr std::string_view latest_rules_marker_v37{
+        "\"rule_set_version\":\"program-semantic-model.rules.v37\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v37); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v37.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v36\"");
+    constexpr std::string_view latest_rules_marker_v36{
+        "\"rule_set_version\":\"program-semantic-model.rules.v36\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v36); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v36.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v35\"");
+    constexpr std::string_view latest_rules_marker_v35{
+        "\"rule_set_version\":\"program-semantic-model.rules.v35\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v35); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v35.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v34\"");
+    constexpr std::string_view latest_rules_marker_v34{
+        "\"rule_set_version\":\"program-semantic-model.rules.v34\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v34); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v34.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v33\"");
+    constexpr std::string_view latest_rules_marker_v33{
+        "\"rule_set_version\":\"program-semantic-model.rules.v33\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v33); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v33.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v32\"");
+    constexpr std::string_view latest_rules_marker_v32{
+        "\"rule_set_version\":\"program-semantic-model.rules.v32\""};
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v32); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v32.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v31\"");
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v31); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v31.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v30\"");
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v30); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v30.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v29\"");
+    if (const auto rules_marker = snapshot.find(latest_rules_marker_v29); rules_marker != std::string::npos)
+        snapshot.replace(rules_marker, latest_rules_marker_v29.size(),
+                         "\"rule_set_version\":\"program-semantic-model.rules.v28\"");
     // Rule v28 changes one memory alternative from a singular STORE source to a fragment set. This fixture has no
     // memory-state rows, so it can safely exercise the historical chain after restoring its v27 identity vocabulary.
     if (const auto rules_marker = snapshot.find(latest_rules_marker_v28); rules_marker != std::string::npos)
@@ -4106,12 +4502,26 @@ export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std
 }
 
 /// Removes machine-data content identities to construct the immediately preceding schema-v16 boundary.
-/// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic current-schema JSON emitted by the production semantic snapshot encoder, containing
+///        no post-v17-only implicit ports, memory-state routes, pending work, or derived layout rows.
 /// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
+    // The current schema advanced after v17. Follow the established compatibility chain through schema v30 before
+    // resuming the older v26-to-v16 conversion; otherwise a current payload is handed directly to a v27 adapter.
+    if (snapshot.find("\"schema\":53") != std::string::npos) {
+        auto schema_v52 = schema_v52_snapshot_from_v53(std::move(snapshot));
+        if (!schema_v52)
+            return std::nullopt;
+        snapshot = std::move(*schema_v52);
+        auto schema_v30 = schema_v30_snapshot_from_v31(std::move(snapshot));
+        if (!schema_v30)
+            return std::nullopt;
+        snapshot = std::move(*schema_v30);
+    }
     auto schema_v26 = schema_v26_snapshot_from_v27(std::move(snapshot));
-    if (!schema_v26)
+    if (!schema_v26) {
         return std::nullopt;
+    }
     snapshot = std::move(*schema_v26);
     if (snapshot.find("\"schema\":26") != std::string::npos ||
         snapshot.find("\"schema\":25") != std::string::npos ||
@@ -4555,7 +4965,9 @@ TEST(ClassRecoveryServiceTest, BuildsAndRoundTripsAnEmptyProgram) {
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
 
-    const auto model = service->build(*global_dfg, "empty-program-v1");
+    const auto model = service->build(
+        *global_dfg, "empty-program-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model);
     ASSERT_NE(*model, nullptr);
     EXPECT_TRUE((*model)->complete);
@@ -4720,10 +5132,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v28\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v39\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v28\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v39\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";
@@ -4853,7 +5265,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -4933,7 +5345,9 @@ TEST(ClassRecoverySnapshotTest, PreservesContextAndBitRangeOnStructuredFrontiers
     auto input = typed_guard_field_fixture("structured_frontier", 0x7a000U);
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
-    const auto built = service->build(*global_dfg, "structured-frontier-v1");
+    const auto built = service->build(
+        *global_dfg, "structured-frontier-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(built) << built.error().message;
     ASSERT_FALSE((*built)->fields.empty());
     const auto field_iterator = std::ranges::find_if((*built)->fields, [&](const SemanticFieldObservation& field) {
@@ -4976,12 +5390,17 @@ TEST(ClassRecoverySnapshotTest, PreservesContextAndBitRangeOnStructuredFrontiers
         << "Schema v5 never stored structured frontier coordinates.";
 
     ProgramSemanticModel invalid_context = staged;
-    invalid_context.frontiers.back().context_id =
-        static_cast<std::uint32_t>(invalid_context.contexts.size());
+    const auto invalid_context_frontier = invalid_context.frontiers.back();
+    invalid_context.frontiers.set_coordinates(
+        invalid_context.frontiers.size() - 1U, static_cast<std::uint32_t>(invalid_context.contexts.size()),
+        invalid_context_frontier.bit_range);
     EXPECT_FALSE(service->encode_snapshot(invalid_context))
         << "A frontier must not point outside the generation's context table.";
     ProgramSemanticModel invalid_range = staged;
-    invalid_range.frontiers.back().bit_range = SemanticBitRange{10U, 3U};
+    const auto invalid_range_frontier = invalid_range.frontiers.back();
+    invalid_range.frontiers.set_coordinates(invalid_range.frontiers.size() - 1U,
+                                            invalid_range_frontier.context_id,
+                                            SemanticBitRange{10U, 3U});
     EXPECT_FALSE(service->encode_snapshot(invalid_range))
         << "A frontier range must use a non-empty half-open bit interval.";
 
@@ -5036,6 +5455,93 @@ TEST(ClassRecoveryIdentityTest, EquivalentModelsIgnoreUnrelatedMachineDataRevisi
               (*second_model)->functions.front().function_content_id);
     EXPECT_EQ((*first_model)->model_id, (*second_model)->model_id)
         << "Inventory insertion order and a process-local image revision are coherence details, not model content.";
+}
+
+/// Verifies function-local alpha slots stay isolated when two graphs reuse exact unique-space ranges.
+/// @sideeffects Builds three isolated semantic models and compares stable identities for each owner function.
+TEST(ClassRecoveryIdentityTest, FunctionLocalUniqueSlotsRemainIsolatedInSharedArena) {
+    constexpr std::uint64_t first_entry = 0x80f200U;
+    constexpr std::uint64_t second_entry = 0x80f300U;
+    auto first_only_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto second_only_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto combined_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto first_input = shared_unique_slot_order_fixture(first_entry, false);
+    const auto second_input = shared_unique_slot_order_fixture(second_entry, true);
+
+    const auto first_graph = first_only_dfg->build_function(first_input);
+    const auto second_graph = second_only_dfg->build_function(second_input);
+    const auto combined_first_graph = combined_dfg->build_function(first_input);
+    const auto combined_second_graph = combined_dfg->build_function(second_input);
+    ASSERT_TRUE(first_graph) << first_graph.error().message;
+    ASSERT_TRUE(second_graph) << second_graph.error().message;
+    ASSERT_TRUE(combined_first_graph) << combined_first_graph.error().message;
+    ASSERT_TRUE(combined_second_graph) << combined_second_graph.error().message;
+
+    const auto first_unique_output = std::ranges::find_if((*first_graph)->operations,
+        [](const GlobalDfgOperation& operation) {
+            return operation.low_pcode.output && operation.low_pcode.output->space.name() == "unique";
+        });
+    const auto second_unique_output = std::ranges::find_if((*second_graph)->operations,
+        [](const GlobalDfgOperation& operation) {
+            return operation.low_pcode.output && operation.low_pcode.output->space.name() == "unique";
+        });
+    ASSERT_NE(first_unique_output, (*first_graph)->operations.end());
+    ASSERT_NE(second_unique_output, (*second_graph)->operations.end());
+    EXPECT_EQ(first_unique_output->low_pcode.output->offset, 0x7000U);
+    EXPECT_EQ(second_unique_output->low_pcode.output->offset, 0x7004U)
+        << "The fixture must assign opposite first-use ordinals to the same pair of local ranges.";
+
+    const auto first_isolated_model = semantic_service->build(*first_only_dfg, "shared-unique-slice-v1");
+    const auto second_isolated_model = semantic_service->build(*second_only_dfg, "shared-unique-slice-v1");
+    const auto combined_model = semantic_service->build(*combined_dfg, "shared-unique-slice-v1");
+    ASSERT_TRUE(first_isolated_model) << first_isolated_model.error().message;
+    ASSERT_TRUE(second_isolated_model) << second_isolated_model.error().message;
+    ASSERT_TRUE(combined_model) << combined_model.error().message;
+
+    /// Copies stable node anchors for one manifest entry so isolated and multi-function builds can be compared.
+    /// @param model Semantic model containing one or more function manifests and their node occurrences.
+    /// @param entry Exact RAM entry address of the function whose identities are selected.
+    /// @return Sorted stable anchors for every operation and SSA occurrence owned by the requested function.
+    const auto stable_anchors_for_entry = [](const ProgramSemanticModel& model, std::uint64_t entry) {
+        std::vector<std::string> anchors;
+        const auto manifest = std::ranges::find_if(model.functions, [entry](const SemanticFunctionManifest& function) {
+            return function.function.entry.offset == entry;
+        });
+        if (manifest == model.functions.end())
+            return anchors;
+        const auto function_index = static_cast<std::uint32_t>(manifest - model.functions.begin());
+        for (std::size_t index = 0U; index < model.occurrences.size(); ++index) {
+            const auto identity = model.occurrences.view(index);
+            if (identity.function_index == function_index)
+                anchors.emplace_back(identity.stable_anchor);
+        }
+        std::ranges::sort(anchors);
+        return anchors;
+    };
+    const auto first_combined_manifest = std::ranges::find_if(
+        (*combined_model)->functions, [first_entry](const SemanticFunctionManifest& function) {
+            return function.function.entry.offset == first_entry;
+        });
+    const auto second_combined_manifest = std::ranges::find_if(
+        (*combined_model)->functions, [second_entry](const SemanticFunctionManifest& function) {
+            return function.function.entry.offset == second_entry;
+        });
+    ASSERT_NE(first_combined_manifest, (*combined_model)->functions.end());
+    ASSERT_NE(second_combined_manifest, (*combined_model)->functions.end());
+    const auto first_isolated_anchors = stable_anchors_for_entry(**first_isolated_model, first_entry);
+    const auto second_isolated_anchors = stable_anchors_for_entry(**second_isolated_model, second_entry);
+    const auto first_combined_anchors = stable_anchors_for_entry(**combined_model, first_entry);
+    const auto second_combined_anchors = stable_anchors_for_entry(**combined_model, second_entry);
+    ASSERT_FALSE(first_isolated_anchors.empty());
+    ASSERT_FALSE(second_isolated_anchors.empty());
+    EXPECT_EQ(first_combined_manifest->function_content_id,
+              (*first_isolated_model)->functions.front().function_content_id);
+    EXPECT_EQ(second_combined_manifest->function_content_id,
+              (*second_isolated_model)->functions.front().function_content_id);
+    EXPECT_EQ(first_combined_anchors, first_isolated_anchors);
+    EXPECT_EQ(second_combined_anchors, second_isolated_anchors)
+        << "The second function's identical numeric unique ranges must use its own first-use ordinal slice.";
 }
 
 /// Verifies explicit module mappings make the complete local identity hierarchy independent of an ASLR load base.
@@ -5158,13 +5664,58 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     EXPECT_GE(*unique_slot_capacity,
               *unique_slot_count * static_cast<std::int64_t>(
                                        sizeof(std::pair<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>)))
-        << "The measured flat index capacity must cover each unique temporary range row.";
+        << "The shared flat arena capacity must cover every unique temporary range row.";
+    const auto unique_slot_strategy_field = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.unique_storage_slot_storage_strategy",
+        &telemetry::Field::key);
+    ASSERT_NE(unique_slot_strategy_field, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&unique_slot_strategy_field->value), nullptr);
+    EXPECT_EQ(std::get<std::string>(unique_slot_strategy_field->value),
+              "shared_flat_arena_with_per_function_begin_count");
     const auto anchor_lookup_field = std::ranges::find(
         handoff_span->attributes, "class_recovery.graph_handoff.anchor_lookup_strategy", &telemetry::Field::key);
     ASSERT_NE(anchor_lookup_field, handoff_span->attributes.end());
     const auto* anchor_lookup = std::get_if<std::string>(&anchor_lookup_field->value);
     ASSERT_NE(anchor_lookup, nullptr);
     EXPECT_EQ(*anchor_lookup, "sorted_function_work_binary_search");
+    const auto estimated_projection_metric = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.estimated_projection_payload_bytes",
+        &telemetry::Field::key);
+    const auto estimated_string_metric = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.estimated_projection_string_payload_bytes",
+        &telemetry::Field::key);
+    ASSERT_NE(estimated_projection_metric, handoff_span->attributes.end());
+    ASSERT_NE(estimated_string_metric, handoff_span->attributes.end());
+    const auto* estimated_projection_bytes = std::get_if<std::int64_t>(&estimated_projection_metric->value);
+    const auto* estimated_string_bytes = std::get_if<std::int64_t>(&estimated_string_metric->value);
+    ASSERT_NE(estimated_projection_bytes, nullptr);
+    ASSERT_NE(estimated_string_bytes, nullptr);
+    constexpr std::array<std::string_view, 8> projection_component_keys{
+        "class_recovery.graph_handoff.projection_graph_manifest_bytes",
+        "class_recovery.graph_handoff.projection_control_flow_bytes",
+        "class_recovery.graph_handoff.projection_operation_bytes",
+        "class_recovery.graph_handoff.projection_value_bytes",
+        "class_recovery.graph_handoff.projection_memory_access_bytes",
+        "class_recovery.graph_handoff.projection_call_and_local_input_bytes",
+        "class_recovery.graph_handoff.projection_profile_and_guard_bytes",
+        "class_recovery.graph_handoff.projection_string_payload_bytes"};
+    std::uint64_t projection_component_sum{};
+    for (const auto key : projection_component_keys) {
+        const auto component = std::ranges::find(handoff_span->attributes, key, &telemetry::Field::key);
+        ASSERT_NE(component, handoff_span->attributes.end()) << key;
+        const auto* component_bytes = std::get_if<std::int64_t>(&component->value);
+        ASSERT_NE(component_bytes, nullptr) << key;
+        ASSERT_GE(*component_bytes, 0) << key;
+        projection_component_sum += static_cast<std::uint64_t>(*component_bytes);
+    }
+    EXPECT_EQ(projection_component_sum, static_cast<std::uint64_t>(*estimated_projection_bytes))
+        << "Per-family handoff estimates must account for the same tracked payload as the total estimate.";
+    const auto projection_string_component = std::ranges::find(
+        handoff_span->attributes, "class_recovery.graph_handoff.projection_string_payload_bytes",
+        &telemetry::Field::key);
+    ASSERT_NE(projection_string_component, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&projection_string_component->value), nullptr);
+    EXPECT_EQ(std::get<std::int64_t>(projection_string_component->value), *estimated_string_bytes);
     const auto inventory_guard_span = std::ranges::find(
         captured_handoff_spans, "class_recovery.compact_inventory_revision_guard",
         &telemetry::CapturedSpanRecord::name);
@@ -5180,11 +5731,17 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     const auto retained_inventory_rows =
         inventory_guard_metric("class_recovery.inventory_revision_guard.retained_row_count");
     const auto source_inventory_capacity =
-        inventory_guard_metric("class_recovery.inventory_revision_guard.source_capacity_bytes");
+        inventory_guard_metric("class_recovery.inventory_revision_guard.source_page_capacity_peak_bytes");
     const auto retained_guard_capacity =
         inventory_guard_metric("class_recovery.inventory_revision_guard.retained_capacity_bytes");
-    const auto reclaimed_inventory_capacity =
-        inventory_guard_metric("class_recovery.inventory_revision_guard.reclaimed_row_capacity_bytes");
+    const auto retained_guard_payload_capacity =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.retained_payload_capacity_bytes");
+    const auto source_nested_identity_capacity =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.source_nested_string_capacity_bytes");
+    const auto guard_entity_text_bytes =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.entity_text_bytes");
+    const auto guard_address_space_count =
+        inventory_guard_metric("class_recovery.inventory_revision_guard.unique_address_space_count");
     const auto remaining_inventory_metadata =
         inventory_guard_metric("class_recovery.inventory_revision_guard.remaining_metadata_count");
     const auto inventory_rows_preserved =
@@ -5195,7 +5752,10 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     ASSERT_NE(retained_inventory_rows, inventory_guard_span->attributes.end());
     ASSERT_NE(source_inventory_capacity, inventory_guard_span->attributes.end());
     ASSERT_NE(retained_guard_capacity, inventory_guard_span->attributes.end());
-    ASSERT_NE(reclaimed_inventory_capacity, inventory_guard_span->attributes.end());
+    ASSERT_NE(retained_guard_payload_capacity, inventory_guard_span->attributes.end());
+    ASSERT_NE(source_nested_identity_capacity, inventory_guard_span->attributes.end());
+    ASSERT_NE(guard_entity_text_bytes, inventory_guard_span->attributes.end());
+    ASSERT_NE(guard_address_space_count, inventory_guard_span->attributes.end());
     ASSERT_NE(remaining_inventory_metadata, inventory_guard_span->attributes.end());
     ASSERT_NE(inventory_rows_preserved, inventory_guard_span->attributes.end());
     ASSERT_NE(nonempty_continuation_keys, inventory_guard_span->attributes.end());
@@ -5203,68 +5763,70 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     ASSERT_NE(std::get_if<std::int64_t>(&retained_inventory_rows->value), nullptr);
     ASSERT_NE(std::get_if<std::int64_t>(&source_inventory_capacity->value), nullptr);
     ASSERT_NE(std::get_if<std::int64_t>(&retained_guard_capacity->value), nullptr);
-    ASSERT_NE(std::get_if<std::int64_t>(&reclaimed_inventory_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&retained_guard_payload_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&source_nested_identity_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&guard_entity_text_bytes->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&guard_address_space_count->value), nullptr);
     ASSERT_NE(std::get_if<std::int64_t>(&remaining_inventory_metadata->value), nullptr);
     ASSERT_NE(std::get_if<bool>(&inventory_rows_preserved->value), nullptr);
     ASSERT_NE(std::get_if<std::int64_t>(&nonempty_continuation_keys->value), nullptr);
     EXPECT_EQ(*std::get_if<std::int64_t>(&source_inventory_rows->value), 1);
     EXPECT_EQ(*std::get_if<std::int64_t>(&retained_inventory_rows->value), 1);
-    EXPECT_GT(*std::get_if<std::int64_t>(&source_inventory_capacity->value),
+    EXPECT_GT(*std::get_if<std::int64_t>(&source_inventory_capacity->value), 0)
+        << "The source descriptor page remains bounded and is released before graph analysis continues.";
+    EXPECT_GE(*std::get_if<std::int64_t>(&retained_guard_payload_capacity->value),
               *std::get_if<std::int64_t>(&retained_guard_capacity->value));
-    EXPECT_GT(*std::get_if<std::int64_t>(&reclaimed_inventory_capacity->value), 0);
+    EXPECT_GT(*std::get_if<std::int64_t>(&source_nested_identity_capacity->value), 0)
+        << "The source estimate must include heap-backed identity/cursor characters, not just descriptor rows.";
+    EXPECT_EQ(*std::get_if<std::int64_t>(&guard_entity_text_bytes->value),
+              static_cast<std::int64_t>((*first_model)->functions.front().function.entity.value().size()));
+    EXPECT_EQ(*std::get_if<std::int64_t>(&guard_address_space_count->value), 1)
+        << "All function rows in this image share one interned RAM address-space name.";
     EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_inventory_metadata->value), 0);
     EXPECT_EQ(*std::get_if<std::int64_t>(&nonempty_continuation_keys->value), 1);
     EXPECT_TRUE(*std::get_if<bool>(&inventory_rows_preserved->value));
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
-            log.message != "Compacted source inventory to exact revision guards")
+            log.message != "Retained compact function identities instead of the whole inventory descriptor vector")
             return false;
-        const auto reclaimed_capacity = std::ranges::find(
-            log.fields, "reclaimed_row_capacity_bytes", &telemetry::Field::key);
+        const auto compact_capacity = std::ranges::find(
+            log.fields, "compact_row_capacity_bytes", &telemetry::Field::key);
+        const auto remaining_descriptors = std::ranges::find(
+            log.fields, "remaining_source_descriptor_count", &telemetry::Field::key);
         const auto row_parity = std::ranges::find(log.fields, "rows_preserved", &telemetry::Field::key);
-        return reclaimed_capacity != log.fields.end() &&
-               std::get_if<std::int64_t>(&reclaimed_capacity->value) != nullptr &&
-               *std::get_if<std::int64_t>(&reclaimed_capacity->value) > 0 && row_parity != log.fields.end() &&
+        return compact_capacity != log.fields.end() &&
+               std::get_if<std::int64_t>(&compact_capacity->value) != nullptr &&
+               *std::get_if<std::int64_t>(&compact_capacity->value) > 0 &&
+               remaining_descriptors != log.fields.end() &&
+               std::get_if<std::int64_t>(&remaining_descriptors->value) != nullptr &&
+               *std::get_if<std::int64_t>(&remaining_descriptors->value) == 0 && row_parity != log.fields.end() &&
                std::get_if<bool>(&row_parity->value) != nullptr && *std::get_if<bool>(&row_parity->value);
-    })) << "The lifecycle log must report positive released capacity without dropping source revision rows.";
-    const auto validated_inventory_release_span = std::ranges::find(
-        captured_handoff_spans, "class_recovery.release_validated_source_inventory",
-        &telemetry::CapturedSpanRecord::name);
-    ASSERT_NE(validated_inventory_release_span, captured_handoff_spans.end());
-    /// Finds a source-inventory release metric without depending on its insertion order in the lifecycle span.
-    /// @param key Exact metric key emitted after whole-build revision validation.
-    /// @return Iterator to the metric or the span's end iterator when it is absent.
-    const auto validated_inventory_metric = [&](std::string_view key) {
-        return std::ranges::find(validated_inventory_release_span->attributes, key, &telemetry::Field::key);
-    };
-    const auto validated_inventory_row_count =
-        validated_inventory_metric("class_recovery.validated_inventory_release.row_count");
-    const auto validated_inventory_capacity =
-        validated_inventory_metric("class_recovery.validated_inventory_release.capacity_bytes");
-    const auto validated_inventory_remaining =
-        validated_inventory_metric("class_recovery.validated_inventory_release.remaining_row_count");
-    const auto validated_inventory_keys = validated_inventory_metric(
-        "class_recovery.validated_inventory_release.nonempty_continuation_key_count");
-    ASSERT_NE(validated_inventory_row_count, validated_inventory_release_span->attributes.end());
-    ASSERT_NE(validated_inventory_capacity, validated_inventory_release_span->attributes.end());
-    ASSERT_NE(validated_inventory_remaining, validated_inventory_release_span->attributes.end());
-    ASSERT_NE(validated_inventory_keys, validated_inventory_release_span->attributes.end());
-    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_row_count->value), nullptr);
-    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_capacity->value), nullptr);
-    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_remaining->value), nullptr);
-    ASSERT_NE(std::get_if<std::int64_t>(&validated_inventory_keys->value), nullptr);
-    EXPECT_EQ(*std::get_if<std::int64_t>(&validated_inventory_row_count->value), 1);
-    EXPECT_GT(*std::get_if<std::int64_t>(&validated_inventory_capacity->value), 0);
-    EXPECT_EQ(*std::get_if<std::int64_t>(&validated_inventory_remaining->value), 0);
-    EXPECT_EQ(*std::get_if<std::int64_t>(&validated_inventory_keys->value), 1);
+    })) << "The lifecycle log must prove that source descriptors were not retained after the paged read.";
+    const auto validated_inventory_span = std::ranges::find_if(
+        captured_handoff_spans, [](const telemetry::CapturedSpanRecord& candidate) {
+            if (candidate.name != "class_recovery.read_function_inventory")
+                return false;
+            const auto mode = std::ranges::find(candidate.attributes,
+                                                "class_recovery.inventory.identity_comparison_mode",
+                                                &telemetry::Field::key);
+            return mode != candidate.attributes.end() && std::get_if<std::string>(&mode->value) != nullptr &&
+                   *std::get_if<std::string>(&mode->value) == "exact_paged_validation";
+        });
+    ASSERT_NE(validated_inventory_span, captured_handoff_spans.end());
+    const auto validated_rows_match = std::ranges::find(
+        validated_inventory_span->attributes, "class_recovery.inventory.matches_expected_rows",
+        &telemetry::Field::key);
+    ASSERT_NE(validated_rows_match, validated_inventory_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&validated_rows_match->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&validated_rows_match->value));
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
-            log.message != "Released validated source inventory descriptors")
+            log.message != "Revalidated compact function identities from inventory pages")
             return false;
-        const auto remaining_rows = std::ranges::find(log.fields, "remaining_row_count", &telemetry::Field::key);
-        return remaining_rows != log.fields.end() && std::get_if<std::int64_t>(&remaining_rows->value) != nullptr &&
-               *std::get_if<std::int64_t>(&remaining_rows->value) == 0;
-    })) << "The final validation snapshot must be released after its comparison completes.";
+        const auto row_match = std::ranges::find(log.fields, "matches_expected_rows", &telemetry::Field::key);
+        return row_match != log.fields.end() && std::get_if<bool>(&row_match->value) != nullptr &&
+               *std::get_if<bool>(&row_match->value);
+    })) << "The final paged comparison must validate the full compact prefix without retaining descriptors.";
     const auto inventory_revision_guard_release_span = std::ranges::find(
         captured_handoff_spans, "class_recovery.release_validated_inventory_revision_guard",
         &telemetry::CapturedSpanRecord::name);
@@ -5280,17 +5842,37 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
         "class_recovery.inventory_revision_guard_release.row_count");
     const auto revision_guard_capacity = inventory_revision_guard_release_metric(
         "class_recovery.inventory_revision_guard_release.capacity_bytes");
+    const auto revision_guard_row_capacity = inventory_revision_guard_release_metric(
+        "class_recovery.inventory_revision_guard_release.row_capacity_bytes");
+    const auto revision_guard_entity_capacity = inventory_revision_guard_release_metric(
+        "class_recovery.inventory_revision_guard_release.entity_text_capacity_bytes");
+    const auto revision_guard_address_space_count = inventory_revision_guard_release_metric(
+        "class_recovery.inventory_revision_guard_release.address_space_count");
     const auto remaining_revision_guard_rows = inventory_revision_guard_release_metric(
         "class_recovery.inventory_revision_guard_release.remaining_row_count");
+    const auto remaining_revision_guard_payload = inventory_revision_guard_release_metric(
+        "class_recovery.inventory_revision_guard_release.remaining_payload_capacity_bytes");
     ASSERT_NE(released_revision_guard_rows, inventory_revision_guard_release_span->attributes.end());
     ASSERT_NE(revision_guard_capacity, inventory_revision_guard_release_span->attributes.end());
+    ASSERT_NE(revision_guard_row_capacity, inventory_revision_guard_release_span->attributes.end());
+    ASSERT_NE(revision_guard_entity_capacity, inventory_revision_guard_release_span->attributes.end());
+    ASSERT_NE(revision_guard_address_space_count, inventory_revision_guard_release_span->attributes.end());
     ASSERT_NE(remaining_revision_guard_rows, inventory_revision_guard_release_span->attributes.end());
+    ASSERT_NE(remaining_revision_guard_payload, inventory_revision_guard_release_span->attributes.end());
     ASSERT_NE(std::get_if<std::int64_t>(&released_revision_guard_rows->value), nullptr);
     ASSERT_NE(std::get_if<std::int64_t>(&revision_guard_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&revision_guard_row_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&revision_guard_entity_capacity->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&revision_guard_address_space_count->value), nullptr);
     ASSERT_NE(std::get_if<std::int64_t>(&remaining_revision_guard_rows->value), nullptr);
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_revision_guard_payload->value), nullptr);
     EXPECT_EQ(*std::get_if<std::int64_t>(&released_revision_guard_rows->value), 1);
     EXPECT_GT(*std::get_if<std::int64_t>(&revision_guard_capacity->value), 0);
+    EXPECT_GT(*std::get_if<std::int64_t>(&revision_guard_row_capacity->value), 0);
+    EXPECT_GT(*std::get_if<std::int64_t>(&revision_guard_entity_capacity->value), 0);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&revision_guard_address_space_count->value), 1);
     EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_revision_guard_rows->value), 0);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_revision_guard_payload->value), 0);
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" || log.message != "Released validated inventory revision guards")
             return false;
@@ -5356,19 +5938,19 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     EXPECT_EQ(first_function.function_anchor_material, second_function.function_anchor_material);
     EXPECT_EQ(first_function.function_content_id, second_function.function_content_id);
     EXPECT_EQ((*first_model)->model_id, (*second_model)->model_id);
-    ASSERT_EQ((*first_model)->node_index.size(), (*second_model)->node_index.size());
-    for (std::size_t index = 0; index < (*first_model)->node_index.size(); ++index) {
-        EXPECT_EQ((*first_model)->node_index[index].stable_anchor,
-                  (*second_model)->node_index[index].stable_anchor);
-        EXPECT_EQ((*first_model)->node_index[index].canonical_identity,
-                  (*second_model)->node_index[index].canonical_identity);
+    ASSERT_EQ((*first_model)->occurrences.size(), (*second_model)->occurrences.size());
+    for (std::size_t index = 0; index < (*first_model)->occurrences.size(); ++index) {
+        EXPECT_EQ((*first_model)->occurrences[index].stable_anchor,
+                  (*second_model)->occurrences[index].stable_anchor);
+        EXPECT_EQ((*first_model)->occurrences[index].canonical_identity,
+                  (*second_model)->occurrences[index].canonical_identity);
     }
     ASSERT_EQ((*first_model)->cfg_edge_identities.size(), (*second_model)->cfg_edge_identities.size());
     ASSERT_FALSE((*first_model)->cfg_edge_identities.empty())
         << "The branch fixture must exercise persistent exact CFG-edge anchors.";
     for (std::uint32_t index = 0; index < (*first_model)->cfg_edge_identities.size(); ++index) {
-        EXPECT_EQ((*first_model)->cfg_edge_identities[index].stable_anchor,
-                  (*second_model)->cfg_edge_identities[index].stable_anchor);
+        EXPECT_EQ((*first_model)->cfg_edge_identities.get(index),
+                  (*second_model)->cfg_edge_identities.get(index));
         const auto edge_ref = stable_cfg_edge_reference(**first_model, index);
         ASSERT_TRUE(edge_ref) << edge_ref.error().message;
         EXPECT_EQ(resolve_stable_cfg_edge(**second_model, *edge_ref),
@@ -5460,16 +6042,19 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
     EXPECT_EQ((*decoded)->functions.front().module_identity, first_function.module_identity);
     EXPECT_EQ((*decoded)->functions.front().module_relative_entry, first_function.module_relative_entry);
     EXPECT_EQ((*decoded)->functions.front().function_anchor_material, first_function.function_anchor_material);
-    ASSERT_EQ((*decoded)->node_index.size(), (*first_model)->node_index.size());
-    EXPECT_EQ((*decoded)->node_index.front().stable_anchor, (*first_model)->node_index.front().stable_anchor);
+    ASSERT_EQ((*decoded)->occurrences.size(), (*first_model)->occurrences.size());
+    EXPECT_EQ((*decoded)->occurrences.front().stable_anchor, (*first_model)->occurrences.front().stable_anchor);
     ASSERT_EQ((*decoded)->cfg_edge_identities.size(), (*first_model)->cfg_edge_identities.size());
+    for (std::uint32_t index = 0U; index < (*decoded)->cfg_edge_identities.size(); ++index)
+        EXPECT_EQ((*decoded)->cfg_edge_identities.get(index), (*first_model)->cfg_edge_identities.get(index))
+            << "Snapshot reload must preserve every fixed CFG coordinate and both canonical text ranges.";
     const auto reloaded_edge_ref = stable_cfg_edge_reference(**decoded, 0U);
     ASSERT_TRUE(reloaded_edge_ref) << reloaded_edge_ref.error().message;
     EXPECT_EQ(resolve_stable_cfg_edge(**decoded, *reloaded_edge_ref),
@@ -5489,13 +6074,17 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
         << "Snapshot validation must reject a malformed module address range.";
 
     auto mismatched_model = **first_model;
-    ++*mismatched_model.functions.front().module_relative_entry;
+    mismatched_model.functions.modify(0U, [](SemanticFunctionManifest& manifest) {
+        ++*manifest.module_relative_entry;
+    });
     const auto mismatched_snapshot = service->encode_snapshot(mismatched_model);
     EXPECT_FALSE(mismatched_snapshot)
         << "A function's retained RVA must agree with the module range containing its absolute entry.";
 
     auto collision_model = **first_model;
-    collision_model.node_index.front().canonical_identity += "tampered";
+    auto corrupted_node_identity = collision_model.occurrences.view(0U).to_value();
+    corrupted_node_identity.canonical_identity += "tampered";
+    collision_model.occurrences.replace(0U, std::move(corrupted_node_identity));
     EXPECT_FALSE(service->encode_snapshot(collision_model))
         << "Snapshots must reject a stable digest whose persisted collision-verification bytes no longer match.";
 }
@@ -5503,6 +6092,84 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 /// Verifies source-byte fingerprints and mapped code ranges survive relocation and detect body-byte changes.
 /// The Low P-code stays identical while exact instruction bytes change, so provider-supplied image IDs alone cannot
 /// satisfy the identity assertions; a missing encoding must remain partial after snapshot reload.
+/// Verifies the compact whole-inventory guard interns address-space names without weakening exact function identity.
+/// The fixture mixes two entry spaces so final revision validation must use both dictionary ordinals, not assume a
+/// single RAM name or compare only numeric entry offsets.
+TEST(ClassRecoveryIdentityTest, CompactRevisionGuardPreservesMultipleAddressSpaces) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    constexpr std::uint64_t entry_offset = 0x730000U;
+    const std::string first_name{"revision_guard_ram_space"};
+    const std::string second_name{"revision_guard_code_space"};
+    std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.push_back(function_input(first_name, "ram", entry_offset, {
+        one_operation_instruction(first_name, "ram", entry_offset,
+                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                            {storage("const", 0U, 8U)}), return_flow()),
+    }));
+    inputs.push_back(function_input(second_name, "code", entry_offset, {
+        one_operation_instruction(second_name, "code", entry_offset,
+                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                            {storage("const", 0U, 8U)}), return_flow()),
+    }));
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    telemetry::SpanCaptureScope spans;
+    const auto graphs = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graphs) << graphs.error().message;
+    ASSERT_EQ(graphs->size(), 2U);
+    const auto model_result = semantic_service->build(*global_dfg, "multi-space-revision-guard-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.functions.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(model.functions, [&](const SemanticFunctionManifest& manifest) {
+        return manifest.function.entry.space.name() == "ram" &&
+               manifest.function.entity.value() == first_name;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(model.functions, [&](const SemanticFunctionManifest& manifest) {
+        return manifest.function.entry.space.name() == "code" &&
+               manifest.function.entity.value() == second_name;
+    }));
+
+    const auto compact_guard = std::ranges::find(
+        spans.spans(), "class_recovery.compact_inventory_revision_guard", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(compact_guard, spans.spans().end());
+    const auto find_integer = [&](std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(compact_guard->attributes, key, &telemetry::Field::key);
+        if (attribute == compact_guard->attributes.end() ||
+            !std::holds_alternative<std::int64_t>(attribute->value))
+            return std::nullopt;
+        return std::get<std::int64_t>(attribute->value);
+    };
+    const auto row_count = find_integer("class_recovery.inventory_revision_guard.retained_row_count");
+    const auto address_space_count = find_integer("class_recovery.inventory_revision_guard.unique_address_space_count");
+    const auto entity_text_bytes = find_integer("class_recovery.inventory_revision_guard.entity_text_bytes");
+    ASSERT_TRUE(row_count.has_value());
+    ASSERT_TRUE(address_space_count.has_value());
+    ASSERT_TRUE(entity_text_bytes.has_value());
+    EXPECT_EQ(*row_count, 2);
+    EXPECT_EQ(*address_space_count, 2);
+    EXPECT_EQ(*entity_text_bytes,
+              static_cast<std::int64_t>(inputs[0].function.key.entity.value().size() +
+                                        inputs[1].function.key.entity.value().size()));
+
+    const auto released_guard = std::ranges::find(
+        spans.spans(), "class_recovery.release_validated_inventory_revision_guard",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(released_guard, spans.spans().end());
+    const auto remaining_payload = std::ranges::find(
+        released_guard->attributes, "class_recovery.inventory_revision_guard_release.remaining_payload_capacity_bytes",
+        &telemetry::Field::key);
+    ASSERT_NE(remaining_payload, released_guard->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_payload->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_payload->value), 0);
+}
+
 TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
     telemetry::SpanCaptureScope spans;
     auto service = recode::services::class_recovery::make_class_recovery_service();
@@ -5542,7 +6209,9 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
             source.modules.push_back(SemanticModuleImageMapping{
                 "source-body-image", "sha256:provider-module-id",
                 recode::core::Address{recode::core::AddressSpaceId{"ram"}, load_base}, image_size});
-        const auto built = service->build(*global_dfg, "source-body-provenance-v1", {}, source);
+    const auto built = service->build(
+        *global_dfg, "source-body-provenance-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy(), source);
         if (!built) {
             ADD_FAILURE() << built.error().message;
             return std::shared_ptr<const ProgramSemanticModel>{};
@@ -5555,11 +6224,13 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
     const auto changed = build_model(first_base, 0xCCU, false, true);
     const auto partial = build_model(first_base, 0x90U, true, true);
     const auto unmapped = build_model(first_base, 0x90U, false, false);
+    const auto unmapped_relocated = build_model(relocated_base, 0x90U, false, false);
     ASSERT_TRUE(first);
     ASSERT_TRUE(relocated);
     ASSERT_TRUE(changed);
     ASSERT_TRUE(partial);
     ASSERT_TRUE(unmapped);
+    ASSERT_TRUE(unmapped_relocated);
     ASSERT_EQ(first->functions.size(), 1U);
     ASSERT_EQ(relocated->functions.size(), 1U);
 
@@ -5569,15 +6240,16 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
     EXPECT_EQ(first_function.source_body_content_id, relocated_function.source_body_content_id);
     EXPECT_EQ(first_function.function_content_id, relocated_function.function_content_id);
     EXPECT_EQ(first->model_id, relocated->model_id);
-    ASSERT_EQ(first_function.source_body_ranges.size(), 1U);
-    ASSERT_EQ(relocated_function.source_body_ranges.size(), 1U);
-    const auto& first_range = first_function.source_body_ranges.front();
-    const auto& relocated_range = relocated_function.source_body_ranges.front();
-    EXPECT_EQ(first_range.module_identity, std::optional<std::string>{"source-body-image"});
+    ASSERT_EQ(first->source_body_range_count(0U), 1U);
+    ASSERT_EQ(relocated->source_body_range_count(0U), 1U);
+    const auto first_range = first->source_body_range(0U, 0U);
+    const auto relocated_range = relocated->source_body_range(0U, 0U);
+    EXPECT_TRUE(first_range.has_module_identity);
+    EXPECT_EQ(first_range.module_identity, "source-body-image");
     EXPECT_EQ(first_range.module_relative_start, std::optional<std::uint64_t>{function_rva});
     EXPECT_EQ(first_range.content_id, relocated_range.content_id);
-    EXPECT_EQ(first_range.absolute_start.offset, first_base + function_rva);
-    EXPECT_EQ(relocated_range.absolute_start.offset, relocated_base + function_rva);
+    EXPECT_EQ(first_range.absolute_start, first_base + function_rva);
+    EXPECT_EQ(relocated_range.absolute_start, relocated_base + function_rva);
     EXPECT_EQ(first_function.source_instruction_count, 1U);
     EXPECT_TRUE(first_function.source_body_bytes_complete);
 
@@ -5591,15 +6263,29 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
     EXPECT_FALSE(partial_function.source_body_bytes_complete);
     EXPECT_FALSE(partial_function.source_body_content_id);
     EXPECT_EQ(partial_function.source_exact_instruction_count, 0U);
-    EXPECT_EQ(partial_function.source_body_ranges.size(), 0U);
+    EXPECT_EQ(partial->source_body_range_count(0U), 0U);
     EXPECT_NE(partial_function.source_body_manifest_id, first_function.source_body_manifest_id);
 
     const auto& unmapped_function = unmapped->functions.front();
-    ASSERT_EQ(unmapped_function.source_body_ranges.size(), 1U);
-    EXPECT_FALSE(unmapped_function.source_body_ranges.front().module_identity);
-    EXPECT_FALSE(unmapped_function.source_body_ranges.front().module_relative_start);
-    EXPECT_EQ(unmapped_function.source_body_ranges.front().stability, SemanticIdentityStability::absolute_fallback)
+    ASSERT_EQ(unmapped->source_body_range_count(0U), 1U);
+    const auto unmapped_range = unmapped->source_body_range(0U, 0U);
+    EXPECT_FALSE(unmapped_range.has_module_identity);
+    EXPECT_FALSE(unmapped_range.module_relative_start);
+    EXPECT_EQ(unmapped_range.stability, SemanticIdentityStability::absolute_fallback)
         << "A source range without a provider image mapping must retain an explicit absolute fallback.";
+    const auto& unmapped_relocated_function = unmapped_relocated->functions.front();
+    EXPECT_FALSE(unmapped_relocated_function.module_identity);
+    EXPECT_FALSE(unmapped_relocated_function.module_relative_entry);
+    EXPECT_NE(unmapped_function.function_anchor, unmapped_relocated_function.function_anchor)
+        << "Without a source coordinate, an absolute address change cannot be claimed as stable across rebasing.";
+    ASSERT_FALSE(unmapped->occurrences.empty());
+    ASSERT_FALSE(unmapped_relocated->occurrences.empty());
+    const auto unmapped_node = stable_node_reference(*unmapped, 0U);
+    const auto unmapped_relocated_node = stable_node_reference(*unmapped_relocated, 0U);
+    ASSERT_TRUE(unmapped_node) << unmapped_node.error().message;
+    ASSERT_TRUE(unmapped_relocated_node) << unmapped_relocated_node.error().message;
+    EXPECT_NE(*unmapped_node, *unmapped_relocated_node)
+        << "A durable reference must not silently rebind to a guessed function at a different absolute address.";
     const auto partial_encoded = service->encode_snapshot(*partial);
     ASSERT_TRUE(partial_encoded) << partial_encoded.error().message;
     const auto partial_decoded = service->decode_snapshot(*partial_encoded);
@@ -5609,7 +6295,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -5618,19 +6304,20 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
     EXPECT_TRUE((*decoded_v21)->data_manifest.global_dfg_content_id.empty());
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
-    ASSERT_EQ((*decoded)->functions.front().source_body_ranges.size(), 1U);
+    ASSERT_EQ((*decoded)->source_body_range_count(0U), 1U);
     EXPECT_EQ((*decoded)->functions.front().source_body_content_id, first_function.source_body_content_id);
-    EXPECT_EQ((*decoded)->functions.front().source_body_ranges.front(), first_range);
+    EXPECT_EQ((*decoded)->source_body_range(0U, 0U).to_value(), first_range.to_value());
     const auto schema_v20 = schema_v20_snapshot_from_v21(*encoded);
     ASSERT_TRUE(schema_v20) << "The explicit migration fixture must remove all schema-v21 source-body fields.";
     const auto decoded_v20 = service->decode_snapshot(*schema_v20);
     ASSERT_TRUE(decoded_v20) << decoded_v20.error().message;
     EXPECT_TRUE((*decoded_v20)->functions.front().source_body_manifest_id.empty());
-    EXPECT_TRUE((*decoded_v20)->functions.front().source_body_ranges.empty());
+    EXPECT_EQ((*decoded_v20)->source_body_range_count(0U), 0U);
 
-    auto malformed = *first;
-    malformed.functions.front().source_body_ranges.front().module_relative_start = 0U;
-    EXPECT_FALSE(service->encode_snapshot(malformed))
+    using Json = nlohmann::json;
+    auto malformed_snapshot = Json::parse(*encoded);
+    malformed_snapshot["functions"][0]["source_body_ranges"][0]["module_relative_start"] = 0U;
+    EXPECT_FALSE(service->decode_snapshot(malformed_snapshot.dump()))
         << "Snapshot validation must reject a source range whose retained RVA disagrees with its mapped address.";
     const auto body_span = std::ranges::find(spans.spans(), "class_recovery.build",
                                              &telemetry::CapturedSpanRecord::name);
@@ -5694,6 +6381,11 @@ TEST(ClassRecoveryIdentityTest, MappedGlobalStorageAnchorsSurviveImageRelocation
     ASSERT_TRUE(encoded) << encoded.error().message;
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->global_storage_identities.size(), (*first_model)->global_storage_identities.size());
+    for (std::uint32_t index = 0U; index < (*first_model)->global_storage_identities.size(); ++index)
+        EXPECT_EQ((*decoded)->global_storage_identities.get(index),
+                  (*first_model)->global_storage_identities.get(index))
+            << "Snapshot reload must preserve canonical range coordinates and every access provenance handle.";
     const auto reloaded_reference = stable_global_storage_reference(**first_model, 0U);
     ASSERT_TRUE(reloaded_reference) << reloaded_reference.error().message;
     EXPECT_EQ(resolve_stable_global_storage(**decoded, *reloaded_reference), std::optional<std::uint32_t>{0U});
@@ -5717,7 +6409,16 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
     telemetry::SpanCaptureScope spans;
     auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto second_global_dfg = recode::services::global_dfg::make_global_dfg_service();
-    auto service = recode::services::class_recovery::make_class_recovery_service();
+    SemanticQueryIndexSpillOptions paged_data_options;
+    paged_data_options.maximum_resident_bytes = 0U;
+    paged_data_options.maximum_spill_bytes = 128U * 1024U;
+    paged_data_options.page_size_bytes = 16U;
+    paged_data_options.maximum_page_cache_bytes = 16U;
+    auto service = recode::services::class_recovery::make_class_recovery_service(paged_data_options);
+    auto primary_mapped_options = paged_data_options;
+    primary_mapped_options.page_back_program_data_manifest = false;
+    auto primary_mapped_service =
+        recode::services::class_recovery::make_class_recovery_service(primary_mapped_options);
     constexpr std::uint64_t image_size = 64U;
     constexpr std::uint64_t first_base = 0x8a000U;
     constexpr std::uint64_t second_base = 0x9b000U;
@@ -5759,9 +6460,13 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
             recode::core::Address{recode::core::AddressSpaceId{"ram"}, base}, image_size});
         return source;
     };
-    const auto first_model = service->build(*first_global_dfg, "derived-data-identity-v1", {},
+    const auto first_model = service->build(
+        *first_global_dfg, "derived-data-identity-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy(),
                                             make_source_manifest(first_base));
-    const auto second_model = service->build(*second_global_dfg, "derived-data-identity-v1", {},
+    const auto second_model = primary_mapped_service->build(
+        *second_global_dfg, "derived-data-identity-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy(),
                                              make_source_manifest(second_base));
     ASSERT_TRUE(first_model) << first_model.error().message;
     ASSERT_TRUE(second_model) << second_model.error().message;
@@ -5773,6 +6478,12 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
     ASSERT_EQ(first_data.regions.size(), 1U);
     ASSERT_EQ(first_data.relocations.size(), 1U);
     ASSERT_EQ(first_data.modules.size(), 1U);
+    EXPECT_TRUE(first_data.is_backed());
+    EXPECT_TRUE(first_data.is_paged_backed())
+        << "The page-backed manifest path must keep its bounded resident cache across all three fact families.";
+    EXPECT_TRUE(second_data.is_backed());
+    EXPECT_FALSE(second_data.is_paged_backed())
+        << "Disabling manifest paging should bind fixed rows and text arenas into the primary mapping.";
     EXPECT_EQ(first_data.mapped_byte_count, image_size);
     EXPECT_TRUE(first_data.all_modules_fully_covered);
     EXPECT_TRUE(first_data.modules.front().complete_image_coverage);
@@ -5798,7 +6509,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -5821,7 +6532,9 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
     EXPECT_TRUE((*decoded_v22)->model_id.starts_with("psm-model-sha256-v14-"))
         << "The migration recomputes identity using the schema-v22 source-data contract.";
     auto malformed = **first_model;
-    malformed.data_manifest.regions.front().module_relative_start = 1U;
+    auto malformed_region = malformed.data_manifest.regions.front();
+    malformed_region.module_relative_start = 1U;
+    malformed.data_manifest.regions.replace_at(0U, std::move(malformed_region));
     EXPECT_FALSE(service->encode_snapshot(malformed))
         << "Snapshot validation rejects an RVA that disagrees with the exact mapped absolute region.";
 
@@ -6078,7 +6791,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -6621,21 +7334,34 @@ TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutD
     };
     const auto occurrence_capacity = read_integer(
         build_span->attributes, "class_recovery.model_storage.occurrence_capacity_bytes");
-    const auto node_index_capacity = read_integer(
-        build_span->attributes, "class_recovery.model_storage.node_index_capacity_bytes");
+    const auto node_index_rows_capacity = read_integer(
+        build_span->attributes, "class_recovery.model_storage.occurrences_row_capacity_bytes");
+    const auto node_index_text_capacity = read_integer(
+        build_span->attributes, "class_recovery.model_storage.occurrences_text_capacity_bytes");
+    const auto occurrence_index_capacity = read_integer(
+        build_span->attributes, "class_recovery.model_storage.occurrences_index_capacity_bytes");
     const auto table_capacity = read_integer(
         build_span->attributes, "class_recovery.model_storage.outer_vector_capacity_bytes");
     const auto query_index_capacity = read_integer(
         build_span->attributes, "class_recovery.model_storage.query_index_capacity_bytes");
     ASSERT_TRUE(occurrence_capacity);
-    ASSERT_TRUE(node_index_capacity);
+    ASSERT_TRUE(node_index_rows_capacity);
+    ASSERT_TRUE(node_index_text_capacity);
+    ASSERT_TRUE(occurrence_index_capacity);
     ASSERT_TRUE(table_capacity);
     ASSERT_TRUE(query_index_capacity);
     EXPECT_EQ(*occurrence_capacity,
-              static_cast<std::int64_t>((*model)->occurrences.capacity() * sizeof(SemanticOccurrence)));
-    EXPECT_EQ(*node_index_capacity,
-              static_cast<std::int64_t>((*model)->node_index.capacity() * sizeof(SemanticNodeIndexEntry)));
-    EXPECT_GE(*table_capacity, *occurrence_capacity + *node_index_capacity);
+              static_cast<std::int64_t>((*model)->occurrences.resident_capacity_bytes()));
+    EXPECT_EQ(*node_index_rows_capacity,
+              static_cast<std::int64_t>((*model)->occurrences.row_capacity_bytes()));
+    EXPECT_EQ(*node_index_text_capacity,
+              static_cast<std::int64_t>((*model)->occurrences.text_capacity_bytes()));
+    EXPECT_EQ(*occurrence_index_capacity,
+              static_cast<std::int64_t>((*model)->occurrences.occurrence_map_capacity_bytes()));
+    EXPECT_EQ(static_cast<std::uint64_t>(*occurrence_capacity),
+              (*model)->occurrences.row_capacity_bytes() + (*model)->occurrences.text_capacity_bytes() +
+                  (*model)->occurrences.occurrence_map_capacity_bytes());
+    EXPECT_GE(*table_capacity, *occurrence_capacity);
     EXPECT_GE(*query_index_capacity,
               static_cast<std::int64_t>((*model)->query_index.stable_node_index_rows.capacity() *
                                         sizeof(std::uint32_t)));
@@ -6644,7 +7370,7 @@ TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutD
     ASSERT_NE(estimate_scope, build_span->attributes.end());
     ASSERT_NE(std::get_if<std::string>(&estimate_scope->value), nullptr);
     EXPECT_EQ(std::get<std::string>(estimate_scope->value),
-              "top_level_vector_capacities_only_excludes_nested_payloads_and_allocator_metadata");
+              "top_level_vector_and_fixed_table_capacities_excludes_nested_payloads_and_allocator_metadata");
 
     const auto build_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" && log.message.starts_with("Program Semantic Model build");
@@ -6655,6 +7381,80 @@ TEST(ClassRecoveryIdentityTest, MovesIdentityPayloadIntoFunctionManifestWithoutD
     ASSERT_TRUE(logged_occurrence_capacity);
     EXPECT_EQ(*logged_occurrence_capacity, *occurrence_capacity)
         << "The completion log must retain the same low-cost memory lower bound as its build span.";
+}
+
+/// Verifies that durable node identity rows use one shared arena and preserve their key through append and edit.
+TEST(ClassRecoveryNodeIndexTest, SharesIdentityTextAndSortsFixedRows) {
+    SemanticNodeIndexTable identities;
+    identities.push_back(SemanticNodeIndexEntry{
+        2U, SemanticNodeKind::value, 19U, 4U, "digest-value", "value:constant:19",
+        SemanticIdentityStability::canonical});
+    identities.push_back(SemanticNodeIndexEntry{
+        1U, SemanticNodeKind::operation, 7U, 2U, "digest-operation", "operation:copy:7",
+        SemanticIdentityStability::canonical});
+    identities.sort();
+
+    ASSERT_EQ(identities.size(), 2U);
+    EXPECT_EQ(identities.view(0U).function_index, 1U);
+    EXPECT_EQ(identities.view(0U).kind, SemanticNodeKind::operation);
+    EXPECT_EQ(identities.view(0U).canonical_identity, "operation:copy:7");
+    EXPECT_EQ(identities.view(1U).function_index, 2U);
+    EXPECT_EQ(identities.view(1U).stable_anchor, "digest-value");
+    EXPECT_EQ(identities.row_segment().capacity() * sizeof(SemanticNodeIndexRow), identities.row_capacity_bytes());
+    EXPECT_EQ(identities.text_segment().capacity(), identities.text_capacity_bytes());
+
+    SemanticNodeIndexTable decoded_batch;
+    decoded_batch.push_back(SemanticNodeIndexEntry{
+        3U, SemanticNodeKind::value, 22U, 8U, "digest-third", "value:register:22",
+        SemanticIdentityStability::absolute_fallback});
+    identities.append_from(static_cast<const SemanticNodeIndexTable&>(decoded_batch));
+    ASSERT_EQ(identities.size(), 3U);
+    EXPECT_EQ(identities.view(2U).canonical_identity, "value:register:22");
+    EXPECT_EQ(decoded_batch.size(), 1U)
+        << "Snapshot batch append must leave its bounded source batch available for release by the caller.";
+
+    auto replacement = identities.view(0U).to_value();
+    replacement.canonical_identity += ":tampered";
+    identities.replace(0U, std::move(replacement));
+    EXPECT_EQ(identities.view(0U).canonical_identity, "operation:copy:7:tampered");
+    EXPECT_THROW(identities.replace(0U, SemanticNodeIndexEntry{
+        9U, SemanticNodeKind::operation, 7U, 2U, "digest-operation", "operation:copy:7",
+        SemanticIdentityStability::canonical}), std::invalid_argument);
+}
+
+/// Preserves dense Global DFG handles after identity sorting changes the directory's row order.
+TEST(ClassRecoveryNodeIndexTest, RebuildsOccurrenceOrderThroughCompactReverseDirectory) {
+    SemanticNodeIndexTable identities;
+    identities.push_back(SemanticNodeIndexEntry{
+        0U, SemanticNodeKind::operation, 20U, 0U, "operation-digest", "operation:copy:20",
+        SemanticIdentityStability::canonical, 7U, 9U});
+    identities.push_back(SemanticNodeIndexEntry{
+        0U, SemanticNodeKind::value, 10U, 1U, "value-digest", "value:register:10",
+        SemanticIdentityStability::canonical, 8U, 10U});
+
+    identities.sort();
+    ASSERT_EQ(identities.view(0U).kind, SemanticNodeKind::value)
+        << "The durable directory sorts by semantic kind, while Global DFG handles retain append order.";
+    EXPECT_THROW(static_cast<void>(identities[0U]), std::logic_error)
+        << "A stale direct-handle lookup must fail instead of silently returning a sorted-row neighbor.";
+    ASSERT_TRUE(identities.rebuild_occurrence_index());
+
+    EXPECT_EQ(identities[0U].kind, SemanticNodeKind::operation);
+    EXPECT_EQ(identities[0U].local_id, 20U);
+    EXPECT_EQ(identities[0U].exact_value_group, 7U);
+    EXPECT_EQ(identities[0U].semantic_domain, 9U);
+    EXPECT_EQ(identities[1U].kind, SemanticNodeKind::value);
+    EXPECT_EQ(identities.occurrence(1U).local_id, 10U);
+    EXPECT_EQ(identities.front().occurrence_index, 0U);
+    EXPECT_EQ(identities.back().occurrence_index, 1U);
+    EXPECT_EQ((*(identities.begin() + 1)).kind, SemanticNodeKind::value);
+    EXPECT_EQ(std::ranges::distance(identities), 2);
+
+    identities.modify(0U, [](SemanticOccurrence& occurrence) {
+        occurrence.exact_value_group = 17U;
+    });
+    EXPECT_EQ(identities[0U].exact_value_group, 17U)
+        << "Membership edits by a dense handle must update the correct sorted identity row.";
 }
 
 /// Verifies fixed-layout query postings retain stable ordering and copy-on-write behavior after mapped spill.
@@ -6915,7 +7715,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, BudgetAndCancellationLeaveResidentPosting
     EXPECT_EQ(index.relations_by_occurrence[1U].row_index, 8U);
 }
 
-/// Verifies canonical type, operation-role, field, relation, memory-state, escape, and resume facts share bounded backing with query postings.
+/// Verifies canonical type, operation-role, points-to, field, relation, memory-state, image-read, escape, and resume facts share bounded backing with query postings.
 /// Failed staging must preserve all resident sources, and successful copy-on-write must detach only the mutated copy.
 TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheBoundedMapping) {
     telemetry::SpanCaptureScope spans;
@@ -6926,6 +7726,11 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
     options.maximum_resident_bytes = 0U;
     options.maximum_spill_bytes = 1U;
     options.temporary_directory = temporary_directory;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
+    std::size_t expected_region_text_bytes_for_telemetry{};
+    std::size_t expected_global_storage_payload_bytes_for_telemetry{};
+    std::size_t expected_machine_read_text_bytes_for_telemetry{};
 
     {
         SemanticModelQueryIndex index;
@@ -6981,6 +7786,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         pending_cursor.bit_demand = SemanticBitRange{8U, 40U};
         pending_cursor.transfer_ordinal = 3U;
         pending_dependencies.push_back(pending_cursor);
+        SemanticNodeIndexTable node_index;
+        node_index.push_back(SemanticNodeIndexEntry{
+            2U, SemanticNodeKind::value, 24U, 0U, "node-digest-a", "value:entry:24",
+            SemanticIdentityStability::canonical});
+        node_index.push_back(SemanticNodeIndexEntry{
+            2U, SemanticNodeKind::operation, 27U, 1U, "node-digest-b", "operation:load:27",
+            SemanticIdentityStability::absolute_fallback});
+        ASSERT_TRUE(node_index.rebuild_occurrence_index());
         SemanticFieldObservationTable fields;
         SemanticFieldObservation packed_field;
         packed_field.owner_group = 3U;
@@ -7013,7 +7826,13 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         subobject_relation.boundary_occurrence = 11U;
         subobject_relation.context_id = 5U;
         subobject_relation.support_occurrences = {4U, 9U, 12U};
-        subobject_relation.support_bundles = {{{4U, 12U}}, {{9U, 12U}}};
+        subobject_relation.support_bundles = {
+            {.occurrences = {4U, 12U}, .rule_id = SemanticRelationRuleId::resolved_subobject,
+             .rule_version = 1U, .premise_composition = SemanticPremiseComposition::all_of,
+             .premise_occurrences = {4U, 11U}},
+            {.occurrences = {9U, 12U}, .rule_id = SemanticRelationRuleId::resolved_subobject,
+             .rule_version = 1U, .premise_composition = SemanticPremiseComposition::all_of,
+             .premise_occurrences = {9U, 11U}}};
         subobject_relation.strength = SemanticEvidenceStrength::hypothesis;
         subobject_relation.guard = "owner_type_is_known";
         subobject_relation.transformation = SemanticTransformationKind::address_calculation;
@@ -7090,6 +7909,155 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         context_fact.typed_predicates.push_back(context_atom);
         context_fact.guard_alternatives.push_back(SemanticGuardAlternative{{context_atom}, true});
         contexts.push_back(context_fact);
+        SemanticMachineDataReadFactTable machine_data_reads;
+        const SemanticMachineDataReadFact machine_data_read{
+            27U, recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x140012340U},
+            8U, 8U, true, false,
+            GlobalDfgRelocationKind::absolute, SemanticMachineDataReadResolution::absolute_relocation,
+            std::string{"5f3b2a1d6c7e8f90123456789abcdef05f3b2a1d6c7e8f90123456789abcdef0"}};
+        machine_data_reads.push_back(machine_data_read);
+        expected_machine_read_text_bytes_for_telemetry = machine_data_reads.text_segment().size();
+        SemanticIndirectCallTargetFactTable indirect_call_targets;
+        SemanticIndirectCallTargetFact indirect_target_fact;
+        indirect_target_fact.call_occurrence = 31U;
+        indirect_target_fact.image_read_indexes = {0U, 3U};
+        indirect_target_fact.value_flow_edges = {
+            {12U, 14U, SemanticIndirectCallFlowKind::ssa_dependency, SemanticEvidenceStrength::must},
+            {14U, 20U, SemanticIndirectCallFlowKind::memory_store_to_load, SemanticEvidenceStrength::may},
+            {20U, 31U, SemanticIndirectCallFlowKind::target_to_call, SemanticEvidenceStrength::must}};
+        indirect_target_fact.candidate_function_indexes = {3U, 7U};
+        indirect_target_fact.candidate_entries = {
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x401000U},
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x402000U},
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"code"}}, 0x500000U}};
+        indirect_target_fact.residual_unknown = true;
+        indirect_target_fact.expression_resolution_complete = false;
+        indirect_call_targets.push_back(indirect_target_fact);
+        SemanticAbstractRegionTable abstract_regions;
+        const SemanticAbstractRegion absolute_region{
+            0U, SemanticAbstractRegionKind::absolute_storage, "psm-region-sha256-v1-absolute",
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x140010000U},
+            std::nullopt, 0U, true};
+        const SemanticAbstractRegion tls_region{
+            1U, SemanticAbstractRegionKind::thread_local_template, "psm-region-sha256-v1-tls",
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"tls"}}, 0x80U},
+            std::nullopt, 0U, true};
+        const SemanticAbstractRegion frame_region{
+            2U, SemanticAbstractRegionKind::stack_frame, "psm-region-sha256-v1-frame",
+            std::nullopt, 3U, 2U, false};
+        abstract_regions.push_back(absolute_region);
+        abstract_regions.push_back(tls_region);
+        abstract_regions.push_back(frame_region);
+        ASSERT_EQ(abstract_regions.address_space_segment().size(), 2U);
+        ASSERT_EQ(abstract_regions.view(0U).stable_identity, absolute_region.stable_identity);
+        ASSERT_EQ(abstract_regions.view(1U).address_space, "tls");
+        EXPECT_EQ(abstract_regions.get(2U), frame_region);
+        SemanticAbstractRegionTable region_prefix;
+        region_prefix.push_back(SemanticAbstractRegion{
+            0U, SemanticAbstractRegionKind::unknown_external, "psm-region-sha256-v1-prefix",
+            std::nullopt, std::nullopt, 0U, true});
+        SemanticAbstractRegionTable region_batch;
+        region_batch.push_back(SemanticAbstractRegion{
+            1U, SemanticAbstractRegionKind::absolute_storage, "psm-region-sha256-v1-batch",
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x140020000U},
+            std::nullopt, 0U, true});
+        region_prefix.append_from(region_batch);
+        ASSERT_EQ(region_prefix.size(), 2U);
+        EXPECT_TRUE(region_batch.empty());
+        EXPECT_EQ(region_prefix.view(1U).stable_identity, "psm-region-sha256-v1-batch");
+        EXPECT_EQ(region_prefix.view(1U).address_space, "ram");
+        SemanticGlobalStorageIdentityTable global_storage_identities;
+        SemanticGlobalStorageIdentity first_global_storage;
+        first_global_storage.stable_anchor = "psm-global-storage-sha256-v1-first";
+        first_global_storage.canonical_identity = "global-range:image-a:0x1200:8";
+        first_global_storage.memory_space = "ram";
+        first_global_storage.module_identity = "image-a";
+        first_global_storage.module_relative_start = 0x1200U;
+        first_global_storage.absolute_start = 0x401200U;
+        first_global_storage.size_bytes = 8U;
+        first_global_storage.stability = SemanticIdentityStability::canonical;
+        first_global_storage.access_operation_occurrences = {11U, 27U};
+        auto second_global_storage = first_global_storage;
+        second_global_storage.stable_anchor = "psm-global-storage-sha256-v1-second";
+        second_global_storage.canonical_identity = "global-range:image-a:0x1400:4";
+        second_global_storage.module_relative_start = 0x1400U;
+        second_global_storage.absolute_start = 0x401400U;
+        second_global_storage.size_bytes = 4U;
+        second_global_storage.access_operation_occurrences = {19U};
+        global_storage_identities.push_back(first_global_storage);
+        global_storage_identities.push_back(second_global_storage);
+        ASSERT_EQ(global_storage_identities.size(), 2U);
+        ASSERT_EQ(global_storage_identities.string_segment().size(), 2U);
+        EXPECT_EQ(global_storage_identities.view(0U).stable_anchor, first_global_storage.stable_anchor);
+        EXPECT_EQ(global_storage_identities.view(0U).canonical_identity, first_global_storage.canonical_identity);
+        EXPECT_EQ(global_storage_identities.view(0U).memory_space, "ram");
+        EXPECT_EQ(global_storage_identities.view(0U).module_identity,
+                  std::optional<std::string_view>{"image-a"});
+        EXPECT_TRUE(std::ranges::equal(global_storage_identities.view(0U).access_operation_occurrences,
+                                       first_global_storage.access_operation_occurrences));
+        EXPECT_EQ(global_storage_identities.get(1U), second_global_storage);
+        SemanticGlobalStorageIdentityTable global_storage_prefix;
+        auto prefix_storage = first_global_storage;
+        prefix_storage.stable_anchor = "psm-global-storage-sha256-v1-prefix";
+        prefix_storage.canonical_identity = "global-range:image-a:0x1000:8";
+        prefix_storage.module_relative_start = 0x1000U;
+        prefix_storage.absolute_start = 0x401000U;
+        global_storage_prefix.push_back(prefix_storage);
+        SemanticGlobalStorageIdentityTable global_storage_batch;
+        global_storage_batch.push_back(second_global_storage);
+        global_storage_prefix.append_from(global_storage_batch);
+        ASSERT_EQ(global_storage_prefix.size(), 2U);
+        EXPECT_EQ(global_storage_prefix.get(0U), prefix_storage);
+        EXPECT_EQ(global_storage_prefix.get(1U), second_global_storage);
+        EXPECT_EQ(global_storage_prefix.string_segment().size(), 2U)
+            << "Batch append must merge duplicate address-space and module labels while rebasing text and access ranges.";
+        EXPECT_TRUE(global_storage_batch.empty());
+        SemanticFrontierTable frontiers;
+        const SemanticFrontier frontier_fact{
+            "pointer_alias_budget", 14U, 3U, "Alias propagation stopped at the configured work limit.", 5U,
+            SemanticBitRange{2U, 7U}};
+        frontiers.push_back(frontier_fact);
+        SemanticProgramDataManifest program_data_manifest;
+        program_data_manifest.manifest_version = 3U;
+        program_data_manifest.snapshot_version = 19U;
+        program_data_manifest.global_dfg_content_id = "global-dfg-manifest-fixture";
+        program_data_manifest.content_id = "exact-image-digest-fixture";
+        program_data_manifest.relocation_normalized_content_id = "normalized-image-digest-fixture";
+        program_data_manifest.derived_image_set_content_id = "derived-image-set-fixture";
+        program_data_manifest.mapped_byte_count = 32U;
+        program_data_manifest.all_modules_fully_covered = true;
+        SemanticMachineDataRegionIdentity manifest_region;
+        manifest_region.absolute_start = Address{AddressSpaceId{"ram"}, 0x140010000U};
+        manifest_region.module_identity = "fixture-module";
+        manifest_region.module_relative_start = 0x1000U;
+        manifest_region.size_bytes = 32U;
+        manifest_region.content_id = "exact-region-digest-fixture";
+        manifest_region.relocation_normalized_content_id = "normalized-region-digest-fixture";
+        manifest_region.read_only = true;
+        manifest_region.memory_big_endian = false;
+        manifest_region.stability = SemanticIdentityStability::canonical;
+        program_data_manifest.regions.push_back(manifest_region);
+        SemanticMachineDataRelocationIdentity manifest_relocation;
+        manifest_relocation.absolute_place = Address{AddressSpaceId{"ram"}, 0x140010008U};
+        manifest_relocation.place_module_identity = "fixture-module";
+        manifest_relocation.place_module_relative = 0x1008U;
+        manifest_relocation.width_bytes = 8U;
+        manifest_relocation.absolute_target = Address{AddressSpaceId{"ram"}, 0x140010018U};
+        manifest_relocation.target_module_identity = "fixture-module";
+        manifest_relocation.target_module_relative = 0x1018U;
+        manifest_relocation.kind = GlobalDfgRelocationKind::absolute;
+        program_data_manifest.relocations.push_back(manifest_relocation);
+        SemanticModuleDataIdentity manifest_module;
+        manifest_module.module_identity = "fixture-module";
+        manifest_module.image_size = 32U;
+        manifest_module.covered_byte_count = 32U;
+        manifest_module.region_count = 1U;
+        manifest_module.relocation_count = 1U;
+        manifest_module.complete_image_coverage = true;
+        manifest_module.relocation_normalized_content_id = "normalized-module-digest-fixture";
+        manifest_module.identity_is_module_relative = true;
+        program_data_manifest.modules.push_back(manifest_module);
+        const auto expected_program_data_manifest = program_data_manifest;
         const auto posting_capacity = index.type_evidence_by_occurrence.capacity();
         const auto evidence_capacity = type_evidence.capacity();
         const auto use_observation_capacity = use_observations.capacity();
@@ -7106,12 +8074,21 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         const auto relation_fact_capacity_bytes = relations.resident_capacity_bytes();
         const auto memory_state_fact_capacity_bytes = memory_state_facts.resident_capacity_bytes();
         const auto context_fact_capacity_bytes = contexts.resident_capacity_bytes();
+        const auto node_index_capacity_bytes = node_index.resident_capacity_bytes();
+        const auto machine_data_read_capacity_bytes = machine_data_reads.resident_capacity_bytes();
+        const auto indirect_call_target_capacity_bytes = indirect_call_targets.resident_capacity_bytes();
+        const auto abstract_region_capacity_bytes = abstract_regions.resident_capacity_bytes();
+        const auto global_storage_capacity_bytes = global_storage_identities.resident_capacity_bytes();
+        const auto frontier_capacity_bytes = frontiers.resident_capacity_bytes();
 
         const auto over_budget = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts, &contexts);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts, &contexts,
+            &node_index, &machine_data_reads, &frontiers, &indirect_call_targets, &abstract_regions,
+            &global_storage_identities, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            &program_data_manifest);
         ASSERT_FALSE(over_budget);
         EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7130,6 +8107,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(relations.is_backed());
         EXPECT_FALSE(memory_state_facts.is_backed());
         EXPECT_FALSE(contexts.is_backed());
+        EXPECT_FALSE(node_index.is_backed());
+        EXPECT_FALSE(machine_data_reads.is_backed());
+        EXPECT_FALSE(frontiers.is_backed());
+        EXPECT_FALSE(indirect_call_targets.is_backed());
+        EXPECT_FALSE(abstract_regions.is_backed());
+        EXPECT_FALSE(global_storage_identities.is_backed());
+        EXPECT_FALSE(program_data_manifest.is_backed());
+        EXPECT_EQ(program_data_manifest, expected_program_data_manifest);
         ASSERT_EQ(relations.size(), 2U);
         EXPECT_EQ(relations.get(0U).guard, subobject_relation.guard);
         EXPECT_EQ(relations.get(1U).environment_contract_id, callback_relation.environment_contract_id);
@@ -7154,10 +8139,20 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(memory_state_facts.resident_capacity_bytes(), memory_state_fact_capacity_bytes);
         EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
         EXPECT_EQ(contexts.resident_capacity_bytes(), context_fact_capacity_bytes);
+        EXPECT_EQ(node_index.resident_capacity_bytes(), node_index_capacity_bytes);
+        EXPECT_EQ(machine_data_reads.resident_capacity_bytes(), machine_data_read_capacity_bytes);
+        EXPECT_EQ(indirect_call_targets.resident_capacity_bytes(), indirect_call_target_capacity_bytes);
+        EXPECT_EQ(abstract_regions.resident_capacity_bytes(), abstract_region_capacity_bytes);
+        EXPECT_EQ(global_storage_identities.resident_capacity_bytes(), global_storage_capacity_bytes);
+        EXPECT_EQ(frontiers.resident_capacity_bytes(), frontier_capacity_bytes);
         EXPECT_EQ(contexts.get(0U).predicate, context_fact.predicate);
         ASSERT_EQ(type_evidence.size(), 2U);
-        EXPECT_EQ(type_evidence[0U].kind, SemanticTypeKind::integer);
-        EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
+        const auto first_type_evidence = type_evidence.read(0U);
+        const auto second_type_evidence = type_evidence.read(1U);
+        ASSERT_TRUE(first_type_evidence);
+        ASSERT_TRUE(second_type_evidence);
+        EXPECT_EQ(first_type_evidence->kind, SemanticTypeKind::integer);
+        EXPECT_EQ(second_type_evidence->bound_kind, SemanticTypeBoundKind::upper_requirement);
 
         options.maximum_spill_bytes = 4096U;
         const auto cancelled = spill_semantic_model_tables(
@@ -7165,7 +8160,10 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
             escape_facts, pending_dependencies, options,
-            [] { return true; }, &fields, &relations, &memory_state_facts, &contexts);
+            [] { return true; }, &fields, &relations, &memory_state_facts, &contexts, &node_index,
+            &machine_data_reads, &frontiers, &indirect_call_targets, &abstract_regions,
+            &global_storage_identities, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            &program_data_manifest);
         ASSERT_FALSE(cancelled);
         EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
         EXPECT_FALSE(index.type_evidence_by_occurrence.is_backed());
@@ -7184,6 +8182,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_FALSE(relations.is_backed());
         EXPECT_FALSE(memory_state_facts.is_backed());
         EXPECT_FALSE(contexts.is_backed());
+        EXPECT_FALSE(node_index.is_backed());
+        EXPECT_FALSE(machine_data_reads.is_backed());
+        EXPECT_FALSE(frontiers.is_backed());
+        EXPECT_FALSE(indirect_call_targets.is_backed());
+        EXPECT_FALSE(abstract_regions.is_backed());
+        EXPECT_FALSE(global_storage_identities.is_backed());
+        EXPECT_FALSE(program_data_manifest.is_backed());
+        EXPECT_EQ(program_data_manifest, expected_program_data_manifest);
         EXPECT_EQ(fields.get(0U).user_hypothesis_id, packed_field.user_hypothesis_id);
         EXPECT_EQ(index.type_evidence_by_occurrence.capacity(), posting_capacity);
         EXPECT_EQ(type_evidence.capacity(), evidence_capacity);
@@ -7202,46 +8208,180 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(memory_state_facts.resident_capacity_bytes(), memory_state_fact_capacity_bytes);
         EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
         EXPECT_EQ(contexts.resident_capacity_bytes(), context_fact_capacity_bytes);
+        EXPECT_EQ(node_index.resident_capacity_bytes(), node_index_capacity_bytes);
         EXPECT_EQ(contexts.get(0U).alternative_contexts, context_fact.alternative_contexts);
 
         const auto spilled = spill_semantic_model_tables(
             index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
             semantic_domains, semantic_domain_members, semantic_domain_rules,
             points_to_facts, points_to_support_occurrences,
-            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts, &contexts);
+            escape_facts, pending_dependencies, options, {}, &fields, &relations, &memory_state_facts, &contexts,
+             &node_index, &machine_data_reads, &frontiers, &indirect_call_targets, &abstract_regions,
+             &global_storage_identities, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+             &program_data_manifest);
         ASSERT_TRUE(spilled);
         ASSERT_GT(*spilled, 0U);
         EXPECT_TRUE(index.type_evidence_by_occurrence.is_backed());
         EXPECT_TRUE(type_evidence.is_backed());
+        EXPECT_TRUE(type_evidence.is_paged_backed());
         EXPECT_TRUE(use_observations.is_backed());
         EXPECT_TRUE(exact_value_groups.is_backed());
+        EXPECT_TRUE(exact_value_groups.is_paged_backed());
         EXPECT_TRUE(exact_value_group_members.is_backed());
+        EXPECT_TRUE(exact_value_group_members.is_paged_backed());
         EXPECT_TRUE(semantic_domains.is_backed());
+        EXPECT_TRUE(semantic_domains.is_paged_backed());
         EXPECT_TRUE(semantic_domain_members.is_backed());
+        EXPECT_TRUE(semantic_domain_members.is_paged_backed());
         EXPECT_TRUE(semantic_domain_rules.is_backed());
+        EXPECT_TRUE(semantic_domain_rules.is_paged_backed());
         EXPECT_TRUE(points_to_facts.is_backed());
         EXPECT_TRUE(points_to_support_occurrences.is_backed());
+        EXPECT_TRUE(points_to_support_occurrences.is_paged_backed());
         EXPECT_TRUE(escape_facts.is_backed());
+        EXPECT_TRUE(escape_facts.is_paged_backed());
+        const auto paged_escape_fact = escape_facts.read(0U);
+        ASSERT_TRUE(paged_escape_fact) << paged_escape_fact.error().message;
+        EXPECT_EQ(*paged_escape_fact, escape_fact);
         EXPECT_TRUE(pending_dependencies.is_backed());
+        EXPECT_TRUE(pending_dependencies.is_paged_backed());
+        const auto paged_pending_cursor = pending_dependencies.read(0U);
+        ASSERT_TRUE(paged_pending_cursor) << paged_pending_cursor.error().message;
+        EXPECT_EQ(*paged_pending_cursor, pending_cursor)
+            << "The page-backed cursor must preserve its exact transfer, bit-demand, and context coordinates.";
         EXPECT_TRUE(fields.is_backed());
+        EXPECT_TRUE(fields.is_paged_backed());
         EXPECT_TRUE(fields.row_segment().is_backed());
         EXPECT_TRUE(fields.bit_mapping_segment().is_backed());
         EXPECT_TRUE(fields.address_term_segment().is_backed());
         EXPECT_TRUE(fields.text_segment().is_backed());
         EXPECT_TRUE(relations.is_backed());
+        EXPECT_TRUE(relations.is_paged_backed());
         EXPECT_TRUE(relations.row_segment().is_backed());
         EXPECT_TRUE(relations.support_segment().is_backed());
         EXPECT_TRUE(relations.text_segment().is_backed());
         EXPECT_TRUE(memory_state_facts.is_backed());
         EXPECT_TRUE(memory_state_facts.row_segment().is_backed());
+        EXPECT_TRUE(memory_state_facts.row_segment().is_paged_backed());
         EXPECT_TRUE(memory_state_facts.payload_segment().is_backed());
+        EXPECT_TRUE(memory_state_facts.payload_segment().is_paged_backed());
+        EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
         EXPECT_TRUE(contexts.is_backed());
         EXPECT_TRUE(contexts.row_segment().is_backed());
+        EXPECT_TRUE(contexts.row_segment().is_paged_backed());
         EXPECT_TRUE(contexts.predicate_text_segment().is_backed());
+        EXPECT_TRUE(contexts.predicate_text_segment().is_paged_backed());
         EXPECT_TRUE(contexts.alternative_context_segment().is_backed());
+        EXPECT_TRUE(contexts.alternative_context_segment().is_paged_backed());
         EXPECT_TRUE(contexts.typed_predicate_segment().is_backed());
+        EXPECT_TRUE(contexts.typed_predicate_segment().is_paged_backed());
         EXPECT_TRUE(contexts.guard_alternative_segment().is_backed());
+        EXPECT_TRUE(contexts.guard_alternative_segment().is_paged_backed());
         EXPECT_TRUE(contexts.guard_predicate_segment().is_backed());
+        EXPECT_TRUE(contexts.guard_predicate_segment().is_paged_backed());
+        SemanticGuardAlternativeView retained_context_route;
+        {
+            const auto context_view = contexts.view(0U);
+            EXPECT_EQ(context_view.predicate, context_fact.predicate);
+            EXPECT_EQ(context_view.alternative_contexts.size(), 2U);
+            if (context_view.alternative_contexts.size() == 2U) {
+                EXPECT_EQ(context_view.alternative_contexts[0U], 7U);
+                EXPECT_EQ(context_view.alternative_contexts[1U], 9U);
+            }
+            EXPECT_EQ(context_view.typed_predicates.size(), 1U);
+            if (!context_view.typed_predicates.empty())
+                EXPECT_EQ(context_view.typed_predicates[0U].left_occurrence, context_atom.left_occurrence);
+            EXPECT_EQ(context_view.guard_routes.size(), 1U);
+            if (!context_view.guard_routes.empty())
+                retained_context_route = context_view.guard_alternative(0U);
+        }
+        ASSERT_EQ(retained_context_route.predicates.size(), 1U);
+        EXPECT_TRUE(retained_context_route.payload_owner)
+            << "A standalone route view must retain copied guard atoms after its context view is destroyed.";
+        EXPECT_EQ(retained_context_route.predicates[0U].left_occurrence, context_atom.left_occurrence);
+        EXPECT_EQ(retained_context_route.predicates[0U].controlling_edge, context_atom.controlling_edge);
+        const auto copied_context = contexts.get(0U);
+        EXPECT_EQ(copied_context.predicate, context_fact.predicate);
+        EXPECT_EQ(copied_context.alternative_contexts, context_fact.alternative_contexts);
+        EXPECT_EQ(copied_context.typed_predicates.size(), 1U);
+        ASSERT_EQ(copied_context.guard_alternatives.size(), 1U);
+        EXPECT_EQ(copied_context.guard_alternatives[0U].predicates.size(), 1U);
+        EXPECT_EQ(copied_context.guard_alternatives[0U].predicates[0U].left_occurrence,
+                  context_atom.left_occurrence);
+        const auto context_payload_page_stats = contexts.guard_predicate_segment().page_store_statistics();
+        ASSERT_TRUE(context_payload_page_stats.has_value());
+        EXPECT_EQ(context_payload_page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(context_payload_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(context_payload_page_stats->resident_pages, 1U);
+        EXPECT_GT(context_payload_page_stats->page_evictions, 0U);
+        EXPECT_EQ(retained_context_route.predicates[0U].branch_condition_occurrence,
+                  context_atom.branch_condition_occurrence)
+            << "Subsequent page faults must not invalidate route spans already returned to a client.";
+        EXPECT_TRUE(node_index.is_backed());
+        EXPECT_TRUE(machine_data_reads.is_backed());
+        EXPECT_TRUE(frontiers.is_backed());
+        EXPECT_TRUE(machine_data_reads.row_segment().is_backed());
+        EXPECT_TRUE(machine_data_reads.row_segment().is_paged_backed());
+        EXPECT_TRUE(machine_data_reads.text_segment().is_backed());
+        EXPECT_TRUE(machine_data_reads.text_segment().is_paged_backed());
+        EXPECT_TRUE(machine_data_reads.is_paged_backed());
+        const auto machine_read_text_page_stats = machine_data_reads.text_segment().page_store_statistics();
+        ASSERT_TRUE(machine_read_text_page_stats.has_value());
+        EXPECT_EQ(machine_read_text_page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(machine_read_text_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(machine_read_text_page_stats->resident_pages, 1U);
+        EXPECT_GT(machine_read_text_page_stats->page_evictions, 0U);
+        EXPECT_TRUE(frontiers.row_segment().is_backed());
+        EXPECT_TRUE(frontiers.text_segment().is_backed());
+        EXPECT_TRUE(indirect_call_targets.is_backed());
+        EXPECT_TRUE(indirect_call_targets.row_segment().is_backed());
+        EXPECT_TRUE(indirect_call_targets.row_segment().is_paged_backed());
+        EXPECT_TRUE(indirect_call_targets.image_read_index_segment().is_backed());
+        EXPECT_TRUE(indirect_call_targets.image_read_index_segment().is_paged_backed());
+        EXPECT_TRUE(indirect_call_targets.value_flow_edge_segment().is_backed());
+        EXPECT_TRUE(indirect_call_targets.value_flow_edge_segment().is_paged_backed());
+        EXPECT_TRUE(indirect_call_targets.candidate_function_segment().is_backed());
+        EXPECT_TRUE(indirect_call_targets.candidate_function_segment().is_paged_backed());
+        EXPECT_TRUE(indirect_call_targets.candidate_entry_segment().is_backed());
+        EXPECT_TRUE(indirect_call_targets.candidate_entry_segment().is_paged_backed());
+        EXPECT_TRUE(indirect_call_targets.address_space_segment().is_backed());
+        EXPECT_TRUE(indirect_call_targets.address_space_segment().is_paged_backed());
+        EXPECT_TRUE(indirect_call_targets.text_segment().is_backed());
+        EXPECT_FALSE(indirect_call_targets.text_segment().is_paged_backed());
+        EXPECT_TRUE(abstract_regions.is_backed());
+        EXPECT_TRUE(abstract_regions.row_segment().is_backed());
+        EXPECT_TRUE(abstract_regions.address_space_segment().is_backed());
+        EXPECT_TRUE(abstract_regions.text_segment().is_backed());
+        EXPECT_TRUE(global_storage_identities.is_backed());
+        EXPECT_TRUE(global_storage_identities.row_segment().is_backed());
+        EXPECT_TRUE(global_storage_identities.row_segment().is_paged_backed());
+        EXPECT_TRUE(global_storage_identities.string_segment().is_backed());
+        EXPECT_TRUE(global_storage_identities.string_segment().is_paged_backed());
+        EXPECT_TRUE(global_storage_identities.text_segment().is_backed());
+        EXPECT_FALSE(global_storage_identities.text_segment().is_paged_backed());
+        EXPECT_TRUE(global_storage_identities.access_segment().is_backed());
+        EXPECT_TRUE(global_storage_identities.access_segment().is_paged_backed());
+        EXPECT_TRUE(program_data_manifest.is_backed());
+        EXPECT_TRUE(program_data_manifest.is_paged_backed());
+        EXPECT_TRUE(program_data_manifest.regions.row_segment().is_paged_backed());
+        EXPECT_TRUE(program_data_manifest.regions.text_segment().is_paged_backed());
+        EXPECT_TRUE(program_data_manifest.relocations.row_segment().is_paged_backed());
+        EXPECT_TRUE(program_data_manifest.relocations.text_segment().is_paged_backed());
+        EXPECT_TRUE(program_data_manifest.modules.row_segment().is_paged_backed());
+        EXPECT_TRUE(program_data_manifest.modules.text_segment().is_paged_backed());
+        EXPECT_EQ(program_data_manifest, expected_program_data_manifest)
+            << "Page eviction must preserve exact region, relocation, module-coverage, digest, and identity data.";
+        auto retained_global_storage_view = global_storage_identities.view(0U);
+        ASSERT_TRUE(retained_global_storage_view.access_page_copy);
+        EXPECT_TRUE(std::ranges::equal(retained_global_storage_view.access_operation_occurrences,
+                                       first_global_storage.access_operation_occurrences));
+        EXPECT_EQ(global_storage_identities.get(1U), second_global_storage)
+            << "Reading another paged row may evict the access-handle page, but a returned view owns its copied handles.";
+        EXPECT_TRUE(std::ranges::equal(retained_global_storage_view.access_operation_occurrences,
+                                       first_global_storage.access_operation_occurrences));
+        EXPECT_TRUE(node_index.row_segment().is_backed());
+        EXPECT_TRUE(node_index.text_segment().is_backed());
+        EXPECT_TRUE(node_index.occurrence_index_segment().is_backed());
         EXPECT_EQ(type_evidence.capacity(), 0U);
         EXPECT_EQ(use_observations.capacity(), 0U);
         EXPECT_EQ(exact_value_groups.capacity(), 0U);
@@ -7270,8 +8410,30 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(contexts.typed_predicate_segment().capacity(), 0U);
         EXPECT_EQ(contexts.guard_alternative_segment().capacity(), 0U);
         EXPECT_EQ(contexts.guard_predicate_segment().capacity(), 0U);
+        EXPECT_EQ(node_index.row_segment().capacity(), 0U);
+        EXPECT_EQ(node_index.text_segment().capacity(), 0U);
+        EXPECT_EQ(node_index.occurrence_index_segment().capacity(), 0U);
+        EXPECT_EQ(machine_data_reads.row_segment().capacity(), 0U);
+        EXPECT_EQ(machine_data_reads.text_segment().capacity(), 0U);
+        EXPECT_EQ(frontiers.row_segment().capacity(), 0U);
+        EXPECT_EQ(frontiers.text_segment().capacity(), 0U);
+        EXPECT_EQ(indirect_call_targets.row_segment().capacity(), 0U);
+        EXPECT_EQ(indirect_call_targets.image_read_index_segment().capacity(), 0U);
+        EXPECT_EQ(indirect_call_targets.value_flow_edge_segment().capacity(), 0U);
+        EXPECT_EQ(indirect_call_targets.candidate_function_segment().capacity(), 0U);
+        EXPECT_EQ(indirect_call_targets.candidate_entry_segment().capacity(), 0U);
+        EXPECT_EQ(indirect_call_targets.address_space_segment().capacity(), 0U);
+        EXPECT_EQ(indirect_call_targets.text_segment().capacity(), 0U);
+        EXPECT_EQ(abstract_regions.row_segment().capacity(), 0U);
+        EXPECT_EQ(abstract_regions.address_space_segment().capacity(), 0U);
+        EXPECT_EQ(abstract_regions.text_segment().capacity(), 0U);
+        EXPECT_EQ(global_storage_identities.row_segment().capacity(), 0U);
+        EXPECT_EQ(global_storage_identities.string_segment().capacity(), 0U);
+        EXPECT_EQ(global_storage_identities.text_segment().capacity(), 0U);
+        EXPECT_EQ(global_storage_identities.access_segment().capacity(), 0U);
         EXPECT_EQ(type_evidence.backed_bytes(), 2U * sizeof(SemanticTypeEvidence));
         EXPECT_EQ(use_observations.backed_bytes(), sizeof(SemanticUseObservation));
+        EXPECT_EQ(pending_dependencies.backed_bytes(), sizeof(SemanticPendingDependency));
         EXPECT_EQ(exact_value_groups.backed_bytes(), sizeof(SemanticExactValueGroupRow));
         EXPECT_EQ(exact_value_group_members.backed_bytes(), 2U * sizeof(std::uint32_t));
         EXPECT_EQ(semantic_domains.backed_bytes(), sizeof(SemanticDomainRow));
@@ -7286,7 +8448,7 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(relations.support_segment().backed_bytes(), 5U * sizeof(std::uint32_t));
         EXPECT_EQ(relations.support_bundle_segment().backed_bytes(),
                   3U * sizeof(SemanticRelationSupportBundleRow));
-        EXPECT_EQ(relations.support_bundle_occurrence_segment().backed_bytes(), 6U * sizeof(std::uint32_t));
+        EXPECT_EQ(relations.support_bundle_occurrence_segment().backed_bytes(), 10U * sizeof(std::uint32_t));
         EXPECT_EQ(relations.backed_bytes(), relations.row_segment().backed_bytes() +
                                                 relations.support_segment().backed_bytes() +
                                                 relations.support_bundle_segment().backed_bytes() +
@@ -7315,6 +8477,266 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                                               contexts.typed_predicate_segment().backed_bytes() +
                                               contexts.guard_alternative_segment().backed_bytes() +
                                               contexts.guard_predicate_segment().backed_bytes());
+        EXPECT_EQ(node_index.row_segment().backed_bytes(), 2U * sizeof(SemanticNodeIndexRow));
+        EXPECT_EQ(node_index.text_segment().backed_bytes(),
+                  std::string_view{"node-digest-a"}.size() + std::string_view{"value:entry:24"}.size() +
+                      std::string_view{"node-digest-b"}.size() + std::string_view{"operation:load:27"}.size());
+        EXPECT_EQ(node_index.occurrence_index_segment().backed_bytes(), 2U * sizeof(std::uint32_t));
+        EXPECT_EQ(node_index.backed_bytes(), node_index.row_segment().backed_bytes() +
+                                                   node_index.text_segment().backed_bytes() +
+                                                   node_index.occurrence_index_segment().backed_bytes());
+        EXPECT_EQ(machine_data_reads.row_segment().backed_bytes(), sizeof(SemanticMachineDataReadFactRow));
+        EXPECT_EQ(machine_data_reads.text_segment().backed_bytes(),
+                  std::string_view{"ram"}.size() + machine_data_read.image_content_id->size());
+        EXPECT_EQ(machine_data_reads.backed_bytes(), machine_data_reads.row_segment().backed_bytes() +
+                                                          machine_data_reads.text_segment().backed_bytes());
+        EXPECT_EQ(frontiers.row_segment().backed_bytes(), sizeof(SemanticFrontierRow));
+        EXPECT_EQ(frontiers.text_segment().backed_bytes(),
+                  frontier_fact.reason.size() + frontier_fact.explanation.size());
+        EXPECT_EQ(frontiers.backed_bytes(), frontiers.row_segment().backed_bytes() +
+                                                frontiers.text_segment().backed_bytes());
+        EXPECT_EQ(indirect_call_targets.row_segment().backed_bytes(), sizeof(SemanticIndirectCallTargetFactRow));
+        EXPECT_EQ(indirect_call_targets.image_read_index_segment().backed_bytes(), 2U * sizeof(std::uint32_t));
+        EXPECT_EQ(indirect_call_targets.value_flow_edge_segment().backed_bytes(),
+                  3U * sizeof(SemanticIndirectCallFlowEdge));
+        EXPECT_EQ(indirect_call_targets.candidate_function_segment().backed_bytes(), 2U * sizeof(std::uint32_t));
+        EXPECT_EQ(indirect_call_targets.candidate_entry_segment().backed_bytes(),
+                  3U * sizeof(SemanticIndirectCallAddressRow));
+        EXPECT_EQ(indirect_call_targets.address_space_segment().backed_bytes(),
+                  2U * sizeof(SemanticIndirectCallAddressSpaceRow));
+        EXPECT_EQ(indirect_call_targets.text_segment().backed_bytes(),
+                  std::string_view{"ram"}.size() + std::string_view{"code"}.size());
+        EXPECT_EQ(indirect_call_targets.backed_bytes(),
+                  indirect_call_targets.row_segment().backed_bytes() +
+                      indirect_call_targets.image_read_index_segment().backed_bytes() +
+                      indirect_call_targets.value_flow_edge_segment().backed_bytes() +
+                      indirect_call_targets.candidate_function_segment().backed_bytes() +
+                      indirect_call_targets.candidate_entry_segment().backed_bytes() +
+                      indirect_call_targets.address_space_segment().backed_bytes() +
+                      indirect_call_targets.text_segment().backed_bytes());
+        const auto expected_region_text_bytes =
+            absolute_region.stable_identity.size() + std::string_view{"ram"}.size() +
+            tls_region.stable_identity.size() + std::string_view{"tls"}.size() + frame_region.stable_identity.size();
+        expected_region_text_bytes_for_telemetry = expected_region_text_bytes;
+        EXPECT_EQ(abstract_regions.row_segment().backed_bytes(), 3U * sizeof(SemanticAbstractRegionRow));
+        EXPECT_EQ(abstract_regions.address_space_segment().backed_bytes(),
+                  2U * sizeof(SemanticAbstractRegionAddressSpaceRow));
+        EXPECT_EQ(abstract_regions.text_segment().backed_bytes(), expected_region_text_bytes);
+        EXPECT_EQ(abstract_regions.backed_bytes(), abstract_regions.row_segment().backed_bytes() +
+                                                       abstract_regions.address_space_segment().backed_bytes() +
+                                                       abstract_regions.text_segment().backed_bytes());
+        const auto expected_global_storage_text_bytes =
+            first_global_storage.stable_anchor.size() + first_global_storage.canonical_identity.size() +
+            second_global_storage.stable_anchor.size() + second_global_storage.canonical_identity.size() +
+            std::string_view{"ram"}.size() + std::string_view{"image-a"}.size();
+        EXPECT_EQ(global_storage_identities.row_segment().backed_bytes(),
+                  2U * sizeof(SemanticGlobalStorageIdentityRow));
+        EXPECT_EQ(global_storage_identities.string_segment().backed_bytes(),
+                  2U * sizeof(SemanticGlobalStorageStringRow));
+        EXPECT_EQ(global_storage_identities.text_segment().backed_bytes(), expected_global_storage_text_bytes);
+        EXPECT_EQ(global_storage_identities.access_segment().backed_bytes(), 3U * sizeof(std::uint32_t));
+        EXPECT_EQ(global_storage_identities.backed_bytes(),
+                  global_storage_identities.row_segment().backed_bytes() +
+                      global_storage_identities.string_segment().backed_bytes() +
+                      global_storage_identities.text_segment().backed_bytes() +
+                      global_storage_identities.access_segment().backed_bytes());
+        expected_global_storage_payload_bytes_for_telemetry =
+            2U * sizeof(SemanticGlobalStorageIdentityRow) + 2U * sizeof(SemanticGlobalStorageStringRow) +
+            expected_global_storage_text_bytes + 3U * sizeof(std::uint32_t);
+        auto detached_global_storage = global_storage_identities;
+        auto third_global_storage = first_global_storage;
+        third_global_storage.stable_anchor = "psm-global-storage-sha256-v1-third";
+        third_global_storage.canonical_identity = "global-range:image-a:0x1600:8";
+        third_global_storage.module_relative_start = 0x1600U;
+        third_global_storage.absolute_start = 0x401600U;
+        detached_global_storage.push_back(third_global_storage);
+        EXPECT_FALSE(detached_global_storage.is_backed());
+        EXPECT_TRUE(global_storage_identities.is_backed());
+        ASSERT_EQ(detached_global_storage.size(), 3U);
+        EXPECT_EQ(detached_global_storage.string_segment().size(), 2U)
+            << "Copy-on-write must reuse repeated RAM and module labels rather than duplicate their bytes.";
+        EXPECT_EQ(detached_global_storage.get(0U), first_global_storage);
+        EXPECT_EQ(detached_global_storage.get(2U), third_global_storage);
+        EXPECT_EQ(global_storage_identities.size(), 2U);
+        const auto absolute_region_view = abstract_regions.view(0U);
+        EXPECT_EQ(absolute_region_view.stable_identity, absolute_region.stable_identity);
+        EXPECT_TRUE(absolute_region_view.has_address);
+        EXPECT_EQ(absolute_region_view.address_space, "ram");
+        EXPECT_EQ(absolute_region_view.address_offset, 0x140010000U);
+        EXPECT_EQ(absolute_region_view.to_value(), absolute_region);
+        EXPECT_EQ(abstract_regions.get(1U), tls_region);
+        EXPECT_TRUE(std::ranges::any_of(abstract_regions, [&](const SemanticAbstractRegion& region) {
+            return region.id == frame_region.id && region.function_scope == frame_region.function_scope;
+        }));
+        auto detached_abstract_regions = abstract_regions;
+        detached_abstract_regions.push_back(SemanticAbstractRegion{
+            3U, SemanticAbstractRegionKind::absolute_storage, "psm-region-sha256-v1-detached",
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x140030000U},
+            std::nullopt, 0U, true});
+        EXPECT_FALSE(detached_abstract_regions.is_backed());
+        EXPECT_TRUE(abstract_regions.is_backed());
+        EXPECT_EQ(detached_abstract_regions.size(), 4U);
+        EXPECT_EQ(detached_abstract_regions.address_space_segment().size(), 2U)
+            << "Appending to a backed copy must reuse the existing interned RAM space after detaching. \n";
+        EXPECT_EQ(abstract_regions.size(), 3U);
+        SemanticAbstractRegionTable backed_region_prefix;
+        backed_region_prefix.push_back(SemanticAbstractRegion{
+            0U, SemanticAbstractRegionKind::unknown_external, "psm-region-sha256-v1-backed-prefix",
+            std::nullopt, std::nullopt, 0U, true});
+        SemanticAbstractRegionTable backed_region_batch;
+        backed_region_batch.push_back(tls_region);
+        backed_region_prefix.append_from(backed_region_batch);
+        ASSERT_EQ(backed_region_prefix.size(), 2U);
+        EXPECT_EQ(backed_region_prefix.view(1U).address_space, "tls");
+        EXPECT_EQ(backed_region_prefix[1U], tls_region);
+        EXPECT_TRUE(backed_region_batch.empty());
+        EXPECT_TRUE(frontiers.is_paged_backed());
+        EXPECT_EQ(frontiers.get(0U), frontier_fact)
+            << "Page-backed frontier reads own their diagnostic strings instead of exposing evictable views.";
+        EXPECT_EQ(frontiers.occurrence_at(0U), frontier_fact.occurrence);
+        EXPECT_EQ(frontiers.get(0U), frontier_fact);
+        EXPECT_TRUE(std::ranges::any_of(frontiers, [&](const SemanticFrontier& frontier) {
+            return frontier.reason == frontier_fact.reason && frontier.bit_range == frontier_fact.bit_range;
+        }));
+        auto detached_frontiers = frontiers;
+        detached_frontiers.push_back(SemanticFrontier{"resume_budget", std::nullopt, std::nullopt,
+                                                      "A second bounded resume is still pending.",
+                                                      std::numeric_limits<std::uint32_t>::max(), std::nullopt});
+        EXPECT_FALSE(detached_frontiers.is_backed());
+        EXPECT_TRUE(frontiers.is_backed());
+        ASSERT_EQ(detached_frontiers.size(), 2U);
+        EXPECT_EQ(detached_frontiers.back().reason, "resume_budget");
+        EXPECT_EQ(frontiers.size(), 1U);
+        SemanticFrontierTable frontier_prefix;
+        frontier_prefix.push_back(SemanticFrontier{"prefix", 4U, std::nullopt, "before batch",
+                                                   std::numeric_limits<std::uint32_t>::max(), std::nullopt});
+        SemanticFrontierTable frontier_batch;
+        frontier_batch.push_back(frontier_fact);
+        frontier_prefix.append_from(frontier_batch);
+        ASSERT_EQ(frontier_prefix.size(), 2U);
+        EXPECT_EQ(frontier_prefix[0U].reason, "prefix");
+        EXPECT_EQ(frontier_prefix[1U], frontier_fact)
+            << "Appending a decoded batch rebases reason and explanation ranges into the destination arena.";
+        EXPECT_TRUE(frontier_batch.empty());
+        auto indirect_target_view = indirect_call_targets.view(0U);
+        EXPECT_EQ(indirect_target_view.call_occurrence, indirect_target_fact.call_occurrence);
+        EXPECT_TRUE(std::ranges::equal(indirect_target_view.image_read_indexes,
+                                       indirect_target_fact.image_read_indexes));
+        EXPECT_TRUE(std::ranges::equal(indirect_target_view.value_flow_edges,
+                                       indirect_target_fact.value_flow_edges));
+        EXPECT_TRUE(std::ranges::equal(indirect_target_view.candidate_function_indexes,
+                                       indirect_target_fact.candidate_function_indexes));
+        ASSERT_EQ(indirect_target_view.candidate_entries.size(), 3U);
+        EXPECT_EQ(indirect_target_view.candidate_entry_at(0U), indirect_target_fact.candidate_entries[0U]);
+        EXPECT_EQ(indirect_target_view.candidate_entry_at(1U), indirect_target_fact.candidate_entries[1U]);
+        EXPECT_EQ(indirect_target_view.candidate_entry_at(2U), indirect_target_fact.candidate_entries[2U]);
+        EXPECT_TRUE(indirect_target_view.residual_unknown);
+        EXPECT_FALSE(indirect_target_view.expression_resolution_complete);
+        auto copied_indirect_target_view = indirect_target_view;
+        indirect_target_view = {};
+        const auto copied_indirect_target_value = copied_indirect_target_view.to_value();
+        EXPECT_EQ(copied_indirect_target_value.call_occurrence, indirect_target_fact.call_occurrence);
+        EXPECT_EQ(copied_indirect_target_value.image_read_indexes, indirect_target_fact.image_read_indexes);
+        EXPECT_EQ(copied_indirect_target_value.value_flow_edges, indirect_target_fact.value_flow_edges);
+        EXPECT_EQ(copied_indirect_target_value.candidate_function_indexes,
+                  indirect_target_fact.candidate_function_indexes);
+        EXPECT_EQ(copied_indirect_target_value.candidate_entries, indirect_target_fact.candidate_entries);
+        EXPECT_TRUE(copied_indirect_target_value.residual_unknown);
+        EXPECT_FALSE(copied_indirect_target_value.expression_resolution_complete);
+        EXPECT_EQ(indirect_call_targets.get(0U).candidate_entries, indirect_target_fact.candidate_entries);
+        EXPECT_TRUE(std::ranges::any_of(indirect_call_targets, [&](const SemanticIndirectCallTargetFact& target) {
+            return target.call_occurrence == indirect_target_fact.call_occurrence &&
+                   target.candidate_entries == indirect_target_fact.candidate_entries;
+        }));
+        auto copied_indirect_call_targets = indirect_call_targets;
+        auto additional_target = indirect_target_fact;
+        additional_target.call_occurrence = 32U;
+        additional_target.image_read_indexes.clear();
+        additional_target.value_flow_edges.clear();
+        additional_target.candidate_function_indexes = {11U};
+        additional_target.candidate_entries = {indirect_target_fact.candidate_entries.front()};
+        copied_indirect_call_targets.push_back(additional_target);
+        EXPECT_FALSE(copied_indirect_call_targets.is_backed());
+        EXPECT_TRUE(indirect_call_targets.is_backed());
+        ASSERT_EQ(copied_indirect_call_targets.size(), 2U);
+        EXPECT_EQ(copied_indirect_call_targets.back().call_occurrence, 32U);
+        EXPECT_EQ(copied_indirect_call_targets.back().candidate_entries.front(),
+                  indirect_target_fact.candidate_entries.front());
+        EXPECT_EQ(copied_indirect_call_targets.address_space_segment().size(), 2U)
+            << "Copy-on-write must preserve the compact address-space dictionary without duplicating `ram`.";
+        SemanticIndirectCallTargetFactTable indirect_target_prefix;
+        auto prefix_target = indirect_target_fact;
+        prefix_target.call_occurrence = 29U;
+        prefix_target.candidate_entries = {indirect_target_fact.candidate_entries[0U]};
+        indirect_target_prefix.push_back(prefix_target);
+        SemanticIndirectCallTargetFactTable indirect_target_batch;
+        auto batch_target = indirect_target_fact;
+        batch_target.call_occurrence = 30U;
+        batch_target.candidate_entries = {
+            indirect_target_fact.candidate_entries[1U],
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"code"}}, 0x600000U}};
+        indirect_target_batch.push_back(batch_target);
+        indirect_target_prefix.append_from(indirect_target_batch);
+        ASSERT_EQ(indirect_target_prefix.size(), 2U);
+        EXPECT_EQ(indirect_target_prefix[0U].call_occurrence, 29U);
+        EXPECT_EQ(indirect_target_prefix[1U].call_occurrence, 30U);
+        EXPECT_EQ(indirect_target_prefix[1U].candidate_entries[0U],
+                  indirect_target_fact.candidate_entries[1U]);
+        EXPECT_EQ(indirect_target_prefix[1U].candidate_entries[1U],
+                  (recode::core::Address{recode::core::AddressSpaceId{std::string{"code"}}, 0x600000U}));
+        EXPECT_EQ(indirect_target_prefix.address_space_segment().size(), 2U)
+            << "Appending decoded target bundles rebases row ranges and merges duplicate address-space names.";
+        EXPECT_TRUE(indirect_target_batch.empty());
+        const auto machine_read_view = machine_data_reads.view(0U);
+        EXPECT_TRUE(machine_read_view.payload_owner)
+            << "Page-backed address-space and digest strings must own only this selected row's text.";
+        EXPECT_EQ(machine_read_view.address_space, "ram");
+        EXPECT_EQ(machine_read_view.address_offset, machine_data_read.address.offset);
+        EXPECT_EQ(machine_read_view.image_content_id, *machine_data_read.image_content_id);
+        EXPECT_TRUE(machine_read_view.has_image_content);
+        EXPECT_EQ(machine_data_reads.load_occurrence_at(0U), 27U);
+        EXPECT_EQ(machine_data_reads[0U], machine_data_read);
+        EXPECT_TRUE(std::ranges::any_of(machine_data_reads, [&](const SemanticMachineDataReadFact& read) {
+            return read.load_occurrence == 27U && read.address == machine_data_read.address &&
+                   read.image_content_id == machine_data_read.image_content_id;
+        }));
+        EXPECT_EQ(machine_read_view.address_space, "ram");
+        EXPECT_EQ(machine_read_view.image_content_id, *machine_data_read.image_content_id)
+            << "Subsequent table reads must not invalidate text copied out before shared-cache eviction.";
+        auto detached_machine_data_reads = machine_data_reads;
+        auto additional_image_read = machine_data_read;
+        additional_image_read.load_occurrence = 28U;
+        additional_image_read.address.offset += 8U;
+        detached_machine_data_reads.push_back(additional_image_read);
+        EXPECT_FALSE(detached_machine_data_reads.is_backed());
+        EXPECT_TRUE(machine_data_reads.is_backed());
+        ASSERT_EQ(detached_machine_data_reads.size(), 2U);
+        EXPECT_EQ(detached_machine_data_reads.back().load_occurrence, 28U);
+        EXPECT_EQ(machine_data_reads.size(), 1U);
+        SemanticMachineDataReadFactTable machine_data_prefix;
+        auto prefix_read = machine_data_read;
+        prefix_read.load_occurrence = 24U;
+        prefix_read.address.space = recode::core::AddressSpaceId{std::string{"code"}};
+        prefix_read.image_content_id.reset();
+        machine_data_prefix.push_back(prefix_read);
+        SemanticMachineDataReadFactTable machine_data_batch;
+        machine_data_batch.push_back(machine_data_read);
+        machine_data_prefix.append_from(machine_data_batch);
+        ASSERT_EQ(machine_data_prefix.size(), 2U);
+        EXPECT_EQ(machine_data_prefix[0U], prefix_read);
+        EXPECT_EQ(machine_data_prefix[1U], machine_data_read)
+            << "Appending a decoded batch must rebase both address-space and digest ranges.";
+        EXPECT_TRUE(machine_data_batch.empty())
+            << "A resident decoded batch transfers its rows after the destination has rebased its text ranges.";
+        EXPECT_EQ(node_index.view(0U).canonical_identity, "value:entry:24");
+        EXPECT_EQ(node_index.view(1U).stable_anchor, "node-digest-b");
+        auto detached_node_index = node_index;
+        auto changed_identity = detached_node_index.view(0U).to_value();
+        changed_identity.canonical_identity += ":edited";
+        detached_node_index.replace(0U, std::move(changed_identity));
+        EXPECT_FALSE(detached_node_index.is_backed());
+        EXPECT_TRUE(node_index.is_backed());
+        EXPECT_EQ(node_index.view(0U).canonical_identity, "value:entry:24");
         ASSERT_EQ(type_evidence.size(), 2U);
         ASSERT_EQ(use_observations.size(), 1U);
         ASSERT_EQ(exact_value_groups.size(), 1U);
@@ -7326,25 +8748,112 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         ASSERT_EQ(points_to_support_occurrences.size(), 2U);
         ASSERT_EQ(escape_facts.size(), 1U);
         ASSERT_EQ(pending_dependencies.size(), 1U);
-        EXPECT_EQ(type_evidence[0U].provenance_occurrence, 9U);
-        EXPECT_EQ(type_evidence[0U].bound_kind, SemanticTypeBoundKind::lower_alternative);
-        EXPECT_EQ(type_evidence[1U].provenance_occurrence, 12U);
-        EXPECT_EQ(type_evidence[1U].bound_kind, SemanticTypeBoundKind::upper_requirement);
-        EXPECT_EQ(use_observations[0U], operation_role);
-        EXPECT_EQ(exact_value_groups[0U], (SemanticExactValueGroupRow{1U, 0U, 2U}));
-        EXPECT_EQ(exact_value_group_members[0U], 4U);
-        EXPECT_EQ(exact_value_group_members[1U], 9U);
-        EXPECT_EQ(semantic_domains[0U], (SemanticDomainRow{0U, 0U, 2U, 0U, 2U}));
-        EXPECT_EQ(semantic_domain_members[0U], 4U);
-        EXPECT_EQ(semantic_domain_members[1U], 9U);
-        EXPECT_EQ(semantic_domain_rules[0U], SemanticDomainRuleKind::copy_same_width_bits);
-        EXPECT_EQ(semantic_domain_rules[1U], SemanticDomainRuleKind::integer_constant_quantity_update);
-        EXPECT_EQ(points_to_facts[0U], points_to_fact);
-        EXPECT_EQ(points_to_support_occurrences[0U], 4U);
-        EXPECT_EQ(points_to_support_occurrences[1U], 9U);
-        EXPECT_EQ(escape_facts[0U], escape_fact);
-        EXPECT_EQ(pending_dependencies[0U], pending_cursor);
+        const auto lower_and_upper_first = type_evidence.read(0U);
+        const auto lower_and_upper_second = type_evidence.read(1U);
+        ASSERT_TRUE(lower_and_upper_first) << lower_and_upper_first.error().message;
+        ASSERT_TRUE(lower_and_upper_second) << lower_and_upper_second.error().message;
+        EXPECT_EQ(lower_and_upper_first->provenance_occurrence, 9U);
+        EXPECT_EQ(lower_and_upper_first->bound_kind, SemanticTypeBoundKind::lower_alternative);
+        EXPECT_EQ(lower_and_upper_second->provenance_occurrence, 12U);
+        EXPECT_EQ(lower_and_upper_second->bound_kind, SemanticTypeBoundKind::upper_requirement);
+        const auto page_stats = type_evidence.page_store_statistics();
+        ASSERT_TRUE(page_stats.has_value());
+        EXPECT_EQ(page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(page_stats->resident_pages, 1U);
+        EXPECT_LE(page_stats->peak_resident_pages, 1U);
+        EXPECT_GE(page_stats->page_loads, 2U);
+        EXPECT_GT(page_stats->page_evictions, 0U);
+        ASSERT_TRUE(use_observations.is_paged_backed());
+        const auto paged_use_observation = use_observations.read(0U);
+        ASSERT_TRUE(paged_use_observation) << paged_use_observation.error().message;
+        EXPECT_EQ(*paged_use_observation, operation_role);
+        const auto exact_group_row = exact_value_groups.read(0U);
+        ASSERT_TRUE(exact_group_row) << exact_group_row.error().message;
+        EXPECT_EQ(*exact_group_row, (SemanticExactValueGroupRow{1U, 0U, 2U}));
+        const auto exact_group_members = exact_value_group_members.read_range_view(0U, 2U);
+        ASSERT_EQ(exact_group_members.size(), 2U);
+        EXPECT_EQ(exact_group_members[0U], 4U);
+        EXPECT_EQ(exact_group_members[1U], 9U);
+        const auto semantic_domain_row = semantic_domains.read(0U);
+        ASSERT_TRUE(semantic_domain_row) << semantic_domain_row.error().message;
+        EXPECT_EQ(*semantic_domain_row, (SemanticDomainRow{0U, 0U, 2U, 0U, 2U}));
+        const auto semantic_domain_member_rows = semantic_domain_members.read_range_view(0U, 2U);
+        ASSERT_EQ(semantic_domain_member_rows.size(), 2U);
+        EXPECT_EQ(semantic_domain_member_rows[0U], 4U);
+        EXPECT_EQ(semantic_domain_member_rows[1U], 9U);
+        const auto semantic_domain_rule_rows = semantic_domain_rules.read_range_view(0U, 2U);
+        ASSERT_EQ(semantic_domain_rule_rows.size(), 2U);
+        EXPECT_EQ(semantic_domain_rule_rows[0U], SemanticDomainRuleKind::copy_same_width_bits);
+        EXPECT_EQ(semantic_domain_rule_rows[1U], SemanticDomainRuleKind::integer_constant_quantity_update);
+        ASSERT_TRUE(points_to_facts.is_paged_backed());
+        const auto paged_points_to_fact = points_to_facts.read(0U);
+        ASSERT_TRUE(paged_points_to_fact) << paged_points_to_fact.error().message;
+        EXPECT_EQ(*paged_points_to_fact, points_to_fact);
+        const auto point_support_rows = points_to_support_occurrences.read_range_view(0U, 2U);
+        ASSERT_EQ(point_support_rows.size(), 2U);
+        EXPECT_EQ(point_support_rows[0U], 4U);
+        EXPECT_EQ(point_support_rows[1U], 9U);
+        const auto reread_pending_cursor = pending_dependencies.read(0U);
+        ASSERT_TRUE(reread_pending_cursor) << reread_pending_cursor.error().message;
+        EXPECT_EQ(*reread_pending_cursor, pending_cursor);
+        const auto shared_type_page_stats = type_evidence.page_store_statistics();
+        const auto shared_use_page_stats = use_observations.page_store_statistics();
+        const auto shared_cursor_page_stats = pending_dependencies.page_store_statistics();
+        const auto shared_points_to_page_stats = points_to_facts.page_store_statistics();
+        const auto shared_escape_page_stats = escape_facts.page_store_statistics();
+        ASSERT_TRUE(shared_type_page_stats.has_value());
+        ASSERT_TRUE(shared_use_page_stats.has_value());
+        ASSERT_TRUE(shared_cursor_page_stats.has_value());
+        ASSERT_TRUE(shared_points_to_page_stats.has_value());
+        ASSERT_TRUE(shared_escape_page_stats.has_value());
+        ASSERT_TRUE(relations.row_segment().is_paged_backed());
+        const auto relation_page_stats = relations.row_segment().page_store_statistics();
+        ASSERT_TRUE(relation_page_stats.has_value());
+        EXPECT_EQ(relation_page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(relation_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(relation_page_stats->resident_pages, 1U);
+        ASSERT_TRUE(relations.support_segment().is_paged_backed());
+        ASSERT_TRUE(relations.support_bundle_segment().is_paged_backed());
+        ASSERT_TRUE(relations.support_bundle_occurrence_segment().is_paged_backed());
+        ASSERT_TRUE(relations.text_segment().is_paged_backed());
+        const auto relation_text_page_stats = relations.text_segment().page_store_statistics();
+        ASSERT_TRUE(relation_text_page_stats.has_value());
+        EXPECT_EQ(relation_text_page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(relation_text_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(relation_text_page_stats->resident_pages, 1U);
+        ASSERT_TRUE(fields.row_segment().is_paged_backed());
+        const auto field_row_page_stats = fields.row_segment().page_store_statistics();
+        ASSERT_TRUE(field_row_page_stats.has_value());
+        EXPECT_EQ(field_row_page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(field_row_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(field_row_page_stats->resident_pages, 1U);
+        EXPECT_TRUE(fields.bit_mapping_segment().is_paged_backed());
+        EXPECT_TRUE(fields.address_term_segment().is_paged_backed());
+        ASSERT_TRUE(fields.text_segment().is_paged_backed());
+        const auto field_text_page_stats = fields.text_segment().page_store_statistics();
+        ASSERT_TRUE(field_text_page_stats.has_value());
+        EXPECT_EQ(field_text_page_stats->page_size_bytes, 16U);
+        EXPECT_EQ(field_text_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(field_text_page_stats->resident_pages, 1U);
+        EXPECT_EQ(shared_type_page_stats->page_loads, shared_use_page_stats->page_loads);
+        EXPECT_EQ(shared_type_page_stats->page_loads, shared_cursor_page_stats->page_loads);
+        EXPECT_EQ(shared_type_page_stats->page_loads, shared_points_to_page_stats->page_loads)
+            << "All opted-in canonical fact families must report the same shared cache activity.";
+        EXPECT_EQ(shared_type_page_stats->page_loads, shared_escape_page_stats->page_loads)
+            << "Escape facts use the same bounded cache as the other authoritative rows.";
+        EXPECT_EQ(shared_type_page_stats->page_loads, relation_page_stats->page_loads)
+            << "Canonical semantic relations share the common bounded fact-page cache.";
+        EXPECT_EQ(shared_type_page_stats->page_loads, relation_text_page_stats->page_loads)
+            << "Relation guard, hypothesis, and environment text use the same bounded page cache.";
+        EXPECT_EQ(shared_type_page_stats->page_loads, field_text_page_stats->page_loads)
+            << "Field guard and hypothesis text use the same bounded page cache.";
+        EXPECT_EQ(shared_type_page_stats->resident_pages, shared_use_page_stats->resident_pages);
+        EXPECT_EQ(shared_type_page_stats->resident_pages, shared_cursor_page_stats->resident_pages);
+        EXPECT_EQ(shared_type_page_stats->resident_pages, shared_points_to_page_stats->resident_pages);
+        EXPECT_EQ(shared_type_page_stats->resident_pages, shared_escape_page_stats->resident_pages);
         const auto field_view = fields.view(0U);
+        ASSERT_TRUE(field_view.payload_owner);
         EXPECT_EQ(field_view.owner_group, packed_field.owner_group);
         EXPECT_EQ(field_view.byte_offset, packed_field.byte_offset);
         EXPECT_EQ(field_view.logical_bits, packed_field.logical_bits);
@@ -7354,7 +8863,9 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_EQ(field_view.user_hypothesis_id, packed_field.user_hypothesis_id);
         EXPECT_EQ(field_view.projection_byte_displacement, packed_field.projection_byte_displacement);
         ASSERT_EQ(relations.size(), 2U);
+        ASSERT_TRUE(relations.row_segment().is_paged_backed());
         const auto subobject_view = relations.view(0U);
+        ASSERT_TRUE(subobject_view.payload_owner);
         EXPECT_EQ(subobject_view.kind, subobject_relation.kind);
         EXPECT_EQ(subobject_view.source_occurrence, subobject_relation.source_occurrence);
         EXPECT_EQ(subobject_view.destination_occurrence, subobject_relation.destination_occurrence);
@@ -7369,17 +8880,48 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                                        std::vector<std::uint32_t>{4U, 12U}));
         EXPECT_TRUE(std::ranges::equal(subobject_view.support_bundle(1U),
                                        std::vector<std::uint32_t>{9U, 12U}));
+        EXPECT_TRUE(std::ranges::equal(subobject_view.support_bundle_premises(0U),
+                                       std::vector<std::uint32_t>{4U, 11U}));
+        EXPECT_TRUE(std::ranges::equal(subobject_view.support_bundle_premises(1U),
+                                       std::vector<std::uint32_t>{9U, 11U}));
         EXPECT_EQ(subobject_view.guard, subobject_relation.guard);
         EXPECT_EQ(subobject_view.transformation, subobject_relation.transformation);
         EXPECT_EQ(subobject_view.user_hypothesis_id, subobject_relation.user_hypothesis_id);
         EXPECT_EQ(subobject_view.byte_displacement, subobject_relation.byte_displacement);
         const auto callback_view = relations.view(1U);
+        ASSERT_TRUE(callback_view.payload_owner);
+        EXPECT_EQ(callback_view.guard, callback_relation.guard);
+        EXPECT_EQ(callback_view.user_hypothesis_id, callback_relation.user_hypothesis_id);
         EXPECT_EQ(callback_view.environment_contract_id, callback_relation.environment_contract_id);
         EXPECT_TRUE(std::ranges::equal(callback_view.support_occurrences,
                                        callback_relation.support_occurrences));
         ASSERT_EQ(callback_view.support_bundle_rows.size(), 1U);
         EXPECT_TRUE(std::ranges::equal(callback_view.support_bundle(0U),
                                        std::vector<std::uint32_t>{6U, 13U}));
+        const auto retained_field_view = field_view;
+        const auto retained_subobject_view = subobject_view;
+        const auto evicting_read = type_evidence.read(1U);
+        ASSERT_TRUE(evicting_read) << evicting_read.error().message;
+        EXPECT_EQ(retained_field_view.bit_mappings.front(), packed_field.bit_mappings.front())
+            << "A field view owns its selected bit map even after the shared one-page cache reuses its frame.";
+        EXPECT_EQ(retained_field_view.guard, packed_field.guard)
+            << "A returned field guard remains valid after another family evicts its source text page.";
+        EXPECT_EQ(retained_field_view.user_hypothesis_id, packed_field.user_hypothesis_id)
+            << "A returned field hypothesis remains valid after another family evicts its source text page.";
+        EXPECT_EQ(retained_subobject_view.guard, subobject_relation.guard)
+            << "A returned relation guard remains valid after another family evicts its source text page.";
+        EXPECT_EQ(retained_subobject_view.user_hypothesis_id, subobject_relation.user_hypothesis_id);
+        EXPECT_EQ(retained_subobject_view.environment_contract_id, std::string_view{});
+        EXPECT_EQ(callback_view.guard, callback_relation.guard);
+        EXPECT_EQ(callback_view.user_hypothesis_id, callback_relation.user_hypothesis_id);
+        EXPECT_EQ(callback_view.environment_contract_id, callback_relation.environment_contract_id)
+            << "A returned environment-contract label survives later evictions from the shared page cache.";
+        EXPECT_GT(field_text_page_stats->page_evictions, 0U);
+        EXPECT_GT(relation_text_page_stats->page_evictions, 0U);
+        EXPECT_TRUE(std::ranges::equal(retained_subobject_view.support_bundle(1U),
+                                       std::vector<std::uint32_t>{9U, 12U}));
+        EXPECT_TRUE(std::ranges::equal(retained_subobject_view.support_bundle_premises(1U),
+                                       std::vector<std::uint32_t>{9U, 11U}));
         EXPECT_EQ(memory_state_facts.get(0U), memory_state_fact);
         const auto mapped_context = contexts.get(0U);
         EXPECT_EQ(mapped_context.predicate, context_fact.predicate);
@@ -7417,6 +8959,12 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
         EXPECT_TRUE(std::ranges::equal(copied_relations.view(2U).support_bundle(0U),
                                        std::vector<std::uint32_t>{6U, 13U}));
         EXPECT_EQ(relations.get(1U).destination_occurrence, callback_relation.destination_occurrence);
+        auto guarded_relations = relations;
+        guarded_relations.replace_guard(0U, "detached_relation_guard");
+        EXPECT_FALSE(guarded_relations.is_backed());
+        EXPECT_EQ(guarded_relations.get(0U).guard, "detached_relation_guard");
+        EXPECT_EQ(relations.get(0U).guard, subobject_relation.guard)
+            << "A page-backed relation row edit must detach without changing the immutable source generation.";
 
         auto copied_fields = fields;
         copied_fields.push_back(SemanticFieldObservation{.owner_group = 4U, .guard = "copy"});
@@ -7534,6 +9082,62 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
     EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
             span.attributes, [](const telemetry::Field& field) {
+                const auto* enabled = std::get_if<bool>(&field.value);
+                return field.key == "class_recovery.query_index_spill.page_backed_type_evidence" &&
+                       enabled && *enabled;
+            });
+    })) << "The spill span identifies the canonical type-evidence rows served by bounded file pages.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                const auto* enabled = std::get_if<bool>(&field.value);
+                return field.key == "class_recovery.query_index_spill.page_backed_field_observations" &&
+                       enabled && *enabled;
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_field_numeric_payload_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "The spill span confirms packed-bit and affine field payloads use bounded pages.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                const auto* enabled = std::get_if<bool>(&field.value);
+                return field.key == "class_recovery.query_index_spill.page_backed_relation_facts" &&
+                       enabled && *enabled;
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_relation_proof_payload_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "The spill span confirms relation support and derivation evidence use bounded pages.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                const auto* enabled = std::get_if<bool>(&field.value);
+                return field.key == "class_recovery.query_index_spill.page_backed_points_to_facts" &&
+                       enabled && *enabled;
+            });
+    })) << "The spill span identifies canonical pointer-to-region memberships served by bounded file pages.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                const auto* enabled = std::get_if<bool>(&field.value);
+                return field.key == "class_recovery.query_index_spill.page_backed_escape_facts" &&
+                       enabled && *enabled;
+            });
+    })) << "The spill span identifies canonical region-lifetime escape rows served by bounded file pages.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.maximum_page_cache_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 16;
+            });
+    })) << "The spill span records the strict per-model page payload budget.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
                 return field.key == "class_recovery.query_index_spill.authoritative_use_observation_row_count" &&
                        std::holds_alternative<std::int64_t>(field.value) &&
                        std::get<std::int64_t>(field.value) == 1;
@@ -7556,6 +9160,21 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                        std::get<std::int64_t>(field.value) == 2;
             });
     })) << "The spill span exposes exact-group member handles in the flat arena.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        bool family_is_page_backed{};
+        bool family_bytes_reported{};
+        for (const auto& field : span.attributes) {
+            if (field.key == "class_recovery.query_index_spill.page_backed_value_relation_indexes") {
+                const auto* enabled = std::get_if<bool>(&field.value);
+                family_is_page_backed = enabled && *enabled;
+            } else if (field.key ==
+                       "class_recovery.query_index_spill.page_backed_value_relation_index_bytes") {
+                const auto* bytes = std::get_if<std::int64_t>(&field.value);
+                family_bytes_reported = bytes && *bytes > 0;
+            }
+        }
+        return span.name == "class_recovery.query_index.spill" && family_is_page_backed && family_bytes_reported;
+    })) << "The spill span confirms the exact-value/domain/points-to support family uses bounded pages.";
     EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
             span.attributes, [](const telemetry::Field& field) {
@@ -7608,11 +9227,64 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
     EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
             span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_memory_state_facts" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            });
+    })) << "The spill span confirms that both canonical memory-state segments use the bounded fact-page cache.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_context_rows" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            });
+    })) << "The spill span confirms that canonical context descriptors use the bounded fact-page cache.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_context_row_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) >=
+                           static_cast<std::int64_t>(sizeof(SemanticContextFactRow));
+            });
+    })) << "The spill span reports the compact descriptor bytes served from fact pages.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_context_payloads" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            });
+    })) << "The spill span confirms that every nonempty canonical context payload uses the bounded fact-page cache.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_context_payload_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "The spill span reports the exact mapped bytes in page-backed context payload arenas.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
                 return field.key == "class_recovery.query_index_spill.authoritative_context_fact_row_count" &&
                        std::holds_alternative<std::int64_t>(field.value) &&
                        std::get<std::int64_t>(field.value) == 1;
             });
     })) << "The spill span reports canonical context rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [&](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [&](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_machine_data_read_text_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) ==
+                           static_cast<std::int64_t>(expected_machine_read_text_bytes_for_telemetry);
+            });
+    })) << "The spill span reports bytes for both the machine-read address-space and digest text.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_machine_data_read_text" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            });
+    })) << "The spill span identifies the machine-read string segment served from bounded pages.";
     EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
             span.attributes, [](const telemetry::Field& field) {
@@ -7635,19 +9307,1800 @@ TEST(ClassRecoveryQueryIndexSpillTest, AuthoritativeFieldAndScalarFactsShareTheB
                 return field.key ==
                            "class_recovery.query_index_spill.authoritative_relation_support_bundle_occurrence_count" &&
                        std::holds_alternative<std::int64_t>(field.value) &&
-                       std::get<std::int64_t>(field.value) == 6;
+                       std::get<std::int64_t>(field.value) == 10;
             });
-    })) << "Bundle occurrence storage remains visible as a bounded aggregate metric.";
+    })) << "Combined provenance and premise occurrence storage remains visible as a bounded aggregate metric.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_machine_data_read_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span exposes the number of digest-only static-image read facts.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_machine_data_read_text_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 67;
+            });
+    })) << "The spill span reports interned address-space and digest payload bytes without exposing image data.";
+        EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+                span.attributes, [](const telemetry::Field& field) {
+                    return field.key == "class_recovery.query_index_spill.page_backed_machine_data_read_rows" &&
+                           std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+                }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                    return field.key ==
+                               "class_recovery.query_index_spill.page_backed_machine_data_read_row_bytes" &&
+                           std::holds_alternative<std::int64_t>(field.value) &&
+                           std::get<std::int64_t>(field.value) ==
+                               static_cast<std::int64_t>(sizeof(SemanticMachineDataReadFactRow));
+                }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                    return field.key == "class_recovery.query_index_spill.page_backed_machine_data_read_text" &&
+                           std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+                }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                    return field.key ==
+                               "class_recovery.query_index_spill.page_backed_machine_data_read_text_bytes" &&
+                           std::holds_alternative<std::int64_t>(field.value) &&
+                           std::get<std::int64_t>(field.value) == 67;
+                });
+        })) << "Machine-image read descriptors use the shared bounded fact-page cache.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_frontier_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span exposes the count of canonical unresolved-frontier facts.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_frontier_text_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) ==
+                           static_cast<std::int64_t>(std::string_view{"pointer_alias_budget"}.size() +
+                                                     std::string_view{
+                                                         "Alias propagation stopped at the configured work limit."}
+                                                         .size());
+            });
+    })) << "The spill span reports bounded frontier text bytes without exposing the diagnostic text.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key ==
+                           "class_recovery.query_index_spill.authoritative_indirect_call_target_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 1;
+            });
+    })) << "The spill span exposes compact indirect-call target rows.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_indirect_call_targets" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            });
+    })) << "The spill span confirms target facts and numeric proof payloads use bounded pages.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key ==
+                           "class_recovery.query_index_spill.page_backed_indirect_call_target_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "The spill span reports the bounded numeric target-proof payload size.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key ==
+                           "class_recovery.query_index_spill.authoritative_indirect_call_address_space_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 2;
+            });
+    })) << "Repeated target address spaces are interned once and reported as a bounded dictionary count.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_abstract_region_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 3;
+            });
+    })) << "The spill span exposes the count of canonical abstract-region facts.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key ==
+                           "class_recovery.query_index_spill.authoritative_abstract_region_address_space_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 2;
+            });
+    })) << "Repeated abstract-region address spaces are interned once.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [expected_region_text_bytes_for_telemetry](
+        const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [expected_region_text_bytes_for_telemetry](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_abstract_region_text_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) ==
+                           static_cast<std::int64_t>(expected_region_text_bytes_for_telemetry);
+            });
+    })) << "Abstract-region identity and address-space byte totals are reported without exposing identity strings.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_global_storage_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 2;
+            });
+    })) << "Spill telemetry reports the canonical static-storage row count.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_global_storage_label_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 2;
+            });
+    })) << "Repeated RAM and image labels are interned once and represented by a bounded dictionary count.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [expected_global_storage_payload_bytes_for_telemetry](
+        const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [expected_global_storage_payload_bytes_for_telemetry](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_global_storage_payload_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) ==
+                           static_cast<std::int64_t>(expected_global_storage_payload_bytes_for_telemetry);
+            });
+    })) << "Global-storage telemetry reports variable text bytes without exposing stable identities.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_pending_dependencies" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_pending_dependencies_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) ==
+                           static_cast<std::int64_t>(sizeof(SemanticPendingDependency));
+            });
+    })) << "Spill telemetry reports the cursor-row payload without exposing cursor contents.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                constexpr auto minimum_page_file_bytes =
+                    2U * sizeof(SemanticTypeEvidence) + sizeof(SemanticUseObservation) +
+                    sizeof(SemanticPendingDependency);
+                return field.key == "class_recovery.query_index_spill.page_backed_fact_file_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) >=
+                           static_cast<std::int64_t>(minimum_page_file_bytes);
+            });
+    })) << "One aligned fact file must account for the type, role, and continuation rows together.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                if (field.key != "class_recovery.query_index_spill.page_backed_additional_fact_families" ||
+                    !std::holds_alternative<std::string>(field.value))
+                    return false;
+                return std::get<std::string>(field.value).find("global_storage_identities") != std::string::npos;
+            });
+    })) << "The page-family summary names global-storage identities when their canonical table is supplied.";
 }
 
-/// Verifies public model queries and snapshot round trips are identical with resident and file-backed postings.
-/// The same graph generation feeds both analyzers, while the mapped analyzer is forced to spill every nonempty table.
+/// Verifies escape-only paging is represented by the aggregate backing telemetry category.
+/// @return No value; one escape row is isolated so another paged family cannot mask a missing category.
+TEST(ClassRecoveryQueryIndexSpillTest, EscapeOnlyPageBackingIsReportedAsBoundedFactPages) {
+    telemetry::SpanCaptureScope spans;
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 4096U;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
+    options.page_back_type_evidence = false;
+    options.page_back_use_observations = false;
+    options.page_back_pending_dependencies = false;
+    options.page_back_points_to_facts = false;
+    options.page_back_escape_facts = true;
+    options.page_back_field_observations = false;
+    options.page_back_relation_facts = false;
+    options.page_back_machine_data_read_rows = false;
+    options.page_back_indirect_call_targets = false;
+
+    SemanticModelQueryIndex index;
+    index.escape_facts_by_occurrence.push_back(SemanticOccurrencePosting{4U, 0U});
+    SemanticRowTable<SemanticTypeEvidence> type_evidence;
+    SemanticRowTable<SemanticUseObservation> use_observations;
+    SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+    SemanticRowTable<std::uint32_t> exact_value_group_members;
+    SemanticRowTable<SemanticDomainRow> semantic_domains;
+    SemanticRowTable<std::uint32_t> semantic_domain_members;
+    SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+    SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+    SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+    SemanticRowTable<SemanticEscapeFact> escape_facts;
+    const SemanticEscapeFact expected_escape{
+        3U, 4U, SemanticEscapeSink::global_storage, 8U,
+        std::numeric_limits<std::uint32_t>::max(), SemanticEvidenceStrength::may, true, -16};
+    escape_facts.push_back(expected_escape);
+    SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+    SemanticFieldObservationTable fields;
+    SemanticFieldObservation expected_field;
+    expected_field.owner_group = 3U;
+    expected_field.byte_offset = 4;
+    expected_field.access_width_bytes = 8U;
+    expected_field.bit_mappings.push_back(
+        SemanticBitRangeMapping{SemanticBitRange{0U, 7U}, SemanticBitRange{8U, 15U}});
+    expected_field.address_terms.push_back(SemanticAddressIndexTerm{6U, 4});
+    expected_field.guard = "mapped_field_guard";
+    expected_field.user_hypothesis_id = "mapped_field_hypothesis";
+    fields.push_back(expected_field);
+    SemanticRelationFactTable relation_facts;
+    SemanticRelationFact expected_relation{
+        .kind = SemanticRelationKind::computed_dependency,
+        .source_occurrence = 4U,
+        .destination_occurrence = 8U,
+        .support_occurrences = {4U, 7U},
+        .strength = SemanticEvidenceStrength::must,
+        .support_bundles = {{.occurrences = {4U, 7U}, .rule_id = SemanticRelationRuleId::resolved_subobject,
+                             .rule_version = 1U, .premise_composition = SemanticPremiseComposition::all_of,
+                             .premise_occurrences = {4U}}}};
+    expected_relation.guard = "mapped_relation_guard";
+    expected_relation.user_hypothesis_id = "mapped_relation_hypothesis";
+    expected_relation.environment_contract_id = "mapped_relation_environment";
+    relation_facts.push_back(expected_relation);
+    SemanticMachineDataReadFactTable machine_data_reads;
+    machine_data_reads.push_back(SemanticMachineDataReadFact{
+        9U, recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x401000U},
+        8U, 8U, true, false, GlobalDfgRelocationKind::absolute,
+        SemanticMachineDataReadResolution::absolute_relocation, std::string{"digest:read"}});
+    SemanticIndirectCallTargetFactTable indirect_call_targets;
+    SemanticIndirectCallTargetFact indirect_target;
+    indirect_target.call_occurrence = 12U;
+    indirect_target.image_read_indexes = {0U};
+    indirect_target.value_flow_edges = {
+        {4U, 12U, SemanticIndirectCallFlowKind::target_to_call, SemanticEvidenceStrength::must}};
+    indirect_target.candidate_function_indexes = {2U};
+    indirect_target.candidate_entries = {
+        recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x402000U}};
+    indirect_call_targets.push_back(indirect_target);
+
+    SemanticFunctionManifestTable function_manifests;
+    SemanticFunctionManifest function_manifest;
+    function_manifest.function = recode::core::FunctionKey{
+        recode::core::EntityId{"spill-test"},
+        recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x401000U}};
+    function_manifest.function_anchor = "manifest-anchor-spill-test";
+    function_manifest.function_anchor_material = "manifest-anchor-material-spill-test";
+    function_manifest.function_content_id = "function-content-spill-test";
+    function_manifest.source_body_manifest_id = "source-body-spill-test";
+    auto manifest_abi_profile = std::make_shared<recode::core::AbiCallingConventionProfile>();
+    manifest_abi_profile->id = "spill-test-abi-profile";
+    function_manifest.calling_convention_profile = manifest_abi_profile;
+    function_manifests.push_back(function_manifest);
+    const auto manifest_profile_index_bytes = function_manifests.profile_interning_index_bytes();
+    ASSERT_GT(manifest_profile_index_bytes, 0U);
+
+    const auto spilled = spill_semantic_model_tables(
+        index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+        semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+        points_to_support_occurrences, escape_facts, pending_dependencies, options, {}, &fields, &relation_facts,
+        nullptr, nullptr, nullptr, &machine_data_reads, nullptr, &indirect_call_targets,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &function_manifests);
+    ASSERT_TRUE(spilled) << spilled.error().message;
+    ASSERT_TRUE(escape_facts.is_paged_backed());
+    ASSERT_TRUE(relation_facts.is_backed());
+    EXPECT_FALSE(relation_facts.row_segment().is_paged_backed());
+    EXPECT_FALSE(relation_facts.support_segment().is_paged_backed());
+    EXPECT_FALSE(relation_facts.support_bundle_segment().is_paged_backed());
+    EXPECT_FALSE(relation_facts.support_bundle_occurrence_segment().is_paged_backed());
+    EXPECT_FALSE(relation_facts.text_segment().is_paged_backed());
+    const auto mapped_relation = relation_facts.get(0U);
+    EXPECT_EQ(mapped_relation.source_occurrence, expected_relation.source_occurrence);
+    EXPECT_EQ(mapped_relation.guard, expected_relation.guard);
+    EXPECT_EQ(mapped_relation.user_hypothesis_id, expected_relation.user_hypothesis_id);
+    EXPECT_EQ(mapped_relation.environment_contract_id, expected_relation.environment_contract_id);
+    EXPECT_EQ(mapped_relation.support_occurrences, expected_relation.support_occurrences);
+    ASSERT_EQ(mapped_relation.support_bundles.size(), 1U);
+    EXPECT_EQ(mapped_relation.support_bundles.front(), expected_relation.support_bundles.front());
+    ASSERT_TRUE(fields.is_backed());
+    EXPECT_FALSE(fields.row_segment().is_paged_backed());
+    EXPECT_FALSE(fields.bit_mapping_segment().is_paged_backed());
+    EXPECT_FALSE(fields.address_term_segment().is_paged_backed());
+    EXPECT_FALSE(fields.text_segment().is_paged_backed());
+    const auto mapped_field = fields.get(0U);
+    EXPECT_EQ(mapped_field.guard, expected_field.guard);
+    EXPECT_EQ(mapped_field.user_hypothesis_id, expected_field.user_hypothesis_id);
+    ASSERT_EQ(mapped_field.bit_mappings.size(), 1U);
+    EXPECT_EQ(mapped_field.bit_mappings.front(), expected_field.bit_mappings.front());
+    ASSERT_EQ(mapped_field.address_terms.size(), 1U);
+    EXPECT_EQ(mapped_field.address_terms.front().index_occurrence,
+              expected_field.address_terms.front().index_occurrence);
+    EXPECT_EQ(mapped_field.address_terms.front().stride_bytes,
+              expected_field.address_terms.front().stride_bytes);
+    const auto actual_escape = escape_facts.read(0U);
+    ASSERT_TRUE(actual_escape) << actual_escape.error().message;
+    EXPECT_EQ(*actual_escape, expected_escape);
+    EXPECT_TRUE(machine_data_reads.is_backed());
+    EXPECT_TRUE(machine_data_reads.row_segment().is_backed());
+    EXPECT_FALSE(machine_data_reads.row_segment().is_paged_backed());
+    EXPECT_TRUE(machine_data_reads.text_segment().is_backed());
+    EXPECT_FALSE(machine_data_reads.text_segment().is_paged_backed());
+    EXPECT_FALSE(machine_data_reads.is_paged_backed());
+    const auto mapped_machine_read_view = machine_data_reads.view(0U);
+    EXPECT_FALSE(mapped_machine_read_view.payload_owner);
+    EXPECT_EQ(mapped_machine_read_view.address_space, "ram");
+    EXPECT_EQ(mapped_machine_read_view.image_content_id, "digest:read");
+    EXPECT_EQ(machine_data_reads[0U].address.offset, 0x401000U)
+        << "Disabling machine-image read paging retains the same readable mapped row and text.";
+    EXPECT_TRUE(indirect_call_targets.is_backed());
+    EXPECT_TRUE(indirect_call_targets.row_segment().is_backed());
+    EXPECT_FALSE(indirect_call_targets.row_segment().is_paged_backed());
+    EXPECT_FALSE(indirect_call_targets.image_read_index_segment().is_paged_backed());
+    EXPECT_FALSE(indirect_call_targets.value_flow_edge_segment().is_paged_backed());
+    EXPECT_FALSE(indirect_call_targets.candidate_function_segment().is_paged_backed());
+    EXPECT_FALSE(indirect_call_targets.candidate_entry_segment().is_paged_backed());
+    EXPECT_FALSE(indirect_call_targets.address_space_segment().is_paged_backed());
+    EXPECT_FALSE(indirect_call_targets.text_segment().is_paged_backed());
+    EXPECT_EQ(indirect_call_targets.get(0U).candidate_entries, indirect_target.candidate_entries)
+        << "Opting out of target proof paging preserves the same compatibility fact.";
+    ASSERT_TRUE(function_manifests.is_backed());
+    ASSERT_TRUE(function_manifests.is_paged_backed());
+    ASSERT_EQ(function_manifests.size(), 1U);
+    EXPECT_EQ(function_manifests.get(0U), function_manifest)
+        << "Function identity, source digests, and optional manifest fields survive bounded row/text paging.";
+    EXPECT_EQ(function_manifests.profile_interning_index_bytes(), 0U)
+        << "The spill/finalization boundary must release the profile pointer map after rows have stable ordinals.";
+    EXPECT_EQ(function_manifests.get(0U).calling_convention_profile, function_manifest.calling_convention_profile)
+        << "Releasing the build-only directory must retain the authoritative ABI profile payload.";
+
+    const auto spill_span = std::ranges::find(spans.spans(), "class_recovery.query_index.spill",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(spill_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        if (attribute.key != "class_recovery.query_index_spill.backing")
+            return false;
+        const auto* value = std::get_if<std::string>(&attribute.value);
+        return value && *value == "primary_mapping_plus_bounded_fact_pages";
+    })) << "The aggregate backing category must include the escape-only page store.";
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_field_observations" &&
+               std::holds_alternative<bool>(attribute.value) && !std::get<bool>(attribute.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_field_numeric_payload_bytes" &&
+               std::holds_alternative<std::int64_t>(attribute.value) && std::get<std::int64_t>(attribute.value) == 0;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_function_manifests" &&
+               std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [&](const telemetry::Field& attribute) {
+        return attribute.key ==
+                   "class_recovery.query_index_spill.function_manifest_profile_index_bytes_released" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) ==
+                   static_cast<std::int64_t>(manifest_profile_index_bytes);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_additional_fact_families" &&
+               std::holds_alternative<std::string>(attribute.value) &&
+               std::get<std::string>(attribute.value).find("function_manifests") != std::string::npos;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_relation_facts" &&
+               std::holds_alternative<bool>(attribute.value) && !std::get<bool>(attribute.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_relation_proof_payload_bytes" &&
+               std::holds_alternative<std::int64_t>(attribute.value) && std::get<std::int64_t>(attribute.value) == 0;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_machine_data_read_rows" &&
+               std::holds_alternative<bool>(attribute.value) && !std::get<bool>(attribute.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key ==
+                   "class_recovery.query_index_spill.page_backed_machine_data_read_row_bytes" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 0;
+    })) << "The page-byte metric stays zero when the machine-read descriptor family is opted out.";
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_machine_data_read_text" &&
+               std::holds_alternative<bool>(attribute.value) && !std::get<bool>(attribute.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key ==
+                   "class_recovery.query_index_spill.page_backed_machine_data_read_text_bytes" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 0;
+    })) << "The page-byte metric stays zero when machine-read text uses only the primary mapping.";
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.query_index_spill.page_backed_indirect_call_targets" &&
+               std::holds_alternative<bool>(attribute.value) && !std::get<bool>(attribute.value);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spill_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key ==
+                   "class_recovery.query_index_spill.page_backed_indirect_call_target_bytes" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 0;
+    })) << "The target proof byte metric stays zero when that family uses only the primary mapping.";
+}
+
+/// Verifies symbolic call-input ports use the bounded page cache and preserve their exact storage ranges.
+/// @return No value; page eviction and an explicit mapped-storage opt-out preserve identical port facts.
+TEST(ClassRecoveryQueryIndexSpillTest, ImplicitEntryPortsUseBoundedFactPages) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::size_t page_size_bytes = 64U;
+    constexpr std::size_t port_count = 8U;
+
+    const auto spill_ports = [](SemanticRowTable<SemanticImplicitEntryPortFact>& ports,
+                                const SemanticQueryIndexSpillOptions& options) {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        return spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &ports);
+    };
+
+    SemanticRowTable<SemanticImplicitEntryPortFact> page_backed_ports;
+    for (std::uint32_t index = 0U; index < port_count; ++index) {
+        page_backed_ports.push_back(SemanticImplicitEntryPortFact{
+            index, 0U, 0x08U + static_cast<std::uint64_t>(index) * 8U, 8U});
+    }
+    SemanticQueryIndexSpillOptions paged_options;
+    paged_options.maximum_resident_bytes = 0U;
+    paged_options.maximum_spill_bytes = 4096U;
+    paged_options.page_size_bytes = page_size_bytes;
+    paged_options.maximum_page_cache_bytes = page_size_bytes;
+
+    const auto paged = spill_ports(page_backed_ports, paged_options);
+    ASSERT_TRUE(paged) << paged.error().message;
+    ASSERT_TRUE(page_backed_ports.is_paged_backed());
+    EXPECT_EQ(page_backed_ports.capacity(), 0U)
+        << "Page backing must release the source vector's ordinary heap capacity.";
+    EXPECT_EQ(page_backed_ports.backed_bytes(), port_count * sizeof(SemanticImplicitEntryPortFact));
+
+    const auto first = page_backed_ports.read(0U);
+    ASSERT_TRUE(first) << first.error().message;
+    EXPECT_EQ(*first, (SemanticImplicitEntryPortFact{0U, 0U, 0x08U, 8U}));
+    const auto last = page_backed_ports.read(port_count - 1U);
+    ASSERT_TRUE(last) << last.error().message;
+    EXPECT_EQ(*last, (SemanticImplicitEntryPortFact{7U, 0U, 0x40U, 8U}));
+    const auto first_after_eviction = page_backed_ports.read(0U);
+    ASSERT_TRUE(first_after_eviction) << first_after_eviction.error().message;
+    EXPECT_EQ(*first_after_eviction, *first)
+        << "A symbolic source must retain its exact register slice after page eviction and reload.";
+    const auto page_statistics = page_backed_ports.page_store_statistics();
+    ASSERT_TRUE(page_statistics);
+    EXPECT_GT(page_statistics->page_evictions, 0U);
+    EXPECT_GT(page_statistics->page_loads, 0U);
+
+    SemanticRowTable<SemanticImplicitEntryPortFact> mapped_ports;
+    mapped_ports.push_back(SemanticImplicitEntryPortFact{5U, 2U, 0x28U, 4U});
+    auto mapped_options = paged_options;
+    mapped_options.page_back_implicit_entry_ports = false;
+    const auto mapped = spill_ports(mapped_ports, mapped_options);
+    ASSERT_TRUE(mapped) << mapped.error().message;
+    EXPECT_TRUE(mapped_ports.is_backed());
+    EXPECT_FALSE(mapped_ports.is_paged_backed());
+    const auto mapped_port = mapped_ports.read(0U);
+    ASSERT_TRUE(mapped_port) << mapped_port.error().message;
+    EXPECT_EQ(*mapped_port, (SemanticImplicitEntryPortFact{5U, 2U, 0x28U, 4U}));
+
+    const auto captured_spans = spans.spans();
+    const auto page_span = std::ranges::find_if(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   const auto* families = std::get_if<std::string>(&attribute.value);
+                   return attribute.key == "class_recovery.query_index_spill.page_backed_additional_fact_families" &&
+                          families && families->find("implicit_entry_ports") != std::string::npos;
+               });
+    });
+    ASSERT_NE(page_span, captured_spans.end());
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   const auto* families = std::get_if<std::string>(&attribute.value);
+                   return attribute.key == "class_recovery.query_index_spill.page_backed_additional_fact_families" &&
+                          families && families->find("implicit_entry_ports") == std::string::npos;
+               });
+    })) << "The explicit primary-mapping opt-out must be reflected in the bounded family summary.";
+}
+
+/// Verifies process-wide page pressure evicts unpinned frames across live semantic spill providers.
+/// @return No value; a later provider must evict and reload an earlier provider's row.
+TEST(ClassRecoveryQueryIndexSpillTest, ReclaimsPageFramesAcrossLiveProviders) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::size_t page_size_bytes = 16U * 1024U * 1024U;
+    constexpr std::size_t fact_page_copy_chunk_bytes = 1024U * 1024U;
+    constexpr std::size_t provider_count = 5U;
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-cross-provider-page-cache-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto rows_per_provider =
+        (page_size_bytes + sizeof(SemanticTypeEvidence) - 1U) / sizeof(SemanticTypeEvidence);
+    {
+        std::array<SemanticRowTable<SemanticTypeEvidence>, provider_count> evidence_tables;
+        for (std::size_t provider_index = 0U; provider_index < provider_count; ++provider_index) {
+            SemanticQueryIndexSpillOptions options;
+            options.maximum_resident_bytes = 0U;
+            options.maximum_spill_bytes = 32U * 1024U * 1024U;
+            options.temporary_directory = temporary_directory;
+            options.page_back_type_evidence = true;
+            options.page_size_bytes = page_size_bytes;
+            options.maximum_page_cache_bytes = page_size_bytes;
+
+            SemanticModelQueryIndex index;
+            index.type_evidence_by_occurrence.push_back(
+                SemanticOccurrencePosting{static_cast<std::uint32_t>(provider_index), 0U});
+            SemanticRowTable<SemanticTypeEvidence> evidence;
+            evidence.reserve(rows_per_provider);
+            for (std::size_t row_index = 0U; row_index < rows_per_provider; ++row_index) {
+                evidence.push_back(SemanticTypeEvidence{
+                    static_cast<std::uint32_t>(provider_index), SemanticTypeKind::integer, 32U,
+                    static_cast<std::uint32_t>(row_index), SemanticEvidenceStrength::must,
+                    std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+            }
+
+            SemanticRowTable<SemanticUseObservation> use_observations;
+            SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+            SemanticRowTable<std::uint32_t> exact_value_group_members;
+            SemanticRowTable<SemanticDomainRow> semantic_domains;
+            SemanticRowTable<std::uint32_t> semantic_domain_members;
+            SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+            SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+            SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+            SemanticRowTable<SemanticEscapeFact> escape_facts;
+            SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+            const auto spilled = spill_semantic_model_tables(
+                index, evidence, use_observations, exact_value_groups, exact_value_group_members,
+                semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+                points_to_support_occurrences, escape_facts, pending_dependencies, options);
+            ASSERT_TRUE(spilled) << spilled.error().message;
+            ASSERT_TRUE(evidence.is_paged_backed());
+            ASSERT_GE(evidence.backed_bytes(), page_size_bytes);
+            const auto before_read = evidence.page_store_statistics();
+            ASSERT_TRUE(before_read.has_value());
+            ASSERT_EQ(before_read->maximum_resident_pages, 1U);
+
+            evidence_tables[provider_index] = std::move(evidence);
+            const auto first_row = evidence_tables[provider_index].read(0U);
+            ASSERT_TRUE(first_row) << first_row.error().message;
+            EXPECT_EQ(first_row->subject_occurrence, static_cast<std::uint32_t>(provider_index));
+            EXPECT_EQ(first_row->provenance_occurrence, 0U);
+
+            // Read a row that straddles or follows the first streamed-write boundary. The provenance ordinal varies
+            // per row so this catches an offset error that a first-row-only check would miss.
+            const auto row_after_copy_chunk_boundary = fact_page_copy_chunk_bytes / sizeof(SemanticTypeEvidence);
+            ASSERT_LT(row_after_copy_chunk_boundary, rows_per_provider);
+            const auto boundary_row = evidence_tables[provider_index].read(row_after_copy_chunk_boundary);
+            ASSERT_TRUE(boundary_row) << boundary_row.error().message;
+            EXPECT_EQ(boundary_row->subject_occurrence, static_cast<std::uint32_t>(provider_index));
+            EXPECT_EQ(boundary_row->provenance_occurrence,
+                      static_cast<std::uint32_t>(row_after_copy_chunk_boundary));
+        }
+
+        std::size_t resident_frames{};
+        std::size_t observed_evictions{};
+        for (const auto& evidence : evidence_tables) {
+            const auto statistics = evidence.page_store_statistics();
+            ASSERT_TRUE(statistics.has_value());
+            resident_frames += statistics->resident_pages;
+            observed_evictions += static_cast<std::size_t>(statistics->page_evictions);
+        }
+        EXPECT_EQ(resident_frames, 4U)
+            << "The 64 MiB process cap retains four 16 MiB pages; admitting the fifth must evict another provider.";
+        EXPECT_GE(observed_evictions, 1U);
+
+        const auto final_row_index = rows_per_provider - 1U;
+        const auto final_row = evidence_tables.back().read(final_row_index);
+        ASSERT_TRUE(final_row) << final_row.error().message;
+        EXPECT_EQ(final_row->subject_occurrence, static_cast<std::uint32_t>(provider_count - 1U));
+        EXPECT_EQ(final_row->provenance_occurrence, static_cast<std::uint32_t>(final_row_index));
+
+        const auto reloaded_row = evidence_tables.front().read(0U);
+        ASSERT_TRUE(reloaded_row) << reloaded_row.error().message;
+        EXPECT_EQ(reloaded_row->subject_occurrence, 0U)
+            << "An evicted provider must reload the same authoritative fact from its temporary spill file.";
+        std::size_t total_evictions_after_reload{};
+        for (const auto& evidence : evidence_tables) {
+            const auto statistics = evidence.page_store_statistics();
+            ASSERT_TRUE(statistics.has_value());
+            total_evictions_after_reload += static_cast<std::size_t>(statistics->page_evictions);
+        }
+        EXPECT_GE(total_evictions_after_reload, 2U);
+    }
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [page_size_bytes](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.query_index.spill.fact_page_file_copy")
+            return false;
+        const auto copied_bytes = std::ranges::find(
+            span.attributes, "class_recovery.query_index_spill.fact_page_file.copied_bytes",
+            &telemetry::Field::key);
+        return copied_bytes != span.attributes.end() &&
+               std::holds_alternative<std::int64_t>(copied_bytes->value) &&
+               std::get<std::int64_t>(copied_bytes->value) >= static_cast<std::int64_t>(page_size_bytes);
+    })) << "The multi-chunk fact-file test must copy at least 16 MiB through the bounded writer.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.cross_provider_page_eviction_enabled" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            });
+    })) << "Spill spans must expose the process-wide page-reclamation policy.";
+
+    std::error_code filesystem_error;
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, filesystem_error))
+        << "Destroying every table must close all registered providers and remove their spill files.";
+    EXPECT_FALSE(filesystem_error);
+    std::filesystem::remove(temporary_directory, filesystem_error);
+    EXPECT_FALSE(filesystem_error);
+}
+
+/// Verifies durable CFG-edge identities, semantic tags, observed-layout shapes, candidate object groups, exact source
+/// ranges, and ABI virtual-table metadata use compact rows, atomic spill, and copy-on-write. These are authoritative
+/// facts, while query postings only accelerate lookup.
+TEST(ClassRecoveryQueryIndexSpillTest, FrontierRowsAndReasonsUseBoundedPageCache) {
+    telemetry::SpanCaptureScope spans;
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-frontier-page-spill-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 4096U;
+    options.temporary_directory = temporary_directory;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
+    options.page_back_type_evidence = false;
+    options.page_back_use_observations = false;
+    options.page_back_pending_dependencies = false;
+    options.page_back_points_to_facts = false;
+    options.page_back_value_relation_indexes = false;
+    options.page_back_escape_facts = false;
+    options.page_back_field_observations = false;
+    options.page_back_relation_facts = false;
+    options.page_back_node_identities = false;
+    options.page_back_memory_state_facts = false;
+    options.page_back_context_rows = false;
+    options.page_back_context_payloads = false;
+    options.page_back_machine_data_read_rows = false;
+    options.page_back_frontiers = true;
+    options.page_back_indirect_call_targets = false;
+
+    std::vector<SemanticFrontier> expected_frontiers;
+    {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticFrontierTable frontiers;
+        for (std::uint32_t index_value = 0U; index_value < 4U; ++index_value) {
+            SemanticFrontier fact{
+                "unresolved_route_" + std::to_string(index_value),
+                index_value == 0U ? std::optional<std::uint32_t>{0U}
+                                  : std::optional<std::uint32_t>{index_value * 3U},
+                index_value == 1U ? std::optional<std::uint32_t>{0U} : std::nullopt,
+                "The analyzer retained this route as an open alternative after bounded call and guard resolution. " +
+                    std::string(52U + index_value, static_cast<char>('a' + static_cast<int>(index_value))),
+                index_value + 5U,
+                SemanticBitRange{index_value * 8U, index_value * 8U + 7U}};
+            expected_frontiers.push_back(fact);
+            frontiers.push_back(std::move(fact));
+        }
+
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &frontiers);
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        EXPECT_TRUE(frontiers.is_backed());
+        EXPECT_TRUE(frontiers.is_paged_backed());
+        EXPECT_TRUE(frontiers.row_segment().is_paged_backed());
+        EXPECT_TRUE(frontiers.text_segment().is_paged_backed());
+        EXPECT_EQ(frontiers.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(frontiers.backed_bytes(),
+                  expected_frontiers.size() * sizeof(SemanticFrontierRow) +
+                      frontiers.text_segment().size());
+
+        EXPECT_EQ(frontiers.get(0U), expected_frontiers[0U]);
+        EXPECT_EQ(frontiers.get(3U), expected_frontiers[3U]);
+        EXPECT_EQ(frontiers.get(1U), expected_frontiers[1U])
+            << "Text must be reloaded correctly after row and text pages have evicted one another.";
+        EXPECT_EQ(frontiers.occurrence_at(0U), std::optional<std::uint32_t>{0U})
+            << "A zero occurrence handle remains present in page-backed storage.";
+        EXPECT_THROW(static_cast<void>(frontiers.view(0U)), std::logic_error)
+            << "A string_view must not escape a page lease; callers use the owning read on this backing.";
+        std::vector<SemanticFrontier> iterated_frontiers(frontiers.begin(), frontiers.end());
+        EXPECT_EQ(iterated_frontiers, expected_frontiers);
+
+        const auto page_stats = frontiers.row_segment().page_store_statistics();
+        ASSERT_TRUE(page_stats.has_value());
+        EXPECT_EQ(page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(page_stats->peak_resident_pages, 1U);
+        EXPECT_GT(page_stats->page_evictions, 0U);
+    }
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" &&
+            std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_frontiers" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_frontier_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "Spill telemetry identifies bounded unresolved-frontier rows and text.";
+
+    std::error_code cleanup_error;
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, cleanup_error))
+        << "Releasing the frontier generation must release its page file.";
+    EXPECT_FALSE(cleanup_error);
+    std::filesystem::remove(temporary_directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
+/// Verifies exact-source range rows and text use the bounded fact-page cache with eviction-safe public views.
+/// @return No value; manifest grouping and source identity survive forced row and text-page eviction.
+TEST(ClassRecoveryQueryIndexSpillTest, SourceBodyRangeRowsUseBoundedPageCache) {
+    telemetry::SpanCaptureScope spans;
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-source-body-page-spill-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 4096U;
+    options.temporary_directory = temporary_directory;
+    options.page_size_bytes = 64U;
+    options.maximum_page_cache_bytes = 64U;
+    options.page_back_type_evidence = false;
+    options.page_back_use_observations = false;
+    options.page_back_pending_dependencies = false;
+    options.page_back_points_to_facts = false;
+    options.page_back_value_relation_indexes = false;
+    options.page_back_escape_facts = false;
+    options.page_back_field_observations = false;
+    options.page_back_relation_facts = false;
+    options.page_back_node_identities = false;
+    options.page_back_memory_state_facts = false;
+    options.page_back_context_rows = false;
+    options.page_back_context_payloads = false;
+    options.page_back_machine_data_read_rows = false;
+    options.page_back_frontiers = false;
+    options.page_back_indirect_call_targets = false;
+    options.page_back_source_body_ranges = true;
+
+    SemanticSourceBodyRange first_range{
+        recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x3000U},
+        std::string{"module-alpha"}, 0x1000U, 11U, 4U,
+        "source-body-digest-alpha-with-enough-text-to-span-several-cache-pages",
+        SemanticIdentityStability::canonical};
+    SemanticSourceBodyRange second_range{
+        recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x3100U},
+        std::string{"module-alpha"}, 0x1100U, 9U, 3U,
+        "source-body-digest-beta-with-distinct-provenance-and-range-contents",
+        SemanticIdentityStability::canonical};
+    SemanticSourceBodyRange third_range{
+        recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x5100U},
+        std::nullopt, std::nullopt, 7U, 2U,
+        "source-body-digest-fallback-address-identity",
+        SemanticIdentityStability::absolute_fallback};
+    const std::array first_function_ranges{first_range, second_range};
+    const std::array third_function_ranges{third_range};
+    const std::array expected_ranges{first_range, second_range, third_range};
+    {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticSourceBodyRangeTable source_body_ranges;
+        source_body_ranges.append_function(first_function_ranges);
+        source_body_ranges.append_function(std::span<const SemanticSourceBodyRange>{});
+        source_body_ranges.append_function(third_function_ranges);
+
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, &source_body_ranges);
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        EXPECT_TRUE(source_body_ranges.is_backed());
+        EXPECT_TRUE(source_body_ranges.is_paged_backed());
+        EXPECT_TRUE(source_body_ranges.function_segment().is_paged_backed());
+        EXPECT_TRUE(source_body_ranges.range_segment().is_paged_backed());
+        EXPECT_TRUE(source_body_ranges.text_segment().is_paged_backed());
+        EXPECT_EQ(source_body_ranges.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(source_body_ranges.backed_bytes(), source_body_ranges.payload_bytes());
+
+        EXPECT_EQ(source_body_ranges.function_count(), 3U);
+        EXPECT_EQ(source_body_ranges.range_count(0U), 2U);
+        EXPECT_EQ(source_body_ranges.range_count(1U), 0U)
+            << "Empty function membership rows remain explicit after paging.";
+        EXPECT_EQ(source_body_ranges.range_count(2U), 1U);
+        const auto stable_view = source_body_ranges.view(0U, 0U);
+        EXPECT_EQ(stable_view.address_space, "ram");
+        EXPECT_EQ(stable_view.module_identity, "module-alpha");
+        EXPECT_EQ(stable_view.content_id, expected_ranges[0U].content_id);
+        ASSERT_NE(stable_view.owned_text, nullptr)
+            << "A view into evictable text keeps only its selected range bundle alive.";
+        EXPECT_EQ(source_body_ranges.get(0U, 0U), expected_ranges[0U]);
+        EXPECT_EQ(source_body_ranges.get(0U, 1U), expected_ranges[1U]);
+        EXPECT_EQ(source_body_ranges.get(2U, 0U), expected_ranges[2U]);
+        EXPECT_EQ(stable_view.address_space, "ram");
+        EXPECT_EQ(stable_view.module_identity, "module-alpha");
+        EXPECT_EQ(stable_view.content_id, expected_ranges[0U].content_id)
+            << "The retained view stays valid after later range reads evict its text page.";
+
+        const auto page_stats = source_body_ranges.range_segment().page_store_statistics();
+        ASSERT_TRUE(page_stats.has_value());
+        EXPECT_EQ(page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(page_stats->peak_resident_pages, 1U);
+        EXPECT_GT(page_stats->page_evictions, 0U)
+            << "Reading nonadjacent source ranges must reload evicted fixed rows on demand.";
+        const auto text_page_stats = source_body_ranges.text_segment().page_store_statistics();
+        ASSERT_TRUE(text_page_stats.has_value());
+        EXPECT_EQ(text_page_stats->maximum_resident_pages, 1U);
+        EXPECT_LE(text_page_stats->peak_resident_pages, 1U);
+        EXPECT_GT(text_page_stats->page_evictions, 0U)
+            << "Reading nonadjacent range digests must evict and reload source text pages.";
+    }
+
+    options.page_back_source_body_ranges = false;
+    const auto primary_mapping_directory = temporary_directory.string() + "-mapping";
+    options.temporary_directory = primary_mapping_directory;
+    {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticSourceBodyRangeTable source_body_ranges;
+        source_body_ranges.append_function(third_function_ranges);
+
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, &source_body_ranges);
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        EXPECT_TRUE(source_body_ranges.is_backed());
+        EXPECT_TRUE(source_body_ranges.function_segment().is_backed());
+        EXPECT_TRUE(source_body_ranges.range_segment().is_backed());
+        EXPECT_FALSE(source_body_ranges.function_segment().is_paged_backed());
+        EXPECT_FALSE(source_body_ranges.range_segment().is_paged_backed())
+            << "The family opt-out retains all source-range rows in the primary spill mapping.";
+        EXPECT_TRUE(source_body_ranges.text_segment().is_backed());
+        EXPECT_FALSE(source_body_ranges.text_segment().is_paged_backed())
+            << "The family opt-out retains the source-range text in the primary spill mapping.";
+        EXPECT_EQ(source_body_ranges.get(0U, 0U), third_range);
+    }
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" &&
+            std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_source_body_range_rows" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_source_body_range_row_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "Spill telemetry distinguishes page-backed fixed source-range rows from stable mapped text.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" &&
+            std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_source_body_range_rows" &&
+                       std::holds_alternative<bool>(field.value) && !std::get<bool>(field.value);
+            });
+    })) << "The family opt-out is visible in spill telemetry.";
+
+    std::error_code cleanup_error;
+    EXPECT_TRUE(std::filesystem::is_empty(temporary_directory, cleanup_error))
+        << "Destroying the source-range generation releases both spill files.";
+    EXPECT_FALSE(cleanup_error);
+    std::filesystem::remove(temporary_directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+    EXPECT_TRUE(std::filesystem::is_empty(primary_mapping_directory, cleanup_error));
+    EXPECT_FALSE(cleanup_error);
+    std::filesystem::remove(primary_mapping_directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
+/// Verifies unresolved-frontier rows and their diagnostic text use one bounded, evictable fact-page cache.
+/// @return No value; semantic reads retain complete frontier evidence after page eviction.
+TEST(ClassRecoveryQueryIndexSpillTest, CfgEdgesTagsAndObservedLayoutsUseCompactRowsAndSharedSpill) {
+    telemetry::SpanCaptureScope spans;
+    const auto temporary_directory = std::filesystem::temp_directory_path() /
+        ("recode-class-recovery-cfg-edge-fact-spill-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    SemanticQueryIndexSpillOptions options;
+    options.maximum_resident_bytes = 0U;
+    options.maximum_spill_bytes = 1U;
+    options.page_size_bytes = 512U;
+    options.maximum_page_cache_bytes = 512U;
+    options.temporary_directory = temporary_directory;
+    std::size_t expected_cfg_edge_payload_bytes_for_telemetry{};
+    std::size_t expected_tag_assignment_payload_bytes_for_telemetry{};
+    std::size_t expected_observed_layout_payload_bytes_for_telemetry{};
+    std::size_t expected_object_group_payload_bytes_for_telemetry{};
+    std::size_t expected_source_body_range_payload_bytes_for_telemetry{};
+    std::size_t expected_virtual_table_metadata_payload_bytes_for_telemetry{};
+
+    {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticAbstractRegionTable abstract_regions;
+        SemanticCfgEdgeIdentityTable cfg_edge_identities;
+        SemanticTagAssignmentTable tag_assignments;
+        SemanticObservedLayoutShapeTable observed_layout_shapes;
+        SemanticObjectGroupTable object_groups;
+        SemanticSourceBodyRangeTable source_body_ranges;
+        SemanticVirtualTableMetadataFactTable virtual_table_metadata;
+
+        SemanticSourceBodyRange first_source_range{
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x2100U},
+            std::string{"module-image"}, 0x1100U, 5U, 2U,
+            "gdf-source-body-range-sha256-v1-first", SemanticIdentityStability::canonical};
+        SemanticSourceBodyRange second_source_range{
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x3100U},
+            std::nullopt, std::nullopt, 3U, 1U,
+            "gdf-source-body-range-sha256-v1-second", SemanticIdentityStability::absolute_fallback};
+        const std::array first_source_range_batch{first_source_range};
+        const std::array second_source_range_batch{second_source_range};
+        source_body_ranges.append_function(first_source_range_batch);
+        SemanticSourceBodyRangeTable source_range_batch;
+        source_range_batch.append_function(std::span<const SemanticSourceBodyRange>{});
+        source_range_batch.append_function(second_source_range_batch);
+        source_body_ranges.append_from(source_range_batch);
+        ASSERT_EQ(source_body_ranges.function_count(), 3U);
+        ASSERT_EQ(source_body_ranges.range_count(0U), 1U);
+        EXPECT_EQ(source_body_ranges.range_count(1U), 0U)
+            << "A function with no exact source bytes still owns an explicit empty range segment.";
+        ASSERT_EQ(source_body_ranges.range_count(2U), 1U);
+        EXPECT_EQ(source_body_ranges.get(0U, 0U), first_source_range);
+        EXPECT_EQ(source_body_ranges.get(2U, 0U), second_source_range)
+            << "Appending a decoded batch must rebase both range-row and shared-text coordinates.";
+        EXPECT_EQ(source_range_batch.function_count(), 0U);
+
+        SemanticVirtualTableMetadataFact metadata_fact;
+        metadata_fact.call_occurrences = {31U, 37U};
+        metadata_fact.table_address_point =
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x5100U};
+        metadata_fact.metadata_slot =
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x50F8U};
+        metadata_fact.metadata_record =
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x7200U};
+        metadata_fact.schema = SemanticVirtualTableMetadataSchema::itanium_type_info;
+        metadata_fact.resolution = SemanticVirtualTableMetadataResolution::schema_validated;
+        metadata_fact.object_offset = -0x10;
+        metadata_fact.encoded_type_name = "7Vehicle";
+        metadata_fact.reads.push_back(SemanticVirtualTableMetadataRead{
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x50F8U},
+            8U, 8U, true, false, GlobalDfgRelocationKind::absolute,
+            SemanticMachineDataReadResolution::absolute_relocation, std::string{"digest:metadata-slot"}});
+        virtual_table_metadata.push_back(metadata_fact);
+        ASSERT_EQ(virtual_table_metadata.size(), 1U);
+        EXPECT_EQ(virtual_table_metadata.get(0U), metadata_fact);
+
+        const SemanticCfgEdgeIdentity first_edge{
+            3U, 41U, "psm-cfg-edge-sha256-v1-first", "edge:branch:ram:0x1000:0x1010",
+            SemanticIdentityStability::canonical};
+        const SemanticCfgEdgeIdentity second_edge{
+            3U, 42U, "psm-cfg-edge-sha256-v1-second", "edge:fallthrough:ram:0x1010:0x1018",
+            SemanticIdentityStability::local_fallback};
+        cfg_edge_identities.push_back(first_edge);
+        cfg_edge_identities.push_back(second_edge);
+        ASSERT_EQ(cfg_edge_identities.size(), 2U);
+        EXPECT_EQ(cfg_edge_identities.view(0U).stable_anchor, first_edge.stable_anchor);
+        EXPECT_EQ(cfg_edge_identities.view(0U).canonical_identity, first_edge.canonical_identity);
+        EXPECT_EQ(cfg_edge_identities.view(1U).function_index, 3U);
+        EXPECT_EQ(cfg_edge_identities.get(1U), second_edge);
+
+        // Keep address-space descriptors independently page-backed while their text stays generation-stable.
+        const SemanticAbstractRegion abstract_region{
+            17U, SemanticAbstractRegionKind::absolute_storage, "psm-region-sha256-v1-page-backed",
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x401000U},
+            std::nullopt, 0U, false};
+        abstract_regions.push_back(abstract_region);
+        ASSERT_EQ(abstract_regions.size(), 1U);
+        EXPECT_EQ(abstract_regions.view(0U).stable_identity, abstract_region.stable_identity);
+
+        const SemanticTagAssignment first_tag{
+            "Ammo", 6U, std::numeric_limits<std::uint32_t>::max(), SemanticEvidenceStrength::must};
+        const SemanticTagAssignment second_tag{"Ammo", 7U, 4U, SemanticEvidenceStrength::may};
+        const SemanticTagAssignment third_tag{"Entity", 7U, 9U, SemanticEvidenceStrength::hypothesis};
+        tag_assignments.push_back(first_tag);
+        tag_assignments.push_back(second_tag);
+        tag_assignments.push_back(third_tag);
+        ASSERT_EQ(tag_assignments.size(), 3U);
+        ASSERT_EQ(tag_assignments.name_segment().size(), 2U);
+        EXPECT_EQ(tag_assignments.view(0U).tag, "Ammo");
+        EXPECT_EQ(tag_assignments.view(1U).context_id, 4U);
+        EXPECT_EQ(tag_assignments.get(1U), second_tag);
+        EXPECT_EQ(tag_assignments.get(2U), third_tag);
+
+        // A compact shape retains packed coordinates, affine array strides, machine-use kinds, and provenance
+        // membership without keeping nested vectors in the authoritative model.
+        SemanticObservedLayoutShape layout_shape;
+        layout_shape.id = 0U;
+        layout_shape.all_member_groups_complete = true;
+        layout_shape.object_groups = {4U, 7U};
+        layout_shape.support_field_indexes = {11U, 13U};
+        layout_shape.fields.push_back(SemanticObservedLayoutField{
+            0x10, 4U, SemanticBitRange{3U, 10U},
+            {{SemanticBitRange{0U, 7U}, SemanticBitRange{3U, 10U}}},
+            {4, 32}, {SemanticTypeKind::integer, SemanticTypeKind::floating_point}, true, false});
+        layout_shape.fields.push_back(SemanticObservedLayoutField{
+            0x18, 16U, std::nullopt, {}, {}, {SemanticTypeKind::data_pointer}, false, true});
+        observed_layout_shapes.push_back(layout_shape);
+        EXPECT_EQ(observed_layout_shapes.get(0U), layout_shape);
+        const auto compact_shape_view = observed_layout_shapes.view(0U);
+        ASSERT_EQ(compact_shape_view.fields.size(), 2U);
+        EXPECT_TRUE(std::ranges::equal(compact_shape_view.field(0U).bit_mappings,
+                                       layout_shape.fields[0U].bit_mappings));
+        EXPECT_TRUE(std::ranges::equal(compact_shape_view.field(0U).index_strides,
+                                       layout_shape.fields[0U].index_strides));
+        EXPECT_TRUE(std::ranges::equal(compact_shape_view.field(1U).value_kinds,
+                                       layout_shape.fields[1U].value_kinds));
+        EXPECT_TRUE(std::ranges::equal(compact_shape_view.object_groups, layout_shape.object_groups));
+        EXPECT_TRUE(std::ranges::equal(compact_shape_view.support_field_indexes,
+                                       layout_shape.support_field_indexes));
+
+        // Candidate object views retain machine roots and cross-table handles in flat ranges, while repeated
+        // address-space names share one small dictionary entry in the canonical representation.
+        SemanticObjectGroup first_group;
+        first_group.id = 0U;
+        first_group.root_occurrences = {23U, 29U};
+        first_group.field_indexes = {1U};
+        first_group.related_object_groups = {1U};
+        first_group.incomplete = true;
+        first_group.observed_layout_shape = 0U;
+        first_group.origin = SemanticObjectOrigin{
+            SemanticObjectOriginKind::absolute_storage,
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x140010000U},
+            std::nullopt, SemanticEvidenceStrength::must};
+        first_group.abstract_region = 2U;
+        first_group.lifetime_epoch = 3U;
+        first_group.memory_state_fact_indexes = {5U};
+        SemanticObjectGroup second_group;
+        second_group.id = 1U;
+        second_group.root_occurrences = {31U};
+        second_group.field_indexes = {4U, 7U};
+        second_group.related_object_groups = {0U};
+        second_group.stack_activation_ambiguous = true;
+        second_group.origin = SemanticObjectOrigin{
+            SemanticObjectOriginKind::absolute_storage,
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x140010008U},
+            std::nullopt, SemanticEvidenceStrength::may};
+        second_group.memory_state_fact_indexes = {8U, 9U};
+        SemanticObjectGroup frame_group;
+        frame_group.id = 2U;
+        frame_group.root_occurrences = {37U};
+        frame_group.origin = SemanticObjectOrigin{SemanticObjectOriginKind::stack_frame, std::nullopt, 3U,
+                                                   SemanticEvidenceStrength::must};
+        frame_group.lifetime_epoch = 11U;
+        object_groups.push_back(first_group);
+        object_groups.push_back(second_group);
+        object_groups.push_back(frame_group);
+        EXPECT_FALSE(object_groups.is_compacted());
+        object_groups.compact();
+        EXPECT_TRUE(object_groups.is_compacted());
+        ASSERT_EQ(object_groups.size(), 3U);
+        ASSERT_EQ(object_groups.address_space_segment().size(), 1U);
+        EXPECT_EQ(object_groups.text_segment().size(), 3U);
+        EXPECT_EQ(object_groups.get(0U), first_group);
+        EXPECT_EQ(object_groups.get(1U), second_group);
+        EXPECT_EQ(object_groups.get(2U), frame_group);
+        EXPECT_TRUE(std::ranges::equal(object_groups.view(0U).root_occurrences,
+                                       first_group.root_occurrences));
+        EXPECT_TRUE(std::ranges::equal(object_groups.view(1U).field_indexes, second_group.field_indexes));
+        EXPECT_EQ(object_groups.view(2U).origin->function_scope, 3U);
+
+        SemanticObjectGroupTable group_prefix;
+        auto prefix_group = first_group;
+        prefix_group.id = 0U;
+        group_prefix.push_back(prefix_group);
+        SemanticObjectGroupTable group_batch;
+        group_batch.push_back(second_group);
+        group_prefix.append_from(group_batch);
+        ASSERT_EQ(group_prefix.size(), 2U);
+        EXPECT_EQ(group_prefix.get(0U), prefix_group);
+        EXPECT_EQ(group_prefix.get(1U), second_group);
+        EXPECT_TRUE(group_batch.empty());
+        SemanticObjectGroupTable compact_group_batch;
+        compact_group_batch.push_back(frame_group);
+        compact_group_batch.compact();
+        group_prefix.append_from(compact_group_batch);
+        ASSERT_EQ(group_prefix.size(), 3U);
+        EXPECT_TRUE(group_prefix.is_compacted());
+        EXPECT_EQ(group_prefix.get(2U), frame_group);
+        EXPECT_TRUE(compact_group_batch.empty());
+
+        SemanticObservedLayoutShapeTable shape_prefix;
+        auto prefix_shape = layout_shape;
+        prefix_shape.id = 0U;
+        shape_prefix.push_back(prefix_shape);
+        SemanticObservedLayoutShapeTable shape_batch;
+        auto batch_shape = layout_shape;
+        batch_shape.id = 1U;
+        shape_batch.push_back(batch_shape);
+        shape_prefix.append_from(shape_batch);
+        ASSERT_EQ(shape_prefix.size(), 2U);
+        EXPECT_EQ(shape_prefix.get(0U), prefix_shape);
+        EXPECT_EQ(shape_prefix.get(1U), batch_shape);
+        EXPECT_TRUE(shape_batch.empty());
+
+        // Decoded assignment batches must preserve dense row order while interning repeated labels once.
+        SemanticTagAssignmentTable tag_prefix;
+        auto prefix_tag = first_tag;
+        prefix_tag.context_id = 12U;
+        tag_prefix.push_back(prefix_tag);
+        SemanticTagAssignmentTable tag_batch;
+        tag_batch.push_back(second_tag);
+        tag_batch.push_back(third_tag);
+        tag_prefix.append_from(tag_batch);
+        ASSERT_EQ(tag_prefix.size(), 3U);
+        EXPECT_EQ(tag_prefix.get(0U), prefix_tag);
+        EXPECT_EQ(tag_prefix.get(1U), second_tag);
+        EXPECT_EQ(tag_prefix.get(2U), third_tag);
+        EXPECT_EQ(tag_prefix.name_segment().size(), 2U);
+        EXPECT_TRUE(tag_batch.empty());
+
+        // A decoded row batch has independent offsets, so appending must copy and rebase both strings.
+        SemanticCfgEdgeIdentityTable edge_prefix;
+        auto prefix_edge = first_edge;
+        prefix_edge.stable_anchor = "psm-cfg-edge-sha256-v1-prefix";
+        edge_prefix.push_back(prefix_edge);
+        SemanticCfgEdgeIdentityTable edge_batch;
+        edge_batch.push_back(second_edge);
+        edge_prefix.append_from(edge_batch);
+        ASSERT_EQ(edge_prefix.size(), 2U);
+        EXPECT_EQ(edge_prefix.get(0U), prefix_edge);
+        EXPECT_EQ(edge_prefix.get(1U), second_edge);
+        EXPECT_TRUE(edge_batch.empty());
+
+        const auto resident_capacity = cfg_edge_identities.resident_capacity_bytes();
+        const auto expected_text_bytes = first_edge.stable_anchor.size() + first_edge.canonical_identity.size() +
+                                         second_edge.stable_anchor.size() + second_edge.canonical_identity.size();
+        const auto expected_payload_bytes =
+            2U * sizeof(SemanticCfgEdgeIdentityRow) + expected_text_bytes;
+        expected_cfg_edge_payload_bytes_for_telemetry = expected_payload_bytes;
+        const auto expected_tag_text_bytes = first_tag.tag.size() + third_tag.tag.size();
+        const auto expected_tag_payload_bytes =
+            3U * sizeof(SemanticTagAssignmentRow) + 2U * sizeof(SemanticTagNameRow) + expected_tag_text_bytes;
+        expected_tag_assignment_payload_bytes_for_telemetry = expected_tag_payload_bytes;
+        const auto tag_resident_capacity = tag_assignments.resident_capacity_bytes();
+        const auto abstract_region_resident_capacity = abstract_regions.resident_capacity_bytes();
+        const auto expected_abstract_region_payload_bytes =
+            abstract_regions.row_segment().size() * sizeof(SemanticAbstractRegionRow) +
+            abstract_regions.address_space_segment().size() * sizeof(SemanticAbstractRegionAddressSpaceRow) +
+            abstract_regions.text_segment().size();
+        const auto observed_layout_resident_capacity = observed_layout_shapes.resident_capacity_bytes();
+        expected_observed_layout_payload_bytes_for_telemetry = observed_layout_shapes.payload_bytes();
+        const auto object_group_resident_capacity = object_groups.resident_capacity_bytes();
+        const auto expected_object_group_payload_bytes =
+            object_groups.size() * sizeof(SemanticObjectGroupRow) +
+            (4U + 3U + 2U + 3U) * sizeof(std::uint32_t) +
+            sizeof(SemanticObjectGroupTable::SemanticObjectGroupAddressSpaceRow) + 3U;
+        expected_object_group_payload_bytes_for_telemetry = expected_object_group_payload_bytes;
+        EXPECT_EQ(object_groups.payload_bytes(), expected_object_group_payload_bytes);
+        const auto source_range_resident_capacity = source_body_ranges.resident_capacity_bytes();
+        expected_source_body_range_payload_bytes_for_telemetry = source_body_ranges.payload_bytes();
+        ASSERT_GT(expected_source_body_range_payload_bytes_for_telemetry, 0U);
+        const auto virtual_table_metadata_resident_capacity = virtual_table_metadata.resident_capacity_bytes();
+        expected_virtual_table_metadata_payload_bytes_for_telemetry =
+            static_cast<std::size_t>(virtual_table_metadata.payload_bytes());
+        ASSERT_GT(expected_virtual_table_metadata_payload_bytes_for_telemetry, 0U);
+        auto spill = [&](const SemanticQueryIndexSpillOptions& spill_options,
+                         const std::function<bool()>& cancellation_probe,
+                         SemanticVirtualTableMetadataFactTable& metadata_table) {
+            return spill_semantic_model_tables(
+                index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+                semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+                points_to_support_occurrences, escape_facts, pending_dependencies, spill_options,
+                cancellation_probe, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                &abstract_regions, nullptr, &cfg_edge_identities, &tag_assignments,
+                &observed_layout_shapes, &object_groups,
+                &source_body_ranges, &metadata_table);
+        };
+
+        const auto over_budget = spill(options, {}, virtual_table_metadata);
+        ASSERT_FALSE(over_budget);
+        EXPECT_EQ(over_budget.error().code, recode::core::DiagnosticCode::resource_unavailable);
+        EXPECT_FALSE(abstract_regions.is_backed());
+        EXPECT_EQ(abstract_regions.resident_capacity_bytes(), abstract_region_resident_capacity);
+        EXPECT_EQ(abstract_regions.get(0U), abstract_region);
+        EXPECT_FALSE(cfg_edge_identities.is_backed());
+        EXPECT_EQ(cfg_edge_identities.resident_capacity_bytes(), resident_capacity);
+        EXPECT_EQ(cfg_edge_identities.get(0U), first_edge);
+        EXPECT_FALSE(tag_assignments.is_backed());
+        EXPECT_EQ(tag_assignments.resident_capacity_bytes(), tag_resident_capacity);
+        EXPECT_EQ(tag_assignments.get(0U), first_tag);
+        EXPECT_FALSE(observed_layout_shapes.is_backed());
+        EXPECT_EQ(observed_layout_shapes.resident_capacity_bytes(), observed_layout_resident_capacity);
+        EXPECT_EQ(observed_layout_shapes.get(0U), layout_shape);
+        EXPECT_FALSE(object_groups.is_backed());
+        EXPECT_EQ(object_groups.resident_capacity_bytes(), object_group_resident_capacity);
+        EXPECT_EQ(object_groups.get(0U), first_group);
+        EXPECT_FALSE(source_body_ranges.is_backed());
+        EXPECT_EQ(source_body_ranges.resident_capacity_bytes(), source_range_resident_capacity);
+        EXPECT_EQ(source_body_ranges.get(2U, 0U), second_source_range);
+        EXPECT_FALSE(virtual_table_metadata.is_backed());
+        EXPECT_EQ(virtual_table_metadata.resident_capacity_bytes(), virtual_table_metadata_resident_capacity);
+        EXPECT_EQ(virtual_table_metadata.get(0U), metadata_fact);
+
+        options.maximum_spill_bytes = 4096U;
+        const auto cancelled = spill(options, [] { return true; }, virtual_table_metadata);
+        ASSERT_FALSE(cancelled);
+        EXPECT_EQ(cancelled.error().code, recode::core::DiagnosticCode::cancelled);
+        EXPECT_FALSE(abstract_regions.is_backed());
+        EXPECT_EQ(abstract_regions.resident_capacity_bytes(), abstract_region_resident_capacity);
+        EXPECT_FALSE(cfg_edge_identities.is_backed());
+        EXPECT_EQ(cfg_edge_identities.resident_capacity_bytes(), resident_capacity);
+        EXPECT_FALSE(tag_assignments.is_backed());
+        EXPECT_EQ(tag_assignments.resident_capacity_bytes(), tag_resident_capacity);
+        EXPECT_EQ(tag_assignments.get(2U), third_tag);
+        EXPECT_FALSE(observed_layout_shapes.is_backed());
+        EXPECT_EQ(observed_layout_shapes.resident_capacity_bytes(), observed_layout_resident_capacity);
+        EXPECT_EQ(observed_layout_shapes.get(0U), layout_shape);
+        EXPECT_FALSE(object_groups.is_backed());
+        EXPECT_EQ(object_groups.resident_capacity_bytes(), object_group_resident_capacity);
+        EXPECT_EQ(object_groups.get(2U), frame_group);
+        EXPECT_FALSE(source_body_ranges.is_backed());
+        EXPECT_EQ(source_body_ranges.resident_capacity_bytes(), source_range_resident_capacity);
+        EXPECT_FALSE(virtual_table_metadata.is_backed());
+        EXPECT_EQ(virtual_table_metadata.resident_capacity_bytes(), virtual_table_metadata_resident_capacity);
+        EXPECT_EQ(virtual_table_metadata.get(0U), metadata_fact);
+
+        const auto spilled = spill(options, {}, virtual_table_metadata);
+        ASSERT_TRUE(spilled);
+        EXPECT_TRUE(abstract_regions.is_backed());
+        EXPECT_TRUE(abstract_regions.row_segment().is_paged_backed());
+        EXPECT_TRUE(abstract_regions.address_space_segment().is_paged_backed());
+        EXPECT_FALSE(abstract_regions.text_segment().is_paged_backed())
+            << "Stable region identity text remains in the primary mapping.";
+        EXPECT_EQ(abstract_regions.backed_bytes(), expected_abstract_region_payload_bytes);
+        EXPECT_EQ(abstract_regions.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(abstract_regions.get(0U), abstract_region);
+        EXPECT_TRUE(cfg_edge_identities.is_backed());
+        EXPECT_TRUE(cfg_edge_identities.row_segment().is_backed());
+        EXPECT_TRUE(cfg_edge_identities.row_segment().is_paged_backed());
+        EXPECT_TRUE(cfg_edge_identities.text_segment().is_backed());
+        EXPECT_FALSE(cfg_edge_identities.text_segment().is_paged_backed());
+        EXPECT_EQ(cfg_edge_identities.row_segment().backed_bytes(),
+                  2U * sizeof(SemanticCfgEdgeIdentityRow));
+        EXPECT_EQ(cfg_edge_identities.text_segment().backed_bytes(), expected_text_bytes);
+        EXPECT_EQ(cfg_edge_identities.backed_bytes(), expected_payload_bytes);
+        EXPECT_EQ(cfg_edge_identities.payload_bytes(), expected_payload_bytes);
+        EXPECT_EQ(cfg_edge_identities.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(cfg_edge_identities.get(0U), first_edge);
+        EXPECT_EQ(cfg_edge_identities.get(1U), second_edge);
+        EXPECT_TRUE(tag_assignments.is_backed());
+        EXPECT_TRUE(tag_assignments.row_segment().is_backed());
+        EXPECT_TRUE(tag_assignments.row_segment().is_paged_backed());
+        EXPECT_TRUE(tag_assignments.name_segment().is_backed());
+        EXPECT_TRUE(tag_assignments.name_segment().is_paged_backed());
+        EXPECT_TRUE(tag_assignments.text_segment().is_backed());
+        EXPECT_FALSE(tag_assignments.text_segment().is_paged_backed());
+        EXPECT_EQ(tag_assignments.row_segment().backed_bytes(), 3U * sizeof(SemanticTagAssignmentRow));
+        EXPECT_EQ(tag_assignments.name_segment().backed_bytes(), 2U * sizeof(SemanticTagNameRow));
+        EXPECT_EQ(tag_assignments.text_segment().backed_bytes(), expected_tag_text_bytes);
+        EXPECT_EQ(tag_assignments.backed_bytes(), expected_tag_payload_bytes);
+        EXPECT_EQ(tag_assignments.payload_bytes(), expected_tag_payload_bytes);
+        EXPECT_EQ(tag_assignments.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(tag_assignments.get(0U), first_tag);
+        EXPECT_EQ(tag_assignments.get(1U), second_tag);
+        EXPECT_EQ(tag_assignments.get(2U), third_tag);
+        EXPECT_TRUE(observed_layout_shapes.is_backed());
+        EXPECT_TRUE(observed_layout_shapes.row_segment().is_backed());
+        EXPECT_TRUE(observed_layout_shapes.row_segment().is_paged_backed());
+        EXPECT_TRUE(observed_layout_shapes.field_segment().is_backed());
+        EXPECT_TRUE(observed_layout_shapes.field_segment().is_paged_backed());
+        EXPECT_TRUE(observed_layout_shapes.object_group_segment().is_backed());
+        EXPECT_TRUE(observed_layout_shapes.object_group_segment().is_paged_backed());
+        EXPECT_TRUE(observed_layout_shapes.support_field_segment().is_backed());
+        EXPECT_TRUE(observed_layout_shapes.support_field_segment().is_paged_backed());
+        EXPECT_TRUE(observed_layout_shapes.bit_mapping_segment().is_backed());
+        EXPECT_TRUE(observed_layout_shapes.bit_mapping_segment().is_paged_backed());
+        EXPECT_TRUE(observed_layout_shapes.index_stride_segment().is_backed());
+        EXPECT_TRUE(observed_layout_shapes.index_stride_segment().is_paged_backed());
+        EXPECT_TRUE(observed_layout_shapes.value_kind_segment().is_backed());
+        EXPECT_TRUE(observed_layout_shapes.value_kind_segment().is_paged_backed());
+        EXPECT_EQ(observed_layout_shapes.row_segment().backed_bytes(),
+                  sizeof(SemanticObservedLayoutShapeRow));
+        EXPECT_EQ(observed_layout_shapes.field_segment().backed_bytes(),
+                  2U * sizeof(SemanticObservedLayoutFieldRow));
+        EXPECT_EQ(observed_layout_shapes.object_group_segment().backed_bytes(),
+                  2U * sizeof(std::uint32_t));
+        EXPECT_EQ(observed_layout_shapes.support_field_segment().backed_bytes(),
+                  2U * sizeof(std::uint32_t));
+        EXPECT_EQ(observed_layout_shapes.bit_mapping_segment().backed_bytes(),
+                  sizeof(SemanticBitRangeMapping));
+        EXPECT_EQ(observed_layout_shapes.index_stride_segment().backed_bytes(),
+                  2U * sizeof(std::int64_t));
+        EXPECT_EQ(observed_layout_shapes.value_kind_segment().backed_bytes(),
+                  3U * sizeof(SemanticTypeKind));
+        EXPECT_EQ(observed_layout_shapes.backed_bytes(), expected_observed_layout_payload_bytes_for_telemetry);
+        EXPECT_EQ(observed_layout_shapes.payload_bytes(), expected_observed_layout_payload_bytes_for_telemetry);
+        EXPECT_EQ(observed_layout_shapes.resident_capacity_bytes(), 0U);
+        ASSERT_FALSE(layout_shape.fields.empty());
+        const auto retained_layout_view = observed_layout_shapes.view(0U);
+        ASSERT_EQ(retained_layout_view.fields.size(), layout_shape.fields.size());
+        EXPECT_EQ(observed_layout_shapes.get(0U), layout_shape);
+        EXPECT_EQ(retained_layout_view.field(0U).byte_offset, layout_shape.fields[0U].byte_offset);
+        EXPECT_TRUE(std::ranges::equal(retained_layout_view.field(0U).bit_mappings,
+                                       layout_shape.fields[0U].bit_mappings));
+        EXPECT_TRUE(std::ranges::equal(retained_layout_view.field(0U).index_strides,
+                                       layout_shape.fields[0U].index_strides));
+        EXPECT_TRUE(std::ranges::equal(retained_layout_view.field(1U).value_kinds,
+                                       layout_shape.fields[1U].value_kinds))
+            << "The retained shape view rereads packed, affine, and kind payloads after other page faults evict them.";
+        EXPECT_TRUE(object_groups.is_backed());
+        EXPECT_TRUE(object_groups.row_segment().is_backed());
+        EXPECT_TRUE(object_groups.row_segment().is_paged_backed());
+        EXPECT_TRUE(object_groups.root_segment().is_backed());
+        EXPECT_TRUE(object_groups.root_segment().is_paged_backed());
+        EXPECT_TRUE(object_groups.field_segment().is_backed());
+        EXPECT_TRUE(object_groups.field_segment().is_paged_backed());
+        EXPECT_TRUE(object_groups.related_group_segment().is_backed());
+        EXPECT_TRUE(object_groups.related_group_segment().is_paged_backed());
+        EXPECT_TRUE(object_groups.memory_state_segment().is_backed());
+        EXPECT_TRUE(object_groups.memory_state_segment().is_paged_backed());
+        EXPECT_TRUE(object_groups.address_space_segment().is_backed());
+        EXPECT_TRUE(object_groups.text_segment().is_backed());
+        EXPECT_FALSE(object_groups.text_segment().is_paged_backed());
+        EXPECT_EQ(object_groups.row_segment().backed_bytes(), 3U * sizeof(SemanticObjectGroupRow));
+        EXPECT_EQ(object_groups.root_segment().backed_bytes(), 4U * sizeof(std::uint32_t));
+        EXPECT_EQ(object_groups.field_segment().backed_bytes(), 3U * sizeof(std::uint32_t));
+        EXPECT_EQ(object_groups.related_group_segment().backed_bytes(), 2U * sizeof(std::uint32_t));
+        EXPECT_EQ(object_groups.memory_state_segment().backed_bytes(), 3U * sizeof(std::uint32_t));
+        EXPECT_EQ(object_groups.backed_bytes(), expected_object_group_payload_bytes);
+        EXPECT_EQ(object_groups.payload_bytes(), expected_object_group_payload_bytes);
+        EXPECT_EQ(object_groups.resident_capacity_bytes(), 0U);
+        ASSERT_FALSE(first_group.field_indexes.empty());
+        const auto retained_object_view = object_groups.view(0U);
+        ASSERT_EQ(retained_object_view.field_indexes.size(), first_group.field_indexes.size());
+        EXPECT_EQ(object_groups.get(0U), first_group);
+        EXPECT_EQ(object_groups.get(1U), second_group);
+        EXPECT_EQ(object_groups.get(2U), frame_group);
+        EXPECT_EQ(retained_object_view.field_indexes[0U], first_group.field_indexes[0U])
+            << "Later object-row page faults cannot invalidate the returned membership view.";
+        EXPECT_TRUE(std::ranges::equal(retained_object_view.root_occurrences, first_group.root_occurrences));
+        EXPECT_TRUE(std::ranges::equal(retained_object_view.related_object_groups,
+                                       first_group.related_object_groups));
+        EXPECT_TRUE(std::ranges::equal(retained_object_view.memory_state_fact_indexes,
+                                       first_group.memory_state_fact_indexes));
+        EXPECT_EQ(retained_object_view.root_occurrences.front(), first_group.root_occurrences.front());
+        EXPECT_EQ(retained_object_view.memory_state_fact_indexes.back(),
+                  first_group.memory_state_fact_indexes.back());
+        EXPECT_EQ(retained_layout_view.field(0U).byte_offset, layout_shape.fields[0U].byte_offset)
+            << "Observed-layout payload views remain stable while their scalar headers are page-backed.";
+        EXPECT_TRUE(source_body_ranges.is_backed());
+        EXPECT_TRUE(source_body_ranges.function_segment().is_backed());
+        EXPECT_TRUE(source_body_ranges.range_segment().is_backed());
+        EXPECT_TRUE(source_body_ranges.text_segment().is_backed());
+        EXPECT_EQ(source_body_ranges.backed_bytes(), expected_source_body_range_payload_bytes_for_telemetry);
+        EXPECT_EQ(source_body_ranges.payload_bytes(), expected_source_body_range_payload_bytes_for_telemetry);
+        EXPECT_EQ(source_body_ranges.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(source_body_ranges.get(0U, 0U), first_source_range);
+        EXPECT_EQ(source_body_ranges.range_count(1U), 0U);
+        EXPECT_EQ(source_body_ranges.get(2U, 0U), second_source_range);
+        EXPECT_TRUE(virtual_table_metadata.is_backed());
+        EXPECT_TRUE(virtual_table_metadata.fact_rows_segment().is_backed());
+        EXPECT_TRUE(virtual_table_metadata.fact_rows_segment().is_paged_backed());
+        EXPECT_TRUE(virtual_table_metadata.call_occurrences_segment().is_backed());
+        EXPECT_TRUE(virtual_table_metadata.call_occurrences_segment().is_paged_backed());
+        EXPECT_TRUE(virtual_table_metadata.reads_segment().is_backed());
+        EXPECT_TRUE(virtual_table_metadata.reads_segment().is_paged_backed());
+        EXPECT_TRUE(virtual_table_metadata.text_segment().is_backed());
+        EXPECT_FALSE(virtual_table_metadata.text_segment().is_paged_backed())
+            << "Owned metadata strings are reconstructed from the generation-stable primary text mapping.";
+        EXPECT_GT(virtual_table_metadata.fact_rows_segment().backed_bytes(), 0U);
+        EXPECT_EQ(virtual_table_metadata.call_occurrences_segment().backed_bytes(),
+                  2U * sizeof(std::uint32_t));
+        EXPECT_GT(virtual_table_metadata.reads_segment().backed_bytes(), 0U);
+        EXPECT_EQ(virtual_table_metadata.text_segment().backed_bytes(),
+                  4U * std::string_view{"ram"}.size() + std::string_view{"7Vehicle"}.size() +
+                      std::string_view{"digest:metadata-slot"}.size());
+        EXPECT_EQ(virtual_table_metadata.backed_bytes(),
+                  virtual_table_metadata.fact_rows_segment().backed_bytes() +
+                      virtual_table_metadata.call_occurrences_segment().backed_bytes() +
+                      virtual_table_metadata.reads_segment().backed_bytes() +
+                      virtual_table_metadata.text_segment().backed_bytes());
+        EXPECT_EQ(virtual_table_metadata.backed_bytes(), expected_virtual_table_metadata_payload_bytes_for_telemetry);
+        EXPECT_EQ(virtual_table_metadata.payload_bytes(), expected_virtual_table_metadata_payload_bytes_for_telemetry);
+        EXPECT_EQ(virtual_table_metadata.resident_capacity_bytes(), 0U);
+        EXPECT_EQ(virtual_table_metadata.get(0U), metadata_fact);
+
+        auto detached_groups = object_groups;
+        detached_groups.edit(0U, [](SemanticObjectGroup& group) {
+            group.incomplete = false;
+            group.root_occurrences.push_back(41U);
+        });
+        EXPECT_FALSE(detached_groups.is_backed());
+        EXPECT_TRUE(object_groups.is_backed());
+        EXPECT_FALSE(detached_groups.get(0U).incomplete);
+        EXPECT_EQ(detached_groups.get(0U).root_occurrences.back(), 41U);
+        EXPECT_EQ(object_groups.get(0U), first_group);
+
+        auto detached_layouts = observed_layout_shapes;
+        auto second_layout = layout_shape;
+        second_layout.id = 1U;
+        second_layout.object_groups = {8U};
+        detached_layouts.push_back(second_layout);
+        EXPECT_FALSE(detached_layouts.is_backed());
+        EXPECT_TRUE(observed_layout_shapes.is_backed());
+        ASSERT_EQ(detached_layouts.size(), 2U);
+        EXPECT_EQ(detached_layouts.get(1U), second_layout);
+        EXPECT_EQ(observed_layout_shapes.size(), 1U);
+
+        auto detached_edges = cfg_edge_identities;
+        auto third_edge = first_edge;
+        third_edge.local_id = 43U;
+        third_edge.stable_anchor = "psm-cfg-edge-sha256-v1-third";
+        third_edge.canonical_identity = "edge:branch:ram:0x1018:0x1020";
+        detached_edges.push_back(third_edge);
+        EXPECT_FALSE(detached_edges.is_backed());
+        EXPECT_TRUE(cfg_edge_identities.is_backed());
+        ASSERT_EQ(detached_edges.size(), 3U);
+        EXPECT_EQ(detached_edges.get(2U), third_edge);
+        EXPECT_EQ(cfg_edge_identities.size(), 2U);
+
+        auto detached_regions = abstract_regions;
+        const SemanticAbstractRegion appended_region{
+            18U, SemanticAbstractRegionKind::absolute_storage, "psm-region-sha256-v1-page-backed-appended",
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"code"}}, 0x402000U},
+            std::nullopt, 0U, false};
+        detached_regions.push_back(appended_region);
+        EXPECT_FALSE(detached_regions.is_backed());
+        EXPECT_TRUE(abstract_regions.is_backed());
+        ASSERT_EQ(detached_regions.size(), 2U);
+        EXPECT_EQ(detached_regions.get(0U), abstract_region);
+        EXPECT_EQ(detached_regions.get(1U), appended_region);
+        EXPECT_EQ(abstract_regions.size(), 1U);
+
+        auto detached_metadata = virtual_table_metadata;
+        auto expanded_metadata = metadata_fact;
+        expanded_metadata.call_occurrences.push_back(41U);
+        detached_metadata.replace(0U, expanded_metadata);
+        EXPECT_FALSE(detached_metadata.is_backed());
+        EXPECT_TRUE(virtual_table_metadata.is_backed());
+        EXPECT_EQ(detached_metadata.get(0U), expanded_metadata);
+        EXPECT_EQ(virtual_table_metadata.get(0U), metadata_fact);
+
+        auto detached_tags = tag_assignments;
+        auto fourth_tag = first_tag;
+        fourth_tag.semantic_domain = 10U;
+        detached_tags.push_back(fourth_tag);
+        EXPECT_FALSE(detached_tags.is_backed());
+        EXPECT_TRUE(tag_assignments.is_backed());
+        ASSERT_EQ(detached_tags.size(), 4U);
+        EXPECT_EQ(detached_tags.get(3U), fourth_tag);
+        EXPECT_EQ(detached_tags.name_segment().size(), 2U)
+            << "Copy-on-write must reuse the generation's interned `Ammo` label.";
+        EXPECT_EQ(tag_assignments.size(), 3U);
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(temporary_directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error) << cleanup_error.message();
+
+    const auto captured_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_cfg_edge_identity_count" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) == 2;
+            });
+    })) << "Spill telemetry reports edge rows without exposing identity text.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [expected_cfg_edge_payload_bytes_for_telemetry](
+        const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [expected_cfg_edge_payload_bytes_for_telemetry](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_cfg_edge_identity_payload_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) ==
+                           static_cast<std::int64_t>(expected_cfg_edge_payload_bytes_for_telemetry);
+            });
+    })) << "Spill telemetry reports exact fixed-row plus shared-text bytes.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [expected_tag_assignment_payload_bytes_for_telemetry](
+        const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [expected_tag_assignment_payload_bytes_for_telemetry](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.authoritative_tag_assignment_payload_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) ==
+                           static_cast<std::int64_t>(expected_tag_assignment_payload_bytes_for_telemetry);
+            });
+    })) << "Spill telemetry reports exact fixed-row, dictionary, and tag-text bytes.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans,
+        [expected_observed_layout_payload_bytes_for_telemetry](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+                span.attributes, [expected_observed_layout_payload_bytes_for_telemetry](
+                    const telemetry::Field& field) {
+                    return field.key ==
+                               "class_recovery.query_index_spill.authoritative_observed_layout_payload_bytes" &&
+                           std::holds_alternative<std::int64_t>(field.value) &&
+                           std::get<std::int64_t>(field.value) == static_cast<std::int64_t>(
+                               expected_observed_layout_payload_bytes_for_telemetry);
+                });
+        })) << "Spill telemetry reports exact fixed rows, flat memberships, and packed/type payload bytes.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans,
+        [expected_object_group_payload_bytes_for_telemetry](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+                span.attributes, [expected_object_group_payload_bytes_for_telemetry](const telemetry::Field& field) {
+                    return field.key ==
+                               "class_recovery.query_index_spill.authoritative_object_group_payload_bytes" &&
+                           std::holds_alternative<std::int64_t>(field.value) &&
+                           std::get<std::int64_t>(field.value) == static_cast<std::int64_t>(
+                               expected_object_group_payload_bytes_for_telemetry);
+                });
+        })) << "Spill telemetry counts object rows, memberships, and their interned address-space labels.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans,
+        [expected_source_body_range_payload_bytes_for_telemetry](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+                span.attributes, [expected_source_body_range_payload_bytes_for_telemetry](
+                    const telemetry::Field& field) {
+                    return field.key == "class_recovery.query_index_spill.authoritative_source_body_range_count" &&
+                           std::holds_alternative<std::int64_t>(field.value) &&
+                           std::get<std::int64_t>(field.value) == 2;
+                }) && std::ranges::any_of(span.attributes,
+                    [expected_source_body_range_payload_bytes_for_telemetry](const telemetry::Field& field) {
+                        return field.key ==
+                                   "class_recovery.query_index_spill.authoritative_source_body_payload_bytes" &&
+                               std::holds_alternative<std::int64_t>(field.value) &&
+                               std::get<std::int64_t>(field.value) == static_cast<std::int64_t>(
+                                   expected_source_body_range_payload_bytes_for_telemetry);
+                    });
+        })) << "Spill telemetry reports compact source-range rows and bounded shared-text byte totals.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans,
+        [expected_virtual_table_metadata_payload_bytes_for_telemetry](
+            const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+                span.attributes, [](const telemetry::Field& field) {
+                    return field.key ==
+                               "class_recovery.query_index_spill.authoritative_virtual_table_metadata_count" &&
+                           std::holds_alternative<std::int64_t>(field.value) &&
+                           std::get<std::int64_t>(field.value) == 1;
+                }) && std::ranges::any_of(span.attributes,
+                    [expected_virtual_table_metadata_payload_bytes_for_telemetry](const telemetry::Field& field) {
+                        return field.key ==
+                                   "class_recovery.query_index_spill.authoritative_virtual_table_metadata_payload_bytes" &&
+                               std::holds_alternative<std::int64_t>(field.value) &&
+                               std::get<std::int64_t>(field.value) == static_cast<std::int64_t>(
+                                   expected_virtual_table_metadata_payload_bytes_for_telemetry);
+                    }) && std::ranges::any_of(span.attributes,
+                        [expected_virtual_table_metadata_payload_bytes_for_telemetry](
+                            const telemetry::Field& field) {
+                            return field.key ==
+                                       "class_recovery.query_index_spill.authoritative_virtual_table_metadata_backed_bytes" &&
+                                   std::holds_alternative<std::int64_t>(field.value) &&
+                                   std::get<std::int64_t>(field.value) == static_cast<std::int64_t>(
+                                       expected_virtual_table_metadata_payload_bytes_for_telemetry);
+                        }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                            return field.key ==
+                                       "class_recovery.query_index_spill.authoritative_virtual_table_metadata_backed_after" &&
+                                   std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+                        });
+        })) << "Spill telemetry reports compact ABI metadata rows, flat provenance bytes, and the completed mapping.";
+    EXPECT_TRUE(std::ranges::any_of(captured_spans, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                if (field.key != "class_recovery.query_index_spill.page_backed_additional_fact_families" ||
+                    !std::holds_alternative<std::string>(field.value))
+                    return false;
+                const auto& families = std::get<std::string>(field.value);
+                return families.find("abstract_regions") != std::string::npos &&
+                       families.find("cfg_edge_identities") != std::string::npos &&
+                       families.find("semantic_tags") != std::string::npos &&
+                       families.find("observed_layout_shape_rows") != std::string::npos &&
+                       families.find("observed_layout_shape_payloads") != std::string::npos &&
+                       families.find("object_group_rows") != std::string::npos &&
+                       families.find("object_group_memberships") != std::string::npos &&
+                       families.find("virtual_table_metadata_rows") != std::string::npos;
+            });
+    })) << "Spill telemetry records the selected page-backed authoritative fact families in one bounded field.";
+    const auto fact_page_copy_span = std::ranges::find(
+        captured_spans, "class_recovery.query_index.spill.fact_page_file_copy",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(fact_page_copy_span, captured_spans.end());
+    const auto integer_attribute = [](const telemetry::CapturedSpanRecord& captured_span,
+                                      std::string_view key) -> std::optional<std::int64_t> {
+        const auto attribute = std::ranges::find(captured_span.attributes, key, &telemetry::Field::key);
+        if (attribute == captured_span.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&attribute->value);
+        return value ? std::optional<std::int64_t>{*value} : std::nullopt;
+    };
+    EXPECT_EQ(integer_attribute(*fact_page_copy_span,
+                                "class_recovery.query_index_spill.fact_page_file.writer_mapping_bytes"), 0);
+    EXPECT_EQ(integer_attribute(*fact_page_copy_span,
+                                "class_recovery.query_index_spill.fact_page_file.copy_chunk_limit_bytes"),
+              1024 * 1024);
+    EXPECT_EQ(integer_attribute(*fact_page_copy_span,
+                                "class_recovery.query_index_spill.fact_page_file.explicit_buffer_peak_bytes"), 0);
+    EXPECT_GT(integer_attribute(*fact_page_copy_span,
+                                "class_recovery.query_index_spill.fact_page_file.copied_bytes").value_or(0), 0);
+    EXPECT_EQ(fact_page_copy_span->outcome, "ok");
+}
+
+/// Verifies layout headers/payloads, object-group headers/memberships, and ABI metadata paging policies can be disabled independently.
+/// @return No value; each opt-out keeps its selected segments mapped without changing sibling family policies.
+TEST(ClassRecoveryQueryIndexSpillTest, LayoutObjectGroupAndVirtualMetadataPagingCanBeDisabledIndependently) {
+    const auto verify_policy = [](bool page_layout_rows, bool page_layout_payloads, bool page_object_group_rows,
+                                  bool page_virtual_metadata_rows, bool page_object_group_memberships) {
+        SemanticModelQueryIndex index;
+        SemanticRowTable<SemanticTypeEvidence> type_evidence;
+        SemanticRowTable<SemanticUseObservation> use_observations;
+        SemanticRowTable<SemanticExactValueGroupRow> exact_value_groups;
+        SemanticRowTable<std::uint32_t> exact_value_group_members;
+        SemanticRowTable<SemanticDomainRow> semantic_domains;
+        SemanticRowTable<std::uint32_t> semantic_domain_members;
+        SemanticRowTable<SemanticDomainRuleKind> semantic_domain_rules;
+        SemanticRowTable<SemanticPointsToFactRow> points_to_facts;
+        SemanticRowTable<std::uint32_t> points_to_support_occurrences;
+        SemanticRowTable<SemanticEscapeFact> escape_facts;
+        SemanticRowTable<SemanticPendingDependency> pending_dependencies;
+        SemanticObservedLayoutShapeTable observed_layout_shapes;
+        SemanticObjectGroupTable object_groups;
+        SemanticVirtualTableMetadataFactTable virtual_table_metadata;
+
+        SemanticObservedLayoutShape expected_shape;
+        expected_shape.id = 0U;
+        expected_shape.object_groups = {6U, 9U};
+        expected_shape.support_field_indexes = {3U, 5U};
+        expected_shape.fields.push_back(SemanticObservedLayoutField{
+            0x20, 4U, SemanticBitRange{2U, 7U},
+            {{SemanticBitRange{0U, 5U}, SemanticBitRange{2U, 7U}}}, {12},
+            {SemanticTypeKind::integer, SemanticTypeKind::boolean_value}, true, false});
+        observed_layout_shapes.push_back(expected_shape);
+        SemanticObjectGroup expected_group;
+        expected_group.id = 0U;
+        expected_group.root_occurrences = {1U};
+        expected_group.field_indexes = {2U};
+        expected_group.related_object_groups = {3U};
+        expected_group.memory_state_fact_indexes = {4U};
+        object_groups.push_back(expected_group);
+        object_groups.compact();
+        SemanticVirtualTableMetadataFact expected_metadata;
+        expected_metadata.call_occurrences = {5U, 8U};
+        expected_metadata.table_address_point =
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x4400U};
+        expected_metadata.metadata_slot =
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x43F8U};
+        expected_metadata.encoded_type_name = "6Object";
+        expected_metadata.reads.push_back(SemanticVirtualTableMetadataRead{
+            recode::core::Address{recode::core::AddressSpaceId{std::string{"ram"}}, 0x43F8U},
+            8U, 8U, true, false, GlobalDfgRelocationKind::absolute,
+            SemanticMachineDataReadResolution::absolute_relocation, std::string{"digest:opt-out-test"}});
+        virtual_table_metadata.push_back(expected_metadata);
+
+        SemanticQueryIndexSpillOptions options;
+        options.maximum_resident_bytes = 0U;
+        options.maximum_spill_bytes = 64U * 1024U;
+        options.page_size_bytes = 512U;
+        options.maximum_page_cache_bytes = 512U;
+        options.page_back_observed_layout_shape_rows = page_layout_rows;
+        options.page_back_observed_layout_shape_payloads = page_layout_payloads;
+        options.page_back_object_group_rows = page_object_group_rows;
+        options.page_back_virtual_table_metadata = page_virtual_metadata_rows;
+        options.page_back_object_group_memberships = page_object_group_memberships;
+        const auto spilled = spill_semantic_model_tables(
+            index, type_evidence, use_observations, exact_value_groups, exact_value_group_members,
+            semantic_domains, semantic_domain_members, semantic_domain_rules, points_to_facts,
+            points_to_support_occurrences, escape_facts, pending_dependencies, options, {},
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            &observed_layout_shapes, &object_groups, nullptr, &virtual_table_metadata);
+        ASSERT_TRUE(spilled) << spilled.error().message;
+        EXPECT_TRUE(observed_layout_shapes.is_backed());
+        EXPECT_TRUE(object_groups.is_backed());
+        EXPECT_EQ(observed_layout_shapes.row_segment().is_paged_backed(), page_layout_rows);
+        EXPECT_EQ(observed_layout_shapes.field_segment().is_paged_backed(), page_layout_payloads);
+        EXPECT_EQ(observed_layout_shapes.object_group_segment().is_paged_backed(), page_layout_payloads);
+        EXPECT_EQ(observed_layout_shapes.support_field_segment().is_paged_backed(), page_layout_payloads);
+        EXPECT_EQ(observed_layout_shapes.bit_mapping_segment().is_paged_backed(), page_layout_payloads);
+        EXPECT_EQ(observed_layout_shapes.index_stride_segment().is_paged_backed(), page_layout_payloads);
+        EXPECT_EQ(observed_layout_shapes.value_kind_segment().is_paged_backed(), page_layout_payloads);
+        EXPECT_EQ(object_groups.row_segment().is_paged_backed(), page_object_group_rows);
+        EXPECT_EQ(observed_layout_shapes.get(0U), expected_shape);
+        const auto shape_view = observed_layout_shapes.view(0U);
+        EXPECT_TRUE(std::ranges::equal(shape_view.field(0U).bit_mappings,
+                                       expected_shape.fields.front().bit_mappings));
+        EXPECT_TRUE(std::ranges::equal(shape_view.field(0U).index_strides,
+                                       expected_shape.fields.front().index_strides));
+        EXPECT_TRUE(std::ranges::equal(shape_view.field(0U).value_kinds,
+                                       expected_shape.fields.front().value_kinds));
+        EXPECT_EQ(object_groups.get(0U), expected_group);
+        EXPECT_EQ(object_groups.root_segment().is_paged_backed(), page_object_group_memberships);
+        EXPECT_EQ(object_groups.field_segment().is_paged_backed(), page_object_group_memberships);
+        EXPECT_EQ(object_groups.related_group_segment().is_paged_backed(), page_object_group_memberships);
+        EXPECT_EQ(object_groups.memory_state_segment().is_paged_backed(), page_object_group_memberships);
+        ASSERT_TRUE(virtual_table_metadata.is_backed());
+        EXPECT_EQ(virtual_table_metadata.fact_rows_segment().is_paged_backed(), page_virtual_metadata_rows);
+        EXPECT_EQ(virtual_table_metadata.call_occurrences_segment().is_paged_backed(), page_virtual_metadata_rows);
+        EXPECT_EQ(virtual_table_metadata.reads_segment().is_paged_backed(), page_virtual_metadata_rows);
+        EXPECT_FALSE(virtual_table_metadata.text_segment().is_paged_backed());
+        EXPECT_EQ(virtual_table_metadata.get(0U), expected_metadata);
+    };
+
+    verify_policy(false, true, true, true, true);
+    verify_policy(true, false, true, true, true);
+    verify_policy(true, true, false, true, true);
+    verify_policy(true, true, true, false, true);
+    verify_policy(true, true, true, true, false);
+}
+
+/// Verifies public model queries and snapshot round trips are identical with resident and page-backed canonical facts.
+/// The same graph generation feeds both analyzers, while the mapped analyzer pages canonical relation, type, role,
+/// and durable node identities, including the digest and collision-verification text arena.
 TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStorageIndependent) {
+    telemetry::SpanCaptureScope spans;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto resident_service = recode::services::class_recovery::make_class_recovery_service();
     SemanticQueryIndexSpillOptions options;
     options.maximum_resident_bytes = 0U;
-    options.maximum_spill_bytes = 4096U;
+    options.maximum_spill_bytes = 128U * 1024U;
+    options.page_back_type_evidence = true;
+    options.page_back_use_observations = true;
+    options.page_back_relation_facts = true;
+    options.page_back_node_identities = true;
+    options.page_size_bytes = 16U;
+    options.maximum_page_cache_bytes = 16U;
     auto mapped_service = recode::services::class_recovery::make_class_recovery_service(options);
 
     const auto input = arithmetic_fixture(0x80fbf0U);
@@ -7657,22 +11110,88 @@ TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStora
     ASSERT_TRUE(resident_model) << resident_model.error().message;
     const auto mapped_model = mapped_service->build(*global_dfg, "query-index-storage-equivalence-v1");
     ASSERT_TRUE(mapped_model) << mapped_model.error().message;
+    auto contiguous_options = options;
+    contiguous_options.page_back_node_identities = false;
+    auto contiguous_service = recode::services::class_recovery::make_class_recovery_service(contiguous_options);
+    const auto contiguous_model = contiguous_service->build(*global_dfg, "query-index-storage-equivalence-v1");
+    ASSERT_TRUE(contiguous_model) << contiguous_model.error().message;
     ASSERT_EQ((*resident_model)->model_id, (*mapped_model)->model_id)
         << "Storage policy must not change semantic identity.";
+    EXPECT_EQ((*resident_model)->model_id, (*contiguous_model)->model_id)
+        << "Disabling node-identity page backing must preserve semantic identity.";
     ASSERT_FALSE((*resident_model)->occurrences.empty());
     ASSERT_FALSE((*resident_model)->use_observations.empty());
+    ASSERT_FALSE((*resident_model)->relations.empty());
     ASSERT_TRUE((*mapped_model)->query_index.relations_by_occurrence.is_backed());
     ASSERT_TRUE((*mapped_model)->query_index.stable_node_index_rows.is_backed());
+    ASSERT_TRUE((*mapped_model)->occurrences.is_backed());
+    ASSERT_TRUE((*mapped_model)->occurrences.row_segment().is_paged_backed());
+    ASSERT_TRUE((*mapped_model)->occurrences.occurrence_index_segment().is_paged_backed());
+    ASSERT_TRUE((*mapped_model)->occurrences.text_segment().is_backed());
+    ASSERT_TRUE((*mapped_model)->occurrences.text_segment().is_paged_backed());
+    ASSERT_TRUE((*mapped_model)->occurrences.is_paged_backed());
+    ASSERT_TRUE((*mapped_model)->occurrences.occurrence_index_segment().is_backed());
+    ASSERT_TRUE((*contiguous_model)->occurrences.is_backed());
+    EXPECT_FALSE((*contiguous_model)->occurrences.row_segment().is_paged_backed());
+    EXPECT_FALSE((*contiguous_model)->occurrences.occurrence_index_segment().is_paged_backed());
+    EXPECT_FALSE((*contiguous_model)->occurrences.text_segment().is_paged_backed())
+        << "Disabling node-identity page backing must keep digest text in the primary contiguous mapping.";
+    EXPECT_EQ((*mapped_model)->occurrences.backed_bytes(),
+              (*mapped_model)->occurrences.row_segment().backed_bytes() +
+                  (*mapped_model)->occurrences.text_segment().backed_bytes() +
+                  (*mapped_model)->occurrences.occurrence_index_segment().backed_bytes());
     ASSERT_FALSE((*mapped_model)->type_evidence.empty());
     ASSERT_TRUE((*mapped_model)->type_evidence.is_backed());
+    ASSERT_TRUE((*mapped_model)->type_evidence.is_paged_backed());
     ASSERT_TRUE((*mapped_model)->use_observations.is_backed());
+    ASSERT_TRUE((*mapped_model)->use_observations.is_paged_backed());
+    ASSERT_TRUE((*mapped_model)->relations.is_backed());
+    ASSERT_TRUE((*mapped_model)->relations.row_segment().is_paged_backed());
 
     const auto occurrence = static_cast<std::uint32_t>((*resident_model)->occurrences.size() - 1U);
+    const auto retained_node_identity = (*mapped_model)->occurrences[occurrence];
     const auto resident_reference = stable_node_reference(**resident_model, occurrence);
     const auto mapped_reference = stable_node_reference(**mapped_model, occurrence);
     ASSERT_TRUE(resident_reference) << resident_reference.error().message;
     ASSERT_TRUE(mapped_reference) << mapped_reference.error().message;
     EXPECT_EQ(resident_reference->node_anchor, mapped_reference->node_anchor);
+    ASSERT_EQ((*mapped_model)->occurrences.size(), (*resident_model)->occurrences.size());
+    for (std::size_t index = 0U; index < (*resident_model)->occurrences.size(); ++index) {
+        const auto resident_identity = (*resident_model)->occurrences[index];
+        const auto mapped_identity = (*mapped_model)->occurrences[index];
+        EXPECT_EQ(resident_identity.function_index, mapped_identity.function_index);
+        EXPECT_EQ(resident_identity.kind, mapped_identity.kind);
+        EXPECT_EQ(resident_identity.local_id, mapped_identity.local_id);
+        EXPECT_EQ(resident_identity.occurrence_index, mapped_identity.occurrence_index);
+        EXPECT_EQ(resident_identity.stable_anchor, mapped_identity.stable_anchor);
+        EXPECT_EQ(resident_identity.canonical_identity, mapped_identity.canonical_identity);
+        EXPECT_EQ(resident_identity.exact_value_group, mapped_identity.exact_value_group);
+        EXPECT_EQ(resident_identity.semantic_domain, mapped_identity.semantic_domain);
+        const auto contiguous_identity = (*contiguous_model)->occurrences[index];
+        EXPECT_EQ(mapped_identity.stable_anchor, contiguous_identity.stable_anchor);
+        EXPECT_EQ(mapped_identity.canonical_identity, contiguous_identity.canonical_identity);
+    }
+    EXPECT_EQ(retained_node_identity.stable_anchor, mapped_reference->node_anchor)
+        << "A selected identity view keeps its own text alive while repeated lookups evict the source page.";
+    EXPECT_EQ(retained_node_identity.canonical_identity,
+              (*resident_model)->occurrences[occurrence].canonical_identity);
+    const auto identity_text_page_stats = (*mapped_model)->occurrences.text_segment().page_store_statistics();
+    ASSERT_TRUE(identity_text_page_stats.has_value());
+    EXPECT_EQ(identity_text_page_stats->maximum_resident_pages, 1U);
+    EXPECT_LE(identity_text_page_stats->peak_resident_pages, 1U);
+    EXPECT_GT(identity_text_page_stats->page_evictions, 0U)
+        << "Identity digest and collision text must be faulted through the configured one-page cache.";
+
+    // A copied immutable occurrence directory must detach before a client-owned edit and leave the model generation
+    // pinned to its original backing pages.
+    auto edited_occurrences = (*mapped_model)->occurrences;
+    const auto original_exact_group = edited_occurrences[occurrence].exact_value_group;
+    edited_occurrences.modify(occurrence, [](SemanticOccurrence& row) {
+        row.exact_value_group = std::numeric_limits<std::uint32_t>::max();
+    });
+    EXPECT_FALSE(edited_occurrences.is_backed());
+    EXPECT_TRUE((*mapped_model)->occurrences.is_backed());
+    EXPECT_EQ((*mapped_model)->occurrences[occurrence].exact_value_group, original_exact_group);
     const auto resident_views = resident_service->find_node_views(**resident_model, *resident_reference);
     const auto mapped_views = mapped_service->find_node_views(**mapped_model, *mapped_reference);
     ASSERT_TRUE(resident_views) << resident_views.error().message;
@@ -7685,7 +11204,14 @@ TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStora
               mapped_views->front().memory_state_fact_indexes);
     EXPECT_EQ(resident_views->front().points_to_fact_indexes, mapped_views->front().points_to_fact_indexes);
     EXPECT_EQ(resident_views->front().type_evidence_indexes, mapped_views->front().type_evidence_indexes);
+    EXPECT_EQ(resident_views->front().use_observation_indexes,
+              mapped_views->front().use_observation_indexes);
     EXPECT_EQ(resident_views->front().frontier_indexes, mapped_views->front().frontier_indexes);
+    const auto resident_use_page = resident_service->query_use_observations(**resident_model, occurrence);
+    const auto mapped_use_page = mapped_service->query_use_observations(**mapped_model, occurrence);
+    ASSERT_TRUE(resident_use_page) << resident_use_page.error().message;
+    ASSERT_TRUE(mapped_use_page) << mapped_use_page.error().message;
+    EXPECT_EQ(resident_use_page->rows, mapped_use_page->rows);
 
     const auto resident_snapshot = resident_service->encode_snapshot(**resident_model);
     const auto mapped_snapshot = mapped_service->encode_snapshot(**mapped_model);
@@ -7696,20 +11222,215 @@ TEST(ClassRecoveryQueryIndexSpillTest, PublicQueriesAndSnapshotReloadRemainStora
     const auto decoded = mapped_service->decode_snapshot(*mapped_snapshot);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_TRUE((*decoded)->query_index.relations_by_occurrence.is_backed());
+    EXPECT_TRUE((*decoded)->occurrences.is_backed());
+    EXPECT_TRUE((*decoded)->occurrences.row_segment().is_paged_backed());
+    ASSERT_TRUE((*decoded)->occurrences.occurrence_index_segment().is_backed());
+    EXPECT_TRUE((*decoded)->occurrences.occurrence_index_segment().is_paged_backed());
+    EXPECT_TRUE((*decoded)->occurrences.text_segment().is_paged_backed());
+    EXPECT_TRUE((*decoded)->occurrences.is_paged_backed());
+    EXPECT_EQ((*decoded)->occurrences.backed_bytes(),
+              (*decoded)->occurrences.row_segment().backed_bytes() +
+                  (*decoded)->occurrences.text_segment().backed_bytes() +
+                  (*decoded)->occurrences.occurrence_index_segment().backed_bytes());
     EXPECT_TRUE((*decoded)->type_evidence.is_backed());
+    EXPECT_TRUE((*decoded)->type_evidence.is_paged_backed());
     EXPECT_TRUE((*decoded)->use_observations.is_backed());
+    EXPECT_TRUE((*decoded)->use_observations.is_paged_backed());
+    ASSERT_TRUE((*decoded)->relations.is_backed());
+    ASSERT_TRUE((*decoded)->relations.row_segment().is_paged_backed());
+    ASSERT_EQ((*decoded)->relations.size(), (*resident_model)->relations.size());
+    const auto resident_relation = (*resident_model)->relations.view(0U);
+    const auto decoded_relation = (*decoded)->relations.view(0U);
+    EXPECT_EQ(resident_relation.kind, decoded_relation.kind);
+    EXPECT_EQ(resident_relation.source_occurrence, decoded_relation.source_occurrence);
+    EXPECT_EQ(resident_relation.destination_occurrence, decoded_relation.destination_occurrence);
+    EXPECT_EQ(resident_relation.source_bits, decoded_relation.source_bits);
+    EXPECT_EQ(resident_relation.destination_bits, decoded_relation.destination_bits);
+    EXPECT_TRUE(std::ranges::equal(resident_relation.support_occurrences, decoded_relation.support_occurrences));
+    const auto reencoded_snapshot = mapped_service->encode_snapshot(**decoded);
+    ASSERT_TRUE(reencoded_snapshot) << reencoded_snapshot.error().message;
+    EXPECT_EQ(*reencoded_snapshot, *mapped_snapshot)
+        << "Page-backed relation rows must preserve canonical snapshot bytes after reload.";
     ASSERT_EQ((*decoded)->type_evidence.size(), (*resident_model)->type_evidence.size());
-    EXPECT_EQ((*decoded)->type_evidence[0U].kind, (*resident_model)->type_evidence[0U].kind);
-    EXPECT_EQ((*decoded)->type_evidence[0U].bit_width, (*resident_model)->type_evidence[0U].bit_width);
-    EXPECT_EQ((*decoded)->type_evidence[0U].bound_kind, (*resident_model)->type_evidence[0U].bound_kind);
+    const auto decoded_type_evidence = (*decoded)->type_evidence.read(0U);
+    const auto resident_type_evidence = (*resident_model)->type_evidence.read(0U);
+    ASSERT_TRUE(decoded_type_evidence) << decoded_type_evidence.error().message;
+    ASSERT_TRUE(resident_type_evidence) << resident_type_evidence.error().message;
+    EXPECT_EQ(decoded_type_evidence->kind, resident_type_evidence->kind);
+    EXPECT_EQ(decoded_type_evidence->bit_width, resident_type_evidence->bit_width);
+    EXPECT_EQ(decoded_type_evidence->bound_kind, resident_type_evidence->bound_kind);
     ASSERT_EQ((*decoded)->use_observations.size(), (*resident_model)->use_observations.size());
-    EXPECT_EQ((*decoded)->use_observations[0U], (*resident_model)->use_observations[0U]);
+    const auto decoded_use_observation = (*decoded)->use_observations.read(0U);
+    const auto resident_use_observation = (*resident_model)->use_observations.read(0U);
+    ASSERT_TRUE(decoded_use_observation) << decoded_use_observation.error().message;
+    ASSERT_TRUE(resident_use_observation) << resident_use_observation.error().message;
+    EXPECT_EQ(*decoded_use_observation, *resident_use_observation);
     const auto decoded_views = mapped_service->find_node_views(**decoded, *mapped_reference);
     ASSERT_TRUE(decoded_views) << decoded_views.error().message;
     ASSERT_EQ(decoded_views->size(), resident_views->size());
     EXPECT_EQ(decoded_views->front().relation_indexes, resident_views->front().relation_indexes);
     EXPECT_EQ(decoded_views->front().field_indexes, resident_views->front().field_indexes);
     EXPECT_EQ(decoded_views->front().type_evidence_indexes, resident_views->front().type_evidence_indexes);
+    EXPECT_EQ(decoded_views->front().use_observation_indexes, resident_views->front().use_observation_indexes);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_index.spill" && std::ranges::any_of(
+            span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_use_observations" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_node_identities" &&
+                       std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_node_identity_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            }) && std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                return field.key == "class_recovery.query_index_spill.page_backed_fact_file_bytes" &&
+                       std::holds_alternative<std::int64_t>(field.value) &&
+                       std::get<std::int64_t>(field.value) > 0;
+            });
+    })) << "Spill telemetry must identify the shared page-backed authoritative fact file.";
+}
+
+/// Verifies the occurrence limit is enforced before an over-budget Global DFG body is copied into FunctionWork.
+/// Partial mode must retain a precise frontier, while strict mode must fail at graph handoff without publishing a model.
+TEST(ClassRecoveryResidencyTest, OccurrenceBudgetStopsBeforeDetachedGraphProjection) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(cfg_projection_lifetime_fixture(0x80fc7fU));
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto candidate_occurrences = (*graph)->operations.size() + (*graph)->values.size();
+    ASSERT_GT(candidate_occurrences, 1U)
+        << "The graph must exceed the deliberately smaller build budget by at least one occurrence.";
+
+    ClassRecoveryBuildPolicy partial_policy;
+    partial_policy.maximum_occurrences = static_cast<std::uint64_t>(candidate_occurrences - 1U);
+    const auto partial_model = service->build(*global_dfg, "occurrence-budget-handoff-v1", partial_policy);
+    ASSERT_TRUE(partial_model) << partial_model.error().message;
+    EXPECT_FALSE((*partial_model)->complete);
+    EXPECT_TRUE(std::ranges::any_of((*partial_model)->frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "occurrence_budget";
+    })) << "A handoff cut must remain explicit in the partial model's completeness evidence.";
+    EXPECT_TRUE((*partial_model)->functions.empty())
+        << "The first over-budget graph must not become part of the detached semantic staging set.";
+
+    const auto captured_spans = spans.spans();
+    const auto handoff_span = std::ranges::find(
+        captured_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff_span, captured_spans.end());
+    const auto metric = [&](std::string_view key) {
+        return std::ranges::find_if(handoff_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto accepted_occurrences = metric("class_recovery.graph_handoff.accepted_occurrence_count");
+    ASSERT_NE(accepted_occurrences, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&accepted_occurrences->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&accepted_occurrences->value), 0);
+    const auto rejected_occurrences = metric("class_recovery.graph_handoff.rejected_graph_occurrence_count");
+    ASSERT_NE(rejected_occurrences, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&rejected_occurrences->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&rejected_occurrences->value),
+              static_cast<std::int64_t>(candidate_occurrences));
+    const auto projection_copy_avoided = metric("class_recovery.graph_handoff.projection_copy_avoided");
+    ASSERT_NE(projection_copy_avoided, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&projection_copy_avoided->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&projection_copy_avoided->value));
+    const auto omitted_functions = metric("class_recovery.graph_handoff.omitted_function_count");
+    ASSERT_NE(omitted_functions, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&omitted_functions->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&omitted_functions->value), 1);
+
+    auto strict_policy = partial_policy;
+    strict_policy.allow_partial_results = false;
+    const auto strict_result = service->build(*global_dfg, "occurrence-budget-handoff-strict-v1", strict_policy);
+    ASSERT_FALSE(strict_result);
+    EXPECT_EQ(strict_result.error().code, recode::core::DiagnosticCode::resource_unavailable);
+}
+
+/// Verifies the estimated projection-byte budget stops graph handoff before detached rows are copied.
+/// Partial mode must retain an explicit byte-budget frontier, and strict mode must fail without publishing a model.
+TEST(ClassRecoveryResidencyTest, ProjectionPayloadBudgetStopsBeforeDetachedGraphCopy) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0x80fc7fU;
+    constexpr std::size_t long_space_padding = 4096U;
+    const auto long_space_name = std::string{"fixture_storage_space_"} + std::string(long_space_padding, 'x');
+    auto fixture = arithmetic_fixture(entry);
+    const auto copied_value_storage = StorageLocation{"unique", entry + 0x100U, 4U};
+    for (auto& instruction : fixture.instructions)
+        for (auto& operation : instruction.pcode.operations) {
+            if (operation.output && *operation.output == copied_value_storage)
+                operation.output->space = recode::core::AddressSpaceId{long_space_name};
+            for (auto& input : operation.inputs)
+                if (input == copied_value_storage)
+                    input.space = recode::core::AddressSpaceId{long_space_name};
+        }
+    const auto graph = global_dfg->build_function(fixture);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_FALSE((*graph)->operations.empty() && (*graph)->values.empty());
+
+    ClassRecoveryBuildPolicy partial_policy;
+    partial_policy.maximum_estimated_graph_projection_bytes = 1U;
+    const auto partial_model = service->build(*global_dfg, "projection-payload-budget-v1", partial_policy);
+    ASSERT_TRUE(partial_model) << partial_model.error().message;
+    EXPECT_FALSE((*partial_model)->complete);
+    ASSERT_TRUE((*partial_model)->build_policy_manifest);
+    EXPECT_EQ((*partial_model)->build_policy_manifest->maximum_estimated_graph_projection_bytes, 1U);
+    EXPECT_TRUE(std::ranges::any_of((*partial_model)->frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "graph_projection_budget";
+    })) << "A byte-budget cut must remain explicit in the published partial model.";
+    EXPECT_TRUE((*partial_model)->functions.empty())
+        << "The rejected source graph must not enter detached semantic staging.";
+
+    const auto partial_spans = spans.spans();
+    const auto handoff_span = std::ranges::find(
+        partial_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(handoff_span, partial_spans.end());
+    const auto metric = [&](std::string_view key) {
+        return std::ranges::find_if(handoff_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto accepted_bytes = metric("class_recovery.graph_handoff.estimated_projection_payload_bytes");
+    ASSERT_NE(accepted_bytes, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&accepted_bytes->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&accepted_bytes->value), 0);
+    const auto rejected_bytes = metric("class_recovery.graph_handoff.rejected_projection_estimate_bytes");
+    ASSERT_NE(rejected_bytes, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&rejected_bytes->value), nullptr);
+    EXPECT_GT(*std::get_if<std::int64_t>(&rejected_bytes->value), 1);
+    const auto rejected_string_bytes =
+        metric("class_recovery.graph_handoff.rejected_projection_string_payload_bytes");
+    ASSERT_NE(rejected_string_bytes, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&rejected_string_bytes->value), nullptr);
+    EXPECT_GE(*std::get_if<std::int64_t>(&rejected_string_bytes->value),
+              static_cast<std::int64_t>(long_space_name.size()))
+        << "The preflight estimate must include long address-space strings copied inside P-code storage rows.";
+    EXPECT_LE(*std::get_if<std::int64_t>(&rejected_string_bytes->value),
+              *std::get_if<std::int64_t>(&rejected_bytes->value));
+    const auto projection_copy_avoided = metric("class_recovery.graph_handoff.projection_copy_avoided");
+    ASSERT_NE(projection_copy_avoided, handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<bool>(&projection_copy_avoided->value), nullptr);
+    EXPECT_TRUE(*std::get_if<bool>(&projection_copy_avoided->value));
+
+    auto strict_policy = partial_policy;
+    strict_policy.allow_partial_results = false;
+    const auto strict_result = service->build(*global_dfg, "projection-payload-budget-strict-v1", strict_policy);
+    ASSERT_FALSE(strict_result);
+    EXPECT_EQ(strict_result.error().code, recode::core::DiagnosticCode::resource_unavailable);
+    const auto all_spans = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(all_spans, [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.compact_graph_handoff" || span.outcome != "error")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.error.stage" && std::get_if<std::string>(&field.value) &&
+                   *std::get_if<std::string>(&field.value) == "graph_projection_budget";
+        });
+    })) << "Strict mode must identify the projection-byte boundary in telemetry.";
 }
 
 /// Verifies Class Recovery compacts detached CFG adjacency, instruction coordinates, and operation membership before
@@ -8008,8 +11729,8 @@ TEST(ClassRecoveryResidencyTest, ConsumedMemoryAccessesAreReleasedBeforeFieldPro
         << "All raw access rows must be gone after memory-state, use-role, and points-to consumers finish.";
 }
 
-/// Verifies graph bodies and bulky FunctionWork rows are released before guard normalization while compact alpha maps
-/// survive in a narrow directory through their last use. The model must preserve its scanned rows and field facts.
+/// Verifies graph bodies and bulky FunctionWork rows are released before guard normalization while the shared alpha
+/// arena and fixed per-function slices survive through their last use. The model must preserve its field facts.
 TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormalization) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -8020,8 +11741,17 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     ASSERT_TRUE(graph) << graph.error().message;
     const auto expected_operations = (*graph)->operations.size();
     const auto expected_values = (*graph)->values.size();
+    std::uint64_t expected_use_reference_count{};
+    std::uint64_t expected_use_capacity_bytes{};
+    for (const auto& value : (*graph)->values) {
+        expected_use_reference_count += static_cast<std::uint64_t>(value.uses.size());
+        expected_use_capacity_bytes +=
+            static_cast<std::uint64_t>(value.uses.capacity() * sizeof(GlobalDfgUseRef));
+    }
     ASSERT_GT(expected_operations, 0U);
     ASSERT_GT(expected_values, 0U);
+    ASSERT_GT(expected_use_reference_count, 0U)
+        << "The fixture must include reverse value-use rows to verify they are omitted from the detached projection.";
 
     const auto model = service->build(*global_dfg, "detached-projection-release-v1");
     ASSERT_TRUE(model) << model.error().message;
@@ -8032,8 +11762,17 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
         << "Graph-body reclamation must preserve the memory-backed field evidence already transferred to the model.";
 
     const auto captured_spans = spans.spans();
+    const auto graph_handoff_span = std::ranges::find(
+        captured_spans, "class_recovery.compact_graph_handoff", &telemetry::CapturedSpanRecord::name);
     const auto graph_release_span = std::ranges::find(
         captured_spans, "class_recovery.release_consumed_graph_projections",
+        &telemetry::CapturedSpanRecord::name);
+    const auto cfg_block_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_cfg_blocks", &telemetry::CapturedSpanRecord::name);
+    const auto memory_access_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_memory_accesses", &telemetry::CapturedSpanRecord::name);
+    const auto function_work_lookup_release_span = std::ranges::find(
+        captured_spans, "class_recovery.release_consumed_function_work_lookup_directory",
         &telemetry::CapturedSpanRecord::name);
     const auto guard_normalization_span = std::ranges::find(
         captured_spans, "class_recovery.normalize_guard_text", &telemetry::CapturedSpanRecord::name);
@@ -8044,24 +11783,112 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
         captured_spans, "class_recovery.release_consumed_guard_alpha_slot_directory",
         &telemetry::CapturedSpanRecord::name);
     ASSERT_NE(graph_release_span, captured_spans.end());
+    ASSERT_NE(cfg_block_release_span, captured_spans.end());
+    ASSERT_NE(memory_access_release_span, captured_spans.end());
+    ASSERT_NE(function_work_lookup_release_span, captured_spans.end());
+    ASSERT_NE(graph_handoff_span, captured_spans.end());
     ASSERT_NE(guard_normalization_span, captured_spans.end());
     ASSERT_NE(guard_alpha_compaction_span, captured_spans.end());
     ASSERT_NE(guard_alpha_release_span, captured_spans.end());
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), graph_release_span),
               std::ranges::distance(captured_spans.begin(), guard_alpha_compaction_span))
-        << "Graph projections must be released before their remaining alpha maps are moved out of FunctionWork.";
+        << "Graph projections must be released before FunctionWork rows become fixed arena-slice descriptors.";
+    EXPECT_LT(std::ranges::distance(captured_spans.begin(), function_work_lookup_release_span),
+              std::ranges::distance(captured_spans.begin(), graph_release_span))
+        << "The sorted interprocedural lookup ordinals must be freed after route binding and before late build stages.";
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), guard_alpha_compaction_span),
               std::ranges::distance(captured_spans.begin(), guard_normalization_span))
         << "Bulky FunctionWork rows must be reclaimed before guard normalization starts.";
     EXPECT_LT(std::ranges::distance(captured_spans.begin(), guard_normalization_span),
               std::ranges::distance(captured_spans.begin(), guard_alpha_release_span))
-        << "The compact unique-space alpha directory must remain alive through guard normalization and release after.";
+        << "The compact slice directory and shared alpha arena must survive guard normalization and release after.";
+    const auto lookup_release_metric = [&](std::string_view key) {
+        return std::ranges::find_if(function_work_lookup_release_span->attributes,
+                                    [&](const telemetry::Field& field) { return field.key == key; });
+    };
+    const auto released_lookup_count = lookup_release_metric(
+        "class_recovery.function_work_lookup_release.indexed_function_count");
+    ASSERT_NE(released_lookup_count, function_work_lookup_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_lookup_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&released_lookup_count->value), 1);
+    const auto released_lookup_bytes = lookup_release_metric(
+        "class_recovery.function_work_lookup_release.released_capacity_bytes");
+    ASSERT_NE(released_lookup_bytes, function_work_lookup_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&released_lookup_bytes->value), nullptr);
+    EXPECT_GE(*std::get_if<std::int64_t>(&released_lookup_bytes->value),
+              static_cast<std::int64_t>(sizeof(std::size_t)));
+    const auto remaining_lookup_entries = lookup_release_metric(
+        "class_recovery.function_work_lookup_release.remaining_index_entry_count");
+    ASSERT_NE(remaining_lookup_entries, function_work_lookup_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_lookup_entries->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_lookup_entries->value), 0);
+    const auto indexed_count_after_release = lookup_release_metric(
+        "class_recovery.function_work_lookup_release.indexed_function_count_after_release");
+    ASSERT_NE(indexed_count_after_release, function_work_lookup_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&indexed_count_after_release->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&indexed_count_after_release->value), 1)
+        << "Release must preserve completed lookup coverage in final build telemetry.";
     // Keyed lookup avoids coupling the lifecycle regression to attribute registration order.
     const auto metric = [&](std::string_view key) {
         return std::ranges::find_if(graph_release_span->attributes, [&](const telemetry::Field& field) {
             return field.key == key;
         });
     };
+    const auto handoff_metric = [&](std::string_view key) {
+        return std::ranges::find_if(graph_handoff_span->attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+    };
+    const auto omitted_use_count_field = handoff_metric(
+        "class_recovery.graph_handoff.value_use_reference_count_omitted");
+    ASSERT_NE(omitted_use_count_field, graph_handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&omitted_use_count_field->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&omitted_use_count_field->value),
+              static_cast<std::int64_t>(expected_use_reference_count));
+    const auto avoided_use_capacity_field = handoff_metric(
+        "class_recovery.graph_handoff.value_use_capacity_bytes_avoided");
+    ASSERT_NE(avoided_use_capacity_field, graph_handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&avoided_use_capacity_field->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&avoided_use_capacity_field->value),
+              static_cast<std::int64_t>(expected_use_capacity_bytes));
+    const auto use_strategy_field = handoff_metric("class_recovery.graph_handoff.value_use_storage_strategy");
+    ASSERT_NE(use_strategy_field, graph_handoff_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&use_strategy_field->value), nullptr);
+    EXPECT_EQ(std::get<std::string>(use_strategy_field->value),
+              "forward_inputs_only_reverse_use_index_omitted");
+    const auto handoff_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Detached compact graph facts for semantic staging";
+    });
+    ASSERT_NE(handoff_log, logs.logs().end());
+    const auto logged_omitted_use_count = std::ranges::find(
+        handoff_log->fields, "value_use_reference_count_omitted", &telemetry::Field::key);
+    ASSERT_NE(logged_omitted_use_count, handoff_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_omitted_use_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_omitted_use_count->value),
+              static_cast<std::int64_t>(expected_use_reference_count));
+
+    const auto retained_use_count_field = metric(
+        "class_recovery.graph_projection_release.retained_value_use_reference_count");
+    ASSERT_NE(retained_use_count_field, graph_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&retained_use_count_field->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&retained_use_count_field->value), 0)
+        << "Detached Class Recovery projections must not retain Global DFG's reverse-use adjacency.";
+    const auto retained_use_capacity_field = metric(
+        "class_recovery.graph_projection_release.retained_value_use_capacity_bytes");
+    ASSERT_NE(retained_use_capacity_field, graph_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&retained_use_capacity_field->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&retained_use_capacity_field->value), 0);
+    const auto release_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Released consumed graph projections before guard normalization";
+    });
+    ASSERT_NE(release_log, logs.logs().end());
+    const auto logged_retained_use_count = std::ranges::find(
+        release_log->fields, "retained_value_use_reference_count", &telemetry::Field::key);
+    ASSERT_NE(logged_retained_use_count, release_log->fields.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&logged_retained_use_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&logged_retained_use_count->value), 0);
     const auto operation_count_field = metric("class_recovery.graph_projection_release.operation_count");
     ASSERT_NE(operation_count_field, graph_release_span->attributes.end());
     const auto* operation_count = std::get_if<std::int64_t>(&operation_count_field->value);
@@ -8081,6 +11908,45 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     EXPECT_GT(*estimated_bytes, 0)
         << "Graph projection release must account for the nonempty operation/value vector buffers.";
 
+    /// Reads a signed byte-count attribute without depending on span attribute order or value variant assumptions.
+    /// @param release_span Lifecycle span that owns one measured release-stage estimate.
+    /// @param key Exact telemetry attribute name expected on that span.
+    /// @return The signed count when the attribute exists with the expected type; otherwise no value.
+    const auto release_metric_count = [](const telemetry::CapturedSpanRecord& release_span,
+                                         std::string_view key) -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find_if(release_span.attributes, [&](const telemetry::Field& field) {
+            return field.key == key;
+        });
+        if (found == release_span.attributes.end())
+            return std::nullopt;
+        const auto* value = std::get_if<std::int64_t>(&found->value);
+        return value == nullptr ? std::nullopt : std::optional<std::int64_t>{*value};
+    };
+    const auto cfg_capacity_bytes = release_metric_count(
+        *cfg_block_release_span, "class_recovery.cfg_block_release.estimated_bytes");
+    const auto memory_capacity_bytes = release_metric_count(
+        *memory_access_release_span, "class_recovery.memory_access_release.estimated_bytes");
+    const auto function_work_capacity_bytes = release_metric_count(
+        *graph_release_span, "class_recovery.graph_projection_release.function_work_descriptor_capacity_bytes");
+    const auto unique_slot_capacity_bytes = release_metric_count(
+        *graph_release_span, "class_recovery.graph_projection_release.unique_storage_slot_capacity_bytes");
+    const auto graph_vectors_capacity_bytes = release_metric_count(
+        *graph_release_span, "class_recovery.graph_projection_release.graph_staging_graph_vector_capacity_bytes");
+    const auto combined_capacity_bytes = release_metric_count(
+        *graph_release_span, "class_recovery.graph_projection_release.tracked_graph_staging_capacity_bytes");
+    ASSERT_TRUE(cfg_capacity_bytes);
+    ASSERT_TRUE(memory_capacity_bytes);
+    ASSERT_TRUE(function_work_capacity_bytes);
+    ASSERT_TRUE(unique_slot_capacity_bytes);
+    ASSERT_TRUE(graph_vectors_capacity_bytes);
+    ASSERT_TRUE(combined_capacity_bytes);
+    EXPECT_EQ(*graph_vectors_capacity_bytes,
+              *estimated_bytes + *cfg_capacity_bytes + *memory_capacity_bytes)
+        << "The graph-vector estimate must rejoin the disjoint block, memory-access, and remaining graph release stages.";
+    EXPECT_EQ(*combined_capacity_bytes,
+              *graph_vectors_capacity_bytes + *function_work_capacity_bytes + *unique_slot_capacity_bytes)
+        << "The handoff estimate must add the still-resident FunctionWork descriptors and shared alpha arena.";
+
     const auto remaining_count_field = metric("class_recovery.graph_projection_release.remaining_projection_count");
     ASSERT_NE(remaining_count_field, graph_release_span->attributes.end());
     const auto* remaining_count = std::get_if<std::int64_t>(&remaining_count_field->value);
@@ -8093,7 +11959,7 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     const auto* retained_work_count = std::get_if<std::int64_t>(&retained_work_field->value);
     ASSERT_NE(retained_work_count, nullptr);
     EXPECT_GT(*retained_work_count, 0)
-        << "The source work records remain populated until their alpha maps are transferred to the compact directory.";
+        << "The source work records remain populated until their slice descriptors enter the compact directory.";
 
     const auto compacted_function_count = std::ranges::find_if(
         guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
@@ -8111,6 +11977,31 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     ASSERT_NE(std::get_if<std::int64_t>(&compacted_directory_count->value), nullptr);
     EXPECT_EQ(*std::get_if<std::int64_t>(&compacted_directory_count->value),
               static_cast<std::int64_t>((*model)->functions.size()));
+    const auto compacted_slot_strategy = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.unique_slot_storage_strategy";
+        });
+    ASSERT_NE(compacted_slot_strategy, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<std::string>(&compacted_slot_strategy->value), nullptr);
+    EXPECT_EQ(std::get<std::string>(compacted_slot_strategy->value),
+              "shared_flat_arena_with_per_function_begin_count");
+    const auto retained_slot_bytes = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.retained_unique_slot_capacity_bytes";
+        });
+    ASSERT_NE(retained_slot_bytes, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&retained_slot_bytes->value), nullptr);
+    const auto compacted_slot_count = std::ranges::find_if(
+        guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.guard_alpha_compaction.unique_slot_count";
+        });
+    ASSERT_NE(compacted_slot_count, guard_alpha_compaction_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&compacted_slot_count->value), nullptr);
+    EXPECT_GE(*std::get_if<std::int64_t>(&retained_slot_bytes->value),
+              *std::get_if<std::int64_t>(&compacted_slot_count->value) *
+                  static_cast<std::int64_t>(sizeof(std::pair<std::pair<std::uint64_t, std::uint64_t>,
+                                                              std::uint32_t>)))
+        << "The retained capacity must describe the single flat arena, not per-function vector headers.";
     const auto compacted_work_remainder = std::ranges::find_if(
         guard_alpha_compaction_span->attributes, [](const telemetry::Field& field) {
             return field.key == "class_recovery.guard_alpha_compaction.remaining_function_work_count";
@@ -8213,10 +12104,10 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
     const auto* remaining_alpha_slot_count = std::get_if<std::int64_t>(&remaining_alpha_slot_field->value);
     ASSERT_NE(remaining_alpha_slot_count, nullptr);
     EXPECT_EQ(*remaining_alpha_slot_count, 0)
-        << "No nested unique-space range rows should remain after the alpha directory is swapped out.";
+        << "No shared unique-space range rows should remain after the alpha directory is released.";
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" ||
-            log.message != "Released consumed guard alpha-slot directory")
+            log.message != "Released consumed guard alpha-slot directory and arena")
             return false;
         const auto remaining_functions =
             std::ranges::find(log.fields, "remaining_function_count", &telemetry::Field::key);
@@ -8227,12 +12118,22 @@ TEST(ClassRecoveryResidencyTest, GraphProjectionsAreReleasedBeforeGuardNormaliza
                *std::get_if<std::int64_t>(&remaining_functions->value) == 0 &&
                remaining_slots != log.fields.end() && std::get_if<std::int64_t>(&remaining_slots->value) != nullptr &&
                *std::get_if<std::int64_t>(&remaining_slots->value) == 0;
-    })) << "The lifecycle log must confirm that both the directory and all nested slot rows are gone.";
+    })) << "The lifecycle log must confirm that both the directory and shared flat slot arena are gone.";
+    const auto remaining_flat_arena_capacity = std::ranges::find_if(
+        guard_alpha_release_span->attributes, [](const telemetry::Field& field) {
+            return field.key ==
+                   "class_recovery.guard_alpha_slot_directory_release.remaining_flat_arena_capacity_bytes";
+        });
+    ASSERT_NE(remaining_flat_arena_capacity, guard_alpha_release_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&remaining_flat_arena_capacity->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&remaining_flat_arena_capacity->value), 0)
+        << "The arena's allocation must be released once guard text is normalized.";
 }
 
-/// Verifies the temporary access-to-field join uses a compact sorted array, is released after its final discriminator
-/// consumer, and does not lose memory-field evidence. Three statically addressed LOADs exercise packed-flow,
-/// contextual, and discriminator lookup paths; lifecycle assertions ensure the release precedes memory-state work.
+/// Verifies the temporary access-to-field join uses one compact function-sliced array, is released after its final
+/// discriminator consumer, and does not lose memory-field evidence. Two functions deliberately reuse local access
+/// IDs, while a third has no rows; this proves the shared directory keeps function ranges separate and supports empty
+/// slices without per-function vector allocations.
 TEST(ClassRecoveryResidencyTest, FieldAccessIndexUsesCompactRowsAndPreservesObservations) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -8242,23 +12143,41 @@ TEST(ClassRecoveryResidencyTest, FieldAccessIndexUsesCompactRowsAndPreservesObse
     ASSERT_TRUE(graph) << graph.error().message;
     ASSERT_EQ((*graph)->memory_accesses.size(), 3U)
         << "The fixture must create three raw memory accesses that should map to field observations.";
+    const auto second_graph = global_dfg->build_function(absolute_memory_alias_fixture(0x80fcc0U));
+    ASSERT_TRUE(second_graph) << second_graph.error().message;
+    ASSERT_EQ((*second_graph)->memory_accesses.size(), 3U);
+    const auto empty_graph = global_dfg->build_function(arithmetic_fixture(0x80fcd0U));
+    ASSERT_TRUE(empty_graph) << empty_graph.error().message;
+    EXPECT_TRUE((*empty_graph)->memory_accesses.empty());
 
     const auto model = service->build(*global_dfg, "compact-field-access-index-v1");
     ASSERT_TRUE(model) << model.error().message;
+    ASSERT_EQ((*model)->functions.size(), 3U);
 
-    // The source fixture has three independent exact-address reads; each must survive under its physical RAM root.
+    // Both readers share the same three absolute RAM roots, but each must retain its own machine-operation provenance.
     std::size_t fixture_field_count{};
+    std::map<std::uint64_t, std::size_t> local_field_count_by_entry;
     for (const auto& field : (*model)->fields) {
         if (field.owner_group >= (*model)->object_groups.size())
             continue;
         const auto& group = (*model)->object_groups[field.owner_group];
         if (group.origin && group.origin->address && group.origin->address->space == AddressSpaceId{"ram"} &&
             (group.origin->address->offset == 0xa100U || group.origin->address->offset == 0xa102U ||
-             group.origin->address->offset == 0xa108U))
+             group.origin->address->offset == 0xa108U)) {
             ++fixture_field_count;
+            if (!field.projection_source_field && field.operation_occurrence < (*model)->occurrences.size()) {
+                const auto function_index = (*model)->occurrences[field.operation_occurrence].function_index;
+                ASSERT_LT(function_index, (*model)->functions.size());
+                ++local_field_count_by_entry[(*model)->functions[function_index].function.entry.offset];
+            }
+        }
     }
-    EXPECT_EQ(fixture_field_count, 3U)
-        << "Compact lookup must preserve the three machine-backed memory observations at their original offsets.";
+    EXPECT_EQ(fixture_field_count, 6U)
+        << "Both functions' three machine-backed observations must survive at their original offsets.";
+    EXPECT_EQ(local_field_count_by_entry[0x80fcb0U], 3U)
+        << "The first function's local access IDs must resolve only to its own LOAD operations.";
+    EXPECT_EQ(local_field_count_by_entry[0x80fcc0U], 3U)
+        << "The second function reuses local access IDs but must resolve into its own operation occurrences.";
 
     const auto captured_spans = spans.spans();
     const auto compact_span = std::ranges::find(
@@ -8273,15 +12192,37 @@ TEST(ClassRecoveryResidencyTest, FieldAccessIndexUsesCompactRowsAndPreservesObse
     ASSERT_NE(row_count_field, compact_span->attributes.end());
     const auto* row_count = std::get_if<std::int64_t>(&row_count_field->value);
     ASSERT_NE(row_count, nullptr);
-    EXPECT_EQ(*row_count, 3)
-        << "Only the three fixture accesses should need local access-to-field join rows.";
+    EXPECT_EQ(*row_count, 6)
+        << "Each normalized memory observation needs one row in the shared access-to-field directory.";
+
+    const auto function_count_field = metric("class_recovery.field_index.function_count");
+    ASSERT_NE(function_count_field, compact_span->attributes.end());
+    const auto* function_count = std::get_if<std::int64_t>(&function_count_field->value);
+    ASSERT_NE(function_count, nullptr);
+    EXPECT_EQ(*function_count, 3);
+    const auto populated_function_count_field = metric("class_recovery.field_index.populated_function_count");
+    ASSERT_NE(populated_function_count_field, compact_span->attributes.end());
+    const auto* populated_function_count =
+        std::get_if<std::int64_t>(&populated_function_count_field->value);
+    ASSERT_NE(populated_function_count, nullptr);
+    EXPECT_EQ(*populated_function_count, 2)
+        << "The arithmetic-only function must retain a zero-row slice without a dedicated allocation.";
 
     const auto capacity_field = metric("class_recovery.field_index.estimated_capacity_bytes");
     ASSERT_NE(capacity_field, compact_span->attributes.end());
     const auto* capacity_bytes = std::get_if<std::int64_t>(&capacity_field->value);
     ASSERT_NE(capacity_bytes, nullptr);
     EXPECT_GE(*capacity_bytes, *row_count * static_cast<std::int64_t>(sizeof(std::pair<GlobalDfgId, std::uint32_t>)))
-        << "The vector-capacity estimate must at least cover every compact pair stored in the index.";
+        << "The shared vector-capacity estimate must cover every compact pair stored in the directory.";
+
+    const auto header_savings_field = metric("class_recovery.field_index.per_function_header_bytes_avoided");
+    ASSERT_NE(header_savings_field, compact_span->attributes.end());
+    const auto* header_savings = std::get_if<std::int64_t>(&header_savings_field->value);
+    ASSERT_NE(header_savings, nullptr);
+    EXPECT_EQ(*header_savings,
+              *function_count * static_cast<std::int64_t>(
+                                    sizeof(std::vector<std::pair<GlobalDfgId, std::uint32_t>>) -
+                                    2U * sizeof(std::size_t)));
 
     const auto duplicate_count_field = metric("class_recovery.field_index.duplicate_access_id_count");
     ASSERT_NE(duplicate_count_field, compact_span->attributes.end());
@@ -8328,7 +12269,7 @@ TEST(ClassRecoveryResidencyTest, FieldAccessIndexUsesCompactRowsAndPreservesObse
     ASSERT_NE(release_strategy_field, field_index_release_span->attributes.end());
     ASSERT_NE(std::get_if<std::string>(&release_strategy_field->value), nullptr);
     EXPECT_EQ(*std::get_if<std::string>(&release_strategy_field->value),
-              "swap_after_discriminator_projection");
+              "swap_shared_flat_directory_after_discriminator_projection");
 
     EXPECT_TRUE(std::ranges::any_of(logs.logs(), [&](const telemetry::CapturedDiagnosticLog& log) {
         if (log.component != "class_recovery" || log.message != "Released consumed access-to-field indexes")
@@ -8419,6 +12360,116 @@ TEST(ClassRecoveryIdentityTest, MachineEffectProfileChangeInvalidatesFunctionCon
     EXPECT_NE((*original_model)->model_id, (*replacement_model)->model_id);
 }
 
+/// Verifies that profile interning deduplicates exact values, separates changed machine facts, and keeps copies value-safe.
+TEST(ClassRecoveryProfileStorageTest, InternsOnlyEqualProfilesAndDetachesMutableManifestCopies) {
+    const auto abi_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(abi_result) << abi_result.error().message;
+    ASSERT_TRUE(abi_result->has_value());
+    const auto abi_profile = **abi_result;
+
+    SemanticProfileInterner<recode::core::AbiCallingConventionProfile,
+                            SemanticAbiCallingConventionProfileHash> abi_interner;
+    const auto first_abi = abi_interner.intern(abi_profile);
+    const auto duplicate_abi = abi_interner.intern(abi_profile);
+    ASSERT_FALSE(first_abi.reused);
+    ASSERT_TRUE(duplicate_abi.reused);
+    EXPECT_EQ(first_abi.value, duplicate_abi.value);
+    auto changed_abi_profile = abi_profile;
+    ++changed_abi_profile.first_stack_argument_offset_from_entry_sp;
+    const auto changed_abi = abi_interner.intern(std::move(changed_abi_profile));
+    EXPECT_FALSE(changed_abi.reused);
+    EXPECT_NE(first_abi.value, changed_abi.value);
+    EXPECT_EQ(abi_interner.unique_profile_count(), 2U);
+    EXPECT_EQ(abi_interner.reused_profile_count(), 1U);
+
+    SemanticSharedProfile<recode::core::AbiCallingConventionProfile> first_manifest_profile{first_abi.value};
+    auto copied_manifest_profile = first_manifest_profile;
+    EXPECT_EQ(first_manifest_profile, copied_manifest_profile);
+    copied_manifest_profile->shadow_space_bytes += 8U;
+    EXPECT_EQ(first_manifest_profile->shadow_space_bytes, abi_profile.shadow_space_bytes);
+    EXPECT_NE(copied_manifest_profile->shadow_space_bytes, abi_profile.shadow_space_bytes);
+    EXPECT_NE(first_manifest_profile, copied_manifest_profile)
+        << "Mutating one manifest copy must not change another function's interned profile.";
+
+    GlobalDfgMachineEffectProfile effect_profile;
+    effect_profile.id = "profile-storage-test-v1";
+    effect_profile.stack_pointer = StorageLocation{"register", 0x20U, 8U};
+    effect_profile.preserved_storage.push_back(StorageLocation{"register", 0x30U, 8U});
+    SemanticProfileInterner<GlobalDfgMachineEffectProfile, SemanticMachineEffectProfileHash> effect_interner;
+    const auto first_effect = effect_interner.intern(effect_profile);
+    const auto duplicate_effect = effect_interner.intern(effect_profile);
+    ASSERT_FALSE(first_effect.reused);
+    EXPECT_TRUE(duplicate_effect.reused);
+    EXPECT_EQ(first_effect.value, duplicate_effect.value);
+    auto changed_effect_profile = effect_profile;
+    changed_effect_profile.stack_pointer->offset += 8U;
+    const auto changed_effect = effect_interner.intern(std::move(changed_effect_profile));
+    EXPECT_FALSE(changed_effect.reused);
+    EXPECT_NE(first_effect.value, changed_effect.value);
+
+    auto changed_write_rule_profile = effect_profile;
+    changed_write_rule_profile.register_write_rules.push_back(GlobalDfgRegisterWriteRule{
+        StorageLocation{"register", 0x08U, 4U}, StorageLocation{"register", 0x08U, 8U},
+        GlobalDfgRegisterWriteMode::zero_extend_high_bits});
+    const auto changed_write_rule = effect_interner.intern(std::move(changed_write_rule_profile));
+    EXPECT_FALSE(changed_write_rule.reused)
+        << "A machine profile with a different register-alias rule is a distinct exact contract.";
+
+    struct ConstantCollisionHash final {
+        [[nodiscard]] std::size_t operator()(const recode::core::AbiCallingConventionProfile&) const noexcept {
+            return 0U;
+        }
+    };
+    SemanticProfileInterner<recode::core::AbiCallingConventionProfile, ConstantCollisionHash> collision_interner;
+    constexpr std::uint32_t maximum_candidates{64U};
+    for (std::uint32_t index{}; index < maximum_candidates + 3U; ++index) {
+        auto colliding_profile = abi_profile;
+        colliding_profile.id += "-collision-" + std::to_string(index);
+        EXPECT_FALSE(collision_interner.intern(std::move(colliding_profile)).reused);
+    }
+    EXPECT_EQ(collision_interner.unique_profile_count(), maximum_candidates + 3U);
+    EXPECT_EQ(collision_interner.collision_bucket_bypass_count(), 2U)
+        << "A collision-heavy bucket must cap exact comparisons and bypass only optional deduplication.";
+
+    // The function-manifest table serializes a profile and does not retain the temporary shared pointer. The
+    // interner must therefore keep a bounded strong owner so the next identical graph can still reuse the payload.
+    SemanticProfileInterner<recode::core::AbiCallingConventionProfile,
+                            SemanticAbiCallingConventionProfileHash> serialized_profile_interner;
+    {
+        const auto first_serialized_profile = serialized_profile_interner.intern(abi_profile);
+        ASSERT_FALSE(first_serialized_profile.reused);
+    }
+    const auto duplicate_after_serialization = serialized_profile_interner.intern(abi_profile);
+    EXPECT_TRUE(duplicate_after_serialization.reused);
+    EXPECT_EQ(serialized_profile_interner.unique_profile_count(), 1U);
+    EXPECT_EQ(serialized_profile_interner.reused_profile_count(), 1U);
+
+    // A byte-cap boundary keeps the optional lookup table finite even when callers supply many distinct profiles.
+    SemanticProfileInterner<recode::core::AbiCallingConventionProfile,
+                            SemanticAbiCallingConventionProfileHash> bounded_profile_interner;
+    const auto maximum_retained_bytes =
+        decltype(bounded_profile_interner)::maximum_retained_profile_capacity_bytes;
+    const auto retained_profile = bounded_profile_interner.intern(abi_profile, maximum_retained_bytes);
+    ASSERT_FALSE(retained_profile.reused);
+    auto over_budget_profile = abi_profile;
+    over_budget_profile.id += "-over-budget";
+    {
+        const auto bypassed_profile = bounded_profile_interner.intern(std::move(over_budget_profile), 1U);
+        EXPECT_FALSE(bypassed_profile.reused);
+    }
+    auto repeated_over_budget_profile = abi_profile;
+    repeated_over_budget_profile.id += "-over-budget";
+    const auto repeated_bypass = bounded_profile_interner.intern(std::move(repeated_over_budget_profile), 1U);
+    EXPECT_FALSE(repeated_bypass.reused)
+        << "Values excluded by the memory cap remain correct but skip optional pointer interning.";
+    EXPECT_EQ(bounded_profile_interner.retained_profile_count(), 1U);
+    EXPECT_EQ(bounded_profile_interner.retained_profile_capacity_bytes(), maximum_retained_bytes);
+    EXPECT_EQ(bounded_profile_interner.retention_capacity_bypass_count(), 2U);
+    bounded_profile_interner.release_index();
+    EXPECT_EQ(bounded_profile_interner.retained_profile_count(), 0U);
+    EXPECT_EQ(bounded_profile_interner.retained_profile_capacity_bytes(), 0U);
+}
+
 /// Verifies ABI, machine-effect, and byte-order assumptions remain directly queryable after graph eviction.
 /// The graph's content digest alone is not an inspectable substitute for the concrete rules clients need to review.
 TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
@@ -8447,7 +12498,9 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
 
-    const auto model = service->build(*global_dfg, "inspectable-machine-profile-v1");
+    const auto model = service->build(
+        *global_dfg, "inspectable-machine-profile-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model) << model.error().message;
     ASSERT_EQ((*model)->functions.size(), 1U);
     const auto& manifest = (*model)->functions.front();
@@ -8472,7 +12525,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -8540,7 +12593,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 }
 
 /// Verifies deterministic build controls survive snapshots without being confused with semantic-result identity.
-/// The same small graph is analyzed under two nonbinding work budgets, so its facts stay identical while the
+/// The same small graph is analyzed under several nonbinding work budgets, so its facts stay identical while the
 /// persisted policy fingerprint changes; schema-v15 migration intentionally reports the formerly absent policy as
 /// unknown instead of inventing default settings.
 TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
@@ -8560,15 +12613,18 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
     ASSERT_TRUE((*first_model)->build_policy_manifest);
     const auto& captured = *(*first_model)->build_policy_manifest;
     EXPECT_EQ(captured.maximum_work_items, first_policy.maximum_work_items);
+    EXPECT_EQ(captured.maximum_estimated_graph_projection_bytes,
+              first_policy.maximum_estimated_graph_projection_bytes);
     EXPECT_EQ(captured.query_maximum_visited_states, first_policy.query.maximum_visited_states);
     EXPECT_EQ(captured.query_maximum_call_depth, first_policy.query.maximum_call_depth);
     EXPECT_EQ(captured.query_return_resolution_mode, first_policy.query.return_resolution_mode);
     EXPECT_TRUE(captured.allow_partial_results);
-    EXPECT_TRUE(captured.policy_id.starts_with("psm-build-policy-sha256-v1-"));
+    EXPECT_TRUE(captured.policy_id.starts_with("psm-build-policy-sha256-v2-"));
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
+    EXPECT_NE(encoded->find("\"maximum_estimated_graph_projection_bytes\":"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -8584,6 +12640,16 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
         << "Equivalent published facts keep one semantic model identity even if a nonbinding budget differs.";
     EXPECT_NE((*equivalent_model)->build_policy_manifest->policy_id, captured.policy_id)
         << "The separate build-policy identity records how those equal facts were obtained.";
+
+    auto byte_budget_policy = first_policy;
+    --byte_budget_policy.maximum_estimated_graph_projection_bytes;
+    const auto byte_budget_model = service->build(*global_dfg, "policy-manifest-v1", byte_budget_policy);
+    ASSERT_TRUE(byte_budget_model) << byte_budget_model.error().message;
+    ASSERT_TRUE((*byte_budget_model)->build_policy_manifest);
+    EXPECT_EQ((*byte_budget_model)->model_id, (*first_model)->model_id)
+        << "A nonbinding graph-payload budget must not change the semantic result identity.";
+    EXPECT_NE((*byte_budget_model)->build_policy_manifest->policy_id, captured.policy_id)
+        << "The persisted build-policy digest must include the estimated projection-byte cap.";
 
     auto tampered_policy = *encoded;
     const auto work_limit_marker = tampered_policy.find("\"maximum_work_items\":");
@@ -8604,7 +12670,17 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
     EXPECT_EQ(rejected_encoding.error().code, recode::core::DiagnosticCode::invalid_argument)
         << "In-memory policy edits must be caught before publishing a snapshot.";
 
-    const auto prior_schema = schema_v15_snapshot_from_v17(*encoded);
+    auto uncapped_policy = first_policy;
+    uncapped_policy.maximum_estimated_graph_projection_bytes = 0U;
+    const auto uncapped_model = service->build(*global_dfg, "policy-manifest-v1", uncapped_policy);
+    ASSERT_TRUE(uncapped_model) << uncapped_model.error().message;
+    ASSERT_TRUE((*uncapped_model)->build_policy_manifest);
+    EXPECT_EQ((*uncapped_model)->build_policy_manifest->maximum_estimated_graph_projection_bytes, 0U);
+    EXPECT_TRUE((*uncapped_model)->build_policy_manifest->policy_id.starts_with("psm-build-policy-sha256-v1-"));
+    const auto uncapped_encoded = service->encode_snapshot(**uncapped_model);
+    ASSERT_TRUE(uncapped_encoded) << uncapped_encoded.error().message;
+    EXPECT_EQ(uncapped_encoded->find("\"maximum_estimated_graph_projection_bytes\":"), std::string::npos);
+    const auto prior_schema = schema_v15_snapshot_from_v17(*uncapped_encoded);
     ASSERT_TRUE(prior_schema);
     const auto migrated = service->decode_snapshot(*prior_schema);
     ASSERT_TRUE(migrated) << migrated.error().message;
@@ -8654,29 +12730,57 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
     })) << "The encode span identifies policy-manifest validation failures at the snapshot boundary.";
 }
 
-/// Persists grouped relation provenance in schema v46 and refuses to invent old groupings during migration.
-TEST(ClassRecoverySnapshotTest, RoundTripsRelationSupportBundlesAndMarksLegacyGroupingUnknown) {
+/// Persists rule-aware relation recipes separately from provenance and downgrades unaudited legacy semantics.
+TEST(ClassRecoverySnapshotTest, RoundTripsRelationProofPremisesAndMigratesLegacyBundlesConservatively) {
+    telemetry::SpanCaptureScope spans;
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto service = recode::services::class_recovery::make_class_recovery_service();
     const auto graph = global_dfg->build_function(arithmetic_fixture(0x8d0000U));
     ASSERT_TRUE(graph) << graph.error().message;
-    const auto built = service->build(*global_dfg, "relation-support-bundles-snapshot-v1");
+    ClassRecoveryBuildPolicy uncapped_policy;
+    uncapped_policy.maximum_estimated_graph_projection_bytes = 0U;
+    const auto built = service->build(*global_dfg, "relation-support-bundles-snapshot-v1", uncapped_policy);
     ASSERT_TRUE(built) << built.error().message;
     ASSERT_NE(*built, nullptr);
+    const auto captured_proof_spans = spans.spans();
+    const auto flow_release_span = std::ranges::find(
+        captured_proof_spans, "class_recovery.release_consumed_flow_relation_keys",
+        &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(flow_release_span, captured_proof_spans.end());
+    EXPECT_TRUE(std::ranges::any_of(flow_release_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.flow_relation_key_release.alternate_derivation_count";
+    })) << "The temporary flow-key release span reports the number of retained alternative derivations.";
     const auto& model = **built;
     std::optional<SemanticRelationFact> source_relation;
     for (auto relation : model.relations) {
-        if (!relation.support_occurrences.empty() && !relation.support_bundles.empty()) {
+        if (!relation.support_occurrences.empty() &&
+            std::ranges::any_of(relation.support_bundles, [](const SemanticRelationSupportBundle& bundle) {
+                return bundle.rule_id != SemanticRelationRuleId::unclassified &&
+                       bundle.premise_composition == SemanticPremiseComposition::all_of &&
+                       !bundle.premise_occurrences.empty();
+            })) {
             source_relation = std::move(relation);
             break;
         }
     }
     ASSERT_TRUE(source_relation)
         << "The Low P-code fixture must produce provenance-bearing relation rows.";
+    ASSERT_FALSE(source_relation->support_bundles.empty());
+    const auto source_proof = std::ranges::find_if(source_relation->support_bundles,
+        [](const SemanticRelationSupportBundle& bundle) {
+            return bundle.premise_composition == SemanticPremiseComposition::all_of;
+        });
+    ASSERT_NE(source_proof, source_relation->support_bundles.end());
+    EXPECT_NE(source_proof->rule_id, SemanticRelationRuleId::unclassified);
+    EXPECT_EQ(source_proof->rule_version, 1U);
+    EXPECT_FALSE(source_proof->premise_occurrences.empty());
+    EXPECT_NE(source_proof->premise_occurrences, source_proof->occurrences)
+        << "Logical premises are stored independently from the producer's provenance anchors.";
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
+    EXPECT_EQ(encoded->find("\"maximum_estimated_graph_projection_bytes\":"), std::string::npos);
     EXPECT_NE(encoded->find("\"support_bundles\":"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
@@ -8688,22 +12792,100 @@ TEST(ClassRecoverySnapshotTest, RoundTripsRelationSupportBundlesAndMarksLegacyGr
         EXPECT_EQ(actual.support_bundles_complete, expected.support_bundles_complete);
         EXPECT_TRUE(std::ranges::equal(actual.support_occurrences, expected.support_occurrences));
         ASSERT_EQ(actual.support_bundle_rows.size(), expected.support_bundle_rows.size());
-        for (std::size_t bundle_index = 0U; bundle_index < expected.support_bundle_rows.size(); ++bundle_index)
+        for (std::size_t bundle_index = 0U; bundle_index < expected.support_bundle_rows.size(); ++bundle_index) {
             EXPECT_TRUE(std::ranges::equal(actual.support_bundle(bundle_index), expected.support_bundle(bundle_index)));
+            EXPECT_EQ(actual.support_bundle_rule_id(bundle_index),
+                      expected.support_bundle_rule_id(bundle_index));
+            EXPECT_EQ(actual.support_bundle_rule_version(bundle_index),
+                      expected.support_bundle_rule_version(bundle_index));
+            EXPECT_EQ(actual.support_bundle_premise_composition(bundle_index),
+                      expected.support_bundle_premise_composition(bundle_index));
+            EXPECT_TRUE(std::ranges::equal(actual.support_bundle_premises(bundle_index),
+                                           expected.support_bundle_premises(bundle_index)));
+        }
     }
     const auto canonical_round_trip = service->encode_snapshot(**decoded);
     ASSERT_TRUE(canonical_round_trip) << canonical_round_trip.error().message;
     EXPECT_EQ(*canonical_round_trip, *encoded);
 
-    auto malformed_v46 = *encoded;
-    ASSERT_TRUE(erase_json_property(malformed_v46, "support_bundles"));
-    EXPECT_FALSE(service->decode_snapshot(malformed_v46))
-        << "Schema v46 cannot silently accept relation rows with absent provenance-group arrays.";
+    auto malformed_current_schema = *encoded;
+    ASSERT_TRUE(erase_json_property(malformed_current_schema, "premises"));
+    EXPECT_FALSE(service->decode_snapshot(malformed_current_schema))
+        << "The current schema cannot silently accept derivations with missing explicit premise arrays.";
 
-    auto legacy_v45 = *encoded;
-    const auto schema_marker = legacy_v45.find("\"schema\":46");
+    const auto schema_v52 = schema_v52_snapshot_from_v53(*encoded);
+    ASSERT_TRUE(schema_v52);
+    const auto schema_v51 = schema_v51_snapshot_from_v52(*schema_v52);
+    ASSERT_TRUE(schema_v51);
+    const auto schema_v50 = schema_v50_snapshot_from_v51(*schema_v51);
+    ASSERT_TRUE(schema_v50) << "The fixture has no v51-only slot-assignability derivations.";
+    const auto legacy_v49 = schema_v49_snapshot_from_v50(*schema_v50);
+    ASSERT_TRUE(legacy_v49) << "The fixture has no schema-v50-only relation rules and can be downgraded to v49.";
+    const auto legacy_v48 = schema_v48_snapshot_from_v49(*legacy_v49);
+    ASSERT_TRUE(legacy_v48) << "The compatibility fixture must reconstruct the former occurrence table.";
+    const auto migrated_v48 = service->decode_snapshot(*legacy_v48);
+    ASSERT_TRUE(migrated_v48) << migrated_v48.error().message;
+    EXPECT_EQ((*migrated_v48)->model_id, model.model_id);
+    const auto reencoded_v48 = service->encode_snapshot(**migrated_v48);
+    ASSERT_TRUE(reencoded_v48) << reencoded_v48.error().message;
+    EXPECT_EQ(*reencoded_v48, *encoded)
+        << "Schema-v48's separate membership rows must merge into the unified v49 identity/fact rows losslessly.";
+
+    // Schema v47 retained rule metadata but used producer provenance as if it were a proof premise list.
+    auto legacy_v47 = *legacy_v48;
+    ASSERT_TRUE(erase_json_property(legacy_v47, "premises"));
+    const auto current_schema_position = legacy_v47.find("\"schema\":48");
+    ASSERT_NE(current_schema_position, std::string::npos);
+    legacy_v47.replace(current_schema_position, std::string_view{"\"schema\":48"}.size(), "\"schema\":47");
+    const auto migrated_v47 = service->decode_snapshot(legacy_v47);
+    ASSERT_TRUE(migrated_v47) << migrated_v47.error().message;
+    EXPECT_NE((*migrated_v47)->model_id, model.model_id);
+    for (const auto relation : (*migrated_v47)->relations)
+        for (const auto& bundle : relation.support_bundles) {
+            EXPECT_TRUE(bundle.premise_occurrences.empty());
+            EXPECT_EQ(bundle.premise_composition, SemanticPremiseComposition::unknown);
+        }
+
+    // Schema v46 retained grouped occurrence arrays but had no rule or premise-composition metadata.
+    auto legacy_v46 = *legacy_v48;
+    const std::regex derivation_object{
+        R"(\{[^{}]*"occurrences":(\[[0-9,]*\])[^{}]*\})"};
+    legacy_v46 = std::regex_replace(legacy_v46, derivation_object, "$1");
+    const auto current_rules_position_for_v46 =
+        legacy_v46.find("\"rule_set_version\":\"program-semantic-model.rules.v39\"");
+    ASSERT_NE(current_rules_position_for_v46, std::string::npos);
+    legacy_v46.replace(current_rules_position_for_v46,
+                       std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v39\""}.size(),
+                       "\"rule_set_version\":\"program-semantic-model.rules.v26\"");
+    const auto current_schema_position_for_v46 = legacy_v46.find("\"schema\":48");
+    ASSERT_NE(current_schema_position_for_v46, std::string::npos);
+    legacy_v46.replace(current_schema_position_for_v46, std::string_view{"\"schema\":48"}.size(), "\"schema\":46");
+    const auto migrated_v46 = service->decode_snapshot(legacy_v46);
+    ASSERT_TRUE(migrated_v46) << migrated_v46.error().message;
+    EXPECT_NE((*migrated_v46)->model_id, model.model_id);
+    EXPECT_TRUE((*migrated_v46)->model_id.starts_with("psm-model-sha256-v21-"));
+    std::optional<SemanticRelationFact> matching_v46_relation;
+    for (auto relation : (*migrated_v46)->relations) {
+        if (relation.kind == source_relation->kind &&
+            relation.source_occurrence == source_relation->source_occurrence &&
+            relation.destination_occurrence == source_relation->destination_occurrence) {
+            matching_v46_relation = std::move(relation);
+            break;
+        }
+    }
+    ASSERT_TRUE(matching_v46_relation);
+    EXPECT_TRUE(matching_v46_relation->support_bundles_complete);
+    ASSERT_EQ(matching_v46_relation->support_bundles.size(), source_relation->support_bundles.size());
+    EXPECT_EQ(matching_v46_relation->support_bundles.front().rule_id,
+              SemanticRelationRuleId::unclassified);
+    EXPECT_EQ(matching_v46_relation->support_bundles.front().rule_version, 0U);
+    EXPECT_EQ(matching_v46_relation->support_bundles.front().premise_composition,
+              SemanticPremiseComposition::unknown);
+
+    auto legacy_v45 = *legacy_v48;
+    const auto schema_marker = legacy_v45.find("\"schema\":48");
     ASSERT_NE(schema_marker, std::string::npos);
-    legacy_v45.replace(schema_marker, std::string_view{"\"schema\":46"}.size(), "\"schema\":45");
+    legacy_v45.replace(schema_marker, std::string_view{"\"schema\":48"}.size(), "\"schema\":45");
     ASSERT_TRUE(erase_json_property(legacy_v45, "support_bundles"));
     ASSERT_TRUE(erase_json_property(legacy_v45, "support_bundles_complete"));
     const auto legacy_decoded = service->decode_snapshot(legacy_v45);
@@ -8772,7 +12954,7 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
 
     const auto model_result = service->build(*global_dfg, "automatic-value-fixture-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
-    const auto& model = **model_result;
+    auto model = **model_result;
     ASSERT_TRUE(model.complete) << "The local arithmetic fixture has no unresolved calls or CFG routes.";
     ASSERT_EQ(model.statistics.functions_scanned, 1U);
     ASSERT_GT(model.statistics.operations_scanned, 0U);
@@ -8824,12 +13006,29 @@ TEST(ClassRecoveryValueIntegration, DiscoversExactAndComputedRelationsWithoutASe
                relation.kind == SemanticRelationKind::computed_dependency;
     }));
 
+    // Several scoped assignments may reuse one client label, so snapshots exercise the compact label dictionary.
+    const SemanticTagAssignment counter_tag{
+        "Counter", domain_id, std::numeric_limits<std::uint32_t>::max(), SemanticEvidenceStrength::must};
+    const SemanticTagAssignment possible_counter_tag{
+        "Counter", domain_id, std::numeric_limits<std::uint32_t>::max(), SemanticEvidenceStrength::may};
+    model.tag_assignments.push_back(counter_tag);
+    model.tag_assignments.push_back(possible_counter_tag);
+    ASSERT_EQ(model.tag_assignments.size(), 2U);
+    ASSERT_EQ(model.tag_assignments.name_segment().size(), 1U);
+    EXPECT_EQ(model.tag_assignments.view(0U).tag, "Counter");
+    EXPECT_EQ(model.tag_assignments.get(1U), possible_counter_tag);
+
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
     EXPECT_NE(encoded->find("copy.same-width.bits.v1"), std::string::npos);
     EXPECT_NE(encoded->find("integer.constant.quantity_update.v1"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->tag_assignments.size(), model.tag_assignments.size());
+    EXPECT_EQ((*decoded)->tag_assignments.get(0U), counter_tag);
+    EXPECT_EQ((*decoded)->tag_assignments.get(1U), possible_counter_tag);
+    EXPECT_EQ((*decoded)->tag_assignments.name_segment().size(), 1U)
+        << "Snapshot row batches must preserve interned labels and rebase their shared text range.";
     ASSERT_EQ((*decoded)->semantic_domains.size(), model.semantic_domains.size());
     ASSERT_EQ((*decoded)->semantic_domain_members.size(), model.semantic_domain_members.size());
     ASSERT_EQ((*decoded)->semantic_domain_rules.size(), model.semantic_domain_rules.size());
@@ -9085,7 +13284,9 @@ TEST(ClassRecoveryUseObservationIntegration, IndexesMemoryAndControlRolesWithPro
     ASSERT_NE(branch, nullptr);
     ASSERT_EQ(branch->inputs.size(), 2U);
 
-    const auto model_result = service->build(*global_dfg, "machine-use-role-fixture-v1");
+    ClassRecoveryBuildPolicy uncapped_policy;
+    uncapped_policy.maximum_estimated_graph_projection_bytes = 0U;
+    const auto model_result = service->build(*global_dfg, "machine-use-role-fixture-v1", uncapped_policy);
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     const auto load_occurrence = find_model_occurrence(
@@ -9517,7 +13718,9 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
                                     {0x01U, 0x00U, 0x00U, 0x00U}, true, false, false}});
     ASSERT_TRUE(image_revision);
 
-    const auto model_result = service->build(*global_dfg, "typed-guard-context-fixture-v1");
+    const auto model_result = service->build(
+        *global_dfg, "typed-guard-context-fixture-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     EXPECT_EQ(model.machine_data_snapshot_version, *image_revision)
@@ -9614,7 +13817,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -9778,7 +13981,85 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
         [&](const SemanticMemoryStateFact& fact) {
             return fact.access_operation_occurrence == *payload_operation;
         });
-    ASSERT_NE(state_fact, model.memory_state_facts.end());
+    std::string state_projection_diagnostics;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "class_recovery.project_field_memory_sources" &&
+            span.name != "class_recovery.project_discriminator_contexts")
+            continue;
+        for (const auto& attribute : span.attributes) {
+            if (const auto value = std::get_if<std::int64_t>(&attribute.value))
+                state_projection_diagnostics += std::format("{}={}, ", attribute.key, *value);
+            else if (const auto value = std::get_if<std::string>(&attribute.value))
+                state_projection_diagnostics += std::format("{}={}, ", attribute.key, *value);
+        }
+    }
+    if (state_fact == model.memory_state_facts.end()) {
+        for (std::size_t group_index = 0U; group_index < model.object_groups.size(); ++group_index) {
+            const auto group = model.object_groups.get(group_index);
+            state_projection_diagnostics += std::format("group{} roots={} fields={}; ", group.id,
+                                                        group.root_occurrences.size(), group.field_indexes.size());
+            for (const auto root_index : group.root_occurrences) {
+                if (root_index >= model.occurrences.size())
+                    continue;
+                const auto root = model.occurrences.occurrence(root_index);
+                if (root.function_index >= model.functions.size())
+                    continue;
+                const auto& key = model.functions[root.function_index].function;
+                const GlobalDfgLocalGraph* owner_graph{};
+                for (const auto* candidate : {caller_graph.get(), (*relay_graph_result).get(),
+                                              (*callee_graph_result).get()})
+                    if (candidate->function.entry == key.entry)
+                        owner_graph = candidate;
+                state_projection_diagnostics += std::format(
+                    "root{} kind={} local={} function=0x{:x}; ", root_index,
+                    static_cast<int>(root.kind), root.local_id, key.entry.offset);
+                if (!owner_graph)
+                    continue;
+                GlobalDfgId value_id = root.local_id;
+                if (root.kind == SemanticNodeKind::operation) {
+                    const auto operation = std::ranges::find(owner_graph->operations, root.local_id,
+                                                             &GlobalDfgOperation::id);
+                    if (operation == owner_graph->operations.end() || !operation->output)
+                        continue;
+                    value_id = *operation->output;
+                }
+                const auto value = std::ranges::find(owner_graph->values, value_id, &GlobalDfgValue::id);
+                state_projection_diagnostics += value != owner_graph->values.end() && value->storage
+                    ? std::format("root-storage={}:0x{:x}; ", value->storage->space.name(), value->storage->offset)
+                    : "root-storage=unavailable; ";
+                for (const auto field_index : group.field_indexes) {
+                    if (field_index >= model.fields.size())
+                        continue;
+                    const auto field = model.fields.view(field_index);
+                    if (field.operation_occurrence >= model.occurrences.size())
+                        continue;
+                    const auto field_occurrence = model.occurrences.occurrence(field.operation_occurrence);
+                    if (field_occurrence.function_index >= model.functions.size())
+                        continue;
+                    const auto& field_key = model.functions[field_occurrence.function_index].function;
+                    const GlobalDfgLocalGraph* field_graph{};
+                    for (const auto* candidate : {caller_graph.get(), (*relay_graph_result).get(),
+                                                  (*callee_graph_result).get()})
+                        if (candidate->function.entry == field_key.entry)
+                            field_graph = candidate;
+                    if (!field_graph)
+                        continue;
+                    const auto access = std::ranges::find(field_graph->memory_accesses,
+                                                          field_occurrence.local_id,
+                                                          &GlobalDfgMemoryAccess::operation);
+                    if (access != field_graph->memory_accesses.end())
+                        state_projection_diagnostics += std::format(
+                            "field{} f=0x{:x} off={} base={}; ", field_index, field_key.entry.offset,
+                            field.byte_offset,
+                            access->normalized_base
+                                ? std::format("{}:0x{:x}", access->normalized_base->space.name(),
+                                              access->normalized_base->offset)
+                                : "unknown");
+                }
+            }
+        }
+    }
+    ASSERT_NE(state_fact, model.memory_state_facts.end()) << state_projection_diagnostics;
     ASSERT_FALSE(state_fact->alternatives.empty());
     const auto callee_store = find_graph_operation(
         **callee_graph_result, recode::core::PcodeOpcode::store);
@@ -9845,7 +14126,7 @@ TEST(ClassRecoveryMemoryStateIntegration, RetainsGuardedCalleeStoreInvocationRou
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto decoded_fact = std::ranges::find_if((*decoded)->memory_state_facts,
@@ -10124,7 +14405,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -10184,7 +14465,9 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
         if (!graph_result)
             return std::pair{input, std::shared_ptr<const ProgramSemanticModel>{}};
         graph = *graph_result;
-        const auto model_result = service->build(*global_dfg, "m14-thunk-delta-mutation-v1");
+    const auto model_result = service->build(
+        *global_dfg, "m14-thunk-delta-mutation-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
         EXPECT_TRUE(model_result) << (model_result ? "" : model_result.error().message);
         return std::pair{input, model_result ? *model_result : std::shared_ptr<const ProgramSemanticModel>{}};
     };
@@ -10259,7 +14542,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":53"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -10428,7 +14711,9 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
         if (!graph)
             return thunk;
         thunk_graph = *graph;
-        const auto built = service->build(*global_dfg, "m14-interprocedural-adjustor-v1");
+    const auto built = service->build(
+        *global_dfg, "m14-interprocedural-adjustor-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
         EXPECT_TRUE(built) << (built ? "" : built.error().message);
         if (built)
             model = *built;
@@ -10571,11 +14856,11 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
         return field.projection_source_field == before_field_index && field.byte_offset == 0x10;
     })) << "The public group index exposes the rebased field with its callsite provenance.";
 
-    // This fixture has a real pointer-formal prepass hit; verify its cached result is borrowed during binding and
-    // destroyed before the later whole-program memory state is expanded.
+    // This fixture has a formal-demand and pointer-prepass cache hit; verify the shared compact result is borrowed
+    // during binding and destroyed before the later whole-program memory state is expanded.
     const auto captured_before_spans = spans.spans();
     const auto call_input_cache_release = std::ranges::find(
-        captured_before_spans, "class_recovery.release_consumed_pointer_call_input_cache",
+        captured_before_spans, "class_recovery.release_consumed_call_input_resolution_cache",
         &telemetry::CapturedSpanRecord::name);
     const auto adjustment_candidate_release = std::ranges::find(
         captured_before_spans, "class_recovery.release_consumed_pointer_adjustment_candidate_keys",
@@ -10786,25 +15071,25 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
         const auto* value = std::get_if<std::int64_t>(&field->value);
         return value ? std::optional<std::int64_t>{*value} : std::nullopt;
     };
-    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.entry_count"));
-    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.entry_count"), 0);
-    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.alternative_count"));
-    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.alternative_count"), 0);
-    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.cache_hit_count"));
-    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.cache_hit_count"), 0);
-    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.estimated_capacity_bytes"));
-    EXPECT_GT(*release_metric("class_recovery.pointer_call_input_cache_release.estimated_capacity_bytes"), 0);
-    ASSERT_TRUE(release_metric("class_recovery.pointer_call_input_cache_release.remaining_entry_count"));
-    EXPECT_EQ(*release_metric("class_recovery.pointer_call_input_cache_release.remaining_entry_count"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.call_input_resolution_cache_release.entry_count"));
+    EXPECT_GT(*release_metric("class_recovery.call_input_resolution_cache_release.entry_count"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.call_input_resolution_cache_release.alternative_count"));
+    EXPECT_GT(*release_metric("class_recovery.call_input_resolution_cache_release.alternative_count"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.call_input_resolution_cache_release.cache_hit_count"));
+    EXPECT_GT(*release_metric("class_recovery.call_input_resolution_cache_release.cache_hit_count"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.call_input_resolution_cache_release.estimated_capacity_bytes"));
+    EXPECT_GT(*release_metric("class_recovery.call_input_resolution_cache_release.estimated_capacity_bytes"), 0);
+    ASSERT_TRUE(release_metric("class_recovery.call_input_resolution_cache_release.remaining_entry_count"));
+    EXPECT_EQ(*release_metric("class_recovery.call_input_resolution_cache_release.remaining_entry_count"), 0);
     const auto last_consumer = std::ranges::find(
-        call_input_cache_release->attributes, "class_recovery.pointer_call_input_cache_release.last_consumer",
+        call_input_cache_release->attributes, "class_recovery.call_input_resolution_cache_release.last_consumer",
         &telemetry::Field::key);
     ASSERT_NE(last_consumer, call_input_cache_release->attributes.end());
     ASSERT_NE(std::get_if<std::string>(&last_consumer->value), nullptr);
     EXPECT_EQ(*std::get_if<std::string>(&last_consumer->value), "call_argument_binding_scan");
     const auto cache_release_log = std::ranges::find_if(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
         return log.component == "class_recovery" &&
-               log.message == "Released consumed pointer call-input cache";
+               log.message == "Released consumed call-input resolution cache";
     });
     ASSERT_NE(cache_release_log, logs.logs().end());
     const auto logged_remaining_entries = std::ranges::find(
@@ -10815,7 +15100,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":53"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -11521,9 +15806,9 @@ TEST(ClassRecoveryPointerViewIntegration, SeparatesEmbeddedSubobjectFromPointerD
     EXPECT_FALSE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
         return field.owner_group == inline_field->owner_group && field.byte_offset == 0x3c;
     })) << "The pointer child field +0x14 must not be flattened to owner+0x28+0x14.";
-    EXPECT_TRUE(std::ranges::find(model.object_groups[inline_field->owner_group].related_object_groups,
-                                  pointee_field->owner_group) !=
-                model.object_groups[inline_field->owner_group].related_object_groups.end())
+    const auto inline_owner_group = model.object_groups[inline_field->owner_group];
+    EXPECT_TRUE(std::ranges::find(inline_owner_group.related_object_groups, pointee_field->owner_group) !=
+                inline_owner_group.related_object_groups.end())
         << "The owner and pointee remain navigably related without sharing one object identity.";
 
     const auto owner_formal = find_graph_value(
@@ -11958,7 +16243,9 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
 
     const auto first_image_revision = publish_image(global_dfg, first_method_entry, second_method_entry, true, 0U);
     ASSERT_TRUE(first_image_revision) << first_image_revision.error().message;
-    const auto first_model_result = service->build(*global_dfg, "relocation-virtual-dispatch-fixture-v1");
+    const auto first_model_result = service->build(
+        *global_dfg, "relocation-virtual-dispatch-fixture-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(first_model_result) << first_model_result.error().message;
     const auto& first_model = **first_model_result;
     EXPECT_EQ(first_model.machine_data_snapshot_version, *first_image_revision);
@@ -11966,18 +16253,21 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     /// Finds the target-fact row owned by one caller without assuming model function ordering.
     /// @param model Immutable semantic generation whose CALLIND facts are searched.
     /// @param function Stable function identity owning the callsite.
-    /// @return Matching target fact, or null when the caller has no indexed indirect call.
+    /// @return Owned matching target fact, or an empty shared pointer when no indirect call is indexed.
     const auto find_target_for = [&](const ProgramSemanticModel& model,
-                                     const recode::core::FunctionKey& function) -> const SemanticIndirectCallTargetFact* {
+                                     const recode::core::FunctionKey& function)
+        -> std::shared_ptr<const SemanticIndirectCallTargetFact> {
         const auto found = std::ranges::find_if(model.indirect_call_targets, [&](const auto& fact) {
             return fact.call_occurrence < model.occurrences.size() &&
                    model.occurrences[fact.call_occurrence].function_index < model.functions.size() &&
                    model.functions[model.occurrences[fact.call_occurrence].function_index].function == function;
         });
-        return found == model.indirect_call_targets.end() ? nullptr : &*found;
+        return found == model.indirect_call_targets.end()
+            ? std::shared_ptr<const SemanticIndirectCallTargetFact>{}
+            : std::make_shared<const SemanticIndirectCallTargetFact>(*found);
     };
-    const auto* first_target_fact_ptr = find_target_for(first_model, caller.function.key);
-    const auto* relative_target_fact_ptr = find_target_for(first_model, relative_caller.function.key);
+    const auto first_target_fact_ptr = find_target_for(first_model, caller.function.key);
+    const auto relative_target_fact_ptr = find_target_for(first_model, relative_caller.function.key);
     ASSERT_NE(first_target_fact_ptr, nullptr);
     ASSERT_NE(relative_target_fact_ptr, nullptr);
     const auto& first_target_fact = *first_target_fact_ptr;
@@ -12058,11 +16348,44 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     EXPECT_EQ((*decoded)->indirect_call_targets.front().candidate_entries.front().offset,
               first_method_entry);
 
-    const auto schema_v16_snapshot = schema_v16_snapshot_from_v17(*encoded);
+    // Keep the historical-schema fixture free of features introduced after v17. The migration assertion is about
+    // image-read identity, so use only the two no-argument callers; receiver methods would add symbolic entry ports
+    // and object memory routes that schema v17 could not represent.
+    auto schema_migration_dfg = recode::services::global_dfg::make_global_dfg_service();
+    const auto migration_caller_graph = schema_migration_dfg->build_function(caller);
+    const auto migration_relative_caller_graph = schema_migration_dfg->build_function(relative_caller);
+    ASSERT_TRUE(migration_caller_graph) << migration_caller_graph.error().message;
+    ASSERT_TRUE(migration_relative_caller_graph) << migration_relative_caller_graph.error().message;
+    const auto migration_image_revision = publish_image(
+        schema_migration_dfg, first_method_entry, second_method_entry, true, 0U);
+    ASSERT_TRUE(migration_image_revision) << migration_image_revision.error().message;
+    auto schema_migration_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto schema_migration_model_result = schema_migration_service->build(
+        *schema_migration_dfg, "relocation-virtual-dispatch-schema-migration",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
+    ASSERT_TRUE(schema_migration_model_result) << schema_migration_model_result.error().message;
+    const auto& schema_migration_model = **schema_migration_model_result;
+    ASSERT_TRUE(schema_migration_model.implicit_entry_ports.empty());
+    ASSERT_TRUE(schema_migration_model.memory_state_facts.empty());
+    ASSERT_TRUE(schema_migration_model.pending_dependencies.empty());
+    ASSERT_EQ(schema_migration_model.machine_data_reads.size(), first_model.machine_data_reads.size());
+    const auto schema_migration_encoded = schema_migration_service->encode_snapshot(schema_migration_model);
+    ASSERT_TRUE(schema_migration_encoded) << schema_migration_encoded.error().message;
+    using Json = nlohmann::json;
+    auto historical_schema_fixture = Json::parse(*schema_migration_encoded, nullptr, false);
+    ASSERT_FALSE(historical_schema_fixture.is_discarded());
+    ASSERT_TRUE(historical_schema_fixture.contains("observed_layout_shapes"));
+    // The v17 compatibility question is specifically whether image-read identity is discarded. Derived layout
+    // observations have no v17 representation and are removed from this intentionally narrow historical fixture.
+    historical_schema_fixture["observed_layout_shapes"] = Json::array();
+    if (historical_schema_fixture.contains("observed_layout_shape"))
+        historical_schema_fixture["observed_layout_shape"] = nullptr;
+
+    const auto schema_v16_snapshot = schema_v16_snapshot_from_v17(historical_schema_fixture.dump());
     ASSERT_TRUE(schema_v16_snapshot);
-    const auto schema_v16_model = service->decode_snapshot(*schema_v16_snapshot);
+    const auto schema_v16_model = schema_migration_service->decode_snapshot(*schema_v16_snapshot);
     ASSERT_TRUE(schema_v16_model) << schema_v16_model.error().message;
-    ASSERT_EQ((*schema_v16_model)->machine_data_reads.size(), first_model.machine_data_reads.size());
+    ASSERT_EQ((*schema_v16_model)->machine_data_reads.size(), schema_migration_model.machine_data_reads.size());
     EXPECT_TRUE(std::ranges::all_of((*schema_v16_model)->machine_data_reads, [](const auto& read) {
         return !read.image_content_id;
     })) << "Schema v16 predates image-byte identities, so migration must not fabricate them.";
@@ -12151,7 +16474,7 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     ASSERT_NE(original_object_read, first_model.machine_data_reads.end());
     ASSERT_NE(changed_object_read, changed_placeholder.machine_data_reads.end());
     EXPECT_NE(original_object_read->image_content_id, changed_object_read->image_content_id);
-    const auto* unchanged_target = find_target_for(changed_placeholder, caller.function.key);
+    const auto unchanged_target = find_target_for(changed_placeholder, caller.function.key);
     ASSERT_NE(unchanged_target, nullptr);
     ASSERT_EQ(unchanged_target->candidate_entries.size(), 1U);
     EXPECT_EQ(unchanged_target->candidate_entries.front().offset, first_method_entry);
@@ -12163,8 +16486,8 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     const auto& second_model = **second_model_result;
     EXPECT_EQ(second_model.machine_data_snapshot_version, *second_image_revision);
     ASSERT_EQ(second_model.indirect_call_targets.size(), 2U);
-    const auto* second_absolute_target = find_target_for(second_model, caller.function.key);
-    const auto* second_relative_target = find_target_for(second_model, relative_caller.function.key);
+    const auto second_absolute_target = find_target_for(second_model, caller.function.key);
+    const auto second_relative_target = find_target_for(second_model, relative_caller.function.key);
     ASSERT_NE(second_absolute_target, nullptr);
     ASSERT_NE(second_relative_target, nullptr);
     ASSERT_EQ(second_absolute_target->candidate_entries.size(), 1U);
@@ -12698,7 +17021,7 @@ TEST(ClassRecoveryStaticDispatchIntegration, SeparatesPrimaryAndSecondaryVptrAnd
     /// @return Matching target fact or null when no fact is indexed for the call.
     const auto find_target_fact = [&](const GlobalDfgFunctionInput& function,
                                       const std::shared_ptr<const GlobalDfgLocalGraph>& graph)
-        -> const SemanticIndirectCallTargetFact* {
+        -> std::shared_ptr<const SemanticIndirectCallTargetFact> {
         const auto* call = find_graph_operation(*graph, recode::core::PcodeOpcode::call_ind);
         if (!call)
             return nullptr;
@@ -12708,10 +17031,12 @@ TEST(ClassRecoveryStaticDispatchIntegration, SeparatesPrimaryAndSecondaryVptrAnd
             return nullptr;
         const auto fact = std::ranges::find(model.indirect_call_targets, *occurrence,
                                             &SemanticIndirectCallTargetFact::call_occurrence);
-        return fact == model.indirect_call_targets.end() ? nullptr : &*fact;
+        return fact == model.indirect_call_targets.end()
+            ? std::shared_ptr<const SemanticIndirectCallTargetFact>{}
+            : std::make_shared<const SemanticIndirectCallTargetFact>(*fact);
     };
-    const auto* primary_target = find_target_fact(primary_dispatch, *primary_graph);
-    const auto* secondary_target = find_target_fact(secondary_dispatch, *secondary_graph);
+    const auto primary_target = find_target_fact(primary_dispatch, *primary_graph);
+    const auto secondary_target = find_target_fact(secondary_dispatch, *secondary_graph);
     ASSERT_NE(primary_target, nullptr);
     ASSERT_NE(secondary_target, nullptr);
     ASSERT_EQ(primary_target->candidate_entries.size(), 1U);
@@ -12775,16 +17100,18 @@ TEST(ClassRecoveryStaticDispatchIntegration, SeparatesPrimaryAndSecondaryVptrAnd
     /// Finds the view group rooted at a pointer occurrence without treating the group ID as an allocation ID.
     /// @param occurrence Pointer value whose separately navigable object view is being located.
     /// @return Matching semantic view group, or null when the pointer did not receive an object view.
-    const auto find_view_group = [&](std::uint32_t occurrence) -> const SemanticObjectGroup* {
-        const auto found = std::ranges::find_if(model.object_groups, [&](const SemanticObjectGroup& group) {
-            return std::ranges::find(group.root_occurrences, occurrence) != group.root_occurrences.end();
-        });
-        return found == model.object_groups.end() ? nullptr : &*found;
+    const auto find_view_group = [&](std::uint32_t occurrence) -> std::optional<SemanticObjectGroup> {
+        for (std::size_t group_index = 0U; group_index < model.object_groups.size(); ++group_index) {
+            auto group = model.object_groups.get(group_index);
+            if (std::ranges::find(group.root_occurrences, occurrence) != group.root_occurrences.end())
+                return group;
+        }
+        return std::nullopt;
     };
-    const auto* complete_view_group = find_view_group(*complete_receiver_occurrence);
-    const auto* secondary_view_group = find_view_group(*input_receiver_occurrence);
-    ASSERT_NE(complete_view_group, nullptr);
-    ASSERT_NE(secondary_view_group, nullptr);
+    const auto complete_view_group = find_view_group(*complete_receiver_occurrence);
+    const auto secondary_view_group = find_view_group(*input_receiver_occurrence);
+    ASSERT_TRUE(complete_view_group.has_value());
+    ASSERT_TRUE(secondary_view_group.has_value());
     EXPECT_NE(complete_view_group->id, secondary_view_group->id)
         << "Adjusted pointer views stay separately navigable instead of being merged by address arithmetic.";
     EXPECT_TRUE(std::ranges::find(complete_view_group->related_object_groups, secondary_view_group->id) !=
@@ -13673,7 +18000,9 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
     ASSERT_TRUE(integer_graph) << integer_graph.error().message;
     const auto floating_graph = global_dfg->build_function(floating_caller);
     ASSERT_TRUE(floating_graph) << floating_graph.error().message;
-    const auto model_result = service->build(*global_dfg, "contextual-scalar-type-alternatives-v1");
+    const auto model_result = service->build(
+        *global_dfg, "contextual-scalar-type-alternatives-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
 
@@ -13798,7 +18127,7 @@ TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAc
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto current_model = service->decode_snapshot(*encoded);
     ASSERT_TRUE(current_model) << current_model.error().message;
     EXPECT_TRUE(std::ranges::any_of((*current_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {

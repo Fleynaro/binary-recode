@@ -7,12 +7,13 @@ S3.1 stage T5_ActionBOnly: T5 removes action_C; its write and +0x10 read disappe
 | Item | Value |
 |---|---|
 | Program identity | `s3-1-target-mutation-epochs-v1` |
-| Model identity | `psm-model-sha256-v21-da4a0a81e7048acb94e33ae4b0b2aadb16397d7865468f0662657441391c02ea` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-4325a6e58ab5c15c6a97b3d9672bb9ff84da548c0d399ca63b03e6ff7982fa82` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 22 / 35 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 7 / 3 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 1 |
@@ -402,7 +403,7 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C15 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4))` |
+| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / constant address / original guard C15 `(true && value:v4[unique:slot1:4] == const:3:4)` | вЂ” | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && ((target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4))` |
 | field #6 / local observation / fx_action_B / G4 +0x18 / 8 bytes / operation fx_action_B O2 / constant address / original guard C4 `true` | field #7 / fx_dynamic_action_dispatch / G2 +0x18 / 8 bytes (delta +0x0, may; constant address) | fx_dynamic_action_dispatch O8 -> fx_action_B O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
 
 ## Typed guard atoms

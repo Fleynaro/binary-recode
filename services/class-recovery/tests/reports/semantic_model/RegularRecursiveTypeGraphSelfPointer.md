@@ -7,16 +7,17 @@ An input object pointer is stored into its own pointer field, then the resulting
 | Item | Value |
 |---|---|
 | Program identity | `regular-recursive-self-linked-node-v1` |
-| Model identity | `psm-model-sha256-v21-6a6fdec6aa8524301e4815f7205566722c66f55983f3898f9927342ca9d1cfa4` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-cc46b3b6590f156a00eb40754ed94958f6a284adea0e6b069e091fc659318afb` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 9 / 11 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 29 / 4 / 27 / 4 |
+| Relations / fields / type uses / frontiers | 30 / 4 / 27 / 4 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -226,6 +227,7 @@ flowchart LR
   O15 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O9
   O10 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O3| O11
   O15 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O6| O14
+  O15 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O10
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -259,6 +261,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O15 | unspecified | O9 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +16 bytes | address calculation | O10 | unspecified | O11 | unspecified | 0 | `true` | must | 3 |
 | subobject / delta +32 bytes | address calculation | O15 | unspecified | O14 | unspecified | 0 | `true` | must | 6 |
+| type assignability | unspecified | O15 | unspecified | O10 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

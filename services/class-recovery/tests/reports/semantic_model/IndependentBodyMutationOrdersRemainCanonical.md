@@ -7,12 +7,13 @@ Two independent reader bodies are replaced in opposite orders. One replacement r
 | Item | Value |
 |---|---|
 | Program identity | `independent-mutation-order-v1` |
-| Model identity | `psm-model-sha256-v21-96c54513ecba5d075a50c6be39bbe5eb02511f7ffab383daa9ea5bdaa3240344` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-655c93f4a2ef2ec83e361406e25fb819f3d8c5289a337f7a8ea3d2464a2b02d6` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 2 / 8 / 15 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

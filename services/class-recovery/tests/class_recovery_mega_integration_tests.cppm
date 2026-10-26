@@ -1022,7 +1022,7 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     })) << "An identical observed shape is not a SameType proof.";
     const auto encoded_model = service->encode_snapshot(model);
     ASSERT_TRUE(encoded_model);
-    EXPECT_NE(encoded_model->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded_model->find("\"schema\":53"), std::string::npos);
     const auto decoded_model = service->decode_snapshot(*encoded_model);
     ASSERT_TRUE(decoded_model);
     EXPECT_EQ((*decoded_model)->model_id, model.model_id);
@@ -1076,6 +1076,8 @@ TEST(ProgramSemanticModelMegaIntegration, RecoversComposedObjectEvidenceAcrossWh
     EXPECT_EQ(final_context_bindings->total_count, expected_final_context_binding_count)
         << "The final context key must return only its own argument and return substitutions.";
     ASSERT_LT(entity_child_shape_id, (*decoded_model)->observed_layout_shapes.size());
+    EXPECT_EQ((*decoded_model)->observed_layout_shapes.get(entity_child_shape_id), nested_shape)
+        << "Snapshot encoding must preserve every canonical byte/bit slot and its value-kind summary.";
     EXPECT_EQ((*decoded_model)->observed_layout_shapes[entity_child_shape_id].object_groups,
               nested_shape.object_groups);
     EXPECT_EQ((*decoded_model)->observed_layout_shapes[entity_child_shape_id].support_field_indexes,

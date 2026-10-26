@@ -7,16 +7,17 @@ Three functions form the recursive call cycle A -> B -> C -> A. Each reads a loc
 | Item | Value |
 |---|---|
 | Program identity | `field-projection-recursive-cycle-v1` |
-| Model identity | `psm-model-sha256-v21-519c5fd26a31aebf4ec0b83eef2b3476e6260dd71683885f04204687d6493bcb` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-e260f635aa17b963e2748e31e99a7a189f3aa7dd55ba6b442401b663d582a478` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 3 / 12 / 21 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 45 / 9 / 45 / 0 |
+| Relations / fields / type uses / frontiers | 47 / 9 / 45 / 0 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -286,9 +287,9 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 | field #3 / immediate parent #0 / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | field #6 / projection_cycle_A / G1 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
 | field #4 / immediate parent #1 / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | field #7 / projection_cycle_B / G2 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
 | field #5 / immediate parent #2 / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | field #8 / projection_cycle_C / G0 +0x20 / 4 bytes (delta +0x0, may; constant address) | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
-| field #6 / immediate parent #3 / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | — | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
-| field #7 / immediate parent #4 / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | — | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
-| field #8 / immediate parent #5 / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | — | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
+| field #6 / immediate parent #3 / projection_cycle_A / G1 +0x20 / 4 bytes / operation projection_cycle_C O2 / constant address / original guard C0 `true` | вЂ” | projection_cycle_C O3 -> projection_cycle_A O3 | C3 / projection_cycle_C / `callsite(psm-function-sha256-v1-1f5a4a4b0f680a132a14c434181cd2e1d69f29ce3d18b4887d1e53e048b08c96,op=3) && (true)` |
+| field #7 / immediate parent #4 / projection_cycle_B / G2 +0x20 / 4 bytes / operation projection_cycle_A O2 / constant address / original guard C1 `true` | вЂ” | projection_cycle_A O3 -> projection_cycle_B O3 | C4 / projection_cycle_A / `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` |
+| field #8 / immediate parent #5 / projection_cycle_C / G0 +0x20 / 4 bytes / operation projection_cycle_B O2 / constant address / original guard C2 `true` | вЂ” | projection_cycle_B O3 -> projection_cycle_C O3 | C5 / projection_cycle_B / `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -366,6 +367,8 @@ flowchart LR
   O28 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c2 / boundary O22| O26
   O28 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c4 / boundary O22| O26
   O28 -.->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c5 / boundary O22| O26
+  O5 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O16
+  O5 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O27
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -415,6 +418,8 @@ flowchart LR
 | subobject / delta +32 bytes | address calculation | O28 | unspecified | O26 | unspecified | 2 | `true` | must | 22 |
 | subobject / delta +32 bytes | address calculation | O28 | unspecified | O26 | unspecified | 4 | `callsite(psm-function-sha256-v1-aba548b0c03b08b2d7d4d697c3a2a52a6335cca83a783211b684552a882aa6cc,op=3) && (true)` | may | 22 |
 | subobject / delta +32 bytes | address calculation | O28 | unspecified | O26 | unspecified | 5 | `callsite(psm-function-sha256-v1-c1137e4e08998bed1971945184e2942d00b71278301f5053acc5dbaf0c26885d,op=3) && (true)` | may | 22 |
+| compatible type | unspecified | O5 | unspecified | O16 | unspecified | - | `true` | may | - |
+| compatible type | unspecified | O5 | unspecified | O27 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

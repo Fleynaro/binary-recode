@@ -7,16 +7,17 @@ One caller passes the same pointer through a read-only helper and a write helper
 | Item | Value |
 |---|---|
 | Program identity | `pointee-read-write-capabilities-v1` |
-| Model identity | `psm-model-sha256-v21-9142c3cfa47ead99f95d0bd904be3ef64757249b0134539124c1d579d0a8ba89` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-4f1f8e6e7b487bf00868aee917517b42346d6be1335e196c42ce3dd2b7b99120` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 3 / 14 / 22 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 32 / 4 / 26 / 0 |
+| Relations / fields / type uses / frontiers | 33 / 4 / 26 / 0 |
 | Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -337,6 +338,7 @@ flowchart LR
   O15 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O14
   O7 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
   O15 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O11| O14
+  O18 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O5
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -373,6 +375,7 @@ flowchart LR
 | address expression / delta +8 bytes | address calculation | O15 | unspecified | O14 | unspecified | 1 | `true` | must | 11 |
 | subobject / delta +8 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +8 bytes | address calculation | O15 | unspecified | O14 | unspecified | 1 | `true` | must | 11 |
+| type assignability | unspecified | O18 | unspecified | O5 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

@@ -7,12 +7,13 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Item | Value |
 |---|---|
 | Program identity | `S2.4_callback_table_false_positive` |
-| Model identity | `psm-model-sha256-v21-385e09f64f5ced0669a0907eaa5bfb002898f0415f8ec41e4ae65f7b66b60aef` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-6d084a02ea59d767ffced32a67205c258779ecbef428c1d0a2815ce06afb4ffc` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 14 / 22 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-93869d64af2d1d81...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-24ed16dbda419347...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-d92cb3a9c59f6494...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-07c36eddb87ddbb5...` |
 | Derived complete image-set identity | `unavailable` |

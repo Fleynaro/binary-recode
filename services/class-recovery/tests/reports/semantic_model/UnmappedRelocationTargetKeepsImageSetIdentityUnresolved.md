@@ -7,12 +7,13 @@ Keep a fully mapped module unresolved when a known absolute relocation points ou
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-relocation-target-v1` |
-| Model identity | `psm-model-sha256-v21-3e9f1d5edfa68aa11e2455dd31b59580f0badda294314f395f4db35d6114d5c0` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-a4b1dfc63e652252a6958e483c7608130c61fb4e0d58281ad257e47360c0c27c` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
 | Functions / operations / values | 1 / 3 / 5 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
@@ -54,7 +55,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-98ff30a34b7180dc...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-566ee30d7249510e...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-3af39e522e18d558...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-497ba3b21087574e...` |
 | Derived complete image-set identity | `unavailable` |

@@ -7,12 +7,13 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v21-69a0c070899d2b11040fafddc4bd978af34550bd61dbbc63f5cb5f9bd06ae7f8` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-8ca76d6c76ad2695777fac7ba939b78e2220e6153bd61b36aa149882051f9dd1` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 7 / 31 / 46 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 9 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
@@ -66,7 +67,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-c588c5126ba7b468...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-6dc050d686e13749...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-afa6625908bb3acb...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-a39b80f47820a5fb...` |
 | Derived complete image-set identity | `unavailable` |

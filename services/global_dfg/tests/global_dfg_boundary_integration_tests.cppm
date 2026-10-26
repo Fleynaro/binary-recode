@@ -244,6 +244,40 @@ TEST(GlobalDfgBoundaryIntegration, RepeatedCallsitesKeepArgumentsAndReturnsSepar
     EXPECT_TRUE(resolution_has_copy_constant(*first_input, **caller_graph, 0x111U));
     EXPECT_TRUE(resolution_has_copy_constant(*second_input, **caller_graph, 0x222U));
 
+    // High-volume clients may replace one span per callsite with an enclosing batch span and stable counters.
+    const auto detailed_site_snapshot = service.get_call_site_snapshot(first_call->id);
+    ASSERT_TRUE(detailed_site_snapshot);
+    const auto detailed_targets = service.get_call_targets(first_call->id);
+    ASSERT_TRUE(detailed_targets);
+    telemetry::Span batch_span{"test.global_dfg.resolve_call_input_batch", telemetry::current_operation_id(),
+                               telemetry::SpanKind::internal, "global_dfg_test"};
+    GlobalDfgQueryPolicy aggregate_query_policy;
+    aggregate_query_policy.aggregate_call_boundary_query_telemetry = true;
+    const auto batched_site_snapshot = service.get_call_site_snapshot(first_call->id, aggregate_query_policy);
+    ASSERT_TRUE(batched_site_snapshot);
+    const auto batched_targets = service.get_call_targets(first_call->id, aggregate_query_policy);
+    ASSERT_TRUE(batched_targets);
+    EXPECT_EQ(batched_targets->functions, detailed_targets->functions);
+    EXPECT_EQ(batched_targets->entries, detailed_targets->entries);
+    EXPECT_EQ(batched_targets->explicit_overlay, detailed_targets->explicit_overlay);
+    EXPECT_EQ(batched_targets->residual_unknown, detailed_targets->residual_unknown);
+    EXPECT_EQ(batched_targets->version, detailed_targets->version);
+    EXPECT_EQ(batched_targets->source_change_sequence, detailed_targets->source_change_sequence);
+    const auto batched_input = service.resolve_call_input(
+        first_call->id, GlobalDfgLocation{rcx, false, {}}, aggregate_query_policy);
+    ASSERT_TRUE(batched_input);
+    EXPECT_EQ(batched_input->alternatives.size(), first_input->alternatives.size());
+    EXPECT_TRUE(resolution_has_copy_constant(*batched_input, **caller_graph, 0x111U));
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_input";
+    }), 2) << "The explicit aggregate mode must not create an additional per-query span.";
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.service.get_call_site_snapshot";
+    }), 1) << "The aggregate call-boundary policy must also suppress per-site snapshot spans.";
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.service.get_call_targets";
+    }), 1) << "The aggregate call-boundary policy must suppress per-site target-query spans.";
+
     const auto first_output = service.resolve_call_output(first_call->id, GlobalDfgLocation{rax, false, {}});
     const auto second_output = service.resolve_call_output(second_call->id, GlobalDfgLocation{rax, false, {}});
     ASSERT_TRUE(first_output);
@@ -256,6 +290,16 @@ TEST(GlobalDfgBoundaryIntegration, RepeatedCallsitesKeepArgumentsAndReturnsSepar
     EXPECT_EQ(second_output->alternatives.front().value.function, helper.function.key);
     EXPECT_NE(first_output->alternatives.front().value.value_id,
               std::optional<GlobalDfgId>{});
+    const auto batched_output = service.resolve_call_output(
+        first_call->id, GlobalDfgLocation{rax, false, {}}, aggregate_query_policy);
+    ASSERT_TRUE(batched_output);
+    EXPECT_EQ(batched_output->alternatives.size(), first_output->alternatives.size());
+    EXPECT_EQ(batched_output->alternatives.front().value.function, helper.function.key);
+    EXPECT_EQ(std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_output";
+    }), 2) << "The aggregate call-boundary policy must suppress per-site return-query spans too.";
+    batch_span.attribute("recode.global_dfg.call_boundary_query_count", std::int64_t{3});
+    batch_span.result("ok");
 
     const auto first_saved_value = find_output(**caller_graph, first_saved);
     const auto second_saved_value = find_output(**caller_graph, second_saved);

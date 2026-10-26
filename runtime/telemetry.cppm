@@ -128,9 +128,13 @@ public:
     /// Prevents reassignment from detaching a live capture out of stack order.
     SpanCaptureScope& operator=(const SpanCaptureScope&) = delete;
 
-    /// Returns completed spans retained before the global capture limit was reached.
-    /// @return Ordered bounded span records captured before the owning operation completes.
+    /// Returns completed spans directly when capture writers have stopped.
+    /// @return Ordered bounded span records; use snapshot_spans when propagated workers may still append.
     [[nodiscard]] const std::vector<CapturedSpanRecord>& spans() const noexcept;
+
+    /// Copies completed spans while holding the shared capture lock for cross-thread readers.
+    /// @return Stable ordered copy of every span captured before this synchronized snapshot.
+    [[nodiscard]] std::vector<CapturedSpanRecord> snapshot_spans() const;
 
     /// Returns the number of span records omitted after reaching the global cap.
     /// @return Omitted record count, saturated at the size type limit.
@@ -173,6 +177,12 @@ public:
     /// Returns typed events observed before the caller joins operations using this capture.
     /// @return Ordered span events with their event names and typed attributes.
     [[nodiscard]] const std::vector<CapturedDiagnosticEvent>& span_events() const noexcept;
+
+    /// Returns how many mandatory logs were omitted after the bounded test capture filled.
+    [[nodiscard]] std::size_t truncated_log_count() const noexcept;
+
+    /// Returns how many typed span events were omitted after the bounded test capture filled.
+    [[nodiscard]] std::size_t truncated_span_event_count() const noexcept;
 
     /// Retains one mandatory diagnostic log for the active contract-test scope.
     /// @param severity Severity assigned by the required diagnostic path.
@@ -538,14 +548,12 @@ class SdkInternalLogHandler final : public otel::sdk::common::internal_log::LogH
 public:
     /// Records a bounded SDK diagnostic summary for exporter and processor failures.
     /// @param level Severity assigned by the OpenTelemetry SDK internal logger.
-    /// @param file SDK source file that emitted the internal diagnostic; omitted from telemetry.
-    /// @param line SDK source line that emitted the internal diagnostic; omitted from telemetry.
+    /// @param file SDK source file that emitted the internal diagnostic; only its basename is reported.
+    /// @param line SDK source line that emitted the internal diagnostic; included in the bounded first-event summary.
     /// @param message Free-form SDK message that may contain machine-specific details; never retained.
     /// @param attributes SDK detail fields; never retained because their contents are provider-defined.
     void Handle(otel::sdk::common::internal_log::LogLevel level, const char* file, int line, const char* message,
                 const otel::sdk::common::AttributeMap& attributes) noexcept override {
-        static_cast<void>(file);
-        static_cast<void>(line);
         static_cast<void>(message);
         static_cast<void>(attributes);
         if (level != otel::sdk::common::internal_log::LogLevel::Error &&
@@ -553,7 +561,14 @@ public:
             return;
         const auto occurrence = diagnostic_count_.fetch_add(1U, std::memory_order_relaxed) + 1U;
         // Print the first event and each hundredth repeat so background export retries remain visible but bounded.
-        if (occurrence == 1U || occurrence % 100U == 0U)
+        if (occurrence == 1U) {
+            std::string_view source_file = file == nullptr ? std::string_view{"unknown"} : std::string_view{file};
+            if (const auto separator = source_file.find_last_of("/\\"); separator != std::string_view::npos)
+                source_file.remove_prefix(separator + 1U);
+            std::cerr << "OpenTelemetry SDK warning/error observed; level="
+                      << otel::sdk::common::internal_log::LevelToString(level) << " source=" << source_file << ':'
+                      << line << " occurrences=" << occurrence << ".\n";
+        } else if (occurrence % 100U == 0U)
             std::cerr << "OpenTelemetry SDK warning/error observed; level="
                       << otel::sdk::common::internal_log::LevelToString(level) << " occurrences=" << occurrence
                       << ".\n";
@@ -725,12 +740,19 @@ State& state() {
 
 /// Owns typed required diagnostics captured for one test operation across propagated worker contexts.
 struct DiagnosticCaptureBuffer final {
+    /// Caps the test-only capture so high-volume analyses cannot retain one unbounded log per fact.
+    static constexpr std::size_t maximum_captured_records{4096U};
+
     /// Protects records when one logical operation emits from multiple worker threads.
     mutable std::mutex mutex;
     /// Required logs observed by the operation before its capture owner is read.
     std::vector<CapturedDiagnosticLog> logs;
     /// Typed diagnostic and flow events observed by the operation before its capture owner is read.
     std::vector<CapturedDiagnosticEvent> span_events;
+    /// Number of mandatory logs omitted after the capture limit was reached.
+    std::size_t truncated_log_count{};
+    /// Number of typed span events omitted after the capture limit was reached.
+    std::size_t truncated_span_event_count{};
 
     /// Retains one required structured log for deterministic cross-thread test assertions.
     /// @param severity Severity assigned by the mandatory logging call.
@@ -741,6 +763,11 @@ struct DiagnosticCaptureBuffer final {
                      std::span<const Field> fields) {
         constexpr std::size_t message_limit = 65536U;
         const std::scoped_lock lock(mutex);
+        if (logs.size() >= maximum_captured_records) {
+            if (truncated_log_count != (std::numeric_limits<std::size_t>::max)())
+                ++truncated_log_count;
+            return;
+        }
         logs.push_back(CapturedDiagnosticLog{severity, std::string{component},
                                              std::string{message.substr(0, message_limit)},
                                              std::vector<Field>{fields.begin(), fields.end()}});
@@ -751,6 +778,11 @@ struct DiagnosticCaptureBuffer final {
     /// @param fields Typed event attributes.
     void capture_span_event(std::string_view name, std::span<const Field> fields) {
         const std::scoped_lock lock(mutex);
+        if (span_events.size() >= maximum_captured_records) {
+            if (truncated_span_event_count != (std::numeric_limits<std::size_t>::max)())
+                ++truncated_span_event_count;
+            return;
+        }
         span_events.push_back(CapturedDiagnosticEvent{std::string{name.substr(0, 128U)},
                                                       std::vector<Field>{fields.begin(), fields.end()}});
     }
@@ -1499,6 +1531,16 @@ const std::vector<CapturedDiagnosticEvent>& DiagnosticCaptureScope::span_events(
     return static_cast<const DiagnosticCaptureBuffer*>(state_.get())->span_events;
 }
 
+/// Returns the number of mandatory logs omitted after the bounded test capture filled.
+std::size_t DiagnosticCaptureScope::truncated_log_count() const noexcept {
+    return static_cast<const DiagnosticCaptureBuffer*>(state_.get())->truncated_log_count;
+}
+
+/// Returns the number of typed span events omitted after the bounded test capture filled.
+std::size_t DiagnosticCaptureScope::truncated_span_event_count() const noexcept {
+    return static_cast<const DiagnosticCaptureBuffer*>(state_.get())->truncated_span_event_count;
+}
+
 /// Retains one mandatory diagnostic log for the active contract-test scope.
 /// @param severity Severity assigned by the required diagnostic path.
 /// @param component Owning component name.
@@ -1533,6 +1575,14 @@ SpanCaptureScope::~SpanCaptureScope() {
 /// @return Ordered bounded span records captured on the current thread.
 const std::vector<CapturedSpanRecord>& SpanCaptureScope::spans() const noexcept {
     return static_cast<const SpanCaptureBuffer*>(state_.get())->spans;
+}
+
+/// Copies completed spans while holding the shared capture lock for cross-thread readers.
+/// @return Stable ordered copy of every span captured before this synchronized snapshot.
+std::vector<CapturedSpanRecord> SpanCaptureScope::snapshot_spans() const {
+    const auto& buffer = *static_cast<const SpanCaptureBuffer*>(state_.get());
+    const std::scoped_lock lock(buffer.mutex);
+    return buffer.spans;
 }
 
 /// Returns the number of span records omitted after reaching the global cap.

@@ -7,16 +7,17 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-table-mutated-v1` |
-| Model identity | `psm-model-sha256-v21-ec7f20f46725b0da99cc1837619baf4a421dfa667356a99e9069a818df04707f` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-5e1cadc412d0c1177360206ce5cb622f465d28815e505d716c701078513ce58b` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 2 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 31 / 38 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 11 / 8 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 99 / 12 / 74 / 10 |
+| Relations / fields / type uses / frontiers | 100 / 12 / 74 / 10 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -35,7 +36,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-bf3bde8be8f0a1bc...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-7e95bf3d16e1d237...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-9181be32a464db1a...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-352b1503bcbaefa4...` |
 | Derived complete image-set identity | `unavailable` |
@@ -614,6 +615,7 @@ flowchart LR
   O44 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O18| O45
   O65 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O58| O62
   O65 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O58| O62
+  O36 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O63
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -717,6 +719,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O44 | unspecified | O45 | unspecified | 0 | `true` | must | 18 |
 | subobject / delta +8 bytes | address calculation | O65 | unspecified | O62 | unspecified | 1 | `true` | must | 58 |
 | subobject / delta +8 bytes | address calculation | O65 | unspecified | O62 | unspecified | 2 | `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | may | 58 |
+| compatible type | unspecified | O36 | unspecified | O63 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

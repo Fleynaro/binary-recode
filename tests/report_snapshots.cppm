@@ -53,7 +53,8 @@ namespace {
     return text;
 }
 
-/// Writes one complete report while returning filesystem failures instead of throwing through a test assertion.
+/// Writes a complete report through a sibling file and atomically replaces the destination.
+/// The replacement keeps report updates working when a Markdown viewer maps the previous snapshot on Windows.
 /// @param path Destination report path whose parent directory is created when needed.
 /// @param contents Complete report bytes to write.
 /// @return Empty optional on success, or a diagnostic describing the failed operation.
@@ -65,13 +66,36 @@ namespace {
     if (error)
         return "Unable to create report directory for " + path.string() + ": " + error.message();
 
-    std::ofstream output{path, std::ios::binary | std::ios::trunc};
+    static std::atomic_uint64_t temporary_sequence{};
+    const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto temporary_path = path;
+    temporary_path += ".tmp.";
+    temporary_path += std::to_string(timestamp);
+    temporary_path += ".";
+    temporary_path += std::to_string(temporary_sequence.fetch_add(1U, std::memory_order_relaxed));
+
+    std::ofstream output{temporary_path, std::ios::binary | std::ios::trunc};
     if (!output)
-        return "Unable to open report for writing: " + path.string();
+        return "Unable to open temporary report for writing: " + temporary_path.string();
     output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
     output.flush();
-    if (!output)
-        return "Unable to write complete report: " + path.string();
+    if (!output) {
+        output.close();
+        std::filesystem::remove(temporary_path, error);
+        return "Unable to write complete temporary report: " + temporary_path.string();
+    }
+    output.close();
+    if (!output) {
+        std::filesystem::remove(temporary_path, error);
+        return "Unable to close complete temporary report: " + temporary_path.string();
+    }
+
+    std::filesystem::rename(temporary_path, path, error);
+    if (error) {
+        std::error_code cleanup_error;
+        std::filesystem::remove(temporary_path, cleanup_error);
+        return "Unable to atomically replace report " + path.string() + ": " + error.message();
+    }
     return std::nullopt;
 }
 

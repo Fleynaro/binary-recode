@@ -221,14 +221,16 @@ using recode::services::global_dfg::tests::storage;
 /// @param model Completed immutable semantic generation containing resolved CALLIND candidates.
 /// @param function Stable function identity of the generic machine callsite.
 /// @return Matching target fact, or null when no indirect target was indexed for that caller.
-[[nodiscard]] const SemanticIndirectCallTargetFact* find_target_for_function(
+[[nodiscard]] std::shared_ptr<const SemanticIndirectCallTargetFact> find_target_for_function(
     const ProgramSemanticModel& model, const FunctionKey& function) {
     const auto found = std::ranges::find_if(model.indirect_call_targets, [&](const auto& fact) {
         return fact.call_occurrence < model.occurrences.size() &&
                model.occurrences[fact.call_occurrence].function_index < model.functions.size() &&
                model.functions[model.occurrences[fact.call_occurrence].function_index].function == function;
     });
-    return found == model.indirect_call_targets.end() ? nullptr : &*found;
+    return found == model.indirect_call_targets.end()
+        ? std::shared_ptr<const SemanticIndirectCallTargetFact>{}
+        : std::make_shared<const SemanticIndirectCallTargetFact>(*found);
 }
 
 /// Checks a canonical fixture image and proves the class names stay in report-only source oracles.
@@ -468,8 +470,8 @@ TEST(ClassRecoveryVirtualFamilyIntegration, CanonicalObjectAndVtableImagesRemain
         }
         EXPECT_EQ(read_addresses, (std::set<std::uint64_t>{object_address, table_address + 8U}));
     };
-    const auto* vehicle_target_fact = find_target_for_function(model, inputs[0].function.key);
-    const auto* ped_target_fact = find_target_for_function(model, inputs[1].function.key);
+    const auto vehicle_target_fact = find_target_for_function(model, inputs[0].function.key);
+    const auto ped_target_fact = find_target_for_function(model, inputs[1].function.key);
     ASSERT_NE(vehicle_target_fact, nullptr);
     ASSERT_NE(ped_target_fact, nullptr);
     verify_dispatch(*vehicle_target_fact, vehicle_object, vehicle_vtable, vehicle_update,
@@ -695,7 +697,7 @@ TEST(ClassRecoveryVirtualFamilyIntegration, KeepsVtableSlotOffsetOutOfInstanceFi
         return static_cast<std::uint32_t>(std::distance(model.occurrences.begin(), occurrence));
     };
 
-    const auto* target_fact = find_target_for_function(model, dispatcher.function.key);
+    const auto target_fact = find_target_for_function(model, dispatcher.function.key);
     ASSERT_NE(target_fact, nullptr);
     ASSERT_EQ(target_fact->candidate_entries.size(), 1U);
     EXPECT_EQ(target_fact->candidate_entries.front(), (Address{AddressSpaceId{"ram"}, method_entry}));
@@ -955,7 +957,7 @@ TEST(ClassRecoveryVirtualFamilyIntegration, FunctionPointerTableDispatchDoesNotP
     ASSERT_EQ(model.indirect_call_targets.size(), 1U);
     ASSERT_EQ(model.machine_data_reads.size(), 2U);
 
-    const auto* target_fact = find_target_for_function(model, inputs[0].function.key);
+    const auto target_fact = find_target_for_function(model, inputs[0].function.key);
     ASSERT_NE(target_fact, nullptr);
     ASSERT_EQ(target_fact->candidate_entries.size(), 1U);
     EXPECT_EQ(target_fact->candidate_entries.front(), (Address{AddressSpaceId{"ram"}, callback_one_entry}));
@@ -1216,8 +1218,8 @@ TEST(ClassRecoveryVirtualFamilyIntegration, MultipleTablesMayShareOneImplementat
     ASSERT_EQ(model.indirect_call_targets.size(), 2U);
     ASSERT_EQ(model.machine_data_reads.size(), 4U);
 
-    const auto* call_a = find_target_for_function(model, inputs[0].function.key);
-    const auto* call_b = find_target_for_function(model, inputs[1].function.key);
+    const auto call_a = find_target_for_function(model, inputs[0].function.key);
+    const auto call_b = find_target_for_function(model, inputs[1].function.key);
     ASSERT_NE(call_a, nullptr);
     ASSERT_NE(call_b, nullptr);
     EXPECT_NE(call_a->call_occurrence, call_b->call_occurrence)
@@ -1554,13 +1556,45 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
     const auto model_result = semantic_service->build(
-        *global_dfg, "S2.10_optional_vtable_metadata_schemas", {}, source_manifest);
+        *global_dfg, "S2.10_optional_vtable_metadata_schemas",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy(), source_manifest);
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
     ASSERT_EQ(model.indirect_call_targets.size(), 3U);
+    const auto describe_metadata_probe = [&] {
+        std::ostringstream output;
+        output << "machine_data_reads=" << model.machine_data_reads.size();
+        std::size_t target_index{};
+        for (const auto& target_fact : model.indirect_call_targets) {
+            output << "; target[" << target_index++ << "] reads=" << target_fact.image_read_indexes.size()
+                   << " candidates=" << target_fact.candidate_entries.size();
+            for (const auto read_index : target_fact.image_read_indexes) {
+                if (read_index >= model.machine_data_reads.size()) {
+                    output << " invalid_read_index=" << read_index;
+                    continue;
+                }
+                const auto read = model.machine_data_reads.view(read_index);
+                output << " read(" << read.address_space << ":0x" << std::hex << read.address_offset
+                       << "/" << std::dec << read.width_bytes << "B,res="
+                       << std::to_underlying(read.resolution) << ')';
+            }
+        }
+        const auto captured_spans = spans.spans();
+        const auto metadata_probe = std::ranges::find(
+            captured_spans, "class_recovery.probe_virtual_table_metadata",
+            &telemetry::CapturedSpanRecord::name);
+        if (metadata_probe != captured_spans.end()) {
+            for (const auto& attribute : metadata_probe->attributes) {
+                if (const auto* value = std::get_if<std::int64_t>(&attribute.value))
+                    output << "; " << attribute.key << '=' << *value;
+            }
+        }
+        return output.str();
+    };
     ASSERT_EQ(model.virtual_table_metadata.size(), 3U)
-        << "Two ABI records are schema-validated and the mapped arbitrary slot remains explicitly unresolved.";
+        << "Two ABI records are schema-validated and the mapped arbitrary slot remains explicitly unresolved. "
+        << describe_metadata_probe();
 
     /// Selects one metadata row by the exact table address point encoded in the object vptr.
     /// @param address_point Canonical address point, distinct from the selected CALLIND method slot.
@@ -1618,9 +1652,9 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
     ASSERT_EQ(msvc_fact->call_occurrences.size(), 1U);
     ASSERT_EQ(decoy_fact->call_occurrences.size(), 1U);
 
-    const auto* itanium_call = find_target_for_function(model, inputs[0].function.key);
-    const auto* msvc_call = find_target_for_function(model, inputs[1].function.key);
-    const auto* decoy_call = find_target_for_function(model, inputs[2].function.key);
+    const auto itanium_call = find_target_for_function(model, inputs[0].function.key);
+    const auto msvc_call = find_target_for_function(model, inputs[1].function.key);
+    const auto decoy_call = find_target_for_function(model, inputs[2].function.key);
     ASSERT_NE(itanium_call, nullptr);
     ASSERT_NE(msvc_call, nullptr);
     ASSERT_NE(decoy_call, nullptr);
@@ -2009,7 +2043,7 @@ TEST(ClassRecoveryVirtualFamilyIntegration, EquivalentFieldEvidenceSurvivesDirec
     // The object's vptr and selected slot prove one real virtual CALLIND; no boundary belongs to the inline LOAD.
     ASSERT_EQ(graphs[0]->call_boundaries.size(), 2U);
     ASSERT_EQ(model.indirect_call_targets.size(), 1U);
-    const auto* indirect_target = find_target_for_function(model, inputs[0].function.key);
+    const auto indirect_target = find_target_for_function(model, inputs[0].function.key);
     ASSERT_NE(indirect_target, nullptr);
     EXPECT_EQ(indirect_target->candidate_entries,
               (std::vector<Address>{Address{AddressSpaceId{"ram"}, indirect_reader_entry}}));
@@ -2102,6 +2136,51 @@ TEST(ClassRecoveryVirtualFamilyIntegration, EquivalentFieldEvidenceSurvivesDirec
          "no extra function body or call boundary for the inlined method.",
          "The +0x18 bytes exist in the supplied object image and oracle declaration but are not read by any machine "
          "operation, so they do not become field evidence. The inline parameter remains an independent object view."});
+}
+
+/// Verifies that virtual-table metadata keeps nested call/read evidence in flat segments across replacement.
+/// The regression ensures conflicting probe merges replace one stable fact row, and final compaction discards the
+/// superseded payload while preserving every digest-only provenance field.
+TEST(ClassRecoveryVirtualFamilyIntegration, VirtualTableMetadataFactTableCompactsMergedProvenance) {
+    SemanticVirtualTableMetadataFactTable table;
+    SemanticVirtualTableMetadataFact original;
+    original.call_occurrences = {4U, 9U};
+    original.table_address_point = Address{AddressSpaceId{"ram"}, 0x6100U};
+    original.metadata_slot = Address{AddressSpaceId{"ram"}, 0x60F8U};
+    original.metadata_record = Address{AddressSpaceId{"ram"}, 0x7000U};
+    original.schema = SemanticVirtualTableMetadataSchema::itanium_type_info;
+    original.resolution = SemanticVirtualTableMetadataResolution::schema_validated;
+    original.object_offset = -0x20;
+    original.encoded_type_name = "7Vehicle";
+    original.reads.push_back(SemanticVirtualTableMetadataRead{
+        Address{AddressSpaceId{"ram"}, 0x60F8U}, 8U, 8U, true, false,
+        GlobalDfgRelocationKind::absolute, SemanticMachineDataReadResolution::absolute_relocation,
+        std::string{"digest:metadata-slot"}});
+    const auto row = table.push_back(original);
+
+    auto merged = table.get(row);
+    merged.call_occurrences.push_back(12U);
+    merged.reads.push_back(SemanticVirtualTableMetadataRead{
+        Address{AddressSpaceId{"ram"}, 0x7000U}, 4U, 4U, true, false, std::nullopt,
+        SemanticMachineDataReadResolution::read_only_bytes, std::string{"digest:type-name"}});
+    std::ranges::sort(merged.call_occurrences);
+    table.replace(row, merged);
+    const auto retained_with_superseded_payload = table.payload_bytes();
+    ASSERT_EQ(table.size(), 1U);
+    EXPECT_EQ(table.get(row), merged);
+    EXPECT_FALSE(table.is_backed());
+    EXPECT_EQ(table.fact_rows_segment().size(), 1U);
+    EXPECT_EQ(table.call_occurrences_segment().size(), 5U);
+    EXPECT_EQ(table.reads_segment().size(), 3U);
+
+    table.compact();
+    EXPECT_LT(table.payload_bytes(), retained_with_superseded_payload);
+    EXPECT_EQ(table.get(row), merged);
+    EXPECT_EQ(table.call_occurrences_segment().size(), 3U);
+    EXPECT_EQ(table.reads_segment().size(), 2U);
+    EXPECT_EQ(std::ranges::count_if(table, [](const SemanticVirtualTableMetadataFact& fact) {
+                  return fact.table_address_point.offset == 0x6100U && fact.reads.size() == 2U;
+              }), 1);
 }
 
 } // namespace recode::services::class_recovery::virtual_family_integration_tests

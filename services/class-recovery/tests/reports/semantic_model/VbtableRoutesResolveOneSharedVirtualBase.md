@@ -7,16 +7,17 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-shared-virtual-base-v1` |
-| Model identity | `psm-model-sha256-v21-fe37853a451f65407bc6f725a23bc21a336669922d3c9f0428cf30b9ae10a0e3` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-a877e29b86cf0a0e7b26e13c7643ecb8e35ac7b570b6be4b38a17e49819732e2` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 31 / 38 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 11 / 8 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 100 / 12 / 74 / 10 |
+| Relations / fields / type uses / frontiers | 101 / 12 / 74 / 10 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -35,7 +36,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-d20e1091620eb5b0...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-953f14a15ae7c7c8...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-550823089d521444...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-000590e375dc1ecd...` |
 | Derived complete image-set identity | `unavailable` |
@@ -614,6 +615,7 @@ flowchart LR
   O44 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O18| O45
   O65 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O58| O62
   O65 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O58| O62
+  O36 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O63
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -718,6 +720,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O44 | unspecified | O45 | unspecified | 0 | `true` | must | 18 |
 | subobject / delta +8 bytes | address calculation | O65 | unspecified | O62 | unspecified | 1 | `true` | must | 58 |
 | subobject / delta +8 bytes | address calculation | O65 | unspecified | O62 | unspecified | 2 | `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` | may | 58 |
+| compatible type | unspecified | O36 | unspecified | O63 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

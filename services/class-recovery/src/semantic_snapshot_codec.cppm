@@ -1,8 +1,8 @@
 // Module purpose: This module serializes the compact Program Semantic Model independently of resident Global DFG
 // graph bodies. Its versioned deterministic representation preserves dense relation handles and stable provenance,
-// validates every cross-table index, and provides bounded cooperative cancellation during model traversal, JSON
-// parsing, and output. Encoding emits one top-level table at a time so completed tables do not overlap in memory;
-// partial snapshots are never returned.
+// validates every cross-table index, and provides bounded cooperative cancellation during model traversal, JSON/CBOR
+// parsing, and output. It retains the migration-friendly JSON representation and also emits a compact CBOR table
+// container with a checked directory and interned row-map keys; both encoders stage one top-level table at a time.
 module;
 
 #include <nlohmann/json.hpp>
@@ -35,6 +35,11 @@ using Json = nlohmann::json;
 
 /// Marks a cooperative snapshot-codec exit without confusing cancellation with malformed JSON or model data.
 struct SnapshotCodecAbort final {};
+
+/// Preserves a paged semantic-row read diagnostic while unwinding the streaming writer.
+struct SnapshotRowReadFailure final {
+    Error error;
+};
 
 /// Polls a caller-owned cancellation probe at table, row, parser-event, and output-byte boundaries.
 /// Checkpoints protect large persistence operations from retaining CPU and temporary storage after their owner has
@@ -83,7 +88,7 @@ public:
             checkpoint();
     }
 
-    /// Polls parser events at a bounded cadence so a large JSON document can stop before semantic row decoding.
+    /// Polls parser events at a bounded cadence so a large JSON or CBOR document can stop before row decoding.
     /// @return No value; cancellation is propagated through SnapshotCodecAbort to the public codec boundary.
     void observe_parser_event() {
         if (!probe_)
@@ -204,14 +209,16 @@ template <std::ranges::viewable_range Range>
 /// Accumulates compact JSON directly into its final string while checking output limits and cancellation.
 /// The stream buffer avoids the additional full-size temporary string produced by `json::dump()` and lets the codec
 /// stop the serializer after the current small output chunk instead of materializing an abandoned generation.
-class CancellableJsonOutputBuffer final : public std::streambuf {
+void update_compact_snapshot_crc32(std::uint32_t& crc, std::string_view bytes) noexcept;
+
+class CancellableSnapshotOutputBuffer final : public std::streambuf {
 public:
-    /// Binds one output buffer to the final encoded string and its operation limits.
-    /// @param destination String that receives the compact JSON bytes.
+    /// Binds one output buffer to the final encoded snapshot and its operation limits.
+    /// @param destination String that receives JSON or binary snapshot bytes.
     /// @param cancellation Poller that records user cancellation during output emission.
     /// @param maximum_bytes Hard output bound matching the public snapshot codec contract.
-    CancellableJsonOutputBuffer(std::string& destination, SnapshotCodecCancellation& cancellation,
-                                std::size_t maximum_bytes)
+    CancellableSnapshotOutputBuffer(std::string& destination, SnapshotCodecCancellation& cancellation,
+                                    std::size_t maximum_bytes)
         : destination_(destination), cancellation_(cancellation), maximum_bytes_(maximum_bytes) {}
 
     /// Reports whether the bounded destination rejected a serializer write.
@@ -221,6 +228,36 @@ public:
     /// Reports bytes appended to the final snapshot string without querying or copying its contents.
     /// @return Number of UTF-8 bytes accepted by this operation's bounded destination.
     [[nodiscard]] std::size_t bytes_appended() const noexcept { return bytes_appended_; }
+
+    /// Starts an incremental checksum for the next exact table or directory range.
+    /// @return True when no prior checksum range is active.
+    bool begin_checksum_range() noexcept {
+        if (checksum_active_)
+            return false;
+        checksum_state_ = 0xffffffffU;
+        checksum_active_ = true;
+        return true;
+    }
+
+    /// Finalizes the active checksum after all range bytes have been emitted.
+    /// @return IEEE CRC-32 for the range, or no value when no range was active.
+    [[nodiscard]] std::optional<std::uint32_t> finish_checksum_range() noexcept {
+        if (!checksum_active_)
+            return std::nullopt;
+        checksum_active_ = false;
+        return ~checksum_state_;
+    }
+
+    /// Rewrites an already-emitted header interval without changing the artifact high-water mark.
+    /// @param offset Zero-based output byte offset to patch.
+    /// @param bytes Replacement bytes that must remain inside the emitted string.
+    /// @return True when the entire fixed-width patch was applied.
+    bool patch(std::uint64_t offset, std::string_view bytes) noexcept {
+        if (offset > destination_.size() || bytes.size() > destination_.size() - static_cast<std::size_t>(offset))
+            return false;
+        std::copy(bytes.begin(), bytes.end(), destination_.begin() + static_cast<std::ptrdiff_t>(offset));
+        return true;
+    }
 
 protected:
     /// Appends a contiguous serializer chunk after bounded cancellation and size checks.
@@ -238,6 +275,8 @@ protected:
             return 0;
         }
         destination_.append(source, byte_count);
+        if (checksum_active_)
+            update_compact_snapshot_crc32(checksum_state_, std::string_view{source, byte_count});
         bytes_appended_ += byte_count;
         return count;
     }
@@ -254,7 +293,10 @@ protected:
             exceeded_limit_ = true;
             return traits_type::eof();
         }
-        destination_.push_back(traits_type::to_char_type(character));
+        const auto byte = traits_type::to_char_type(character);
+        destination_.push_back(byte);
+        if (checksum_active_)
+            update_compact_snapshot_crc32(checksum_state_, std::string_view{&byte, 1U});
         ++bytes_appended_;
         return character;
     }
@@ -270,18 +312,184 @@ private:
     bool exceeded_limit_{};
     /// Exact count of accepted bytes, used for aggregate per-table output telemetry.
     std::size_t bytes_appended_{};
+    /// Unfinalized CRC state when one top-level table or the trailing directory is being emitted.
+    std::uint32_t checksum_state_{0xffffffffU};
+    /// Whether emitted bytes currently contribute to one table/directory checksum.
+    bool checksum_active_{};
+};
+
+/// Buffers compact snapshot writes in a fixed 64 KiB window before forwarding them to a store-owned file sink.
+/// Checksums are updated from emitted bytes, so no table payload needs to be reread or retained in RAM.
+class CancellableSnapshotSinkBuffer final : public std::streambuf {
+public:
+    /// Binds one bounded output stream to the snapshot store's append-and-patch capability.
+    /// @param sink Store-owned destination that enforces its own publication lifetime and I/O rules.
+    /// @param cancellation Operation-scoped poller used at bounded output intervals.
+    /// @param maximum_bytes Codec hard cap for one encoded generation.
+    CancellableSnapshotSinkBuffer(ISemanticSnapshotOutput& sink, SnapshotCodecCancellation& cancellation,
+                                  std::size_t maximum_bytes)
+        : sink_(sink), cancellation_(cancellation), maximum_bytes_(maximum_bytes) {
+        setp(pending_.data(), pending_.data() + pending_.size());
+    }
+
+    /// Reports whether an attempted append would exceed the codec byte limit.
+    /// @return True after the bounded output stream rejected an oversized write.
+    [[nodiscard]] bool exceeded_limit() const noexcept { return exceeded_limit_; }
+
+    /// Reports the append high-water mark including bytes still in the fixed buffer.
+    /// @return Exact number of snapshot bytes accepted by this codec buffer.
+    [[nodiscard]] std::size_t bytes_appended() const noexcept {
+        return appended_bytes_ + static_cast<std::size_t>(pptr() - pbase());
+    }
+
+    /// Exposes a sanitized backing-sink error after an iostream write or header patch fails.
+    /// @return Stored sink diagnostic, or no value when the sink has not failed.
+    [[nodiscard]] const std::optional<Error>& output_error() const noexcept { return output_error_; }
+
+    /// Starts a checksum range after flushing all preceding output bytes.
+    /// @return True when the previous range is closed and the sink remains writable.
+    bool begin_checksum_range() {
+        if (checksum_active_ || !flush_pending())
+            return false;
+        checksum_state_ = 0xffffffffU;
+        checksum_active_ = true;
+        return true;
+    }
+
+    /// Finalizes the active checksum after flushing its last buffered output bytes.
+    /// @return IEEE CRC-32 of the exact range, or no value after an output failure/no active range.
+    [[nodiscard]] std::optional<std::uint32_t> finish_checksum_range() {
+        if (!checksum_active_ || !flush_pending())
+            return std::nullopt;
+        checksum_active_ = false;
+        return ~checksum_state_;
+    }
+
+    /// Rewrites a fixed header interval after flushing pending output in order.
+    /// @param offset Zero-based byte offset previously accepted by this sink.
+    /// @param bytes Replacement bytes that do not extend the current artifact length.
+    /// @return True when the backing store rewrote the complete interval.
+    bool patch(std::uint64_t offset, std::string_view bytes) {
+        if (!flush_pending())
+            return false;
+        auto patched = sink_.patch(offset, bytes);
+        if (!patched) {
+            output_error_ = patched.error();
+            return false;
+        }
+        return true;
+    }
+
+protected:
+    /// Emits a large contiguous serializer range directly after preserving any earlier buffered bytes.
+    /// @param source Pointer to the next encoded byte range.
+    /// @param count Number of source bytes; nonpositive ranges do not modify the sink.
+    /// @return Number of bytes accepted, or zero when cancelled, oversized, or rejected by storage.
+    std::streamsize xsputn(const char* source, std::streamsize count) override {
+        if (count <= 0)
+            return 0;
+        if (!flush_pending())
+            return 0;
+        const auto byte_count = static_cast<std::size_t>(count);
+        if (!within_limit(byte_count))
+            return 0;
+        if (!cancellation_.observe_output(byte_count))
+            return 0;
+        auto appended = sink_.append(std::string_view{source, byte_count});
+        if (!appended) {
+            output_error_ = appended.error();
+            return 0;
+        }
+        if (checksum_active_)
+            update_compact_snapshot_crc32(checksum_state_, std::string_view{source, byte_count});
+        appended_bytes_ += byte_count;
+        return count;
+    }
+
+    /// Flushes the full fixed window and starts a fresh bounded window for the next character.
+    /// @param character Character or EOF marker emitted by the iostream adapter.
+    /// @return Accepted character or EOF when the output window cannot be written.
+    int_type overflow(int_type character) override {
+        if (!flush_pending())
+            return traits_type::eof();
+        if (traits_type::eq_int_type(character, traits_type::eof()))
+            return traits_type::not_eof(character);
+        if (!within_limit(1U))
+            return traits_type::eof();
+        *pptr() = traits_type::to_char_type(character);
+        pbump(1);
+        return character;
+    }
+
+    /// Flushes pending bytes when the caller explicitly flushes its output stream.
+    /// @return Zero on success and -1 after cancellation, a byte-limit failure, or a sink error.
+    int sync() override { return flush_pending() ? 0 : -1; }
+
+private:
+    /// Checks a proposed append against the saturated accepted-byte count and hard codec limit.
+    /// @param byte_count Number of additional encoded bytes that will be accepted.
+    /// @return True only when the append stays within the configured maximum.
+    [[nodiscard]] bool within_limit(std::size_t byte_count) noexcept {
+        const auto current = bytes_appended();
+        if (current > maximum_bytes_ || byte_count > maximum_bytes_ - current) {
+            exceeded_limit_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    /// Writes the current fixed buffer as one bounded sink operation and resets its put area.
+    /// @return True when all queued bytes were persisted to the sink.
+    bool flush_pending() {
+        const auto pending_bytes = static_cast<std::size_t>(pptr() - pbase());
+        if (pending_bytes == 0U)
+            return !output_error_.has_value();
+        const std::string_view bytes{pbase(), pending_bytes};
+        if (!within_limit(0U) || !cancellation_.observe_output(pending_bytes))
+            return false;
+        auto appended = sink_.append(bytes);
+        if (!appended) {
+            output_error_ = appended.error();
+            return false;
+        }
+        if (checksum_active_)
+            update_compact_snapshot_crc32(checksum_state_, bytes);
+        appended_bytes_ += pending_bytes;
+        setp(pending_.data(), pending_.data() + pending_.size());
+        return true;
+    }
+
+    /// Store-owned byte capability; its lifetime spans this encode and publish operation only.
+    ISemanticSnapshotOutput& sink_;
+    /// Shared cancellation state for all model rows and emitted bytes.
+    SnapshotCodecCancellation& cancellation_;
+    /// Hard codec output bound checked before accepting every stream chunk.
+    std::size_t maximum_bytes_;
+    /// Fixed staging window that bounds codec-owned output memory independently of snapshot size.
+    std::array<char, 64U * 1024U> pending_{};
+    /// Bytes already accepted by the backing sink, excluding the pending fixed window.
+    std::size_t appended_bytes_{};
+    /// Unfinalized CRC state for the current top-level table or directory.
+    std::uint32_t checksum_state_{0xffffffffU};
+    /// Whether emitted bytes currently contribute to one checksummed range.
+    bool checksum_active_{};
+    /// Sticky serialization failure from the sink, preserved for a typed codec diagnostic.
+    std::optional<Error> output_error_;
+    /// True after a write exceeds the hard codec cap.
+    bool exceeded_limit_{};
 };
 
 /// Writes a deterministic JSON object while allowing each large top-level table to be released after emission.
-/// The model codec builds at most one table DOM at a time; this writer preserves the existing compact JSON value
-/// schema while avoiding a second whole-model JSON tree alongside the semantic model and final output string.
+/// The model codec builds at most one table DOM at a time, avoiding a second whole-model JSON tree alongside the
+/// semantic model and final output string.
 class StreamingJsonObjectWriter final {
 public:
     /// Binds one writer to the caller's bounded final-output stream.
     /// @param output Stream backed by the codec's cancellation- and byte-limited string buffer.
     /// @param buffer Destination counter used to measure completed table payload sizes without copying bytes.
-    StreamingJsonObjectWriter(std::ostream& output, CancellableJsonOutputBuffer& buffer)
-        : output_(output), buffer_(buffer) {}
+    StreamingJsonObjectWriter(std::ostream& output, CancellableSnapshotOutputBuffer& buffer,
+                              std::string& destination)
+        : output_(output), buffer_(buffer), destination_(destination) {}
 
     /// Opens the single top-level JSON object owned by this writer.
     /// @return No value; later property writes are appended in their deterministic construction order.
@@ -393,7 +601,9 @@ private:
     /// Bounded destination stream that owns the only serialized snapshot copy.
     std::ostream& output_;
     /// Output byte counter for per-table payload telemetry.
-    CancellableJsonOutputBuffer& buffer_;
+    CancellableSnapshotOutputBuffer& buffer_;
+    /// Final destination kept for the shared generic encoder constructor contract.
+    std::string& destination_;
     /// Whether a non-array property has already been written.
     bool first_property_{true};
     /// Whether a top-level array is currently open.
@@ -409,6 +619,437 @@ private:
     /// Number of rows emitted across all tables.
     std::uint64_t array_row_count_{};
     /// Largest serialized top-level array payload observed.
+    std::size_t largest_table_payload_bytes_{};
+};
+
+/// Describes one encoded top-level table without copying its payload into the directory.
+struct CompactSnapshotTable final {
+    /// Stable schema property identifying the row array.
+    std::string name;
+    /// Byte offset relative to the CBOR payload start, including the encoded table key.
+    std::uint64_t payload_offset{};
+    /// Encoded key-plus-array byte length.
+    std::uint64_t payload_length{};
+    /// CRC-32 over the exact encoded table range.
+    std::uint32_t checksum{};
+};
+
+/// Fixed bytes and versions that distinguish compact snapshots from the legacy JSON document format.
+inline constexpr std::string_view compact_snapshot_magic{"RCPMSNP1"};
+/// Fixed marker that begins the checksummed top-level table directory.
+inline constexpr std::string_view compact_directory_magic{"RCPTBL02"};
+/// Header size reserves payload and directory offsets plus table and directory integrity metadata.
+inline constexpr std::size_t compact_snapshot_header_size{48U};
+/// Container encoding version; semantic table schema version remains an independent field.
+inline constexpr std::uint32_t compact_snapshot_format_version{2U};
+/// Current semantic table schema carried by compact binary snapshots.
+inline constexpr std::uint32_t compact_snapshot_schema_version{53U};
+
+/// Extends one IEEE CRC-32 state with a contiguous encoded byte range.
+/// @param crc Unfinalized checksum state initialized to all one bits.
+/// @param bytes Exact encoded bytes in their emitted order.
+void update_compact_snapshot_crc32(std::uint32_t& crc, std::string_view bytes) noexcept {
+    for (const auto byte : bytes) {
+        crc ^= static_cast<std::uint8_t>(byte);
+        for (std::uint32_t bit = 0U; bit < 8U; ++bit)
+            crc = (crc >> 1U) ^ ((crc & 1U) != 0U ? 0xedb88320U : 0U);
+    }
+}
+
+/// Returns the deterministic CRC-32 checksum used to detect torn or corrupted table ranges.
+/// @param bytes Exact encoded table or directory bytes.
+/// @return IEEE CRC-32 value; the content-addressed snapshot store separately authenticates the full artifact.
+[[nodiscard]] std::uint32_t compact_snapshot_crc32(std::string_view bytes) noexcept {
+    std::uint32_t crc{0xffffffffU};
+    update_compact_snapshot_crc32(crc, bytes);
+    return ~crc;
+}
+
+/// Emits the same model schema as the JSON writer using CBOR arrays, interned short map keys, and a checked directory.
+/// The 48-byte header and directory are format-owned; table rows remain source facts and are encoded one at a time.
+/// @invariants All section offsets are relative to the payload start, sections never overlap, and every table checksum
+///             is computed from the exact bytes emitted for that table. The final content-addressed locator protects
+///             the complete container, including the manifest.
+template <typename OutputBuffer> class StreamingCompactSnapshotWriter final {
+public:
+    /// Binds the binary writer to a bounded stream and its final byte buffer.
+    /// @param output Stream whose stream buffer enforces cancellation and the codec byte budget.
+    /// @param buffer Destination byte counter used for offsets and payload telemetry.
+    StreamingCompactSnapshotWriter(std::ostream& output, OutputBuffer& buffer)
+        : output_(output), buffer_(buffer) {
+        tables_.reserve(32U);
+    }
+
+    /// Writes the fixed-width binary header and opens the root CBOR map.
+    /// @return No value; top-level properties follow in deterministic codec order.
+    void begin() {
+        output_.write(compact_snapshot_magic.data(), static_cast<std::streamsize>(compact_snapshot_magic.size()));
+        std::array<char, compact_snapshot_header_size - compact_snapshot_magic.size()> reserved{};
+        output_.write(reserved.data(), static_cast<std::streamsize>(reserved.size()));
+        payload_offset_ = buffer_.bytes_appended();
+        output_.put(static_cast<char>(0xbfU)); // Indefinite-length CBOR map.
+    }
+
+    /// Streams scalar and nested manifest properties into the root map.
+    /// @param properties Small temporary schema object owned by the model encoder.
+    /// @return No value; each property is emitted and the source object is cleared before returning.
+    void write_properties(Json& properties) {
+        if (!properties.is_object())
+            throw std::logic_error{"Compact semantic snapshot header is not an object"};
+        for (auto iterator = properties.begin(); iterator != properties.end(); ++iterator) {
+            write_text(iterator.key());
+            write_json_value(iterator.value(), 0U);
+        }
+        properties.clear();
+    }
+
+    /// Opens one named top-level row array and records its beginning offset.
+    /// @param name Stable schema key for this table; names are bounded ASCII identifiers.
+    /// @return No value; exactly one table may be open at a time.
+    void begin_array(std::string_view name) {
+        if (array_open_)
+            throw std::logic_error{"Compact semantic tables cannot be nested at the root"};
+        if (name.empty() || name.size() > std::numeric_limits<std::uint16_t>::max())
+            throw std::length_error{"Compact semantic table name exceeds the binary directory limit"};
+        array_start_ = buffer_.bytes_appended();
+        if (!buffer_.begin_checksum_range())
+            throw std::logic_error{"Compact semantic table checksum range is already active"};
+        write_text(name);
+        output_.put(static_cast<char>(0x9fU)); // Indefinite-length CBOR array.
+        active_table_name_.assign(name);
+        array_open_ = true;
+        first_array_row_ = true;
+        table_payload_start_ = buffer_.bytes_appended();
+    }
+
+    /// Encodes one temporary table row and releases its JSON representation at the caller's scope boundary.
+    /// @param row JSON-shaped row produced from one canonical model record.
+    /// @return No value; row order is preserved exactly as supplied by the immutable model.
+    void write_array_row(const Json& row) {
+        if (!array_open_)
+            throw std::logic_error{"Compact semantic row has no active table"};
+        write_json_value(row, 0U);
+        first_array_row_ = false;
+        if (array_row_count_ != std::numeric_limits<std::uint64_t>::max())
+            ++array_row_count_;
+    }
+
+    /// Closes the current row array and appends its offset, length, and checksum to the directory staging vector.
+    /// @return No value; the checksum covers the exact encoded top-level key and array.
+    void end_array() {
+        if (!array_open_)
+            throw std::logic_error{"Compact semantic table close has no active array"};
+        output_.put(static_cast<char>(0xffU));
+        const auto table_end = buffer_.bytes_appended();
+        if (array_start_ > table_end)
+            throw std::logic_error{"Compact semantic table range escaped the encoded payload"};
+        const auto table_checksum = buffer_.finish_checksum_range();
+        if (!table_checksum)
+            throw std::logic_error{"Compact semantic table checksum range was not active"};
+        const auto relative_offset = array_start_ - payload_offset_;
+        tables_.push_back(CompactSnapshotTable{std::move(active_table_name_), relative_offset,
+                                               table_end - array_start_, *table_checksum});
+        const auto payload_bytes = table_end - table_payload_start_;
+        largest_table_payload_bytes_ = std::max(largest_table_payload_bytes_, payload_bytes);
+        if (table_count_ != std::numeric_limits<std::uint64_t>::max())
+            ++table_count_;
+        array_open_ = false;
+    }
+
+    /// Writes one named non-array value such as final model statistics.
+    /// @param name Stable schema key owned by the model encoder.
+    /// @param value Small JSON value encoded immediately as CBOR.
+    /// @return No value; no complete root map is retained.
+    void write_property(std::string_view name, const Json& value) {
+        if (array_open_)
+            throw std::logic_error{"Compact semantic property cannot interrupt an open table"};
+        write_text(name);
+        write_json_value(value, 0U);
+    }
+
+    /// Closes the root map, writes the table directory, and patches checked offsets into the fixed header.
+    /// @return No value; `finish` may be called once after the final model table.
+    void finish() {
+        if (array_open_)
+            throw std::logic_error{"Compact semantic root cannot close with an open table"};
+        output_.put(static_cast<char>(0xffU));
+        const auto directory_offset = buffer_.bytes_appended();
+        if (!buffer_.begin_checksum_range())
+            throw std::logic_error{"Compact semantic directory checksum range is already active"};
+        output_.write(compact_directory_magic.data(),
+                      static_cast<std::streamsize>(compact_directory_magic.size()));
+        write_little_endian<std::uint32_t>(static_cast<std::uint32_t>(tables_.size()));
+        write_little_endian<std::uint32_t>(static_cast<std::uint32_t>(compact_key_names_.size()));
+        for (const auto& key_name : compact_key_names_) {
+            if (key_name.size() > std::numeric_limits<std::uint16_t>::max())
+                throw std::length_error{"Compact semantic key name exceeds the binary directory limit"};
+            write_little_endian<std::uint16_t>(static_cast<std::uint16_t>(key_name.size()));
+            output_.write(key_name.data(), static_cast<std::streamsize>(key_name.size()));
+        }
+        for (const auto& table : tables_) {
+            write_little_endian<std::uint16_t>(static_cast<std::uint16_t>(table.name.size()));
+            write_little_endian<std::uint16_t>(0U);
+            output_.write(table.name.data(), static_cast<std::streamsize>(table.name.size()));
+            write_little_endian<std::uint64_t>(table.payload_offset);
+            write_little_endian<std::uint64_t>(table.payload_length);
+            write_little_endian<std::uint32_t>(table.checksum);
+            write_little_endian<std::uint32_t>(0U);
+        }
+        const auto directory_checksum = buffer_.finish_checksum_range();
+        if (!directory_checksum)
+            throw std::logic_error{"Compact semantic directory checksum range was not active"};
+        patch_little_endian(8U, compact_snapshot_format_version);
+        patch_little_endian(12U, compact_snapshot_schema_version);
+        patch_little_endian(16U, static_cast<std::uint64_t>(payload_offset_));
+        patch_little_endian(24U, static_cast<std::uint64_t>(directory_offset - payload_offset_));
+        patch_little_endian(32U, static_cast<std::uint64_t>(directory_offset));
+        patch_little_endian(40U, static_cast<std::uint32_t>(tables_.size()));
+        patch_little_endian(44U, *directory_checksum);
+        finished_ = true;
+    }
+
+    /// Returns how many top-level tables were emitted.
+    /// @return Bounded table count for telemetry.
+    [[nodiscard]] std::uint64_t table_count() const noexcept { return table_count_; }
+
+    /// Returns how many rows were emitted across all tables.
+    /// @return Saturating row count for telemetry.
+    [[nodiscard]] std::uint64_t array_row_count() const noexcept { return array_row_count_; }
+
+    /// Returns the largest encoded table payload, excluding its key and array delimiter.
+    /// @return Largest table payload byte count.
+    [[nodiscard]] std::size_t largest_table_payload_bytes() const noexcept {
+        return largest_table_payload_bytes_;
+    }
+
+    /// Reports how many repeated object-property names were replaced by short per-generation tokens.
+    /// @return Bounded schema-key dictionary entries emitted in the checksummed directory.
+    [[nodiscard]] std::size_t compact_key_dictionary_entries() const noexcept { return compact_key_names_.size(); }
+
+private:
+    /// Emits one CBOR major-type argument using the shortest integer width.
+    /// @param major Major type in the range 0 through 7.
+    /// @param argument Unsigned value or payload length.
+    /// @return No value; the argument is written in CBOR network byte order.
+    void write_argument(std::uint8_t major, std::uint64_t argument) {
+        const auto prefix = static_cast<std::uint8_t>(major << 5U);
+        if (argument < 24U) {
+            output_.put(static_cast<char>(prefix | static_cast<std::uint8_t>(argument)));
+        } else if (argument <= 0xffU) {
+            output_.put(static_cast<char>(prefix | 24U));
+            output_.put(static_cast<char>(argument));
+        } else if (argument <= 0xffffU) {
+            output_.put(static_cast<char>(prefix | 25U));
+            for (int shift = 8; shift >= 0; shift -= 8)
+                output_.put(static_cast<char>(argument >> shift));
+        } else if (argument <= 0xffffffffU) {
+            output_.put(static_cast<char>(prefix | 26U));
+            for (int shift = 24; shift >= 0; shift -= 8)
+                output_.put(static_cast<char>(argument >> shift));
+        } else {
+            output_.put(static_cast<char>(prefix | 27U));
+            for (int shift = 56; shift >= 0; shift -= 8)
+                output_.put(static_cast<char>(argument >> shift));
+        }
+    }
+
+    /// Validates and emits one UTF-8 CBOR text value without creating a second string copy.
+    /// @param value UTF-8 key or semantic string value.
+    /// @return No value; malformed text rejects the snapshot instead of producing a nonportable artifact.
+    void write_text(std::string_view value) {
+        if (!valid_utf8(value))
+            throw std::domain_error{"Compact semantic snapshot contains invalid UTF-8 text"};
+        write_argument(3U, static_cast<std::uint64_t>(value.size()));
+        output_.write(value.data(), static_cast<std::streamsize>(value.size()));
+    }
+
+    /// Writes one schema map key through a deterministic short token and records its spelling once.
+    /// @param key Original JSON object key from a typed semantic table row.
+    /// @return No value; the directory later carries the key spelling needed for decoder reconstruction.
+    void write_compact_map_key(std::string_view key) {
+        constexpr std::size_t maximum_key_dictionary_entries{4096U};
+        constexpr std::size_t maximum_key_name_bytes{256U};
+        constexpr std::size_t maximum_key_dictionary_bytes{1024U * 1024U};
+        if (key.empty() || key.size() > maximum_key_name_bytes || !valid_utf8(key))
+            throw std::domain_error{"Compact semantic snapshot contains an invalid map key"};
+        const auto found = compact_key_ids_.find(key);
+        std::uint32_t id{};
+        if (found != compact_key_ids_.end()) {
+            id = found->second;
+        } else {
+            if (compact_key_names_.size() >= maximum_key_dictionary_entries ||
+                compact_key_names_.size() >= std::numeric_limits<std::uint32_t>::max() ||
+                key.size() > maximum_key_dictionary_bytes - key_dictionary_payload_bytes_)
+                throw std::length_error{"Compact semantic key dictionary exceeds its bounded schema limit"};
+            id = static_cast<std::uint32_t>(compact_key_names_.size());
+            compact_key_names_.emplace_back(key);
+            compact_key_ids_.emplace(compact_key_names_.back(), id);
+            key_dictionary_payload_bytes_ += key.size();
+        }
+
+        // The @ prefix is reserved for dictionary tokens; original object names stay in the directory.
+        std::array<char, 12U> token{};
+        std::size_t cursor = token.size();
+        do {
+            token[--cursor] = static_cast<char>('0' + id % 10U);
+            id /= 10U;
+        } while (id != 0U);
+        token[--cursor] = '@';
+        write_text(std::string_view{token.data() + cursor, token.size() - cursor});
+    }
+
+    /// Emits one JSON-shaped CBOR value while bounding recursive container depth.
+    /// @param value Value produced by one table row or small manifest object.
+    /// @param depth Current nested container depth from the top-level row.
+    /// @return No value; unsupported or excessive values fail before a snapshot is returned.
+    void write_json_value(const Json& value, std::size_t depth) {
+        if (depth > maximum_nested_value_depth)
+            throw std::length_error{"Compact semantic value exceeds the nested-value depth limit"};
+        if (value.is_null()) {
+            output_.put(static_cast<char>(0xf6U));
+        } else if (value.is_boolean()) {
+            output_.put(static_cast<char>(value.get<bool>() ? 0xf5U : 0xf4U));
+        } else if (value.is_number_unsigned()) {
+            write_argument(0U, value.get<std::uint64_t>());
+        } else if (value.is_number_integer()) {
+            const auto integer = value.get<std::int64_t>();
+            if (integer >= 0)
+                write_argument(0U, static_cast<std::uint64_t>(integer));
+            else
+                write_argument(1U, static_cast<std::uint64_t>(-(integer + 1)));
+        } else if (value.is_number_float()) {
+            const auto number = value.get<double>();
+            if (!std::isfinite(number))
+                throw std::domain_error{"Compact semantic snapshot cannot encode a non-finite number"};
+            output_.put(static_cast<char>(0xfbU));
+            const auto bits = std::bit_cast<std::uint64_t>(number);
+            for (int shift = 56; shift >= 0; shift -= 8)
+                output_.put(static_cast<char>(bits >> shift));
+        } else if (value.is_string()) {
+            write_text(value.get_ref<const std::string&>());
+        } else if (value.is_array()) {
+            write_argument(4U, static_cast<std::uint64_t>(value.size()));
+            for (const auto& child : value)
+                write_json_value(child, depth + 1U);
+        } else if (value.is_object()) {
+            write_argument(5U, static_cast<std::uint64_t>(value.size()));
+            for (auto iterator = value.begin(); iterator != value.end(); ++iterator) {
+                if (array_open_)
+                    write_compact_map_key(iterator.key());
+                else
+                    write_text(iterator.key());
+                write_json_value(iterator.value(), depth + 1U);
+            }
+        } else {
+            throw std::domain_error{"Compact semantic snapshot contains an unsupported JSON value"};
+        }
+    }
+
+    /// Writes a little-endian scalar into the output directory.
+    /// @tparam Integer Unsigned fixed-width integer type.
+    /// @param value Scalar value to emit.
+    /// @return No value; bytes are independent of host endianness.
+    template <std::unsigned_integral Integer>
+    void write_little_endian(Integer value) {
+        for (std::size_t index = 0U; index < sizeof(Integer); ++index)
+            output_.put(static_cast<char>(value >> (index * 8U)));
+    }
+
+    /// Patches one little-endian fixed-width header field after the table directory is complete.
+    /// @tparam Integer Unsigned fixed-width integer type.
+    /// @param offset Header byte offset of the field.
+    /// @param value Final field value.
+    /// @return No value; only the reserved fixed header region is mutated.
+    template <std::unsigned_integral Integer>
+    void patch_little_endian(std::size_t offset, Integer value) {
+        if (finished_ || offset > compact_snapshot_header_size || sizeof(Integer) > compact_snapshot_header_size - offset)
+            throw std::logic_error{"Compact snapshot header patch is outside its reserved region"};
+        std::array<char, sizeof(Integer)> bytes{};
+        for (std::size_t index = 0U; index < sizeof(Integer); ++index)
+            bytes[index] = static_cast<char>(value >> (index * 8U));
+        if (!buffer_.patch(offset, std::string_view{bytes.data(), bytes.size()}))
+            throw std::ios_base::failure{"Compact snapshot header patch failed"};
+    }
+
+    /// Returns whether all code points in one text string are valid Unicode scalar encodings.
+    /// @param value Candidate UTF-8 byte sequence.
+    /// @return True for valid shortest-form UTF-8 excluding surrogate and out-of-range code points.
+    [[nodiscard]] static bool valid_utf8(std::string_view value) noexcept {
+        std::size_t index{};
+        while (index < value.size()) {
+            const auto lead = static_cast<std::uint8_t>(value[index]);
+            if (lead <= 0x7fU) {
+                ++index;
+                continue;
+            }
+            std::size_t continuation_count{};
+            std::uint8_t second_min{0x80U};
+            std::uint8_t second_max{0xbfU};
+            if (lead >= 0xc2U && lead <= 0xdfU) {
+                continuation_count = 1U;
+            } else if (lead >= 0xe0U && lead <= 0xefU) {
+                continuation_count = 2U;
+                if (lead == 0xe0U)
+                    second_min = 0xa0U;
+                else if (lead == 0xedU)
+                    second_max = 0x9fU;
+            } else if (lead >= 0xf0U && lead <= 0xf4U) {
+                continuation_count = 3U;
+                if (lead == 0xf0U)
+                    second_min = 0x90U;
+                else if (lead == 0xf4U)
+                    second_max = 0x8fU;
+            } else {
+                return false;
+            }
+            if (continuation_count > value.size() - index - 1U)
+                return false;
+            const auto second = static_cast<std::uint8_t>(value[index + 1U]);
+            if (second < second_min || second > second_max)
+                return false;
+            for (std::size_t offset = 2U; offset <= continuation_count; ++offset) {
+                const auto continuation = static_cast<std::uint8_t>(value[index + offset]);
+                if (continuation < 0x80U || continuation > 0xbfU)
+                    return false;
+            }
+            index += continuation_count + 1U;
+        }
+        return true;
+    }
+
+    static constexpr std::size_t maximum_nested_value_depth{512U};
+
+    /// Output stream that applies the same cancellation and hard-size checks as JSON encoding.
+    std::ostream& output_;
+    /// Counter and bound owner for every emitted artifact byte.
+    OutputBuffer& buffer_;
+    /// Payload base byte offset reserved by the binary header.
+    std::size_t payload_offset_{};
+    /// Start byte of the table key and its row array.
+    std::size_t array_start_{};
+    /// Start byte of the row payload after the table key and array marker.
+    std::size_t table_payload_start_{};
+    /// Name held until its exact table byte range is checksummed.
+    std::string active_table_name_;
+    /// Directory rows accumulated for the bounded, known set of top-level tables.
+    std::vector<CompactSnapshotTable> tables_;
+    /// Unique typed-row property names retained once instead of repeated in each CBOR map.
+    std::vector<std::string> compact_key_names_;
+    /// Deterministic name-to-token lookup bounded by schema vocabulary rather than corpus size.
+    std::map<std::string, std::uint32_t, std::less<>> compact_key_ids_;
+    /// UTF-8 key bytes held for the directory, capped independently of the serialized model size.
+    std::size_t key_dictionary_payload_bytes_{};
+    /// Whether a top-level table array is currently open.
+    bool array_open_{};
+    /// Whether the current table has emitted any rows.
+    bool first_array_row_{true};
+    /// Whether the fixed map and directory have been completed.
+    bool finished_{};
+    /// Number of completed top-level tables.
+    std::uint64_t table_count_{};
+    /// Number of table rows emitted across the model.
+    std::uint64_t array_row_count_{};
+    /// Largest row-array payload byte count for telemetry.
     std::size_t largest_table_payload_bytes_{};
 };
 
@@ -692,7 +1333,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 /// @param policy Value-only policy snapshot; ephemeral callbacks and revision preconditions are never serialized.
 /// @return JSON object whose digest can be recomputed to detect edited or truncated policy facts.
 [[nodiscard]] Json encode_build_policy_manifest(const SemanticBuildPolicyManifest& policy) {
-    return Json{{"policy_id", policy.policy_id},
+    Json encoded{{"policy_id", policy.policy_id},
                 {"maximum_functions", policy.maximum_functions},
                 {"maximum_occurrences", policy.maximum_occurrences},
                 {"maximum_field_observations", policy.maximum_field_observations},
@@ -712,10 +1353,14 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 {"query_exit_policy", std::to_underlying(policy.query_exit_policy)},
                 {"query_return_resolution_mode", std::to_underlying(policy.query_return_resolution_mode)},
                 {"allow_partial_results", policy.allow_partial_results}};
+    if (policy.maximum_estimated_graph_projection_bytes != 0U)
+        encoded["maximum_estimated_graph_projection_bytes"] =
+            policy.maximum_estimated_graph_projection_bytes;
+    return encoded;
 }
 
 /// Decodes one deterministic build-policy snapshot while rejecting unknown proof and return modes.
-/// @param row JSON object containing all schema-v16 policy controls.
+/// @param row JSON object containing deterministic build-policy controls; old schema rows omit the projection cap.
 /// @return Typed policy manifest, or invalid_argument when an enum value or field type is unsupported.
 [[nodiscard]] Result<SemanticBuildPolicyManifest> decode_build_policy_manifest(const Json& row) {
     const auto exit_policy = row.at("query_exit_policy").get<std::uint8_t>();
@@ -728,6 +1373,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     policy.policy_id = row.at("policy_id").get<std::string>();
     policy.maximum_functions = row.at("maximum_functions").get<std::uint64_t>();
     policy.maximum_occurrences = row.at("maximum_occurrences").get<std::uint64_t>();
+    if (row.contains("maximum_estimated_graph_projection_bytes"))
+        policy.maximum_estimated_graph_projection_bytes =
+            row.at("maximum_estimated_graph_projection_bytes").get<std::uint64_t>();
     policy.maximum_field_observations = row.at("maximum_field_observations").get<std::uint64_t>();
     policy.maximum_value_flow_queries = row.at("maximum_value_flow_queries").get<std::uint64_t>();
     policy.maximum_work_items = row.at("maximum_work_items").get<std::uint64_t>();
@@ -760,9 +1408,11 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 }
 
 /// Encodes ordered value-to-memory segments used when one packed field is physically scattered.
+/// @tparam MappingRange Any immutable range of canonical value-to-memory mappings, including lazy page-backed views.
 /// @param mappings Canonically value-ordered mappings retained by a semantic field or layout slot.
 /// @return JSON array with both coordinate ranges for every exact segment.
-[[nodiscard]] Json encode_bit_mappings(std::span<const SemanticBitRangeMapping> mappings) {
+template <std::ranges::input_range MappingRange>
+[[nodiscard]] Json encode_bit_mappings(const MappingRange& mappings) {
     Json encoded = Json::array();
     for (const auto& mapping : mappings)
         encoded.push_back(Json{{"value_bits", encode_bit_range(mapping.value_bits)},
@@ -918,13 +1568,14 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     }) == physical_ranges.end();
 }
 
-/// Streams one semantic model into a versioned JSON object without retaining all table DOMs simultaneously.
+/// Streams one semantic model through either deterministic snapshot writer without retaining all table DOMs.
 /// @param model Immutable semantic relations and their dense source references.
 /// @param cancellation Operation-scoped poller that bounds visits to large semantic tables.
 /// @param writer Final-output writer that emits each table row and releases temporary JSON values promptly.
 /// @return No value; the complete object is written into the caller's bounded stream.
+template <typename Writer>
 void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancellation& cancellation,
-                        StreamingJsonObjectWriter& writer) {
+                        Writer& writer) {
     cancellation.set_stage("model_materialization");
     Json data_manifest{{"manifest_version", model.data_manifest.manifest_version},
                        {"snapshot_version", model.data_manifest.snapshot_version},
@@ -977,7 +1628,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 46U},
+    Json root{{"schema", compact_snapshot_schema_version},
               {"model_id", model.model_id},
               {"memory_state_epoch_identity", model.memory_state_epoch_identity},
               {"program_identity", model.program_identity},
@@ -1030,19 +1681,24 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("functions");
+    std::size_t function_index{};
     for (const auto& function : cancellable_rows(model.functions, cancellation)) {
         Json source_body_ranges = Json::array();
-        for (const auto& range : cancellable_rows(function.source_body_ranges, cancellation))
-            source_body_ranges.push_back(Json{{"space", range.absolute_start.space.name()},
-                                              {"absolute_start", range.absolute_start.offset},
-                                              {"module_identity", range.module_identity
-                                                   ? Json(*range.module_identity) : Json(nullptr)},
+        const auto range_count = model.source_body_range_count(function_index);
+        for (const auto range_index : cancellable_rows(
+                 std::views::iota(std::size_t{0U}, range_count), cancellation)) {
+            const auto range = model.source_body_range(function_index, range_index);
+            source_body_ranges.push_back(Json{{"space", std::string{range.address_space}},
+                                              {"absolute_start", range.absolute_start},
+                                              {"module_identity", range.has_module_identity
+                                                   ? Json(std::string{range.module_identity}) : Json(nullptr)},
                                               {"module_relative_start", range.module_relative_start
                                                    ? Json(*range.module_relative_start) : Json(nullptr)},
                                               {"size_bytes", range.size_bytes},
                                               {"instruction_count", range.instruction_count},
-                                              {"content_id", range.content_id},
+                                              {"content_id", std::string{range.content_id}},
                                               {"stability", std::to_underlying(range.stability)}});
+        }
         writer.write_array_row(Json{{"key", encode_function_key(function.function)},
                                     {"anchor", function.function_anchor},
                                     {"anchor_material", function.function_anchor_material},
@@ -1068,50 +1724,70 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                          ? encode_effect_profile(*function.machine_effect_profile) : Json(nullptr)},
                                     {"memory_big_endian", function.memory_big_endian
                                          ? Json(*function.memory_big_endian) : Json(nullptr)}});
+        ++function_index;
     }
     writer.end_array();
 
-    writer.begin_array("occurrences");
-    for (const auto& occurrence : cancellable_rows(model.occurrences, cancellation))
-        writer.write_array_row(Json{{"function", occurrence.function_index},
-                                    {"kind", std::to_underlying(occurrence.kind)},
-                                    {"local_id", occurrence.local_id},
-                                    {"exact_group", occurrence.exact_value_group},
-                                    {"semantic_domain", occurrence.semantic_domain}});
-    writer.end_array();
-
     writer.begin_array("node_index");
-    for (const auto& entry : cancellable_rows(model.node_index, cancellation))
+    for (const auto index : cancellable_indexes(model.occurrences.size(), cancellation)) {
+        const auto entry = model.occurrences.view(index);
         writer.write_array_row(Json{{"function", entry.function_index},
                                     {"kind", std::to_underlying(entry.kind)},
                                     {"local_id", entry.local_id},
                                     {"occurrence", entry.occurrence_index},
-                                    {"stable_anchor", entry.stable_anchor},
-                                    {"canonical_identity", entry.canonical_identity},
-                                    {"stability", std::to_underlying(entry.stability)}});
+                                    {"stable_anchor", std::string{entry.stable_anchor}},
+                                    {"canonical_identity", std::string{entry.canonical_identity}},
+                                    {"stability", std::to_underlying(entry.stability)},
+                                    {"exact_group", entry.exact_value_group},
+                                    {"semantic_domain", entry.semantic_domain}});
+    }
+    writer.end_array();
+
+    writer.begin_array("implicit_entry_port_address_spaces");
+    for (const auto& address_space : model.implicit_entry_port_address_spaces)
+        writer.write_array_row(Json(address_space));
+    writer.end_array();
+
+    writer.begin_array("implicit_entry_ports");
+    for (const auto index : cancellable_indexes(model.implicit_entry_ports.size(), cancellation)) {
+        const auto port_result = model.implicit_entry_ports.read(index);
+        if (!port_result)
+            throw SnapshotRowReadFailure{port_result.error()};
+        const auto& port = *port_result;
+        writer.write_array_row(Json{{"occurrence", port.occurrence_index},
+                                    {"space", port.address_space_index},
+                                    {"offset", port.storage_offset},
+                                    {"size", port.storage_size}});
+    }
     writer.end_array();
 
     writer.begin_array("cfg_edge_identities");
-    for (const auto& edge : cancellable_rows(model.cfg_edge_identities, cancellation))
+    for (const auto index : cancellable_indexes(model.cfg_edge_identities.size(), cancellation)) {
+        const auto edge = model.cfg_edge_identities.view(index);
         writer.write_array_row(Json{{"function", edge.function_index}, {"local_id", edge.local_id},
-                                    {"stable_anchor", edge.stable_anchor},
-                                    {"canonical_identity", edge.canonical_identity},
+                                    {"stable_anchor", std::string{edge.stable_anchor}},
+                                    {"canonical_identity", std::string{edge.canonical_identity}},
                                     {"stability", std::to_underlying(edge.stability)}});
+    }
     writer.end_array();
 
     writer.begin_array("global_storage_identities");
-    for (const auto& storage : cancellable_rows(model.global_storage_identities, cancellation))
+    for (const auto index : cancellable_indexes(model.global_storage_identities.size(), cancellation)) {
+        const auto storage = model.global_storage_identities.view(index);
+        std::vector<std::uint32_t> access_occurrences{
+            storage.access_operation_occurrences.begin(), storage.access_operation_occurrences.end()};
         writer.write_array_row(Json{{"stable_anchor", storage.stable_anchor},
                                     {"canonical_identity", storage.canonical_identity},
                                     {"memory_space", storage.memory_space},
                                     {"module_identity", storage.module_identity
-                                         ? Json(*storage.module_identity) : Json(nullptr)},
+                                         ? Json(std::string{*storage.module_identity}) : Json(nullptr)},
                                     {"module_relative_start", storage.module_relative_start
                                          ? Json(*storage.module_relative_start) : Json(nullptr)},
                                     {"absolute_start", storage.absolute_start},
                                     {"size_bytes", storage.size_bytes},
                                     {"stability", std::to_underlying(storage.stability)},
-                                    {"access_operation_occurrences", storage.access_operation_occurrences}});
+                                    {"access_operation_occurrences", std::move(access_occurrences)}});
+    }
     writer.end_array();
 
     writer.begin_array("exact_value_groups");
@@ -1141,10 +1817,12 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("tag_assignments");
-    for (const auto& tag : cancellable_rows(model.tag_assignments, cancellation))
-        writer.write_array_row(Json{{"tag", tag.tag}, {"domain", tag.semantic_domain},
+    for (const auto index : cancellable_indexes(model.tag_assignments.size(), cancellation)) {
+        const auto tag = model.tag_assignments.view(index);
+        writer.write_array_row(Json{{"tag", std::string{tag.tag}}, {"domain", tag.semantic_domain},
                                     {"context", tag.context_id},
                                     {"strength", std::to_underlying(tag.strength)}});
+    }
     writer.end_array();
 
     writer.begin_array("object_groups");
@@ -1190,27 +1868,36 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     writer.end_array();
 
     writer.begin_array("observed_layout_shapes");
-    for (const auto& shape : cancellable_rows(model.observed_layout_shapes, cancellation)) {
+    for (const auto shape_index : cancellable_indexes(model.observed_layout_shapes.size(), cancellation)) {
+        const auto shape = model.observed_layout_shapes.view(shape_index);
         Json fields = Json::array();
-        for (const auto& field : cancellable_rows(shape.fields, cancellation))
+        for (const auto field_index : cancellable_indexes(shape.fields.size(), cancellation)) {
+            const auto field = shape.field(field_index);
+            Json strides = Json::array();
+            for (const auto stride : cancellable_rows(field.index_strides, cancellation))
+                strides.push_back(stride);
+            Json value_kinds = Json::array();
+            for (const auto kind : cancellable_rows(field.value_kinds, cancellation))
+                value_kinds.push_back(std::to_underlying(kind));
             fields.push_back(Json{{"offset", field.byte_offset},
                                   {"width", field.access_width_bytes},
                                   {"bits", encode_bit_range(field.logical_bits)},
                                   {"bit_mappings", encode_bit_mappings(field.bit_mappings)},
-                                  {"strides", field.index_strides},
-                                  {"value_kinds", [&] {
-                                       std::vector<std::uint8_t> kinds;
-                                       kinds.reserve(field.value_kinds.size());
-                                       for (const auto kind : cancellable_rows(field.value_kinds, cancellation))
-                                           kinds.push_back(std::to_underlying(kind));
-                                       return kinds;
-                                   }()},
+                                  {"strides", std::move(strides)},
+                                  {"value_kinds", std::move(value_kinds)},
                                   {"read", field.read_observed},
                                   {"write", field.write_observed}});
+        }
+        Json object_groups = Json::array();
+        for (const auto object_group : cancellable_rows(shape.object_groups, cancellation))
+            object_groups.push_back(object_group);
+        Json support_fields = Json::array();
+        for (const auto field_index : cancellable_rows(shape.support_field_indexes, cancellation))
+            support_fields.push_back(field_index);
         writer.write_array_row(Json{{"id", shape.id},
                                     {"fields", std::move(fields)},
-                                    {"object_groups", shape.object_groups},
-                                    {"support_fields", shape.support_field_indexes},
+                                    {"object_groups", std::move(object_groups)},
+                                    {"support_fields", std::move(support_fields)},
                                     {"all_member_groups_complete", shape.all_member_groups_complete}});
     }
     writer.end_array();
@@ -1373,10 +2060,19 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             supports.push_back(support);
         Json support_bundles = Json::array();
         for (std::size_t bundle_index = 0U; bundle_index < relation.support_bundle_rows.size(); ++bundle_index) {
-            Json bundle = Json::array();
+            Json occurrences = Json::array();
             for (const auto support : cancellable_rows(relation.support_bundle(bundle_index), cancellation))
-                bundle.push_back(support);
-            support_bundles.push_back(std::move(bundle));
+                occurrences.push_back(support);
+            Json premises = Json::array();
+            for (const auto premise : cancellable_rows(relation.support_bundle_premises(bundle_index), cancellation))
+                premises.push_back(premise);
+            support_bundles.push_back(Json{
+                {"rule_id", std::to_underlying(relation.support_bundle_rule_id(bundle_index))},
+                {"rule_version", relation.support_bundle_rule_version(bundle_index)},
+                {"premise_composition",
+                 std::to_underlying(relation.support_bundle_premise_composition(bundle_index))},
+                {"occurrences", std::move(occurrences)},
+                {"premises", std::move(premises)}});
         }
         writer.write_array_row(Json{{"kind", std::to_underlying(relation.kind)},
                                     {"source", relation.source_occurrence},
@@ -1643,7 +2339,13 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     if (model.external_lifetime_effect_contracts.size() > semantic_external_lifetime_contract_limit)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot exceeds the external lifetime contract limit"));
+    if (model.source_body_ranges.function_count() != 0U &&
+        model.source_body_ranges.function_count() != model.functions.size())
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Semantic source-body range membership rows do not match the function manifest table"));
     std::map<std::string, std::string, std::less<>> function_material_by_anchor;
+    std::size_t function_index{};
     for (const auto& function : cancellable_rows(model.functions, cancellation)) {
         if (function.function_anchor.empty() || function.function_content_id.empty())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1674,7 +2376,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         if (function.source_body_manifest_id.empty()) {
             if (function.source_body_content_id || function.source_instruction_count != 0U ||
                 function.source_exact_instruction_count != 0U || function.source_observed_byte_count != 0U ||
-                function.source_body_bytes_complete || !function.source_body_ranges.empty())
+                function.source_body_bytes_complete || model.source_body_range_count(function_index) != 0U)
                 return std::unexpected(Error::make(
                     DiagnosticCode::invalid_argument,
                     "A legacy function manifest contains partial schema-v21 source-body fields"));
@@ -1696,12 +2398,15 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             std::uint64_t covered_instruction_count{};
             std::uint64_t covered_byte_count{};
             std::optional<std::tuple<std::string, std::uint64_t>> previous_range_key;
-            for (const auto& range : cancellable_rows(function.source_body_ranges, cancellation)) {
-                const auto range_space = range.absolute_start.space.name();
-                const auto range_key = std::tuple{range_space, range.absolute_start.offset};
+            const auto range_count = model.source_body_range_count(function_index);
+            for (const auto range_index : cancellable_rows(
+                     std::views::iota(std::size_t{0U}, range_count), cancellation)) {
+                const auto range = model.source_body_range(function_index, range_index);
+                const auto range_space = std::string{range.address_space};
+                const auto range_key = std::tuple{range_space, range.absolute_start};
                 if (range_space.empty() || range.size_bytes == 0U || range.instruction_count == 0U ||
                     range.size_bytes < range.instruction_count ||
-                    range.absolute_start.offset > std::numeric_limits<std::uint64_t>::max() - range.size_bytes ||
+                    range.absolute_start > std::numeric_limits<std::uint64_t>::max() - range.size_bytes ||
                     !valid_digest_label(range.content_id, "gdf-source-body-range-sha256-v1-") ||
                     (previous_range_key && *previous_range_key >= range_key) ||
                     range.instruction_count > std::numeric_limits<std::uint64_t>::max() - covered_instruction_count ||
@@ -1710,20 +2415,22 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         DiagnosticCode::invalid_argument,
                         "Semantic source-body range is invalid, duplicated, or non-canonical"));
 
-                const auto* range_module = semantic_module_for_address(model.source_manifest, range.absolute_start);
+                const recode::core::Address range_address{
+                    recode::core::AddressSpaceId{range_space}, range.absolute_start};
+                const auto* range_module = semantic_module_for_address(model.source_manifest, range_address);
                 const bool fully_mapped = range_module &&
-                    range.absolute_start.offset - range_module->load_base.offset <= range_module->image_size &&
+                    range.absolute_start - range_module->load_base.offset <= range_module->image_size &&
                     range.size_bytes <= range_module->image_size -
-                        (range.absolute_start.offset - range_module->load_base.offset);
+                        (range.absolute_start - range_module->load_base.offset);
                 if (fully_mapped) {
-                    const auto rva = range.absolute_start.offset - range_module->load_base.offset;
-                    if (range.module_identity != range_module->module_identity ||
+                    const auto rva = range.absolute_start - range_module->load_base.offset;
+                    if (!range.has_module_identity || range.module_identity != range_module->module_identity ||
                         range.module_relative_start != rva ||
                         range.stability != SemanticIdentityStability::canonical)
                         return std::unexpected(Error::make(
                             DiagnosticCode::invalid_argument,
                             "Mapped source-body range disagrees with its module-relative coordinates"));
-                } else if (range.module_identity || range.module_relative_start ||
+                } else if (range.has_module_identity || range.module_relative_start ||
                            range.stability != SemanticIdentityStability::absolute_fallback) {
                     return std::unexpected(Error::make(
                         DiagnosticCode::invalid_argument,
@@ -1747,6 +2454,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             !decode_effect_profile(encode_effect_profile(*function.machine_effect_profile)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic function manifest has an invalid machine effect profile"));
+        ++function_index;
     }
     std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_lifetime_contract;
     std::set<std::string, std::less<>> lifetime_contract_ids;
@@ -1801,13 +2509,14 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                "Semantic occurrence references a missing semantic domain"));
     }
     std::map<std::string, std::string, std::less<>> node_material_by_anchor;
-    for (const auto index : cancellable_indexes(model.node_index.size(), cancellation)) {
-        const auto& entry = model.node_index[index];
+    for (const auto index : cancellable_indexes(model.occurrences.size(), cancellation)) {
+        const auto entry = model.occurrences.view(index);
         if (entry.function_index >= model.functions.size() || entry.occurrence_index >= model.occurrences.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic node index contains an out-of-range handle"));
         const auto& occurrence = model.occurrences[entry.occurrence_index];
-        if ((entry.kind != SemanticNodeKind::value && entry.kind != SemanticNodeKind::operation) ||
+        if ((entry.kind != SemanticNodeKind::value && entry.kind != SemanticNodeKind::operation &&
+             entry.kind != SemanticNodeKind::implicit_entry_port) ||
             occurrence.function_index != entry.function_index || occurrence.kind != entry.kind ||
             occurrence.local_id != entry.local_id)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1823,6 +2532,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             append_identity_component(expected_node_material, entry.canonical_identity);
             const auto expected_node_role = entry.kind == SemanticNodeKind::operation
                                                 ? std::string_view{"operation"}
+                                            : entry.kind == SemanticNodeKind::implicit_entry_port
+                                                ? std::string_view{"implicit-entry-port"}
                                                 : std::string_view{"value"};
             if (!entry.canonical_identity.starts_with(expected_node_role) ||
                 !valid_identity_digest(entry.stable_anchor, "psm-node-sha256-v1-", expected_node_material) ||
@@ -1840,16 +2551,67 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         : "Semantic node identity directory contains a digest collision"));
         }
         if (index > 0U) {
-            const auto& previous = model.node_index[index - 1U];
+            const auto previous = model.occurrences.view(index - 1U);
             if (std::tie(previous.function_index, previous.kind, previous.local_id) >=
                 std::tie(entry.function_index, entry.kind, entry.local_id))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic node index is not strictly sorted"));
         }
     }
+    const bool uses_implicit_entry_ports = model.rule_set_version == "program-semantic-model.rules.v39" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v38" ||
+                                          model.rule_set_version == "program-semantic-model.rules.v37";
+    if (!uses_implicit_entry_ports &&
+        (!model.implicit_entry_ports.empty() || !model.implicit_entry_port_address_spaces.empty()))
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Implicit-entry port facts require the semantic rule set that defines symbolic entry ports"));
+    for (std::size_t index = 0U; index < model.implicit_entry_port_address_spaces.size(); ++index) {
+        const auto& address_space = model.implicit_entry_port_address_spaces[index];
+        if (address_space.empty() ||
+            (index > 0U && model.implicit_entry_port_address_spaces[index - 1U] >= address_space))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Implicit-entry address-space names must be nonempty, unique, and canonically sorted"));
+    }
+    std::size_t implicit_entry_port_index{};
+    for (std::uint32_t occurrence_index = 0U; occurrence_index < model.occurrences.size(); ++occurrence_index) {
+        const auto occurrence = model.occurrences[occurrence_index];
+        if (occurrence.kind != SemanticNodeKind::implicit_entry_port)
+            continue;
+        if (!uses_implicit_entry_ports || implicit_entry_port_index >= model.implicit_entry_ports.size())
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "A symbolic entry-port occurrence is missing its exact storage fact"));
+        const auto port_result = model.implicit_entry_ports.read(implicit_entry_port_index++);
+        if (!port_result)
+            return std::unexpected(port_result.error());
+        const auto& port = *port_result;
+        if (port.occurrence_index != occurrence_index || port.storage_size == 0U ||
+            port.storage_size > std::numeric_limits<std::uint32_t>::max() ||
+            port.address_space_index >= model.implicit_entry_port_address_spaces.size())
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Implicit-entry storage facts are missing, duplicated, or outside the canonical space table"));
+        std::string expected_port_identity{"implicit-entry-port.v1"};
+        append_identity_component(expected_port_identity,
+                                  model.implicit_entry_port_address_spaces[port.address_space_index]);
+        append_identity_integer(expected_port_identity, port.storage_offset);
+        append_identity_integer(expected_port_identity, port.storage_size);
+        if (occurrence.kind != SemanticNodeKind::implicit_entry_port ||
+            occurrence.occurrence_index != occurrence_index || occurrence.canonical_identity != expected_port_identity)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Implicit-entry storage fact disagrees with its stable semantic node identity"));
+    }
+    if (implicit_entry_port_index != model.implicit_entry_ports.size())
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Implicit-entry storage table contains an orphan or unordered fact"));
     std::set<std::pair<std::uint32_t, GlobalDfgId>> cfg_edge_keys;
-    std::map<std::string, std::string, std::less<>> cfg_edge_material_by_anchor;
-    for (const auto& edge : cancellable_rows(model.cfg_edge_identities, cancellation)) {
+    std::map<std::string_view, std::string, std::less<>> cfg_edge_material_by_anchor;
+    for (const auto edge_index : cancellable_indexes(model.cfg_edge_identities.size(), cancellation)) {
+        const auto edge = model.cfg_edge_identities.view(edge_index);
         if (edge.function_index >= model.functions.size() || edge.local_id == 0U ||
             edge.stable_anchor.empty() || edge.canonical_identity.empty() ||
             std::to_underlying(edge.stability) > std::to_underlying(SemanticIdentityStability::absolute_fallback) ||
@@ -1865,7 +2627,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic CFG edge anchor fails canonical digest validation"));
         const auto [previous, inserted] = cfg_edge_material_by_anchor.emplace(edge.stable_anchor,
-                                                                               expected_edge_material);
+                                                                                expected_edge_material);
         if (!inserted)
             return std::unexpected(Error::make(
                 DiagnosticCode::invalid_argument,
@@ -1875,7 +2637,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     }
     std::map<std::string, std::string, std::less<>> global_storage_material_by_anchor;
     std::set<std::string, std::less<>> global_storage_canonical_materials;
-    for (const auto& storage : cancellable_rows(model.global_storage_identities, cancellation)) {
+    for (const auto storage_index : cancellable_indexes(model.global_storage_identities.size(), cancellation)) {
+        const auto storage = model.global_storage_identities.view(storage_index);
         if (storage.memory_space.empty() || storage.size_bytes == 0U ||
             storage.absolute_start > std::numeric_limits<std::uint64_t>::max() - storage.size_bytes ||
             storage.module_identity.has_value() != storage.module_relative_start.has_value() ||
@@ -1884,7 +2647,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 std::to_underlying(SemanticIdentityStability::absolute_fallback) ||
             !valid_identity_digest(storage.stable_anchor, "psm-global-storage-sha256-v1-",
                                    storage.canonical_identity) ||
-            !global_storage_canonical_materials.insert(storage.canonical_identity).second)
+            !global_storage_canonical_materials.insert(std::string{storage.canonical_identity}).second)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic global-storage identity is invalid or duplicated"));
         if (storage.module_identity) {
@@ -1932,7 +2695,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Semantic global-storage source operations are invalid or unsorted"));
         }
         const auto [previous, inserted] = global_storage_material_by_anchor.emplace(
-            storage.stable_anchor, storage.canonical_identity);
+            std::string{storage.stable_anchor}, std::string{storage.canonical_identity});
         if (!inserted)
             return std::unexpected(Error::make(
                 DiagnosticCode::invalid_argument,
@@ -1943,7 +2706,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     const auto exact_group_member_count = static_cast<std::uint64_t>(model.exact_value_group_members.size());
     std::uint64_t expected_exact_group_member_offset{};
     for (const auto index : cancellable_indexes(model.exact_value_groups.size(), cancellation)) {
-        const auto& group = model.exact_value_groups[index];
+        const auto group_result = model.exact_value_groups.read(index);
+        if (!group_result)
+            return std::unexpected(group_result.error());
+        const auto& group = *group_result;
         if (group.id != index || group.member_offset != expected_exact_group_member_offset ||
             group.member_count < 2U ||
             group.member_offset > exact_group_member_count ||
@@ -1970,7 +2736,10 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     std::uint64_t expected_semantic_domain_member_offset{};
     std::uint64_t expected_semantic_domain_rule_offset{};
     for (const auto index : cancellable_indexes(model.semantic_domains.size(), cancellation)) {
-        const auto& domain = model.semantic_domains[index];
+        const auto domain_result = model.semantic_domains.read(index);
+        if (!domain_result)
+            return std::unexpected(domain_result.error());
+        const auto& domain = *domain_result;
         if (domain.id != index || domain.member_offset != expected_semantic_domain_member_offset ||
             domain.member_count < 2U || domain.member_offset > semantic_domain_member_count ||
             domain.member_count > semantic_domain_member_count - domain.member_offset ||
@@ -2002,21 +2771,21 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                            "Semantic-domain member or rule arena contains unreferenced rows"));
     std::set<std::string, std::less<>> abstract_region_identities;
     for (const auto index : cancellable_indexes(model.abstract_regions.size(), cancellation)) {
-        const auto& region = model.abstract_regions[index];
+        const auto region = model.abstract_regions.view(index);
         const bool addressed = region.kind == SemanticAbstractRegionKind::absolute_storage ||
                                region.kind == SemanticAbstractRegionKind::thread_local_template;
         const bool scoped_frame = region.kind == SemanticAbstractRegionKind::stack_frame;
         const bool valid_coordinates =
-            (region.kind == SemanticAbstractRegionKind::unknown_external && !region.address &&
+            (region.kind == SemanticAbstractRegionKind::unknown_external && !region.has_address &&
              !region.function_scope && region.open_world) ||
-            (addressed && region.address && !region.address->space.name().empty() &&
+            (addressed && region.has_address && !region.address_space.empty() &&
              !region.function_scope && region.open_world && region.lifetime_epoch == 0U) ||
-            (scoped_frame && !region.address && region.function_scope &&
+            (scoped_frame && !region.has_address && region.function_scope &&
              *region.function_scope < model.functions.size() && !region.open_world);
         if (region.id != index ||
             !valid_digest_label(region.stable_identity, "psm-region-sha256-v1-") || !valid_coordinates ||
             std::to_underlying(region.kind) > std::to_underlying(SemanticAbstractRegionKind::stack_frame) ||
-            !abstract_region_identities.insert(region.stable_identity).second)
+            !abstract_region_identities.emplace(region.stable_identity).second)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Abstract-region identity or origin coordinates are invalid"));
     }
@@ -2084,7 +2853,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 "Points-to support ranges must form a contiguous, in-bounds canonical arena"));
         const auto supports = semantic_points_to_supports(model, fact);
         if (fact.pointer_occurrence >= model.occurrences.size() ||
-            model.occurrences[fact.pointer_occurrence].kind != SemanticNodeKind::value ||
+            !is_semantic_value_node_kind(model.occurrences[fact.pointer_occurrence].kind) ||
             fact.region_id >= model.abstract_regions.size() ||
             (fact.target_object_group &&
              (*fact.target_object_group >= model.object_groups.size() ||
@@ -2098,7 +2867,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             std::ranges::any_of(supports, [&](std::uint32_t support) {
                 return support >= model.occurrences.size();
             }) ||
-            (model.abstract_regions[fact.region_id].kind == SemanticAbstractRegionKind::unknown_external &&
+            (model.abstract_regions.view(fact.region_id).kind == SemanticAbstractRegionKind::unknown_external &&
              (!fact.target_set_open || fact.strength == SemanticEvidenceStrength::must)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Points-to fact has an invalid pointer, target, context, or certainty"));
@@ -2137,7 +2906,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
     }
     for (const auto& dependency : cancellable_rows(model.pending_dependencies, cancellation)) {
         if (dependency.source_pointer_occurrence >= model.occurrences.size() ||
-            model.occurrences[dependency.source_pointer_occurrence].kind != SemanticNodeKind::value ||
+            !is_semantic_value_node_kind(model.occurrences[dependency.source_pointer_occurrence].kind) ||
             dependency.source_region_id >= model.abstract_regions.size() ||
             (dependency.source_target_object_group &&
              (*dependency.source_target_object_group >= model.object_groups.size() ||
@@ -2147,7 +2916,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
              dependency.source_context_id >= model.contexts.size()) ||
             dependency.relation_index >= model.relations.size() ||
             dependency.destination_occurrence >= model.occurrences.size() ||
-            model.occurrences[dependency.destination_occurrence].kind != SemanticNodeKind::value ||
+            !is_semantic_value_node_kind(model.occurrences[dependency.destination_occurrence].kind) ||
             (dependency.context_id != std::numeric_limits<std::uint32_t>::max() &&
              dependency.context_id >= model.contexts.size()) ||
             (dependency.memory_epoch_fact_index &&
@@ -2236,7 +3005,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                           field.bit_mappings, field.index_strides};
     };
     for (const auto index : cancellable_indexes(model.observed_layout_shapes.size(), cancellation)) {
-        const auto& shape = model.observed_layout_shapes[index];
+        const auto shape = model.observed_layout_shapes.view(index);
         if (shape.id != index || shape.fields.empty() || shape.object_groups.empty() ||
             !std::ranges::is_sorted(shape.object_groups) ||
             std::ranges::adjacent_find(shape.object_groups) != shape.object_groups.end() ||
@@ -2305,8 +3074,14 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                          descriptor.value_kinds.end());
             expected_descriptors.push_back(std::move(descriptor));
         }
-        if (expected_support_fields != shape.support_field_indexes || expected_descriptors != shape.fields ||
-            expected_complete != shape.all_member_groups_complete)
+        const bool support_fields_match =
+            std::ranges::equal(expected_support_fields, shape.support_field_indexes);
+        const bool fields_match = expected_descriptors.size() == shape.fields.size() &&
+            std::ranges::all_of(cancellable_indexes(shape.fields.size(), cancellation),
+                [&](std::size_t field_index) {
+                    return expected_descriptors[field_index] == shape.field(field_index).to_value();
+                });
+        if (!support_fields_match || !fields_match || expected_complete != shape.all_member_groups_complete)
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Observed-layout shape does not match its field provenance rows"));
         for (const auto field_index : cancellable_rows(shape.support_field_indexes, cancellation)) {
@@ -2316,7 +3091,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Observed-layout shape has unsupported field provenance"));
         }
         for (const auto field_index : cancellable_indexes(shape.fields.size(), cancellation)) {
-            const auto& field = shape.fields[field_index];
+            const auto field = shape.field(field_index).to_value();
             if (field.access_width_bytes == 0U ||
                 (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
                 !valid_bit_range_mappings(field.bit_mappings, field.logical_bits,
@@ -2331,7 +3106,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Observed-layout shape contains an invalid field descriptor"));
             if (field_index > 0U &&
-                !(observed_slot_key(shape.fields[field_index - 1U]) < observed_slot_key(field)))
+                !(observed_slot_key(shape.field(field_index - 1U).to_value()) < observed_slot_key(field)))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Observed-layout shape fields are duplicated or not canonically ordered"));
         }
@@ -2614,7 +3389,18 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                         invocation_bindings_valid = false;
                         break;
                     }
-                    if (model.rule_set_version == "program-semantic-model.rules.v28" ||
+                    if (model.rule_set_version == "program-semantic-model.rules.v39" ||
+                        model.rule_set_version == "program-semantic-model.rules.v38" ||
+                        model.rule_set_version == "program-semantic-model.rules.v37" ||
+                        model.rule_set_version == "program-semantic-model.rules.v36" ||
+                        model.rule_set_version == "program-semantic-model.rules.v35" ||
+                        model.rule_set_version == "program-semantic-model.rules.v34" ||
+                        model.rule_set_version == "program-semantic-model.rules.v33" ||
+                        model.rule_set_version == "program-semantic-model.rules.v32" ||
+                        model.rule_set_version == "program-semantic-model.rules.v31" ||
+                        model.rule_set_version == "program-semantic-model.rules.v30" ||
+                        model.rule_set_version == "program-semantic-model.rules.v29" ||
+                        model.rule_set_version == "program-semantic-model.rules.v28" ||
                         model.rule_set_version == "program-semantic-model.rules.v27" ||
                         model.rule_set_version == "program-semantic-model.rules.v26") {
                         const auto full_width = route.caller_memory_base &&
@@ -2814,7 +3600,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
             (!relation.user_hypothesis_id.empty() &&
              relation.strength != SemanticEvidenceStrength::hypothesis) ||
             std::to_underlying(relation.kind) >
-                std::to_underlying(SemanticRelationKind::external_callback_event) ||
+                std::to_underlying(SemanticRelationKind::type_assignability) ||
             std::to_underlying(relation.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
             ((relation.kind == SemanticRelationKind::external_callback_capture ||
               relation.kind == SemanticRelationKind::external_callback_event) &&
@@ -2840,17 +3626,52 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Semantic relation contains an invalid support occurrence"));
         }
         std::vector<std::uint32_t> bundled_support_union;
+        if (relation.kind == SemanticRelationKind::type_assignability &&
+            (!relation.support_bundles_complete || relation.support_bundle_rows.empty()))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Directed type assignability requires complete producer-rule provenance"));
         for (std::size_t bundle_index = 0U; bundle_index < relation.support_bundle_rows.size(); ++bundle_index) {
             const auto bundle = relation.support_bundle(bundle_index);
+            const auto rule_id = relation.support_bundle_rule_id(bundle_index);
+            const auto rule_version = relation.support_bundle_rule_version(bundle_index);
+            const auto premise_composition = relation.support_bundle_premise_composition(bundle_index);
+            if (std::to_underlying(rule_id) >
+                    std::to_underlying(SemanticRelationRuleId::field_slot_type_assignability) ||
+                std::to_underlying(premise_composition) >
+                    std::to_underlying(SemanticPremiseComposition::all_of) ||
+                ((relation.kind == SemanticRelationKind::type_assignability) !=
+                 (rule_id == SemanticRelationRuleId::field_slot_type_assignability)) ||
+                (rule_id == SemanticRelationRuleId::unclassified &&
+                 (rule_version != 0U || premise_composition != SemanticPremiseComposition::unknown)) ||
+                (rule_id != SemanticRelationRuleId::unclassified && rule_version == 0U) ||
+                (premise_composition == SemanticPremiseComposition::unknown &&
+                 !relation.support_bundle_premises(bundle_index).empty()) ||
+                (premise_composition == SemanticPremiseComposition::all_of &&
+                 relation.support_bundle_premises(bundle_index).empty()))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic relation derivation contains an unknown rule or invalid premise contract"));
             if (!std::ranges::is_sorted(bundle) || std::ranges::adjacent_find(bundle) != bundle.end())
                 return std::unexpected(Error::make(
                     DiagnosticCode::invalid_argument,
                     "Semantic relation support bundles must use sorted unique occurrence handles"));
+            const auto premises = relation.support_bundle_premises(bundle_index);
+            if (!std::ranges::is_sorted(premises) || std::ranges::adjacent_find(premises) != premises.end())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic relation premise handles must be sorted and unique"));
             for (const auto support : cancellable_rows(bundle, cancellation)) {
                 if (support >= model.occurrences.size())
                     return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                        "Semantic relation bundle contains an invalid support occurrence"));
                 bundled_support_union.push_back(support);
+            }
+            for (const auto premise : cancellable_rows(premises, cancellation)) {
+                if (premise >= model.occurrences.size())
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Semantic relation derivation contains an invalid premise occurrence"));
             }
         }
         std::ranges::sort(bundled_support_union);
@@ -2908,7 +3729,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                "Indirect-call fact has no valid call-operation occurrence"));
         for (const auto read_index : cancellable_rows(target.image_read_indexes, cancellation)) {
             if (read_index >= model.machine_data_reads.size() ||
-                model.occurrences[model.machine_data_reads[read_index].load_occurrence].function_index !=
+                model.occurrences[model.machine_data_reads.load_occurrence_at(read_index)].function_index !=
                     model.occurrences[target.call_occurrence].function_index)
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Indirect-call fact references an invalid or foreign image read"));
@@ -3040,7 +3861,7 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
         const auto valid_bits = !use.subject_bits ||
                                 use.subject_bits->begin_bit < use.subject_bits->end_bit;
         if (use.subject_occurrence >= model.occurrences.size() ||
-            model.occurrences[use.subject_occurrence].kind != SemanticNodeKind::value ||
+            !is_semantic_value_node_kind(model.occurrences[use.subject_occurrence].kind) ||
             use.provenance_occurrence >= model.occurrences.size() || !valid_context || !valid_relation ||
             !valid_related || !valid_bits ||
             (use.operation_input_ordinal &&
@@ -3133,7 +3954,8 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
                                                    "Context references a missing alternative"));
         }
     }
-    for (const auto& tag : cancellable_rows(model.tag_assignments, cancellation)) {
+    for (const auto tag_index : cancellable_indexes(model.tag_assignments.size(), cancellation)) {
+        const auto tag = model.tag_assignments.view(tag_index);
         if (tag.tag.empty() || tag.semantic_domain >= model.semantic_domains.size() ||
             (tag.context_id != std::numeric_limits<std::uint32_t>::max() &&
              tag.context_id >= model.contexts.size()))
@@ -3154,9 +3976,11 @@ void encode_model_value(const ProgramSemanticModel& model, SnapshotCodecCancella
 
 /// Names one independently streamed top-level or metadata-owned array in the snapshot schema.
 /// The depth value is the JSON depth at which the array itself begins; its direct children are decoded as rows.
-constexpr std::array<std::pair<std::string_view, std::string_view>, 30U> snapshot_table_paths{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 32U> snapshot_table_paths{{
     {"external_lifetime_effect_contracts", ""}, {"external_memory_no_write_contracts", ""},
-    {"functions", ""}, {"occurrences", ""}, {"node_index", ""}, {"cfg_edge_identities", ""},
+    {"functions", ""}, {"occurrences", ""}, {"node_index", ""},
+    {"implicit_entry_port_address_spaces", ""}, {"implicit_entry_ports", ""},
+    {"cfg_edge_identities", ""},
     {"global_storage_identities", ""}, {"exact_value_groups", ""}, {"semantic_domains", ""},
     {"tag_assignments", ""}, {"object_groups", ""}, {"abstract_regions", ""},
     {"observed_layout_shapes", ""}, {"fields", ""}, {"memory_state_facts", ""},
@@ -3184,6 +4008,8 @@ struct SnapshotDecodeBudgetAbort final {
 struct SnapshotDecodeMetrics final {
     /// Number of recognized fact and metadata arrays present in the input document.
     std::uint64_t tables_seen{};
+    /// Exact root-level table names observed during the bounded header pass.
+    std::vector<std::string> root_table_names;
     /// Number of rows accepted by the second-pass row decoder.
     std::uint64_t rows_decoded{};
     /// Number of nonempty row batches converted into typed model tables.
@@ -3211,6 +4037,253 @@ struct SnapshotDecodeMetrics final {
             return index;
     }
     return std::nullopt;
+}
+
+/// Resolves one canonical `@<decimal>` token used instead of a repeated CBOR object key.
+/// @param token Candidate interned-key spelling read from a CBOR map.
+/// @return Dictionary ordinal when the complete token uses canonical decimal syntax.
+[[nodiscard]] std::optional<std::uint32_t> compact_key_dictionary_index(std::string_view token) noexcept {
+    if (token.size() < 2U || token.front() != '@' || (token.size() > 2U && token[1U] == '0'))
+        return std::nullopt;
+    std::uint64_t value{};
+    for (const char character : token.substr(1U)) {
+        if (character < '0' || character > '9')
+            return std::nullopt;
+        const auto digit = static_cast<std::uint64_t>(character - '0');
+        if (value > (std::numeric_limits<std::uint32_t>::max() - digit) / 10U)
+            return std::nullopt;
+        value = value * 10U + digit;
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
+/// Restores original object-key names inside one bounded CBOR row batch before schema decoding.
+/// @param value Row or nested JSON value whose compact map keys may still use `@<decimal>` tokens.
+/// @param compact_key_names Validated dictionary copied from the compact container directory.
+/// @param depth Current nested JSON depth, starting at zero for each table row.
+/// @param maximum_depth Decoder nesting limit applied to the entire snapshot.
+/// @return True after every token is expanded without creating duplicate keys; false for malformed tokens,
+///         missing dictionary entries, duplicate expanded keys, or excess nesting.
+/// @sideeffects Rebuilds object maps in place and moves their values into the expanded map.
+[[nodiscard]] bool expand_compact_map_keys(Json& value, std::span<const std::string> compact_key_names,
+                                           std::size_t depth, std::size_t maximum_depth) {
+    if (depth > maximum_depth)
+        return false;
+    if (value.is_array()) {
+        for (auto& child : value)
+            if (!expand_compact_map_keys(child, compact_key_names, depth + 1U, maximum_depth))
+                return false;
+        return true;
+    }
+    if (!value.is_object())
+        return true;
+
+    Json expanded = Json::object();
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        std::string key = it.key();
+        if (key.starts_with('@')) {
+            const auto key_index = compact_key_dictionary_index(key);
+            if (!key_index || *key_index >= compact_key_names.size())
+                return false;
+            key = compact_key_names[*key_index];
+        }
+        Json child = std::move(it.value());
+        if (!expand_compact_map_keys(child, compact_key_names, depth + 1U, maximum_depth) || expanded.contains(key))
+            return false;
+        expanded.emplace(std::move(key), std::move(child));
+    }
+    value = std::move(expanded);
+    return true;
+}
+
+/// Parses one callback-filtered document with the public JSON parser or the matching CBOR SAX adapter.
+/// @param bytes Exact JSON text or CBOR payload without the outer compact-container manifest.
+/// @param callback Callback that retains only the header/row currently required by the caller.
+/// @param format Input encoding selected after strict compact-container validation.
+/// @return Retained root DOM, or a discarded value when the selected parser rejects the input.
+[[nodiscard]] Json parse_callback_document(std::string_view bytes, Json::parser_callback_t callback,
+                                          Json::input_format_t format) {
+    if (format == Json::input_format_t::json)
+        return Json::parse(bytes.begin(), bytes.end(), std::move(callback), true, false);
+    if (format != Json::input_format_t::cbor)
+        return Json{Json::value_t::discarded};
+
+    Json root{Json::value_t::discarded};
+    auto adapter = nlohmann::detail::input_adapter(bytes.begin(), bytes.end());
+    using InputAdapter = decltype(adapter);
+    nlohmann::detail::json_sax_dom_callback_parser<Json, InputAdapter> sax_parser{
+        root, std::move(callback), true};
+    const bool parsed = Json::sax_parse(bytes.begin(), bytes.end(), &sax_parser, format, true, false);
+    return parsed ? root : Json{Json::value_t::discarded};
+}
+
+/// Retains the validated payload view and the directory names needed to cross-check decoded root arrays.
+struct CompactSnapshotView final {
+    /// CBOR document body containing the semantic header and table arrays.
+    std::string_view payload;
+    /// Semantic schema version mirrored by the fixed binary header.
+    std::uint32_t schema_version{};
+    /// Table names in the checksummed directory, in their canonical encoded order.
+    std::vector<std::string> table_names;
+    /// Original semantic object keys restored from short per-generation CBOR map tokens.
+    std::vector<std::string> compact_key_names;
+};
+
+/// Reads one little-endian unsigned value from a checked byte offset.
+/// @tparam Integer Unsigned fixed-width result type.
+/// @param bytes Input container or directory.
+/// @param offset First byte of the value; advanced only on success.
+/// @return Value when the complete field lies within the input; no value for truncation.
+template <std::unsigned_integral Integer>
+[[nodiscard]] std::optional<Integer> read_little_endian(std::string_view bytes, std::size_t& offset) noexcept {
+    if (offset > bytes.size() || sizeof(Integer) > bytes.size() - offset)
+        return std::nullopt;
+    Integer value{};
+    for (std::size_t index = 0U; index < sizeof(Integer); ++index)
+        value |= static_cast<Integer>(static_cast<std::uint8_t>(bytes[offset + index])) << (index * 8U);
+    offset += sizeof(Integer);
+    return value;
+}
+
+/// Verifies that a directory range begins with the named CBOR text key and an indefinite row array.
+/// @param section Exact bytes named by one directory entry.
+/// @param expected_name Directory table name to match against the CBOR root key.
+/// @return True when the first CBOR item is the exact text key followed by an array marker.
+[[nodiscard]] bool compact_section_starts_with_table(std::string_view section,
+                                                      std::string_view expected_name) noexcept {
+    if (section.empty())
+        return false;
+    const auto first = static_cast<std::uint8_t>(section[0]);
+    if ((first >> 5U) != 3U)
+        return false;
+    std::uint64_t text_size = first & 0x1fU;
+    std::size_t offset{1U};
+    const auto additional = first & 0x1fU;
+    if (additional == 24U) {
+        if (offset >= section.size())
+            return false;
+        text_size = static_cast<std::uint8_t>(section[offset++]);
+    } else if (additional == 25U || additional == 26U || additional == 27U) {
+        const std::size_t byte_count = additional == 25U ? 2U : (additional == 26U ? 4U : 8U);
+        if (byte_count > section.size() - offset)
+            return false;
+        text_size = 0U;
+        for (std::size_t index = 0U; index < byte_count; ++index)
+            text_size = (text_size << 8U) | static_cast<std::uint8_t>(section[offset++]);
+    } else if (additional >= 28U) {
+        return false;
+    }
+    if (text_size != expected_name.size() || text_size > section.size() - offset)
+        return false;
+    if (section.substr(offset, static_cast<std::size_t>(text_size)) != expected_name)
+        return false;
+    offset += static_cast<std::size_t>(text_size);
+    return offset < section.size() && static_cast<std::uint8_t>(section[offset]) == 0x9fU;
+}
+
+/// Validates the fixed binary header and every table-directory range before the CBOR parser sees payload bytes.
+/// @param encoded_snapshot Candidate complete compact snapshot.
+/// @return Checked payload and directory views; no value indicates the bytes are not a compact container.
+/// @errors Returns invalid_argument for malformed versions, offsets, overlaps, names, or checksums.
+[[nodiscard]] Result<CompactSnapshotView> validate_compact_snapshot(std::string_view encoded_snapshot) {
+    const auto invalid = [] {
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Compact semantic snapshot has a malformed table directory"));
+    };
+    if (!encoded_snapshot.starts_with(compact_snapshot_magic) ||
+        encoded_snapshot.size() < compact_snapshot_header_size)
+        return invalid();
+
+    std::size_t header_offset{8U};
+    const auto format_version = read_little_endian<std::uint32_t>(encoded_snapshot, header_offset);
+    const auto schema_version = read_little_endian<std::uint32_t>(encoded_snapshot, header_offset);
+    const auto payload_offset = read_little_endian<std::uint64_t>(encoded_snapshot, header_offset);
+    const auto payload_length = read_little_endian<std::uint64_t>(encoded_snapshot, header_offset);
+    const auto directory_offset = read_little_endian<std::uint64_t>(encoded_snapshot, header_offset);
+    const auto table_count = read_little_endian<std::uint32_t>(encoded_snapshot, header_offset);
+    const auto directory_checksum = read_little_endian<std::uint32_t>(encoded_snapshot, header_offset);
+    if (!format_version || !schema_version || !payload_offset || !payload_length || !directory_offset ||
+        !table_count || !directory_checksum || *format_version != compact_snapshot_format_version ||
+        (*schema_version != 49U && *schema_version != 50U && *schema_version != 51U && *schema_version != 52U &&
+         *schema_version != compact_snapshot_schema_version) ||
+        *payload_offset != compact_snapshot_header_size ||
+        *payload_length == 0U || *table_count > 256U ||
+        *payload_length > std::numeric_limits<std::uint64_t>::max() - *payload_offset ||
+        *payload_offset + *payload_length != *directory_offset || *directory_offset > encoded_snapshot.size())
+        return invalid();
+
+    const auto directory = encoded_snapshot.substr(static_cast<std::size_t>(*directory_offset));
+    if (compact_snapshot_crc32(directory) != *directory_checksum ||
+        directory.size() < compact_directory_magic.size() + 2U * sizeof(std::uint32_t) ||
+        directory.substr(0U, compact_directory_magic.size()) != compact_directory_magic)
+        return invalid();
+
+    std::size_t directory_cursor{compact_directory_magic.size()};
+    const auto directory_count = read_little_endian<std::uint32_t>(directory, directory_cursor);
+    const auto key_count = read_little_endian<std::uint32_t>(directory, directory_cursor);
+    if (!directory_count || !key_count || *directory_count != *table_count || *key_count > 4096U)
+        return invalid();
+    CompactSnapshotView view;
+    view.payload = encoded_snapshot.substr(static_cast<std::size_t>(*payload_offset),
+                                           static_cast<std::size_t>(*payload_length));
+    view.schema_version = *schema_version;
+    view.table_names.reserve(*table_count);
+    view.compact_key_names.reserve(*key_count);
+    std::size_t key_dictionary_payload_bytes{};
+    for (std::uint32_t index = 0U; index < *key_count; ++index) {
+        const auto name_size = read_little_endian<std::uint16_t>(directory, directory_cursor);
+        constexpr std::size_t maximum_key_name_bytes{256U};
+        constexpr std::size_t maximum_key_dictionary_bytes{1024U * 1024U};
+        if (!name_size || *name_size == 0U || *name_size > maximum_key_name_bytes ||
+            *name_size > maximum_key_dictionary_bytes - key_dictionary_payload_bytes ||
+            directory_cursor > directory.size() ||
+            *name_size > directory.size() - directory_cursor)
+            return invalid();
+        key_dictionary_payload_bytes += *name_size;
+        const auto name = directory.substr(directory_cursor, *name_size);
+        directory_cursor += *name_size;
+        if (!std::ranges::all_of(name, [](char character) {
+                return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                       (character >= '0' && character <= '9') || character == '_';
+            }) || std::ranges::find(view.compact_key_names, name) != view.compact_key_names.end())
+            return invalid();
+        view.compact_key_names.emplace_back(name);
+    }
+    std::uint64_t previous_end{};
+    for (std::uint32_t index = 0U; index < *table_count; ++index) {
+        const auto name_size = read_little_endian<std::uint16_t>(directory, directory_cursor);
+        const auto entry_flags = read_little_endian<std::uint16_t>(directory, directory_cursor);
+        if (!name_size || !entry_flags || *name_size == 0U || *entry_flags != 0U ||
+            directory_cursor > directory.size() || *name_size > directory.size() - directory_cursor)
+            return invalid();
+        const auto name = directory.substr(directory_cursor, *name_size);
+        directory_cursor += *name_size;
+        if (!std::ranges::all_of(name, [](char character) {
+                return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                       (character >= '0' && character <= '9') || character == '_';
+            }))
+            return invalid();
+        const auto range_offset = read_little_endian<std::uint64_t>(directory, directory_cursor);
+        const auto range_length = read_little_endian<std::uint64_t>(directory, directory_cursor);
+        const auto range_checksum = read_little_endian<std::uint32_t>(directory, directory_cursor);
+        const auto reserved = read_little_endian<std::uint32_t>(directory, directory_cursor);
+        if (!range_offset || !range_length || !range_checksum || !reserved || *reserved != 0U ||
+            *range_length == 0U || *range_offset < previous_end ||
+            *range_offset > view.payload.size() || *range_length > view.payload.size() - *range_offset)
+            return invalid();
+        const auto section = view.payload.substr(static_cast<std::size_t>(*range_offset),
+                                                  static_cast<std::size_t>(*range_length));
+        if (compact_snapshot_crc32(section) != *range_checksum ||
+            !compact_section_starts_with_table(section, name))
+            return invalid();
+        if (std::ranges::find(view.table_names, name) != view.table_names.end())
+            return invalid();
+        view.table_names.emplace_back(name);
+        previous_end = *range_offset + *range_length;
+    }
+    if (directory_cursor != directory.size())
+        return invalid();
+    return view;
 }
 
 /// Determines whether a root property belongs to the supported schema, allowing unknown extensions to be skipped.
@@ -3256,7 +4329,9 @@ struct SnapshotDecodeMetrics final {
                nested_property == "fixed_point_rounds";
     if (root_property == "build_policy_manifest")
         return nested_property == "policy_id" || nested_property == "maximum_functions" ||
-               nested_property == "maximum_occurrences" || nested_property == "maximum_field_observations" ||
+               nested_property == "maximum_occurrences" ||
+               nested_property == "maximum_estimated_graph_projection_bytes" ||
+               nested_property == "maximum_field_observations" ||
                nested_property == "maximum_value_flow_queries" || nested_property == "maximum_work_items" ||
                nested_property == "maximum_static_dispatch_feedback_rounds" ||
                nested_property == "maximum_pointer_depth" || nested_property == "maximum_pointer_transfer_depth" ||
@@ -3292,7 +4367,7 @@ struct SnapshotDecodeMetrics final {
 /// @param destination Whole-program model whose rows remain in serialized table order.
 /// @param source Temporary model produced from exactly one bounded JSON row batch.
 /// @param table_index Stable table descriptor selected by the parser callback.
-/// @return No value; one table's decoded rows are moved without copying nested vectors or strings.
+/// @return No value; vector tables move their rows while semantic compact tables preserve their typed flat segments.
 void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSemanticModel& source,
                                    std::size_t table_index) {
     const auto append = []<typename Row>(std::vector<Row>& output, std::vector<Row>& input) {
@@ -3301,34 +4376,40 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     switch (table_index) {
     case 0U: append(destination.external_lifetime_effect_contracts, source.external_lifetime_effect_contracts); break;
     case 1U: append(destination.external_memory_no_write_contracts, source.external_memory_no_write_contracts); break;
-    case 2U: append(destination.functions, source.functions); break;
-    case 3U: append(destination.occurrences, source.occurrences); break;
-    case 4U: append(destination.node_index, source.node_index); break;
-    case 5U: append(destination.cfg_edge_identities, source.cfg_edge_identities); break;
-    case 6U: append(destination.global_storage_identities, source.global_storage_identities); break;
-    case 7U: append_semantic_exact_value_groups(destination, source); break;
-    case 8U: append_semantic_domains(destination, source); break;
-    case 9U: append(destination.tag_assignments, source.tag_assignments); break;
-    case 10U: append(destination.object_groups, source.object_groups); break;
-    case 11U: append(destination.abstract_regions, source.abstract_regions); break;
-    case 12U: append(destination.observed_layout_shapes, source.observed_layout_shapes); break;
-    case 13U: destination.fields.append_from(source.fields); break;
-    case 14U: destination.memory_state_facts.append_from(source.memory_state_facts); break;
-    case 15U: append_semantic_points_to_facts(destination, source); break;
-    case 16U: destination.pending_dependencies.append_from(source.pending_dependencies); break;
-    case 17U: destination.escape_facts.append_from(source.escape_facts); break;
-    case 18U: destination.relations.append_from(source.relations); break;
-    case 19U: append(destination.machine_data_reads, source.machine_data_reads); break;
-    case 20U: append(destination.indirect_call_targets, source.indirect_call_targets); break;
-    case 21U: append(destination.virtual_table_metadata, source.virtual_table_metadata); break;
-    case 22U: destination.type_evidence.append_from(source.type_evidence); break;
-    case 23U: destination.use_observations.append_from(source.use_observations); break;
-    case 24U: destination.contexts.append_from(source.contexts); break;
-    case 25U: append(destination.frontiers, source.frontiers); break;
-    case 26U: append(destination.source_manifest.modules, source.source_manifest.modules); break;
-    case 27U: append(destination.data_manifest.regions, source.data_manifest.regions); break;
-    case 28U: append(destination.data_manifest.relocations, source.data_manifest.relocations); break;
-    case 29U: append(destination.data_manifest.modules, source.data_manifest.modules); break;
+    case 2U:
+        destination.functions.append_from(source.functions);
+        destination.source_body_ranges.append_from(source.source_body_ranges);
+        break;
+    case 3U: break; // Legacy occurrence facts are staged as compact memberships beside the node-index batches.
+    case 4U: destination.occurrences.append_from(source.occurrences); break;
+    case 5U: append(destination.implicit_entry_port_address_spaces,
+                     source.implicit_entry_port_address_spaces); break;
+    case 6U: destination.implicit_entry_ports.append_from(source.implicit_entry_ports); break;
+    case 7U: destination.cfg_edge_identities.append_from(source.cfg_edge_identities); break;
+    case 8U: destination.global_storage_identities.append_from(source.global_storage_identities); break;
+    case 9U: append_semantic_exact_value_groups(destination, source); break;
+    case 10U: append_semantic_domains(destination, source); break;
+    case 11U: destination.tag_assignments.append_from(source.tag_assignments); break;
+    case 12U: destination.object_groups.append_from(source.object_groups); break;
+    case 13U: destination.abstract_regions.append_from(source.abstract_regions); break;
+    case 14U: destination.observed_layout_shapes.append_from(source.observed_layout_shapes); break;
+    case 15U: destination.fields.append_from(source.fields); break;
+    case 16U: destination.memory_state_facts.append_from(source.memory_state_facts); break;
+    case 17U: append_semantic_points_to_facts(destination, source); break;
+    case 18U: destination.pending_dependencies.append_from(source.pending_dependencies); break;
+    case 19U: destination.escape_facts.append_from(source.escape_facts); break;
+    case 20U: destination.relations.append_from(source.relations); break;
+    case 21U: destination.machine_data_reads.append_from(source.machine_data_reads); break;
+    case 22U: destination.indirect_call_targets.append_from(source.indirect_call_targets); break;
+    case 23U: destination.virtual_table_metadata.append_from(source.virtual_table_metadata); break;
+    case 24U: destination.type_evidence.append_from(source.type_evidence); break;
+    case 25U: destination.use_observations.append_from(source.use_observations); break;
+    case 26U: destination.contexts.append_from(source.contexts); break;
+    case 27U: destination.frontiers.append_from(source.frontiers); break;
+    case 28U: append(destination.source_manifest.modules, source.source_manifest.modules); break;
+    case 29U: destination.data_manifest.regions.append_from(source.data_manifest.regions); break;
+    case 30U: destination.data_manifest.relocations.append_from(source.data_manifest.relocations); break;
+    case 31U: destination.data_manifest.modules.append_from(source.data_manifest.modules); break;
     default: throw std::logic_error("Unknown semantic snapshot table descriptor");
     }
 }
@@ -3337,10 +4418,16 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 /// @param root Parsed JSON object from the deterministic encoder.
 /// @param cancellation Operation-scoped poller that bounds row reconstruction and validation.
 /// @param validate_handles True for a complete snapshot; false only for one independently decoded table batch.
+/// @param streamed_occurrence_memberships Compact legacy membership rows staged while old occurrence arrays stream.
+/// @param streamed_legacy_occurrences Full occurrence rows staged only for pre-node-index snapshot migration.
 /// @return Model whose row tables retain their serialized order and dense identities.
 [[nodiscard]] Result<ProgramSemanticModel> decode_model_value(const Json& root,
                                                                SnapshotCodecCancellation& cancellation,
-                                                               bool validate_handles = true) {
+                                                               bool validate_handles = true,
+                                                               SemanticRowTable<std::array<std::uint32_t, 2U>>*
+                                                                   streamed_occurrence_memberships = nullptr,
+                                                               SemanticRowTable<SemanticOccurrence>*
+                                                                   streamed_legacy_occurrences = nullptr) {
     cancellation.set_stage("model_reconstruction");
         if (!root.is_object() || (root.value("schema", 0U) != 2U && root.value("schema", 0U) != 3U &&
                                   root.value("schema", 0U) != 4U && root.value("schema", 0U) != 5U &&
@@ -3364,7 +4451,11 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                   root.value("schema", 0U) != 40U && root.value("schema", 0U) != 41U &&
                                   root.value("schema", 0U) != 42U && root.value("schema", 0U) != 43U &&
                                   root.value("schema", 0U) != 44U && root.value("schema", 0U) != 45U &&
-                                  root.value("schema", 0U) != 46U))
+                                  root.value("schema", 0U) != 46U && root.value("schema", 0U) != 47U &&
+                                  root.value("schema", 0U) != 48U && root.value("schema", 0U) != 49U &&
+                                  root.value("schema", 0U) != 50U && root.value("schema", 0U) != 51U &&
+                                  root.value("schema", 0U) != 52U &&
+                                  root.value("schema", 0U) != compact_snapshot_schema_version))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -3584,6 +4675,10 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             }
         }
 
+        SemanticProfileInterner<recode::core::AbiCallingConventionProfile,
+                                SemanticAbiCallingConventionProfileHash> abi_profile_interner;
+        SemanticProfileInterner<GlobalDfgMachineEffectProfile, SemanticMachineEffectProfileHash>
+            effect_profile_interner;
         for (const auto& row : cancellable_rows(root.at("functions"), cancellation)) {
             const auto& key = row.at("key");
             recode::core::FunctionKey function{
@@ -3591,6 +4686,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 recode::core::Address{recode::core::AddressSpaceId{key.at("space").get<std::string>()},
                                       key.at("entry").get<std::uint64_t>()}};
             SemanticFunctionManifest function_manifest;
+            std::vector<SemanticSourceBodyRange> function_ranges;
             function_manifest.function = std::move(function);
             function_manifest.function_anchor = row.at("anchor").get<std::string>();
             function_manifest.function_content_id = row.at("content").get<std::string>();
@@ -3648,7 +4744,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     range.instruction_count = range_row.at("instruction_count").get<std::uint64_t>();
                     range.content_id = range_row.at("content_id").get<std::string>();
                     range.stability = static_cast<SemanticIdentityStability>(stability);
-                    function_manifest.source_body_ranges.push_back(std::move(range));
+                    function_ranges.push_back(std::move(range));
                 }
             }
             function_manifest.operation_count = row.at("operations").get<std::uint64_t>();
@@ -3663,52 +4759,146 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     auto profile = decode_abi_profile(row.at("calling_convention_profile"));
                     if (!profile)
                         return std::unexpected(profile.error());
-                    function_manifest.calling_convention_profile = std::move(*profile);
+                    auto interned = abi_profile_interner.intern(std::move(*profile));
+                    function_manifest.calling_convention_profile = std::move(interned.value);
                 }
                 if (!row.at("machine_effect_profile").is_null()) {
                     auto profile = decode_effect_profile(row.at("machine_effect_profile"));
                     if (!profile)
                         return std::unexpected(profile.error());
-                    function_manifest.machine_effect_profile = std::move(*profile);
+                    auto interned = effect_profile_interner.intern(std::move(*profile));
+                    function_manifest.machine_effect_profile = std::move(interned.value);
                 }
                 if (!row.at("memory_big_endian").is_null())
                     function_manifest.memory_big_endian = row.at("memory_big_endian").get<bool>();
             }
+            model.source_body_ranges.append_function(function_ranges);
             model.functions.push_back(std::move(function_manifest));
         }
-        for (const auto& row : cancellable_rows(root.at("occurrences"), cancellation)) {
-            const auto kind = row.at("kind").get<std::uint8_t>();
-            if (kind > std::to_underlying(SemanticNodeKind::global_memory))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic snapshot contains an unknown node kind"));
-            model.occurrences.push_back(SemanticOccurrence{
-                row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
-                row.at("local_id").get<GlobalDfgId>(), row.at("exact_group").get<std::uint32_t>(),
-                row.at("semantic_domain").get<std::uint32_t>()});
-        }
-        for (const auto& row : cancellable_rows(root.at("node_index"), cancellation)) {
-            const auto kind = row.at("kind").get<std::uint8_t>();
-            if (kind > std::to_underlying(SemanticNodeKind::global_memory))
-                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                   "Semantic node index contains an unknown node kind"));
-            SemanticNodeIndexEntry entry{
-                row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
-                row.at("local_id").get<GlobalDfgId>(), row.at("occurrence").get<std::uint32_t>()};
-            if (schema >= 20U) {
-                if (!row.contains("stable_anchor") || !row.contains("canonical_identity") ||
-                    !row.contains("stability"))
+        abi_profile_interner.release_index();
+        effect_profile_interner.release_index();
+        if (schema >= 20U &&
+            (!root.contains("node_index") || !root.at("node_index").is_array()))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Schema-v20 and newer snapshots require a canonical node identity directory"));
+        if (schema >= 20U && root.contains("node_index")) {
+            for (const auto& row : cancellable_rows(root.at("node_index"), cancellation)) {
+                const auto kind = row.at("kind").get<std::uint8_t>();
+                if (kind > std::to_underlying(SemanticNodeKind::implicit_entry_port))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic node index contains an unknown node kind"));
+                SemanticNodeIndexEntry entry{
+                    row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
+                    row.at("local_id").get<GlobalDfgId>(), row.at("occurrence").get<std::uint32_t>()};
+                if (schema >= 20U) {
+                    if (!row.contains("stable_anchor") || !row.contains("canonical_identity") ||
+                        !row.contains("stability"))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Schema-v20 node-index rows require canonical identity records"));
+                    const auto stability = row.at("stability").get<std::uint8_t>();
+                    if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic node identity has an unknown stability value"));
+                    entry.stable_anchor = row.at("stable_anchor").get<std::string>();
+                    entry.canonical_identity = row.at("canonical_identity").get<std::string>();
+                    entry.stability = static_cast<SemanticIdentityStability>(stability);
+                }
+                if (schema >= 49U && (!row.contains("exact_group") || !row.contains("semantic_domain")))
                     return std::unexpected(Error::make(
                         DiagnosticCode::invalid_argument,
-                        "Schema-v20 node-index rows require canonical identity records"));
-                const auto stability = row.at("stability").get<std::uint8_t>();
-                if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
-                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                                       "Semantic node identity has an unknown stability value"));
-                entry.stable_anchor = row.at("stable_anchor").get<std::string>();
-                entry.canonical_identity = row.at("canonical_identity").get<std::string>();
-                entry.stability = static_cast<SemanticIdentityStability>(stability);
+                        "Schema-v49 node-index rows require exact-value and semantic-domain membership"));
+                if (row.contains("exact_group") && row.contains("semantic_domain")) {
+                    // Optional newer membership fields also let a version-downgraded fixture preserve the exact
+                    // unified row contents while exercising unrelated legacy migration boundaries.
+                    if (!row.at("exact_group").is_number_unsigned() ||
+                        !row.at("semantic_domain").is_number_unsigned())
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic node membership IDs must be unsigned integers"));
+                    entry.exact_value_group = row.at("exact_group").get<std::uint32_t>();
+                    entry.semantic_domain = row.at("semantic_domain").get<std::uint32_t>();
+                }
+                model.occurrences.push_back(std::move(entry));
             }
-            model.node_index.push_back(std::move(entry));
+        }
+        if (schema >= 53U) {
+            for (const auto& row : cancellable_rows(root.at("implicit_entry_port_address_spaces"), cancellation)) {
+                if (!row.is_string() || row.get_ref<const std::string&>().empty())
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Implicit-entry address-space names must be nonempty strings"));
+                model.implicit_entry_port_address_spaces.push_back(row.get<std::string>());
+            }
+            for (const auto& row : cancellable_rows(root.at("implicit_entry_ports"), cancellation)) {
+                model.implicit_entry_ports.push_back(SemanticImplicitEntryPortFact{
+                    row.at("occurrence").get<std::uint32_t>(), row.at("space").get<std::uint32_t>(),
+                    row.at("offset").get<std::uint64_t>(), row.at("size").get<std::uint64_t>()});
+            }
+        }
+        const bool has_identity_directory = !model.occurrences.empty();
+        if (has_identity_directory && validate_handles && !model.occurrences.rebuild_occurrence_index())
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Semantic node identity rows do not map one-to-one to dense occurrence handles"));
+        if (schema >= 49U && root.contains("occurrences"))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Schema-v49 snapshots store occurrence facts only in the canonical node-index directory"));
+        if (schema < 49U && root.contains("occurrences")) {
+            const auto& occurrence_rows = root.at("occurrences");
+            if (!occurrence_rows.is_array())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Legacy semantic occurrence facts must be an array"));
+            std::size_t occurrence_ordinal{};
+            for (const auto& row : cancellable_rows(occurrence_rows, cancellation)) {
+                const auto kind = row.at("kind").get<std::uint8_t>();
+                if (kind > std::to_underlying(SemanticNodeKind::implicit_entry_port))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic snapshot contains an unknown node kind"));
+                const auto occurrence = SemanticOccurrence{
+                    row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
+                    row.at("local_id").get<GlobalDfgId>(), row.at("exact_group").get<std::uint32_t>(),
+                    row.at("semantic_domain").get<std::uint32_t>()};
+                if (validate_handles && has_identity_directory) {
+                    if (occurrence_ordinal >= model.occurrences.size())
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic occurrence facts outnumber the node identity directory"));
+                    const auto identity = model.occurrences[occurrence_ordinal];
+                    if (identity.occurrence_index != occurrence_ordinal ||
+                        identity.function_index != occurrence.function_index || identity.kind != occurrence.kind ||
+                        identity.local_id != occurrence.local_id)
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic occurrence facts disagree with their canonical node identity"));
+                    model.occurrences.modify(occurrence_ordinal, [&](SemanticOccurrence& current) {
+                        current.exact_value_group = occurrence.exact_value_group;
+                        current.semantic_domain = occurrence.semantic_domain;
+                    });
+                } else if (!validate_handles && streamed_legacy_occurrences && schema < 20U) {
+                    streamed_legacy_occurrences->push_back(occurrence);
+                } else if (!validate_handles && streamed_occurrence_memberships) {
+                    streamed_occurrence_memberships->push_back(
+                        {occurrence.exact_value_group, occurrence.semantic_domain});
+                } else if (!has_identity_directory) {
+                    model.occurrences.push_back(occurrence);
+                }
+                ++occurrence_ordinal;
+            }
+            if (validate_handles && has_identity_directory && occurrence_rows.size() != model.occurrences.size())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic occurrence facts and node identity rows have different counts"));
+        }
+        if (validate_handles) {
+            if (!has_identity_directory && schema < 20U)
+                model.occurrences.sort();
+            if (!model.occurrences.rebuild_occurrence_index())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic occurrence identities do not form a dense, one-to-one directory"));
         }
         if (schema >= 20U) {
             if (!root.contains("cfg_edge_identities") || !root.at("cfg_edge_identities").is_array() ||
@@ -4187,9 +5377,11 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             const auto kind = row.at("kind").get<std::uint8_t>();
             const auto strength = row.at("strength").get<std::uint8_t>();
             const auto transformation = row.at("transformation").get<std::uint8_t>();
-            const auto maximum_relation_kind = schema >= 25U
-                ? std::to_underlying(SemanticRelationKind::external_callback_event)
-                : std::to_underlying(SemanticRelationKind::semantic_quantity);
+            const auto maximum_relation_kind = schema >= 51U
+                ? std::to_underlying(SemanticRelationKind::type_assignability)
+                : schema >= 25U
+                    ? std::to_underlying(SemanticRelationKind::external_callback_event)
+                    : std::to_underlying(SemanticRelationKind::semantic_quantity);
             if (kind > maximum_relation_kind ||
                 strength > std::to_underlying(SemanticEvidenceStrength::unknown) ||
                 transformation > std::to_underlying(SemanticTransformationKind::unresolved))
@@ -4215,15 +5407,65 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                     !row.at("support_bundles_complete").is_boolean())
                     return std::unexpected(Error::make(
                         DiagnosticCode::invalid_argument,
-                        "Schema-v46 semantic relations require grouped support provenance and its completeness flag"));
+                        "Schema-v46+ semantic relations require grouped support provenance and its completeness flag"));
                 support_bundles_complete = row.at("support_bundles_complete").get<bool>();
                 for (const auto& encoded_bundle : cancellable_rows(row.at("support_bundles"), cancellation)) {
-                    if (!encoded_bundle.is_array())
+                    if (schema == 46U) {
+                        if (!encoded_bundle.is_array())
+                            return std::unexpected(Error::make(
+                                DiagnosticCode::invalid_argument,
+                                "Schema-v46 relation support bundles must be occurrence arrays"));
+                        support_bundles.push_back(SemanticRelationSupportBundle{
+                            encoded_bundle.get<std::vector<std::uint32_t>>()});
+                        continue;
+                    }
+                    if (!encoded_bundle.is_object() || !encoded_bundle.contains("rule_id") ||
+                        !encoded_bundle.contains("rule_version") ||
+                        !encoded_bundle.contains("premise_composition") || !encoded_bundle.contains("occurrences") ||
+                        !encoded_bundle.at("rule_id").is_number_unsigned() ||
+                        !encoded_bundle.at("rule_version").is_number_unsigned() ||
+                        !encoded_bundle.at("premise_composition").is_number_unsigned() ||
+                        !encoded_bundle.at("occurrences").is_array())
                         return std::unexpected(Error::make(
                             DiagnosticCode::invalid_argument,
-                            "Semantic relation support bundle must be an occurrence array"));
+                            "Schema-v47+ relation derivations require rule, version, composition, and occurrence fields"));
+                    if (schema >= 48U &&
+                        (!encoded_bundle.contains("premises") || !encoded_bundle.at("premises").is_array()))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Schema-v48 relation derivations require explicit premise-occurrence arrays"));
+                    const auto rule_id = encoded_bundle.at("rule_id").get<std::uint16_t>();
+                    const auto rule_version = encoded_bundle.at("rule_version").get<std::uint16_t>();
+                    const auto encoded_premise_composition =
+                        encoded_bundle.at("premise_composition").get<std::uint8_t>();
+                    // Schema v47 interpreted producer support anchors as logical premises. Preserve its rule identity,
+                    // but downgrade that ungrounded composition claim to unknown when migrating the corrected model.
+                    const auto premise_composition = schema == 47U
+                        ? std::to_underlying(SemanticPremiseComposition::unknown)
+                        : encoded_premise_composition;
+                    const auto premises = schema >= 48U
+                        ? encoded_bundle.at("premises").get<std::vector<std::uint32_t>>()
+                        : std::vector<std::uint32_t>{};
+                    if ((rule_id == std::to_underlying(SemanticRelationRuleId::field_slot_type_compatibility) &&
+                         schema < 50U) ||
+                        (rule_id == std::to_underlying(SemanticRelationRuleId::field_slot_type_assignability) &&
+                         schema < 51U) ||
+                        rule_id >
+                            std::to_underlying(SemanticRelationRuleId::field_slot_type_assignability) ||
+                        encoded_premise_composition >
+                            std::to_underlying(SemanticPremiseComposition::all_of) ||
+                        premise_composition > std::to_underlying(SemanticPremiseComposition::all_of) ||
+                        (rule_id == std::to_underlying(SemanticRelationRuleId::unclassified) &&
+                         (rule_version != 0U || premise_composition !=
+                                                    std::to_underlying(SemanticPremiseComposition::unknown))) ||
+                        (rule_id != std::to_underlying(SemanticRelationRuleId::unclassified) && rule_version == 0U))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic relation derivation has an unknown rule or invalid contract version"));
                     support_bundles.push_back(SemanticRelationSupportBundle{
-                        encoded_bundle.get<std::vector<std::uint32_t>>()});
+                        encoded_bundle.at("occurrences").get<std::vector<std::uint32_t>>(),
+                        static_cast<SemanticRelationRuleId>(rule_id), rule_version,
+                        static_cast<SemanticPremiseComposition>(premise_composition), premises});
                 }
             }
             model.relations.push_back(SemanticRelationFact{
@@ -4573,11 +5815,14 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             if (!valid)
                 return std::unexpected(valid.error());
         }
+        model.object_groups.compact();
         // The public service rebuilds derived postings once, after it has migrated and refreshed model identity.
         return model;
-    } catch (const std::exception&) {
+    } catch (const std::exception& exception) {
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot is malformed or contains a value of the wrong type"));
+                                           std::format(
+                                               "Semantic snapshot is malformed or contains a value of the wrong type: {}",
+                                               exception.what())));
     }
 }
 
@@ -4586,16 +5831,20 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 /// @param cancellation Operation-local callback poller shared by both syntax passes and typed row conversion.
 /// @param metrics Output counters for bounded table staging and parser telemetry.
 /// @return Complete value-only semantic model with every dense handle checked after all batches are assembled.
-/// @errors Returns invalid_argument for malformed or inconsistent JSON, resource_unavailable for a row/depth budget,
+/// @errors Returns invalid_argument for malformed or inconsistent JSON/CBOR, resource_unavailable for a row/depth budget,
 ///         and cancelled when the caller stops either parser pass or any typed batch conversion.
 [[nodiscard]] Result<ProgramSemanticModel> decode_snapshot_tables_streaming(
-    std::string_view encoded_snapshot, SnapshotCodecCancellation& cancellation, SnapshotDecodeMetrics& metrics) {
-    constexpr std::size_t root_table_count{26U};
+    std::string_view encoded_snapshot, SnapshotCodecCancellation& cancellation, SnapshotDecodeMetrics& metrics,
+    Json::input_format_t input_format = Json::input_format_t::json,
+    std::optional<std::uint32_t> expected_container_schema = std::nullopt,
+    std::span<const std::string> container_table_names = {},
+    std::span<const std::string> compact_key_names = {}) {
+    constexpr std::size_t root_table_count{28U};
     constexpr std::size_t maximum_root_properties{root_table_count + snapshot_header_properties.size()};
     constexpr std::size_t maximum_row_estimate_bytes{64U * 1024U * 1024U};
     constexpr std::size_t maximum_batch_estimate_bytes{4U * 1024U * 1024U};
     constexpr std::size_t maximum_batch_rows{8192U};
-    constexpr int maximum_json_depth{512};
+    constexpr int maximum_snapshot_depth{512};
 
     const auto root_property_slot = [](std::string_view property) -> std::optional<std::size_t> {
         for (std::size_t index = 0U; index < root_table_count; ++index)
@@ -4611,18 +5860,18 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     };
     const auto budget_error = [] {
         return Error::make(DiagnosticCode::resource_unavailable,
-                           "Semantic snapshot contains a row that exceeds the bounded JSON decode budget",
+                           "Semantic snapshot contains a row that exceeds the bounded decode budget",
                            "Split oversized semantic fact rows at the producer or use a compact table-oriented snapshot format.");
     };
     const auto depth_error = [] {
         return Error::make(DiagnosticCode::resource_unavailable,
-                           "Semantic snapshot exceeds the maximum supported JSON nesting depth",
+                           "Semantic snapshot exceeds the maximum supported nesting depth",
                            "Rebuild the snapshot with bounded nested fact vectors and retry decoding.");
     };
 
-    // The header pass validates the complete JSON syntax while discarding each row's nested payload as it is read.
+    // The header pass validates complete document syntax while discarding each row's nested payload as it is read.
     // It retains only the small root metadata and empty array containers needed to seed independent row batches.
-    cancellation.set_stage("json_header_scan");
+    cancellation.set_stage(input_format == Json::input_format_t::json ? "json_header_scan" : "cbor_header_scan");
     std::string current_root_property;
     std::string current_nested_property;
     std::optional<std::size_t> active_table;
@@ -4639,7 +5888,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 
     Json::parser_callback_t header_callback = [&](int depth, Json::parse_event_t event, Json& parsed) {
         cancellation.observe_parser_event();
-        if (depth > maximum_json_depth)
+        if (depth > maximum_snapshot_depth)
             throw SnapshotDecodeBudgetAbort{depth_error()};
         if (event == Json::parse_event_t::key && depth == 1) {
             current_root_property = parsed.get<std::string>();
@@ -4731,6 +5980,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                 active_table = *table;
                 active_array_depth = depth;
                 ++metrics.tables_seen;
+                metrics.root_table_names.push_back(current_root_property);
                 return true;
             }
             if (known_snapshot_root_property(current_root_property))
@@ -4790,26 +6040,44 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         return true;
     };
 
-    Json header_root = Json::parse(encoded_snapshot.begin(), encoded_snapshot.end(), header_callback, true, false);
+    Json header_root = parse_callback_document(encoded_snapshot, header_callback, input_format);
     if (duplicate_known_property)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot contains a duplicate schema property"));
     if (unexpected_known_property_type)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot contains a schema property with the wrong JSON type"));
+                                           "Semantic snapshot contains a schema property with the wrong value type"));
     if (!header_root.is_object())
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot root must be a JSON object"));
+                                           "Semantic snapshot root must be an object"));
+    if (expected_container_schema) {
+        const auto schema = header_root.find("schema");
+        if (schema == header_root.end() || !schema->is_number_unsigned() ||
+            schema->get<std::uint32_t>() != *expected_container_schema)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Compact snapshot manifest schema does not match its encoded semantic model"));
+        auto observed_tables = metrics.root_table_names;
+        auto manifest_tables = std::vector<std::string>{container_table_names.begin(), container_table_names.end()};
+        std::ranges::sort(observed_tables);
+        std::ranges::sort(manifest_tables);
+        if (observed_tables != manifest_tables)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Compact snapshot table directory does not match its encoded root arrays"));
+    }
 
     cancellation.set_stage("model_reconstruction");
     auto base_model = decode_model_value(header_root, cancellation, false);
     if (!base_model)
         return std::unexpected(base_model.error());
     ProgramSemanticModel model = std::move(*base_model);
+    SemanticRowTable<std::array<std::uint32_t, 2U>> legacy_occurrence_memberships;
+    SemanticRowTable<SemanticOccurrence> pre_identity_legacy_occurrences;
 
     // The second pass materializes one row at a time, converts bounded batches with the existing schema decoder,
     // then drops their JSON DOM before advancing to the next batch.
-    cancellation.set_stage("json_table_stream");
+    cancellation.set_stage(input_format == Json::input_format_t::json ? "json_table_stream" : "cbor_table_stream");
     current_root_property.clear();
     current_nested_property.clear();
     active_table.reset();
@@ -4821,19 +6089,39 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     Json batch_rows = Json::array();
     std::size_t batch_estimate{};
     std::uint64_t active_table_batches{};
+    bool legacy_occurrence_table_present{};
 
     auto flush_batch = [&](std::size_t table) -> bool {
         if (batch_rows.empty() || row_decode_error)
             return !row_decode_error.has_value();
         cancellation.set_stage("model_reconstruction");
         const auto batch_row_count = batch_rows.size();
+        if (input_format == Json::input_format_t::cbor) {
+            for (auto& row : batch_rows) {
+                if (expand_compact_map_keys(row, compact_key_names, 0U,
+                                            static_cast<std::size_t>(maximum_snapshot_depth)))
+                    continue;
+                row_decode_error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Compact semantic snapshot contains an invalid or duplicate row map-key token");
+                batch_rows = Json::array();
+                batch_estimate = 0U;
+                return false;
+            }
+        }
         Json batch_root = header_root;
         const auto& [root_property, nested_property] = snapshot_table_paths[table];
         if (nested_property.empty())
             batch_root[std::string{root_property}] = std::move(batch_rows);
         else
             batch_root[std::string{root_property}][std::string{nested_property}] = std::move(batch_rows);
-        auto decoded = decode_model_value(batch_root, cancellation, false);
+        SemanticRowTable<std::array<std::uint32_t, 2U>> batch_occurrence_memberships;
+        SemanticRowTable<SemanticOccurrence> batch_legacy_occurrences;
+        const auto schema = header_root.value("schema", 0U);
+        auto decoded = decode_model_value(
+            batch_root, cancellation, false,
+            table == 3U && schema >= 20U && schema < 49U ? &batch_occurrence_memberships : nullptr,
+            table == 3U && schema < 20U ? &batch_legacy_occurrences : nullptr);
         if (!decoded) {
             row_decode_error = decoded.error();
             batch_rows = Json::array();
@@ -4841,6 +6129,12 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
             return false;
         }
         append_decoded_snapshot_table(model, *decoded, table);
+        if (table == 3U) {
+            if (schema >= 20U && schema < 49U)
+                legacy_occurrence_memberships.append_from(batch_occurrence_memberships);
+            else if (schema < 20U)
+                pre_identity_legacy_occurrences.append_from(batch_legacy_occurrences);
+        }
         ++metrics.batches_decoded;
         ++active_table_batches;
         metrics.rows_decoded += static_cast<std::uint64_t>(batch_row_count);
@@ -4854,7 +6148,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 
     Json::parser_callback_t table_callback = [&](int depth, Json::parse_event_t event, Json& parsed) {
         cancellation.observe_parser_event();
-        if (depth > maximum_json_depth)
+        if (depth > maximum_snapshot_depth)
             throw SnapshotDecodeBudgetAbort{depth_error()};
         if (event == Json::parse_event_t::key && depth == 1) {
             current_root_property = parsed.get<std::string>();
@@ -4944,6 +6238,7 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
 
         if (event == Json::parse_event_t::array_start && depth == 1) {
             if (const auto table = snapshot_table_index(current_root_property, "", 1)) {
+                legacy_occurrence_table_present = legacy_occurrence_table_present || *table == 3U;
                 active_table = *table;
                 active_array_depth = depth;
                 active_table_batches = 0U;
@@ -4970,13 +6265,47 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         return true;
     };
 
-    static_cast<void>(Json::parse(encoded_snapshot.begin(), encoded_snapshot.end(), table_callback, true, false));
+    static_cast<void>(parse_callback_document(encoded_snapshot, table_callback, input_format));
     if (row_decode_error)
         return std::unexpected(*row_decode_error);
+    const auto schema = header_root.value("schema", 0U);
+    if (schema < 20U) {
+        for (const auto& occurrence : cancellable_rows(pre_identity_legacy_occurrences, cancellation))
+            model.occurrences.push_back(occurrence);
+        model.occurrences.sort();
+    } else if (schema < 49U && legacy_occurrence_table_present) {
+        if (legacy_occurrence_memberships.size() != model.occurrences.size())
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Legacy occurrence memberships and canonical node rows have different counts"));
+    } else if (!legacy_occurrence_memberships.empty() || !pre_identity_legacy_occurrences.empty()) {
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Schema-v49 snapshots must not contain a duplicate legacy occurrence table"));
+    }
+    if (!model.occurrences.rebuild_occurrence_index())
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Decoded semantic node rows do not form a dense occurrence directory"));
+    if (schema >= 20U && schema < 49U && legacy_occurrence_table_present) {
+        for (std::size_t ordinal = 0U; ordinal < legacy_occurrence_memberships.size(); ++ordinal) {
+            const auto identity = model.occurrences[ordinal];
+            if (identity.occurrence_index != ordinal)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Legacy node identity rows contain a duplicate or invalid occurrence ordinal"));
+            const auto membership = legacy_occurrence_memberships[ordinal];
+            model.occurrences.modify(ordinal, [&](SemanticOccurrence& occurrence) {
+                occurrence.exact_value_group = membership[0U];
+                occurrence.semantic_domain = membership[1U];
+            });
+        }
+    }
     cancellation.set_stage("model_validation");
     auto valid = validate_model_handles(model, cancellation);
     if (!valid)
         return std::unexpected(valid.error());
+    model.object_groups.compact();
     return model;
 }
 
@@ -5027,10 +6356,10 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         cancellation.set_stage("json_output");
         cancellation.checkpoint();
         std::string encoded;
-        snapshot_detail::CancellableJsonOutputBuffer buffer{encoded, cancellation, maximum_snapshot_bytes};
+        snapshot_detail::CancellableSnapshotOutputBuffer buffer{encoded, cancellation, maximum_snapshot_bytes};
         std::ostream output{&buffer};
         output.exceptions(std::ios::badbit | std::ios::failbit);
-        snapshot_detail::StreamingJsonObjectWriter writer{output, buffer};
+        snapshot_detail::StreamingJsonObjectWriter writer{output, buffer, encoded};
         try {
             // Each table row is serialized immediately, so completed table DOMs never accumulate beside the model.
             writer.begin();
@@ -5069,6 +6398,8 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                   telemetry::Field{"largest_table_payload_bytes",
                                                    static_cast<std::int64_t>(writer.largest_table_payload_bytes())}});
         return encoded;
+    } catch (const snapshot_detail::SnapshotRowReadFailure& row_failure) {
+        return fail(row_failure.error, "implicit_entry_ports_read_failure");
     } catch (const snapshot_detail::SnapshotCodecAbort&) {
         return fail(cancellation.abort_error(), cancellation.stage());
     } catch (const std::exception&) {
@@ -5078,8 +6409,220 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     }
 }
 
+/// Serializes a semantic model into a versioned CBOR table container for durable compact storage.
+/// @param model Model whose dense tables and source provenance are being persisted.
+/// @param is_cancelled Optional nonblocking cancellation probe polled during validation, row traversal, and output.
+/// @return Binary bytes with a fixed manifest and checksummed top-level table ranges.
+/// @errors Returns cancelled, invalid_argument for invalid model facts/UTF-8, or resource_unavailable for limits.
+[[nodiscard]] Result<std::string> encode_compact_semantic_snapshot(
+    const ProgramSemanticModel& model, const std::function<bool()>& is_cancelled = {}) {
+    telemetry::Span span{"class_recovery.snapshot_codec.encode_compact", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
+    constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
+    span.attribute("class_recovery.snapshot_codec.snapshot_format", std::string_view{"compact_cbor_tables"});
+    span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
+    snapshot_detail::SnapshotCodecCancellation cancellation{is_cancelled};
+    const auto record_progress = [&] {
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
+                       static_cast<std::int64_t>(cancellation.probe_calls()));
+        span.attribute("class_recovery.snapshot_codec.rows_visited",
+                       static_cast<std::int64_t>(cancellation.row_count()));
+        span.attribute("class_recovery.snapshot_codec.last_stage", cancellation.stage());
+    };
+    const auto fail = [&](const Error& error, std::string_view stage) -> Result<std::string> {
+        record_progress();
+        span.fail(error, stage);
+        telemetry::log_diagnostic(error.code == DiagnosticCode::cancelled ? telemetry::Severity::info
+                                                                          : telemetry::Severity::warning,
+                                  "class_recovery", "snapshot_codec_encode_compact", error);
+        return std::unexpected(error);
+    };
+    try {
+        cancellation.set_stage("preflight");
+        cancellation.checkpoint();
+        if (model.program_identity.empty() || model.model_id.empty() || model.rule_set_version.empty())
+            return fail(Error::make(DiagnosticCode::invalid_argument,
+                                    "Semantic snapshot requires stable model, program, and rule-set identities"),
+                        "invalid_identity");
+        if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
+            return fail(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic snapshot memory-state epoch must identify the exact immutable model generation"),
+                        "invalid_memory_epoch");
+        auto valid = snapshot_detail::validate_model_handles(model, cancellation);
+        if (!valid)
+            return fail(valid.error(), "model_validation");
+
+        cancellation.set_stage("compact_binary_output");
+        cancellation.checkpoint();
+        std::string encoded;
+        snapshot_detail::CancellableSnapshotOutputBuffer buffer{encoded, cancellation, maximum_snapshot_bytes};
+        std::ostream output{&buffer};
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        snapshot_detail::StreamingCompactSnapshotWriter writer{output, buffer};
+        try {
+            writer.begin();
+            snapshot_detail::encode_model_value(model, cancellation, writer);
+            writer.finish();
+            output.flush();
+        } catch (const std::ios_base::failure&) {
+            if (buffer.exceeded_limit())
+                return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                        "Compact semantic snapshot exceeds the configured serialization limit"),
+                            "snapshot_size_limit");
+            if (cancellation.aborted())
+                throw snapshot_detail::SnapshotCodecAbort{};
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Compact semantic snapshot output could not be completed"),
+                        "compact_output_failure");
+        }
+        cancellation.set_stage("serialization_complete");
+        cancellation.checkpoint();
+        span.attribute("class_recovery.snapshot_codec.snapshot_bytes", static_cast<std::int64_t>(encoded.size()));
+        span.attribute("class_recovery.snapshot_codec.streamed_tables",
+                       static_cast<std::int64_t>(writer.table_count()));
+        span.attribute("class_recovery.snapshot_codec.streamed_rows",
+                       static_cast<std::int64_t>(writer.array_row_count()));
+        span.attribute("class_recovery.snapshot_codec.largest_table_payload_bytes",
+                       static_cast<std::int64_t>(writer.largest_table_payload_bytes()));
+        span.attribute("class_recovery.snapshot_codec.compact_key_dictionary_entries",
+                       static_cast<std::int64_t>(writer.compact_key_dictionary_entries()));
+        record_progress();
+        span.result("ok");
+        telemetry::log(telemetry::Severity::debug, "class_recovery",
+                       "Encoded compact semantic snapshot with checksummed table sections",
+                       std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded.size())},
+                                  telemetry::Field{"snapshot_format", std::string{"compact_cbor_tables"}},
+                                  telemetry::Field{"streamed_tables",
+                                                   static_cast<std::int64_t>(writer.table_count())},
+                                  telemetry::Field{"streamed_rows",
+                                                   static_cast<std::int64_t>(writer.array_row_count())},
+                                  telemetry::Field{"compact_key_dictionary_entries",
+                                                   static_cast<std::int64_t>(
+                                                       writer.compact_key_dictionary_entries())}});
+        return encoded;
+    } catch (const snapshot_detail::SnapshotRowReadFailure& row_failure) {
+        return fail(row_failure.error, "implicit_entry_ports_read_failure");
+    } catch (const snapshot_detail::SnapshotCodecAbort&) {
+        return fail(cancellation.abort_error(), cancellation.stage());
+    } catch (const std::exception&) {
+        return fail(Error::make(DiagnosticCode::invalid_argument,
+                                "Semantic model cannot be serialized as a valid compact snapshot"),
+                    "compact_serialization_failure");
+    }
+}
+
+/// Serializes a compact semantic snapshot directly into a bounded store-owned sink.
+/// @param model Model whose stable identities and cross-table indexes are persisted.
+/// @param sink Append-only output with bounded header patch support supplied by the snapshot store.
+/// @param is_cancelled Optional nonblocking probe polled during validation, row traversal, and buffered writes.
+/// @return Success after the complete CBOR container has been emitted and its fixed header finalized.
+/// @errors Returns cancelled, invalid_argument for malformed model facts/UTF-8, or resource_unavailable for limits/I/O.
+[[nodiscard]] Result<void> encode_compact_semantic_snapshot_to(
+    const ProgramSemanticModel& model, ISemanticSnapshotOutput& sink,
+    const std::function<bool()>& is_cancelled = {}) {
+    telemetry::Span span{"class_recovery.snapshot_codec.encode_compact_stream", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
+    constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
+    span.attribute("class_recovery.snapshot_codec.snapshot_format", std::string_view{"compact_cbor_tables"});
+    span.attribute("class_recovery.snapshot_codec.output_mode", std::string_view{"store_sink"});
+    span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
+    snapshot_detail::SnapshotCodecCancellation cancellation{is_cancelled};
+    const auto record_progress = [&] {
+        span.attribute("class_recovery.snapshot_codec.cancellation_probe_calls",
+                       static_cast<std::int64_t>(cancellation.probe_calls()));
+        span.attribute("class_recovery.snapshot_codec.rows_visited",
+                       static_cast<std::int64_t>(cancellation.row_count()));
+        span.attribute("class_recovery.snapshot_codec.last_stage", cancellation.stage());
+    };
+    const auto fail = [&](const Error& error, std::string_view stage) -> Result<void> {
+        record_progress();
+        span.fail(error, stage);
+        telemetry::log_diagnostic(error.code == DiagnosticCode::cancelled ? telemetry::Severity::info
+                                                                          : telemetry::Severity::warning,
+                                  "class_recovery", "snapshot_codec_encode_compact_stream", error);
+        return std::unexpected(error);
+    };
+    try {
+        cancellation.set_stage("preflight");
+        cancellation.checkpoint();
+        if (model.program_identity.empty() || model.model_id.empty() || model.rule_set_version.empty())
+            return fail(Error::make(DiagnosticCode::invalid_argument,
+                                    "Semantic snapshot requires stable model, program, and rule-set identities"),
+                        "invalid_identity");
+        if (model.memory_state_epoch_identity != semantic_memory_state_epoch_identity(model.model_id))
+            return fail(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic snapshot memory-state epoch must identify the exact immutable model generation"),
+                        "invalid_memory_epoch");
+        auto valid = snapshot_detail::validate_model_handles(model, cancellation);
+        if (!valid)
+            return fail(valid.error(), "model_validation");
+
+        cancellation.set_stage("compact_stream_output");
+        cancellation.checkpoint();
+        snapshot_detail::CancellableSnapshotSinkBuffer buffer{sink, cancellation, maximum_snapshot_bytes};
+        std::ostream output{&buffer};
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        snapshot_detail::StreamingCompactSnapshotWriter writer{output, buffer};
+        try {
+            writer.begin();
+            snapshot_detail::encode_model_value(model, cancellation, writer);
+            writer.finish();
+            output.flush();
+        } catch (const std::ios_base::failure&) {
+            if (buffer.exceeded_limit())
+                return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                        "Compact semantic snapshot exceeds the configured serialization limit"),
+                            "snapshot_size_limit");
+            if (cancellation.aborted())
+                throw snapshot_detail::SnapshotCodecAbort{};
+            if (buffer.output_error())
+                return fail(*buffer.output_error(), "sink_write_failure");
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Compact semantic snapshot output could not be completed"),
+                        "compact_output_failure");
+        }
+        cancellation.set_stage("serialization_complete");
+        cancellation.checkpoint();
+        const auto encoded_bytes = buffer.bytes_appended();
+        if (sink.bytes_written() != encoded_bytes || encoded_bytes == 0U)
+            return fail(Error::make(DiagnosticCode::resource_unavailable,
+                                    "Compact semantic snapshot sink reported an inconsistent output length"),
+                        "sink_length_mismatch");
+        span.attribute("class_recovery.snapshot_codec.snapshot_bytes", static_cast<std::int64_t>(encoded_bytes));
+        span.attribute("class_recovery.snapshot_codec.streamed_tables",
+                       static_cast<std::int64_t>(writer.table_count()));
+        span.attribute("class_recovery.snapshot_codec.streamed_rows",
+                       static_cast<std::int64_t>(writer.array_row_count()));
+        span.attribute("class_recovery.snapshot_codec.largest_table_payload_bytes",
+                       static_cast<std::int64_t>(writer.largest_table_payload_bytes()));
+        span.attribute("class_recovery.snapshot_codec.compact_key_dictionary_entries",
+                       static_cast<std::int64_t>(writer.compact_key_dictionary_entries()));
+        record_progress();
+        span.result("ok");
+        telemetry::log(telemetry::Severity::debug, "class_recovery",
+                       "Streamed compact semantic snapshot into the bounded store sink",
+                       std::array{telemetry::Field{"snapshot_bytes", static_cast<std::int64_t>(encoded_bytes)},
+                                  telemetry::Field{"snapshot_format", std::string{"compact_cbor_tables"}},
+                                  telemetry::Field{"streamed_tables",
+                                                   static_cast<std::int64_t>(writer.table_count())},
+                                  telemetry::Field{"streamed_rows",
+                                                   static_cast<std::int64_t>(writer.array_row_count())}});
+        return {};
+    } catch (const snapshot_detail::SnapshotRowReadFailure& row_failure) {
+        return fail(row_failure.error, "implicit_entry_ports_read_failure");
+    } catch (const snapshot_detail::SnapshotCodecAbort&) {
+        return fail(cancellation.abort_error(), cancellation.stage());
+    } catch (const std::exception&) {
+        return fail(Error::make(DiagnosticCode::invalid_argument,
+                                "Semantic model cannot be serialized as a valid compact snapshot"),
+                    "compact_serialization_failure");
+    }
+}
+
 /// Deserializes one supported semantic-model schema and validates every dense query handle.
-/// @param encoded_snapshot Versioned JSON bytes emitted by encode_semantic_snapshot.
+/// @param encoded_snapshot Versioned JSON bytes or a compact CBOR table container emitted by this codec.
 /// @param is_cancelled Optional nonblocking callback polled before parsing and at bounded parser and model rows.
 /// @return Immutable-by-convention model value with all table references checked.
 /// @errors Returns cancelled for a requested stop, invalid_argument for malformed content or a throwing callback,
@@ -5091,6 +6634,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
     constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
     span.attribute("class_recovery.snapshot_codec.cancellation_probe_present", static_cast<bool>(is_cancelled));
     span.attribute("class_recovery.snapshot_codec.snapshot_bytes", static_cast<std::int64_t>(encoded_snapshot.size()));
+    span.attribute("class_recovery.snapshot_codec.snapshot_format",
+                   encoded_snapshot.starts_with(snapshot_detail::compact_snapshot_magic)
+                       ? std::string_view{"compact_cbor_tables"} : std::string_view{"json"});
     snapshot_detail::SnapshotCodecCancellation cancellation{is_cancelled};
     snapshot_detail::SnapshotDecodeMetrics decode_metrics;
     const auto bounded_integer_attribute = [](std::size_t value) {
@@ -5140,10 +6686,28 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
                                     "Semantic snapshot is empty or exceeds the decoding size limit"),
                         "snapshot_size_limit");
 
-        cancellation.set_stage("json_header_scan");
+        std::string_view document = encoded_snapshot;
+        snapshot_detail::Json::input_format_t input_format{snapshot_detail::Json::input_format_t::json};
+        std::optional<snapshot_detail::CompactSnapshotView> compact_container;
+        if (encoded_snapshot.starts_with(snapshot_detail::compact_snapshot_magic)) {
+            cancellation.set_stage("compact_manifest_validation");
+            auto validated_container = snapshot_detail::validate_compact_snapshot(encoded_snapshot);
+            if (!validated_container)
+                return fail(validated_container.error(), cancellation.stage());
+            compact_container = std::move(*validated_container);
+            document = compact_container->payload;
+            input_format = snapshot_detail::Json::input_format_t::cbor;
+        }
+        cancellation.set_stage(input_format == snapshot_detail::Json::input_format_t::json ? "json_header_scan"
+                                                                                          : "cbor_header_scan");
         cancellation.checkpoint();
-        auto model = snapshot_detail::decode_snapshot_tables_streaming(encoded_snapshot, cancellation,
-                                                                        decode_metrics);
+        const auto model = snapshot_detail::decode_snapshot_tables_streaming(
+            document, cancellation, decode_metrics, input_format,
+            compact_container ? std::optional<std::uint32_t>{compact_container->schema_version} : std::nullopt,
+            compact_container ? std::span<const std::string>{compact_container->table_names}
+                              : std::span<const std::string>{},
+            compact_container ? std::span<const std::string>{compact_container->compact_key_names}
+                              : std::span<const std::string>{});
         if (!model)
             return fail(model.error(), cancellation.stage());
         cancellation.set_stage("decode_complete");
@@ -5177,8 +6741,9 @@ void append_decoded_snapshot_table(ProgramSemanticModel& destination, ProgramSem
         return fail(abort.error, cancellation.stage());
     } catch (const std::exception&) {
         return fail(Error::make(DiagnosticCode::invalid_argument,
-                                "Semantic snapshot JSON is malformed or exceeds safe parsing limits"),
-                    "json_parse_or_decode_failure");
+                                "Semantic snapshot is malformed or exceeds safe parsing limits"),
+                    encoded_snapshot.starts_with(snapshot_detail::compact_snapshot_magic)
+                        ? "cbor_parse_or_decode_failure" : "json_parse_or_decode_failure");
     }
 }
 

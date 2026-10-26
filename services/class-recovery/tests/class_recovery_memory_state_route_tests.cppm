@@ -42,7 +42,13 @@ TEST(ProgramSemanticModelRelationSupportStorage, PreservesProducerGroupsAndUnkno
     source_fact.source_bits = SemanticBitRange{0U, 32U};
     source_fact.destination_bits = SemanticBitRange{0U, 32U};
     source_fact.support_occurrences = {10U, 11U, 12U};
-    source_fact.support_bundles = {{.occurrences = {10U, 12U}}, {.occurrences = {11U, 12U}}};
+    source_fact.support_bundles = {
+        {.occurrences = {10U, 12U}, .rule_id = SemanticRelationRuleId::local_exact_transfer,
+         .rule_version = 1U, .premise_composition = SemanticPremiseComposition::all_of,
+         .premise_occurrences = {3U, 10U}},
+        {.occurrences = {11U, 12U}, .rule_id = SemanticRelationRuleId::memory_reaching_definition,
+         .rule_version = 1U, .premise_composition = SemanticPremiseComposition::all_of,
+         .premise_occurrences = {4U, 11U}}};
 
     SemanticRelationFactTable source;
     source.push_back(source_fact);
@@ -52,6 +58,14 @@ TEST(ProgramSemanticModelRelationSupportStorage, PreservesProducerGroupsAndUnkno
     ASSERT_EQ(source.view(0U).support_bundle_rows.size(), 2U);
     EXPECT_TRUE(std::ranges::equal(source.view(0U).support_bundle(0U), std::vector<std::uint32_t>{10U, 12U}));
     EXPECT_TRUE(std::ranges::equal(source.view(0U).support_bundle(1U), std::vector<std::uint32_t>{11U, 12U}));
+    EXPECT_EQ(source.view(0U).support_bundle_rule_id(0U), SemanticRelationRuleId::local_exact_transfer);
+    EXPECT_EQ(source.view(0U).support_bundle_rule_version(0U), 1U);
+    EXPECT_EQ(source.view(0U).support_bundle_premise_composition(0U), SemanticPremiseComposition::all_of);
+    EXPECT_TRUE(std::ranges::equal(source.view(0U).support_bundle_premises(0U),
+                                   std::vector<std::uint32_t>{3U, 10U}));
+    EXPECT_EQ(source.view(0U).support_bundle_rule_id(1U), SemanticRelationRuleId::memory_reaching_definition);
+    EXPECT_TRUE(std::ranges::equal(source.view(0U).support_bundle_premises(1U),
+                                   std::vector<std::uint32_t>{4U, 11U}));
 
     const auto source_generation = source;
     SemanticRelationFactTable assembled;
@@ -68,6 +82,12 @@ TEST(ProgramSemanticModelRelationSupportStorage, PreservesProducerGroupsAndUnkno
     ASSERT_EQ(rebased_view.support_bundle_rows.size(), 2U);
     EXPECT_TRUE(std::ranges::equal(rebased_view.support_bundle(0U), std::vector<std::uint32_t>{10U, 12U}));
     EXPECT_TRUE(std::ranges::equal(rebased_view.support_bundle(1U), std::vector<std::uint32_t>{11U, 12U}));
+    EXPECT_EQ(rebased_view.support_bundle_rule_id(0U), SemanticRelationRuleId::local_exact_transfer);
+    EXPECT_EQ(rebased_view.support_bundle_rule_id(1U), SemanticRelationRuleId::memory_reaching_definition);
+    EXPECT_TRUE(std::ranges::equal(rebased_view.support_bundle_premises(0U),
+                                   std::vector<std::uint32_t>{3U, 10U}));
+    EXPECT_TRUE(std::ranges::equal(rebased_view.support_bundle_premises(1U),
+                                   std::vector<std::uint32_t>{4U, 11U}));
     EXPECT_EQ(rebased_view.to_value().support_bundles, source_fact.support_bundles);
     EXPECT_EQ(source_generation.get(0U).support_bundles, source_fact.support_bundles)
         << "The immutable source generation keeps its arena ranges after the assembled table rebases them.";
@@ -307,6 +327,29 @@ TEST(ProgramSemanticModelContextStorage, PreservesTypedGuardAndCallerRangesAcros
     if (occurrence == model.occurrences.end())
         return std::nullopt;
     return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+}
+
+/// Formats compact memory-state coordinates for failures in route-projection tests.
+/// @param model Published model whose current-memory rows are under inspection.
+/// @return One short line per fact, including its access occurrence and route count.
+[[nodiscard]] std::string describe_memory_state_facts(const ProgramSemanticModel& model) {
+    std::string description = std::format(
+        "memory-state fact count: {}; field observations: {}; object groups: {}; frontiers: {}; flow queries: {}; complete: {}",
+        model.memory_state_facts.size(), model.fields.size(), model.object_groups.size(), model.frontiers.size(),
+        model.statistics.value_flow_queries, model.complete);
+    for (std::size_t index = 0U; index < model.memory_state_facts.size(); ++index) {
+        const auto fact = model.memory_state_facts.get(index);
+        description += std::format("\n  fact #{} access occurrence={} owner=G{} range=+0x{:x}/{}B context=C{} alternatives={} complete={}",
+                                   index, fact.access_operation_occurrence, fact.owner_group,
+                                   fact.byte_offset, fact.access_width_bytes, fact.context_id,
+                                   fact.alternatives.size(), fact.complete);
+    }
+    const auto reported_frontiers = std::min<std::size_t>(model.frontiers.size(), 8U);
+    for (std::size_t index = 0U; index < reported_frontiers; ++index)
+        description += std::format("\n  frontier: {}", model.frontiers.get(index).reason);
+    if (model.frontiers.size() > reported_frontiers)
+        description += std::format("\n  ... {} additional frontiers", model.frontiers.size() - reported_frontiers);
+    return description;
 }
 
 /// Builds a caller-seeded dword and a callee whose two CFG arms overwrite different single bytes.
@@ -938,7 +981,8 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
         [&](const SemanticMemoryStateFact& fact) {
             return fact.access_operation_occurrence == *payload_occurrence;
         });
-    ASSERT_NE(state_fact, model.memory_state_facts.end());
+    ASSERT_NE(state_fact, model.memory_state_facts.end())
+        << describe_memory_state_facts(model);
     const auto writer_store_occurrence = find_model_occurrence(
         model, writer.function.key, SemanticNodeKind::operation, writer_store->id);
     ASSERT_TRUE(writer_store_occurrence);
@@ -990,8 +1034,13 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                 return false;
             const auto& destination = model.occurrences[relation.destination_occurrence];
             const auto value = std::ranges::find(relay_graph->values, destination.local_id, &GlobalDfgValue::id);
-            return value != relay_graph->values.end() && value->storage &&
-                   *value->storage == *outer_route.callee_memory_base && relation.source_bits &&
+            std::optional<StorageLocation> destination_storage;
+            if (value != relay_graph->values.end())
+                destination_storage = value->storage;
+            else if (destination.kind == SemanticNodeKind::implicit_entry_port)
+                destination_storage = semantic_implicit_entry_port_storage(model, relation.destination_occurrence);
+            return destination_storage && *destination_storage == *outer_route.callee_memory_base &&
+                   relation.source_bits &&
                    relation.destination_bits && relation.source_bits->begin_bit == 0U &&
                    relation.destination_bits->begin_bit == 0U && relation.source_bits->end_bit == 64U &&
                    relation.destination_bits->end_bit == 64U;
@@ -1238,7 +1287,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
     ASSERT_NE(call_site_strategy, memory_state_span->attributes.end());
     const auto* call_site_strategy_value = std::get_if<std::string>(&call_site_strategy->value);
     ASSERT_NE(call_site_strategy_value, nullptr);
-    EXPECT_EQ(*call_site_strategy_value, "stable_sorted_borrowed_string_views");
+    EXPECT_EQ(*call_site_strategy_value, "occurrence_tiebroken_sorted_borrowed_string_views");
     const auto call_site_released = std::ranges::find(
         memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.released_after_use",
         &telemetry::Field::key);
@@ -1272,7 +1321,7 @@ TEST(ClassRecoveryMemoryStateIntegration, KeepsSiblingCallRoutesToSharedStoreDis
                callsite_strategy != log.fields.end() &&
                std::get_if<std::string>(&callsite_strategy->value) != nullptr &&
                *std::get_if<std::string>(&callsite_strategy->value) ==
-                   "stable_sorted_borrowed_string_views" &&
+                   "occurrence_tiebroken_sorted_borrowed_string_views" &&
                callsite_rows != log.fields.end() && std::get_if<std::int64_t>(&callsite_rows->value) != nullptr &&
                *std::get_if<std::int64_t>(&callsite_rows->value) == *call_site_index_rows &&
                callsite_release != log.fields.end() && std::get_if<bool>(&callsite_release->value) != nullptr &&
@@ -1361,7 +1410,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
         [&](const SemanticMemoryStateFact& fact) {
             return fact.access_operation_occurrence == *load_occurrence;
         });
-    ASSERT_NE(state_fact, model.memory_state_facts.end());
+    ASSERT_NE(state_fact, model.memory_state_facts.end()) << describe_memory_state_facts(model);
     ASSERT_TRUE(state_fact->complete);
     ASSERT_EQ(state_fact->strength, SemanticEvidenceStrength::must);
     ASSERT_EQ(state_fact->alternatives.size(), 1U);
@@ -1414,7 +1463,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->memory_state_facts, model.memory_state_facts)
@@ -1700,7 +1749,7 @@ TEST(ClassRecoveryMemoryStateIntegration, ComposesNestedCalleeStoreFragmentsAcro
     ASSERT_NE(callsite_strategy, memory_state_span->attributes.end());
     const auto* callsite_strategy_value = std::get_if<std::string>(&callsite_strategy->value);
     ASSERT_NE(callsite_strategy_value, nullptr);
-    EXPECT_EQ(*callsite_strategy_value, "stable_sorted_borrowed_string_views");
+    EXPECT_EQ(*callsite_strategy_value, "occurrence_tiebroken_sorted_borrowed_string_views");
     const auto callsite_released = std::ranges::find(
         memory_state_span->attributes, "class_recovery.memory_state.call_site_lookup.released_after_use",
         &telemetry::Field::key);
@@ -4027,17 +4076,17 @@ TEST(ClassRecoveryMemoryStateIntegration, ExternalMemoryNoWriteContractPreserves
     const auto open_encoded = service->encode_snapshot(**open_model_result);
     ASSERT_TRUE(open_encoded) << open_encoded.error().message;
     auto schema_44 = *open_encoded;
-    const auto schema_marker = schema_44.find("\"schema\":46");
+    const auto schema_marker = schema_44.find("\"schema\":53");
     const auto empty_contracts = schema_44.find(",\"external_memory_no_write_contracts\":[]");
     ASSERT_NE(schema_marker, std::string::npos);
     ASSERT_NE(empty_contracts, std::string::npos);
-    schema_44.replace(schema_marker, std::string_view{"\"schema\":46"}.size(), "\"schema\":44");
+    schema_44.replace(schema_marker, std::string_view{"\"schema\":53"}.size(), "\"schema\":44");
     schema_44.erase(empty_contracts, std::string_view{",\"external_memory_no_write_contracts\":[]"}.size());
     const auto migrated = service->decode_snapshot(schema_44);
     ASSERT_TRUE(migrated) << migrated.error().message;
     EXPECT_TRUE((*migrated)->external_memory_no_write_contracts.empty());
     EXPECT_NE((*migrated)->model_id, (*open_model_result)->model_id);
-    EXPECT_TRUE((*migrated)->model_id.starts_with("psm-model-sha256-v20-"));
+    EXPECT_TRUE((*migrated)->model_id.starts_with("psm-model-sha256-v24-"));
     EXPECT_EQ((*migrated)->memory_state_epoch_identity,
               semantic_memory_state_epoch_identity((*migrated)->model_id));
 

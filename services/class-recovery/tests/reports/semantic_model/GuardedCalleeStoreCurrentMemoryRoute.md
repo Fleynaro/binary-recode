@@ -7,16 +7,17 @@ A caller reads its discriminator, invokes a writer on the matching CFG branch, a
 | Item | Value |
 |---|---|
 | Program identity | `guarded-callee-current-memory-state-v1` |
-| Model identity | `psm-model-sha256-v21-71b700318c61c4c6f33edcc143eb05b29ab1a27df8472115d563ae8c4f46ad25` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-18212013f9b7fd9fd196176ba5b69fb99e46d17599238df1c08d8a1bf2023cb4` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 16 / 24 |
+| Symbolic implicit-entry ports | 1 |
 | Memory accesses / transparent queries | 3 / 3 |
 | Current memory-state facts | 1 |
-| Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 27 / 3 / 27 / 2 |
+| Call input / return queries | 2 / 1 |
+| Relations / fields / type uses / frontiers | 37 / 5 / 41 / 2 |
 | Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -200,8 +201,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 4 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G0 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `value:v4[unique:8505608:4] == const:1:4` | may | prior row #3 / original machine field #2 / source guard context C2 `true` via call O7 / actual O2 / delta 0 |
 | G1 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | machine observation |
 | G2 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G7 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #2 / original machine field #2 / source guard context C2 `true` via call O1 / actual O9223372036854775848 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -209,9 +212,9 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x4/4B / R / integer | F0 |
+| S0 | G0 | 1 | yes | +0x4/4B / RW / integer | F0, F4 |
 | S1 | G1 | 1 | yes | +0x10/4B / R | F1 |
-| S2 | G2 | 1 | yes | +0x4/4B / W | F2 |
+| S2 | G2, G7 | 1 | yes | +0x4/4B / W | F2, F3 |
 
 ## Object origin evidence
 
@@ -226,6 +229,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G4 | unknown origin | - | - | unknown |
 | G5 | unknown origin | - | - | unknown |
 | G6 | unknown origin | - | - | unknown |
+| G7 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -233,7 +237,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G1 | +0x4 / 4 bytes | `O8 (guarded_memory_state_caller / op9)` | must value `0x2` | `O28 (guarded_memory_state_writer / op2)` = `O34 (guarded_memory_state_writer / V5)` / contexts C2 (`0x2`) / must / guard `((true && value:v4[unique:slot1:4] == const:1:4) && (target(guarded_memory_state_relay@ram:8507392) && target(guarded_memory_state_writer@ram:8509440) && value:v4[unique:slot1:4] == const:1:4))` | C7 / `(true && value:v4[unique:slot1:4] == const:1:4)` | yes |
+| G1 | +0x4 / 4 bytes | `O8 (guarded_memory_state_caller / op9)` | must value `0x2` | `O28 (guarded_memory_state_writer / op2)` = `O34 (guarded_memory_state_writer / V5)` / contexts C2 (`0x2`) / must / guard `((true && value:v4[unique:slot1:4] == const:1:4) && (target(guarded_memory_state_relay@ram:8507392) && target(guarded_memory_state_writer@ram:8509440) && value:v4[unique:slot1:4] == const:1:4))` | C9 / `(true && value:v4[unique:slot1:4] == const:1:4)` | yes |
 
 ## Interprocedural current-memory routes
 
@@ -241,8 +245,8 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | C8 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (true)` | A0.P0 left: G0 +0x4/4B via object root O19 | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
-| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | C9 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O6 (guarded_memory_state_caller / op7)` | `(true && value:v4[unique:slot1:4] == const:1:4)` | C10 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (true)` | A0.P0 left: G0 +0x4/4B via object root O19 | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R17: `O12 (guarded_memory_state_caller / V2)` &rarr; `O40 (guarded_memory_state_relay / V9223372036854775848)` / may | yes | yes |
+| `O8 (guarded_memory_state_caller / op9)` | `O28 (guarded_memory_state_writer / op2)` | `O36 (guarded_memory_state_relay / op1)` | `true` | C11 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R19: `O40 (guarded_memory_state_relay / V9223372036854775848)` &rarr; `O31 (guarded_memory_state_writer / V2)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -271,12 +275,35 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O30 (guarded_memory_state_writer / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
 | `O38 (guarded_memory_state_relay / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O36 (guarded_memory_state_relay / op1)` |
 | `O12 (guarded_memory_state_caller / V2)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O0 (guarded_memory_state_caller / op1)` |
+| `O40 (guarded_memory_state_relay / V9223372036854775848)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | `O36 (guarded_memory_state_relay / op1)` |
 | `O19 (guarded_memory_state_caller / V9)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O2 (guarded_memory_state_caller / op3)` |
 | `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O8 (guarded_memory_state_caller / op9)` |
 | `O31 (guarded_memory_state_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
-| `O16 (guarded_memory_state_caller / V6)` | data pointer | 64 bits | lower alternative | none | must | C5 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
-| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C5 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
-| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C5 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
+| `O40 (guarded_memory_state_relay / V9223372036854775848)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | `O6 (guarded_memory_state_caller / op7)` |
+| `O12 (guarded_memory_state_caller / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | `O6 (guarded_memory_state_caller / op7)` |
+| `O40 (guarded_memory_state_relay / V9223372036854775848)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | `O36 (guarded_memory_state_relay / op1)` |
+| `O31 (guarded_memory_state_writer / V2)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | `O36 (guarded_memory_state_relay / op1)` |
+| `O19 (guarded_memory_state_caller / V9)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | `O0 (guarded_memory_state_caller / op1)` |
+| `O12 (guarded_memory_state_caller / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | `O6 (guarded_memory_state_caller / op7)` |
+| `O30 (guarded_memory_state_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O28 (guarded_memory_state_writer / op2)` |
+| `O19 (guarded_memory_state_caller / V9)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | `O0 (guarded_memory_state_caller / op1)` |
+| `O13 (guarded_memory_state_caller / V3)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | `O1 (guarded_memory_state_caller / op2)` |
+| `O16 (guarded_memory_state_caller / V6)` | data pointer | 64 bits | lower alternative | none | must | C7 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
+| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | none | must | C7 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
+| `O30 (guarded_memory_state_writer / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | `O27 (guarded_memory_state_writer / op1)` |
+| `O31 (guarded_memory_state_writer / V2)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | `O27 (guarded_memory_state_writer / op1)` |
+| `O19 (guarded_memory_state_caller / V9)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | `O1 (guarded_memory_state_caller / op2)` |
+| `O11 (guarded_memory_state_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C7 / `(true && value:v4[unique:slot1:4] == const:1:4)` | `O7 (guarded_memory_state_caller / op8)` |
+| `O31 (guarded_memory_state_writer / V2)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | `O27 (guarded_memory_state_writer / op1)` |
+
+## Invocation-context field views
+
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
+|---|---|---|---|
+| field #2 / local observation / guarded_memory_state_writer / G2 +0x4 / 4 bytes / operation guarded_memory_state_writer O2 / constant address / original guard C2 `true` | field #3 / guarded_memory_state_relay / G7 +0x4 / 4 bytes (delta +0x0, may; constant address) | guarded_memory_state_relay O9223372036854775848 -> guarded_memory_state_writer O2 | C4 / guarded_memory_state_relay / `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` |
+| field #3 / immediate parent #2 / guarded_memory_state_relay / G7 +0x4 / 4 bytes / operation guarded_memory_state_writer O2 / constant address / original guard C2 `true` | field #4 / guarded_memory_state_caller / G0 +0x4 / 4 bytes (delta +0x0, may; constant address) | guarded_memory_state_caller O2 -> guarded_memory_state_relay O9223372036854775848 | C3 / guarded_memory_state_caller / `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` |
 
 ## Typed guard atoms
 
@@ -285,16 +312,26 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C1 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
-| C4 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
-| C5 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
-| C7 | 0 | yes | F0 | O11 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
-| C8 | 0 | yes | F0 | O14 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
-| C9 | 0 | yes | F2 | - | - | - | No typed atoms | - | - | - | - |
+| C3 | 0 | yes | F0 | O14 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C4 | 0 | yes | F2 | O31 | - | - | No typed atoms | - | - | - | - |
+| C6 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C7 | 0 | yes | F0 | - | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C9 | 0 | yes | F0 | O11 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C10 | 0 | yes | F0 | O14 | B1 | e2 | `==` | O14 (32) | O22 (32) | O3 | may |
+| C11 | 0 | yes | F2 | - | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O40 | F2 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O11["F0 / V1"]
@@ -313,6 +350,7 @@ flowchart LR
   O30["F1 / V1"]
   O31["F1 / V2"]
   O32["F1 / V3"]
+  O40["F2 / implicit input register:0x8:8"]
   O19 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O13
   O11 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O16
   O31 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O30
@@ -330,16 +368,26 @@ flowchart LR
   O17 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O9| O18
   O31 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O27| O30
   O32 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O27| O30
+  O12 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3 / boundary O6| O40
+  O12 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3 / boundary O6| O40
+  O40 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4 / boundary O36| O31
+  O40 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4 / boundary O36| O31
   O19 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O0| O12
+  O12 -.->|same object / call argument transfer / 0..64 to 0..64 / c3 / boundary O6| O40
+  O40 -.->|same object / call argument transfer / 0..64 to 0..64 / c4 / boundary O36| O31
   O19 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O13
   O11 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O16
   O31 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O30
   O19 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O13
-  O11 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c5 / boundary O7| O16
+  O19 -.->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c3 / boundary O1| O13
+  O11 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c7 / boundary O7| O16
   O31 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O27| O30
+  O31 -.->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c4 / boundary O27| O30
   O19 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O13
-  O11 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c5 / boundary O7| O16
+  O19 -.->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c3 / boundary O1| O13
+  O11 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c7 / boundary O7| O16
   O31 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c2 / boundary O27| O30
+  O31 -.->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c4 / boundary O27| O30
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -361,16 +409,26 @@ flowchart LR
 | exact bits | exact identity | O17 | [0,32) | O18 | [0,32) | - | `true` | must | 9 |
 | computed dependency | address calculation | O31 | unspecified | O30 | unspecified | - | `true` | may | 27 |
 | computed dependency | address calculation | O32 | unspecified | O30 | unspecified | - | `true` | may | 27 |
+| call argument | call argument transfer | O12 | [0,64) | O40 | [0,64) | 3 | `value:v4[unique:slot1:4] == const:1:4` | may | 6 |
+| exact bits | call argument transfer | O12 | [0,64) | O40 | [0,64) | 3 | `value:v4[unique:slot1:4] == const:1:4` | may | 6 |
+| call argument | call argument transfer | O40 | [0,64) | O31 | [0,64) | 4 | `true` | may | 36 |
+| exact bits | call argument transfer | O40 | [0,64) | O31 | [0,64) | 4 | `true` | may | 36 |
 | same object | exact identity | O19 | [0,64) | O12 | [0,64) | - | `true` | must | 0 |
+| same object | call argument transfer | O12 | [0,64) | O40 | [0,64) | 3 | `value:v4[unique:slot1:4] == const:1:4` | may | 6 |
+| same object | call argument transfer | O40 | [0,64) | O31 | [0,64) | 4 | `true` | may | 36 |
 | subobject / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 0 | `true` | must | 2 |
 | subobject / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 1 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 8 |
 | subobject / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 2 | `true` | must | 28 |
 | address expression / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 0 | `true` | must | 1 |
-| address expression / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 7 |
+| address expression / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 3 | `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | may | 1 |
+| address expression / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 7 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 7 |
 | address expression / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 2 | `true` | must | 27 |
+| address expression / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 4 | `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | may | 27 |
 | subobject / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 0 | `true` | must | 1 |
-| subobject / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 7 |
+| subobject / delta +4 bytes | address calculation | O19 | unspecified | O13 | unspecified | 3 | `callsite(psm-function-sha256-v1-d2b19c52e995bee5925dad4adadd790d22c8d3c97ff230b601ae9dafaf873ac4,op=7) && (value:v4[unique:slot1:4] == const:1:4)` | may | 1 |
+| subobject / delta +16 bytes | address calculation | O11 | unspecified | O16 | unspecified | 7 | `(true && value:v4[unique:slot1:4] == const:1:4)` | must | 7 |
 | subobject / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 2 | `true` | must | 27 |
+| subobject / delta +4 bytes | address calculation | O31 | unspecified | O30 | unspecified | 4 | `callsite(psm-function-sha256-v1-eb6877a4f79b2811d879365efb4a4ad5b4b0a4829a4c0d90cb692dec175a3010,op=1) && (true)` | may | 27 |
 
 ## Independent machine oracle
 
@@ -392,4 +450,4 @@ flowchart LR
 ## Unresolved frontiers
 
 - **local_store_not_proven_reaching** at `guarded_memory_state_caller/O3` / G0 / context C0: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `guarded_memory_state_caller/O9` / G1 / context C7: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `guarded_memory_state_caller/O9` / G1 / context C9: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

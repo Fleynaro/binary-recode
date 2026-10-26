@@ -7,12 +7,13 @@ The report contrasts a same-object `kind != 1` payload guard with a payload read
 | Item | Value |
 |---|---|
 | Program identity | `s1-7-guard-subjects-v1` |
-| Model identity | `psm-model-sha256-v21-fefd8387c707d075331c5661e731e528aaaae4818a392c72bc4de4841cd6c506` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-b7791ced313c39e4ef02886f1491d04a6906e2de0d4d5c6166d39a4771e6dccf` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 17 / 26 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

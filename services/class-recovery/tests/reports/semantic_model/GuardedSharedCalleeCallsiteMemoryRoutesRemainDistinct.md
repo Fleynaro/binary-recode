@@ -7,16 +7,17 @@ Mutually exclusive caller branches invoke the same relay and writer, which store
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-callee-memory-routes-v1` |
-| Model identity | `psm-model-sha256-v21-eaf32b5cc0d7083beb4a8e01206b48e0ebb77eaa734d803632990a4542e132d1` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-7f2090a0d8a605e8e5eb84c47bd0211dc30444350fffd1957163314a54fe3068` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 20 / 30 |
+| Symbolic implicit-entry ports | 3 |
 | Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 1 |
-| Call input / return queries | 2 / 2 |
-| Relations / fields / type uses / frontiers | 35 / 4 / 33 / 3 |
+| Call input / return queries | 6 / 2 |
+| Relations / fields / type uses / frontiers | 58 / 10 / 56 / 3 |
 | Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -214,7 +215,13 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G0 | 24 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 4 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
+| G1 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `value:v5[unique:8511752:4] != const:1:4` | may | prior row #4 / original machine field #0 / source guard context C0 `true` via call O6 / actual O3 / delta 0 |
+| G1 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `value:v5[unique:8511752:4] == const:1:4` | may | prior row #4 / original machine field #0 / source guard context C0 `true` via call O8 / actual O3 / delta 0 |
+| G1 | 24 | 4 bytes | whole access |  | write | unknown (no typed use) | `value:v5[unique:8511752:4] != const:1:4` | may | prior row #5 / original machine field #1 / source guard context C0 `true` via call O6 / actual O3 / delta 0 |
+| G1 | 24 | 4 bytes | whole access |  | write | unknown (no typed use) | `value:v5[unique:8511752:4] == const:1:4` | may | prior row #5 / original machine field #1 / source guard context C0 `true` via call O8 / actual O3 / delta 0 |
 | G2 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | must | machine observation |
+| G8 | 4 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O1 / actual O9223372036854775858 / delta 0 |
+| G8 | 24 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C0 `true` via call O1 / actual O9223372036854775858 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -222,8 +229,8 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 2 | yes | +0x4/4B / W<br>+0x18/4B / W | F0, F1 |
-| S1 | G1 | 1 | yes | +0x4/4B / R / integer | F2 |
+| S0 | G0, G8 | 2 | yes | +0x4/4B / W<br>+0x18/4B / W | F0, F1, F4, F5 |
+| S1 | G1 | 2 | yes | +0x4/4B / RW / integer<br>+0x18/4B / W | F2, F6, F7, F8, F9 |
 | S2 | G2 | 1 | yes | +0x10/4B / R | F3 |
 
 ## Object origin evidence
@@ -240,6 +247,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G5 | unknown origin | - | - | unknown |
 | G6 | unknown origin | - | - | unknown |
 | G7 | unknown origin | - | - | unknown |
+| G8 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -247,7 +255,7 @@ Each row describes bytes immediately before the selected field access. Branch pr
 
 | Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
 |---:|---|---|---|---|---|---|
-| G2 | +0x4 / 4 bytes | `O28 (guarded_shared_writer_caller / op11)` | must value `0x2` | `O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` / contexts C0 (`0x2`) / must / guard `((true && value:v5[unique:slot1:4] == const:1:4) && (target(guarded_shared_writer_relay@ram:8513536) && target(guarded_shared_writer_leaf@ram:8515584) && value:v5[unique:slot1:4] == const:1:4))`<br>`O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` / contexts C0 (`0x2`) / must / guard `((true && value:v5[unique:slot1:4] != const:1:4) && (target(guarded_shared_writer_relay@ram:8513536) && target(guarded_shared_writer_leaf@ram:8515584) && value:v5[unique:slot1:4] != const:1:4))` | C10 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | yes |
+| G2 | +0x4 / 4 bytes | `O28 (guarded_shared_writer_caller / op11)` | must value `0x2` | `O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` / contexts C0 (`0x2`) / must / guard `((true && value:v5[unique:slot1:4] == const:1:4) && (target(guarded_shared_writer_relay@ram:8513536) && target(guarded_shared_writer_leaf@ram:8515584) && value:v5[unique:slot1:4] == const:1:4))`<br>`O1 (guarded_shared_writer_leaf / op2)` = `O10 (guarded_shared_writer_leaf / V6)` / contexts C0 (`0x2`) / must / guard `((true && value:v5[unique:slot1:4] != const:1:4) && (target(guarded_shared_writer_relay@ram:8513536) && target(guarded_shared_writer_leaf@ram:8515584) && value:v5[unique:slot1:4] != const:1:4))` | C13 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | yes |
 
 ## Interprocedural current-memory routes
 
@@ -255,10 +263,10 @@ Each route starts at the field access and follows exact call-argument/address su
 
 | Access | Reaching STORE | Call hop | Invocation guard | Typed caller CFG context | Guard field-to-object proof | Memory binding evidence | Hop complete | Route complete |
 |---|---|---|---|---|---|---|---|---|
-| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O25 (guarded_shared_writer_caller / op8)` | `(true && value:v5[unique:slot1:4] == const:1:4)` | C11 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (true)` | A0.P0 left: G1 +0x4/4B via object root O40 | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
-| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O14 (guarded_shared_writer_relay / op1)` | `true` | C12 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
-| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O23 (guarded_shared_writer_caller / op6)` | `(true && value:v5[unique:slot1:4] != const:1:4)` | C13 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (true)` | A0.P0 left: G1 +0x4/4B via object root O40 | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
-| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O14 (guarded_shared_writer_relay / op1)` | `true` | C12 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address) | yes | yes |
+| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O25 (guarded_shared_writer_caller / op8)` | `(true && value:v5[unique:slot1:4] == const:1:4)` | C14 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (true)` | A0.P0 left: G1 +0x4/4B via object root O40 | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R30: `O33 (guarded_shared_writer_caller / V3)` &rarr; `O50 (guarded_shared_writer_relay / V9223372036854775858)` / may | yes | yes |
+| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O14 (guarded_shared_writer_relay / op1)` | `true` | C15 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R22: `O50 (guarded_shared_writer_relay / V9223372036854775858)` &rarr; `O7 (guarded_shared_writer_leaf / V3)` / may | yes | yes |
+| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O23 (guarded_shared_writer_caller / op6)` | `(true && value:v5[unique:slot1:4] != const:1:4)` | C16 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (true)` | A0.P0 left: G1 +0x4/4B via object root O40 | memory base `register:0x38:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R26: `O33 (guarded_shared_writer_caller / V3)` &rarr; `O50 (guarded_shared_writer_relay / V9223372036854775858)` / may | yes | yes |
+| `O28 (guarded_shared_writer_caller / op11)` | `O1 (guarded_shared_writer_leaf / op2)` | `O14 (guarded_shared_writer_relay / op1)` | `true` | C15 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | - | memory base `register:0x8:8` + +0x4 &rarr; `register:0x8:8` + +0x4 (same exact address)<br>R22: `O50 (guarded_shared_writer_relay / V9223372036854775858)` &rarr; `O7 (guarded_shared_writer_leaf / V3)` / may | yes | yes |
 
 ## Type-use evidence
 
@@ -292,13 +300,49 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O37 (guarded_shared_writer_caller / V7)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O28 (guarded_shared_writer_caller / op11)` |
 | `O45 (guarded_shared_writer_caller / V15)` | code pointer | unspecified | upper requirement | none | must | - | `O23 (guarded_shared_writer_caller / op6)` |
 | `O45 (guarded_shared_writer_caller / V15)` | code pointer | unspecified | upper requirement | none | must | - | `O25 (guarded_shared_writer_caller / op8)` |
+| `O50 (guarded_shared_writer_relay / V9223372036854775858)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | `O14 (guarded_shared_writer_relay / op1)` |
 | `O33 (guarded_shared_writer_caller / V3)` | data pointer | 64 bits | lower alternative | none | must | C1 / `true` | `O18 (guarded_shared_writer_caller / op1)` |
 | `O7 (guarded_shared_writer_leaf / V3)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O1 (guarded_shared_writer_leaf / op2)` |
 | `O40 (guarded_shared_writer_caller / V10)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O20 (guarded_shared_writer_caller / op3)` |
 | `O47 (guarded_shared_writer_caller / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O28 (guarded_shared_writer_caller / op11)` |
-| `O37 (guarded_shared_writer_caller / V7)` | data pointer | 64 bits | lower alternative | none | must | C9 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_writer_caller / op10)` |
-| `O47 (guarded_shared_writer_caller / V17)` | data pointer | 64 bits | upper requirement | none | must | C9 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_writer_caller / op10)` |
-| `O47 (guarded_shared_writer_caller / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C9 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_writer_caller / op10)` |
+| `O33 (guarded_shared_writer_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | `O23 (guarded_shared_writer_caller / op6)` |
+| `O33 (guarded_shared_writer_caller / V3)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | `O25 (guarded_shared_writer_caller / op8)` |
+| `O50 (guarded_shared_writer_relay / V9223372036854775858)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | `O23 (guarded_shared_writer_caller / op6)` |
+| `O50 (guarded_shared_writer_relay / V9223372036854775858)` | data pointer | 64 bits | lower alternative | none | may | C7 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | `O25 (guarded_shared_writer_caller / op8)` |
+| `O50 (guarded_shared_writer_relay / V9223372036854775858)` | data pointer | 64 bits | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | `O14 (guarded_shared_writer_relay / op1)` |
+| `O40 (guarded_shared_writer_caller / V10)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | `O18 (guarded_shared_writer_caller / op1)` |
+| `O40 (guarded_shared_writer_caller / V10)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | `O18 (guarded_shared_writer_caller / op1)` |
+| `O7 (guarded_shared_writer_leaf / V3)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | `O14 (guarded_shared_writer_relay / op1)` |
+| `O33 (guarded_shared_writer_caller / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | `O23 (guarded_shared_writer_caller / op6)` |
+| `O33 (guarded_shared_writer_caller / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C7 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | `O25 (guarded_shared_writer_caller / op8)` |
+| `O5 (guarded_shared_writer_leaf / V1)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O1 (guarded_shared_writer_leaf / op2)` |
+| `O6 (guarded_shared_writer_leaf / V2)` | data pointer | 64 bits | lower alternative | none | may | C0 / `true` | `O3 (guarded_shared_writer_leaf / op4)` |
+| `O40 (guarded_shared_writer_caller / V10)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | `O18 (guarded_shared_writer_caller / op1)` |
+| `O40 (guarded_shared_writer_caller / V10)` | data pointer | 64 bits | upper requirement | write pointee | may | C7 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | `O18 (guarded_shared_writer_caller / op1)` |
+| `O5 (guarded_shared_writer_leaf / V1)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | `O0 (guarded_shared_writer_leaf / op1)` |
+| `O6 (guarded_shared_writer_leaf / V2)` | data pointer | 64 bits | lower alternative | none | may | C5 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | `O2 (guarded_shared_writer_leaf / op3)` |
+| `O7 (guarded_shared_writer_leaf / V3)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | `O0 (guarded_shared_writer_leaf / op1)` |
+| `O34 (guarded_shared_writer_caller / V4)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | `O19 (guarded_shared_writer_caller / op2)` |
+| `O34 (guarded_shared_writer_caller / V4)` | data pointer | 64 bits | lower alternative | none | may | C7 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | `O19 (guarded_shared_writer_caller / op2)` |
+| `O37 (guarded_shared_writer_caller / V7)` | data pointer | 64 bits | lower alternative | none | must | C12 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_writer_caller / op10)` |
+| `O47 (guarded_shared_writer_caller / V17)` | data pointer | 64 bits | upper requirement | none | must | C12 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_writer_caller / op10)` |
+| `O7 (guarded_shared_writer_leaf / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | `O0 (guarded_shared_writer_leaf / op1)` |
+| `O40 (guarded_shared_writer_caller / V10)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | `O19 (guarded_shared_writer_caller / op2)` |
+| `O40 (guarded_shared_writer_caller / V10)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | `O19 (guarded_shared_writer_caller / op2)` |
+| `O47 (guarded_shared_writer_caller / V17)` | data pointer | 64 bits | upper requirement | read pointee | must | C12 / `((true && value:v5[unique:slot1:4] != const:1:4) &#124;&#124; (true && value:v5[unique:slot1:4] == const:1:4))` | `O27 (guarded_shared_writer_caller / op10)` |
+
+## Invocation-context field views
+
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
+|---|---|---|---|
+| field #0 / local observation / guarded_shared_writer_leaf / G0 +0x4 / 4 bytes / operation guarded_shared_writer_leaf O2 / constant address / original guard C0 `true` | field #4 / guarded_shared_writer_relay / G8 +0x4 / 4 bytes (delta +0x0, may; constant address) | guarded_shared_writer_relay O9223372036854775858 -> guarded_shared_writer_leaf O3 | C5 / guarded_shared_writer_relay / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` |
+| field #1 / local observation / guarded_shared_writer_leaf / G0 +0x18 / 4 bytes / operation guarded_shared_writer_leaf O4 / constant address / original guard C0 `true` | field #5 / guarded_shared_writer_relay / G8 +0x18 / 4 bytes (delta +0x0, may; constant address) | guarded_shared_writer_relay O9223372036854775858 -> guarded_shared_writer_leaf O3 | C5 / guarded_shared_writer_relay / `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` |
+| field #4 / immediate parent #0 / guarded_shared_writer_relay / G8 +0x4 / 4 bytes / operation guarded_shared_writer_leaf O2 / constant address / original guard C0 `true` | field #6 / guarded_shared_writer_caller / G1 +0x4 / 4 bytes (delta +0x0, may; constant address) | guarded_shared_writer_caller O3 -> guarded_shared_writer_relay O9223372036854775858 | C6 / guarded_shared_writer_caller / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` |
+| field #4 / immediate parent #0 / guarded_shared_writer_relay / G8 +0x4 / 4 bytes / operation guarded_shared_writer_leaf O2 / constant address / original guard C0 `true` | field #7 / guarded_shared_writer_caller / G1 +0x4 / 4 bytes (delta +0x0, may; constant address) | guarded_shared_writer_caller O3 -> guarded_shared_writer_relay O9223372036854775858 | C7 / guarded_shared_writer_caller / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` |
+| field #5 / immediate parent #1 / guarded_shared_writer_relay / G8 +0x18 / 4 bytes / operation guarded_shared_writer_leaf O4 / constant address / original guard C0 `true` | field #8 / guarded_shared_writer_caller / G1 +0x18 / 4 bytes (delta +0x0, may; constant address) | guarded_shared_writer_caller O3 -> guarded_shared_writer_relay O9223372036854775858 | C6 / guarded_shared_writer_caller / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` |
+| field #5 / immediate parent #1 / guarded_shared_writer_relay / G8 +0x18 / 4 bytes / operation guarded_shared_writer_leaf O4 / constant address / original guard C0 `true` | field #9 / guarded_shared_writer_caller / G1 +0x18 / 4 bytes (delta +0x0, may; constant address) | guarded_shared_writer_caller O3 -> guarded_shared_writer_relay O9223372036854775858 | C7 / guarded_shared_writer_caller / `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` |
 
 ## Typed guard atoms
 
@@ -308,24 +352,37 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C2 | 0 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
 | C2 | 1 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
-| C8 | 0 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
-| C8 | 1 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
-| C9 | 0 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
-| C9 | 1 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
-| C9 | 1 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
-| C9 | 2 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
-| C9 | 2 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
-| C9 | 3 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
-| C10 | 0 | yes | F2 | O47 | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
-| C10 | 1 | yes | F2 | O47 | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
-| C11 | 0 | yes | F2 | O35 | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
-| C12 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
-| C13 | 0 | yes | F2 | O35 | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
+| C5 | 0 | yes | F1 | O7 | - | - | No typed atoms | - | - | - | - |
+| C6 | 0 | yes | F2 | O35 | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
+| C7 | 0 | yes | F2 | O35 | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
+| C11 | 0 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
+| C11 | 1 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
+| C12 | 0 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
+| C12 | 1 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
+| C12 | 1 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
+| C12 | 2 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
+| C12 | 2 | yes | F2 | - | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
+| C12 | 3 | yes | F2 | - | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
+| C13 | 0 | yes | F2 | O47 | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
+| C13 | 1 | yes | F2 | O47 | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
+| C14 | 0 | yes | F2 | O35 | B1 | e2 | `==` | O35 (32) | O43 (32) | O21 | may |
+| C15 | 0 | yes | F1 | - | - | - | No typed atoms | - | - | - | - |
+| C16 | 0 | yes | F2 | O35 | B1 | e3 | `!=` | O35 (32) | O43 (32) | O21 | may |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O50 | F1 | `register:0x8:8` |
+| O51 | F1 | `register:0x10:4` |
+| O52 | F2 | `register:0x10:4` |
 ```mermaid
 flowchart LR
   O5["F0 / V1"]
@@ -333,6 +390,7 @@ flowchart LR
   O7["F0 / V3"]
   O8["F0 / V4"]
   O11["F0 / V7"]
+  O12["F0 / V8"]
   O31["F2 / V1"]
   O32["F2 / V2"]
   O33["F2 / V3"]
@@ -348,6 +406,9 @@ flowchart LR
   O43["F2 / V13"]
   O47["F2 / V17"]
   O48["F2 / V18"]
+  O50["F1 / implicit input register:0x8:8"]
+  O51["F1 / implicit input register:0x10:4"]
+  O52["F2 / implicit input register:0x10:4"]
   O7 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O5
   O7 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O3| O6
   O40 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O20| O34
@@ -370,19 +431,42 @@ flowchart LR
   O38 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O29| O39
   O31 -.->|PHI alternative / PHI alternative / unspecified to unspecified / c3 / boundary O47| O47
   O32 -.->|PHI alternative / PHI alternative / unspecified to unspecified / c4 / boundary O47| O47
+  O50 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5 / boundary O14| O7
+  O50 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5 / boundary O14| O7
+  O51 -.->|call argument / call argument transfer / 0..32 to 0..32 / c5 / boundary O14| O12
+  O51 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c5 / boundary O14| O12
+  O33 -.->|call argument / call argument transfer / 0..64 to 0..64 / c6 / boundary O23| O50
+  O33 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c6 / boundary O23| O50
+  O52 -.->|call argument / call argument transfer / 0..32 to 0..32 / c6 / boundary O23| O51
+  O52 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c6 / boundary O23| O51
+  O33 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7 / boundary O25| O50
+  O33 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c7 / boundary O25| O50
+  O52 -.->|call argument / call argument transfer / 0..32 to 0..32 / c7 / boundary O25| O51
+  O52 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c7 / boundary O25| O51
   O40 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O18| O33
+  O50 -.->|same object / call argument transfer / 0..64 to 0..64 / c5 / boundary O14| O7
+  O33 -.->|same object / call argument transfer / 0..64 to 0..64 / c6 / boundary O23| O50
+  O33 -.->|same object / call argument transfer / 0..64 to 0..64 / c7 / boundary O25| O50
   O7 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O5
   O7 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O3| O6
   O40 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O20| O34
   O47 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O28| O37
   O7 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O5
+  O7 -.->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c5 / boundary O0| O5
   O7 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O6
+  O7 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c5 / boundary O2| O6
   O40 -->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O19| O34
-  O47 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c9 / boundary O27| O37
+  O40 -.->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c6 / boundary O19| O34
+  O40 -.->|address expression / delta +4 bytes / address calculation / unspecified to unspecified / c7 / boundary O19| O34
+  O47 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c12 / boundary O27| O37
   O7 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O5
+  O7 -.->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c5 / boundary O0| O5
   O7 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O6
+  O7 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c5 / boundary O2| O6
   O40 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c1 / boundary O19| O34
-  O47 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c9 / boundary O27| O37
+  O40 -.->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c6 / boundary O19| O34
+  O40 -.->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c7 / boundary O19| O34
+  O47 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c12 / boundary O27| O37
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -409,19 +493,42 @@ flowchart LR
 | exact bits | exact identity | O38 | [0,32) | O39 | [0,32) | - | `true` | must | 29 |
 | PHI alternative | PHI alternative | O31 | unspecified | O47 | unspecified | 3 | `true` | may | 47 |
 | PHI alternative | PHI alternative | O32 | unspecified | O47 | unspecified | 4 | `true` | may | 47 |
+| call argument | call argument transfer | O50 | [0,64) | O7 | [0,64) | 5 | `true` | may | 14 |
+| exact bits | call argument transfer | O50 | [0,64) | O7 | [0,64) | 5 | `true` | may | 14 |
+| call argument | call argument transfer | O51 | [0,32) | O12 | [0,32) | 5 | `true` | may | 14 |
+| exact bits | call argument transfer | O51 | [0,32) | O12 | [0,32) | 5 | `true` | may | 14 |
+| call argument | call argument transfer | O33 | [0,64) | O50 | [0,64) | 6 | `value:v5[unique:slot1:4] != const:1:4` | may | 23 |
+| exact bits | call argument transfer | O33 | [0,64) | O50 | [0,64) | 6 | `value:v5[unique:slot1:4] != const:1:4` | may | 23 |
+| call argument | call argument transfer | O52 | [0,32) | O51 | [0,32) | 6 | `value:v5[unique:slot1:4] != const:1:4` | may | 23 |
+| exact bits | call argument transfer | O52 | [0,32) | O51 | [0,32) | 6 | `value:v5[unique:slot1:4] != const:1:4` | may | 23 |
+| call argument | call argument transfer | O33 | [0,64) | O50 | [0,64) | 7 | `value:v5[unique:slot1:4] == const:1:4` | may | 25 |
+| exact bits | call argument transfer | O33 | [0,64) | O50 | [0,64) | 7 | `value:v5[unique:slot1:4] == const:1:4` | may | 25 |
+| call argument | call argument transfer | O52 | [0,32) | O51 | [0,32) | 7 | `value:v5[unique:slot1:4] == const:1:4` | may | 25 |
+| exact bits | call argument transfer | O52 | [0,32) | O51 | [0,32) | 7 | `value:v5[unique:slot1:4] == const:1:4` | may | 25 |
 | same object | exact identity | O40 | [0,64) | O33 | [0,64) | - | `true` | must | 18 |
+| same object | call argument transfer | O50 | [0,64) | O7 | [0,64) | 5 | `true` | may | 14 |
+| same object | call argument transfer | O33 | [0,64) | O50 | [0,64) | 6 | `value:v5[unique:slot1:4] != const:1:4` | may | 23 |
+| same object | call argument transfer | O33 | [0,64) | O50 | [0,64) | 7 | `value:v5[unique:slot1:4] == const:1:4` | may | 25 |
 | subobject / delta +4 bytes | address calculation | O7 | unspecified | O5 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +24 bytes | address calculation | O7 | unspecified | O6 | unspecified | 0 | `true` | must | 3 |
 | subobject / delta +4 bytes | address calculation | O40 | unspecified | O34 | unspecified | 1 | `true` | must | 20 |
 | subobject / delta +16 bytes | address calculation | O47 | unspecified | O37 | unspecified | 2 | `((true && value:v5[unique:slot1:4] != const:1:4) || (true && value:v5[unique:slot1:4] == const:1:4))` | must | 28 |
 | address expression / delta +4 bytes | address calculation | O7 | unspecified | O5 | unspecified | 0 | `true` | must | 0 |
+| address expression / delta +4 bytes | address calculation | O7 | unspecified | O5 | unspecified | 5 | `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | may | 0 |
 | address expression / delta +24 bytes | address calculation | O7 | unspecified | O6 | unspecified | 0 | `true` | must | 2 |
+| address expression / delta +24 bytes | address calculation | O7 | unspecified | O6 | unspecified | 5 | `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | may | 2 |
 | address expression / delta +4 bytes | address calculation | O40 | unspecified | O34 | unspecified | 1 | `true` | must | 19 |
-| address expression / delta +16 bytes | address calculation | O47 | unspecified | O37 | unspecified | 9 | `((true && value:v5[unique:slot1:4] != const:1:4) || (true && value:v5[unique:slot1:4] == const:1:4))` | must | 27 |
+| address expression / delta +4 bytes | address calculation | O40 | unspecified | O34 | unspecified | 6 | `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | may | 19 |
+| address expression / delta +4 bytes | address calculation | O40 | unspecified | O34 | unspecified | 7 | `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | may | 19 |
+| address expression / delta +16 bytes | address calculation | O47 | unspecified | O37 | unspecified | 12 | `((true && value:v5[unique:slot1:4] != const:1:4) || (true && value:v5[unique:slot1:4] == const:1:4))` | must | 27 |
 | subobject / delta +4 bytes | address calculation | O7 | unspecified | O5 | unspecified | 0 | `true` | must | 0 |
+| subobject / delta +4 bytes | address calculation | O7 | unspecified | O5 | unspecified | 5 | `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | may | 0 |
 | subobject / delta +24 bytes | address calculation | O7 | unspecified | O6 | unspecified | 0 | `true` | must | 2 |
+| subobject / delta +24 bytes | address calculation | O7 | unspecified | O6 | unspecified | 5 | `callsite(psm-function-sha256-v1-ccf9211649a80f51a549932e9c6f1781e29eda1b7a3a8c8bd9235b766103225b,op=1) && (true)` | may | 2 |
 | subobject / delta +4 bytes | address calculation | O40 | unspecified | O34 | unspecified | 1 | `true` | must | 19 |
-| subobject / delta +16 bytes | address calculation | O47 | unspecified | O37 | unspecified | 9 | `((true && value:v5[unique:slot1:4] != const:1:4) || (true && value:v5[unique:slot1:4] == const:1:4))` | must | 27 |
+| subobject / delta +4 bytes | address calculation | O40 | unspecified | O34 | unspecified | 6 | `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=6) && (value:v5[unique:slot1:4] != const:1:4)` | may | 19 |
+| subobject / delta +4 bytes | address calculation | O40 | unspecified | O34 | unspecified | 7 | `callsite(psm-function-sha256-v1-dff63740492a9ee1bf7d81025566f57ec1864dc16f49cd361ba8208cbd1ffd4f,op=8) && (value:v5[unique:slot1:4] == const:1:4)` | may | 19 |
+| subobject / delta +16 bytes | address calculation | O47 | unspecified | O37 | unspecified | 12 | `((true && value:v5[unique:slot1:4] != const:1:4) || (true && value:v5[unique:slot1:4] == const:1:4))` | must | 27 |
 
 ## Independent machine oracle
 
@@ -442,6 +549,6 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **call_boundary_value_unmaterialized** at `guarded_shared_writer_leaf/O4` / context C0: Backward transparent value flow could not reach a complete source for the stored value.
+- **call_boundary_value_unmaterialized** at `guarded_shared_writer_leaf/O4`: Backward transparent value flow could not reach a complete source for the stored value.
 - **local_store_not_proven_reaching** at `guarded_shared_writer_caller/O3` / G1 / context C1: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
-- **unknown_call_or_memory_history** at `guarded_shared_writer_caller/O11` / G2 / context C10: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
+- **unknown_call_or_memory_history** at `guarded_shared_writer_caller/O11` / G2 / context C13: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

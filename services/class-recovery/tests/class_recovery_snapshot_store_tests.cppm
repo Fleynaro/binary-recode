@@ -15,6 +15,7 @@ module;
 #endif
 
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 
 export module recode.service.class_recovery.snapshot_store_tests;
 
@@ -57,6 +58,62 @@ public:
 private:
     /// Unique temporary directory owned by this test helper.
     std::filesystem::path root_;
+};
+
+/// Holds a real SQLite read transaction so the publisher's rollback-journal COMMIT deterministically returns BUSY.
+/// The connection is established only after a generation has been reserved, keeping the test at the post-rename
+/// finalization boundary instead of simulating a ledger failure inside production code.
+class ScopedSnapshotQuotaReadTransaction final {
+public:
+    /// Opens the per-repository quota database without starting a transaction yet.
+    explicit ScopedSnapshotQuotaReadTransaction(const std::filesystem::path& repository)
+        : database_path_(repository / ".semantic-snapshot-index.sqlite3") {}
+
+    /// Rolls back and closes the held read connection even when a test assertion returns early.
+    ~ScopedSnapshotQuotaReadTransaction() {
+        if (database_)
+            sqlite3_close_v2(database_);
+    }
+
+    /// Acquires a shared database lock by reading one initialized ledger row inside an explicit transaction.
+    /// @return SQLite status from open, begin, query, or statement finalization.
+    [[nodiscard]] int begin_and_read() {
+        const auto database_path_utf8 = database_path_.u8string();
+        const std::string database_path_text{reinterpret_cast<const char*>(database_path_utf8.data()),
+                                              database_path_utf8.size()};
+        const int open_result = sqlite3_open_v2(database_path_text.c_str(), &database_,
+                                                SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+        if (open_result != SQLITE_OK)
+            return open_result;
+        const int begin_result = sqlite3_exec(database_, "BEGIN", nullptr, nullptr, nullptr);
+        if (begin_result != SQLITE_OK)
+            return begin_result;
+        sqlite3_stmt* statement{};
+        const int prepare_result = sqlite3_prepare_v2(
+            database_, "SELECT total_bytes FROM semantic_snapshot_store_state WHERE singleton=1", -1,
+            &statement, nullptr);
+        if (prepare_result != SQLITE_OK)
+            return prepare_result;
+        const int step_result = sqlite3_step(statement);
+        const int finalize_result = sqlite3_finalize(statement);
+        return step_result == SQLITE_ROW ? finalize_result : step_result;
+    }
+
+    /// Releases the reader so journal recovery can acquire SQLite's exclusive commit lock.
+    [[nodiscard]] int release() {
+        if (!database_)
+            return SQLITE_MISUSE;
+        const int rollback_result = sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
+        const int close_result = sqlite3_close_v2(database_);
+        database_ = nullptr;
+        return rollback_result == SQLITE_OK ? close_result : rollback_result;
+    }
+
+private:
+    /// Repository-local SQLite quota index held by this test reader.
+    std::filesystem::path database_path_;
+    /// Open connection retaining a shared lock until explicit rollback or cleanup.
+    sqlite3* database_{};
 };
 
 #if defined(_WIN32)
@@ -155,6 +212,16 @@ private:
         return std::nullopt;
     const auto* value = std::get_if<std::string>(&attribute->value);
     return value ? std::optional<std::string>{*value} : std::nullopt;
+}
+
+/// Finds one Boolean telemetry field without depending on attribute ordering.
+[[nodiscard]] std::optional<bool> bool_span_attribute(const telemetry::CapturedSpanRecord& span,
+                                                      std::string_view key) {
+    const auto attribute = std::ranges::find(span.attributes, key, &telemetry::Field::key);
+    if (attribute == span.attributes.end())
+        return std::nullopt;
+    const auto* value = std::get_if<bool>(&attribute->value);
+    return value ? std::optional<bool>{*value} : std::nullopt;
 }
 
 #if defined(_WIN32)
@@ -345,6 +412,84 @@ TEST(ClassRecoverySnapshotStore, DiskBudgetFailurePreservesPriorGeneration) {
     EXPECT_EQ(absent_new_generation.error().code, DiagnosticCode::resource_unavailable);
 }
 
+/// Injects disk-full failures from scratch-file completion through final publication and preserves the old generation.
+/// The test seam returns ENOSPC at real publication boundaries, so production cleanup and quota paths run.
+TEST(ClassRecoverySnapshotStore, DiskIoFailuresRollbackStagingAndPreservePriorGeneration) {
+    telemetry::SpanCaptureScope spans;
+    struct FailureScenario final {
+        FileSemanticSnapshotStore::TestFaultPoint fault_point;
+        std::string_view name;
+        std::string_view expected_stage;
+    };
+    constexpr std::array scenarios{
+        FailureScenario{FileSemanticSnapshotStore::TestFaultPoint::stream_scratch_flush,
+                        "scratch-flush", "flush_stream_scratch"},
+        FailureScenario{FileSemanticSnapshotStore::TestFaultPoint::stream_scratch_close,
+                        "scratch-close", "close_stream_scratch"},
+        FailureScenario{FileSemanticSnapshotStore::TestFaultPoint::staging_directory_creation,
+                        "staging-create", "create_staging_generation"},
+        FailureScenario{FileSemanticSnapshotStore::TestFaultPoint::stream_scratch_promotion,
+                        "staging-promote", "move_stream_scratch_to_generation"},
+        FailureScenario{FileSemanticSnapshotStore::TestFaultPoint::generation_publication,
+                        "generation-rename", "publish_generation"},
+    };
+
+    for (const auto& scenario : scenarios) {
+        SCOPED_TRACE(scenario.name);
+        ScopedSnapshotStoreDirectory directory{scenario.name};
+        constexpr SemanticSnapshotStoreLimits limits{4096U, 8192U};
+        const std::string prior_snapshot = "previous-generation-" + std::string{scenario.name};
+        const std::string failed_snapshot = "new-generation-after-enospc-" + std::string{scenario.name};
+        FileSemanticSnapshotStore stable_store{directory.path(), limits};
+        const auto prior_locator = stable_store.publish_snapshot(prior_snapshot);
+        ASSERT_TRUE(prior_locator) << prior_locator.error().message;
+
+        FileSemanticSnapshotStore failing_store{directory.path(), limits, scenario.fault_point};
+        const auto failed_publish = failing_store.publish_snapshot_stream([&](auto& output) {
+            return output.append(failed_snapshot);
+        });
+        ASSERT_FALSE(failed_publish);
+        EXPECT_EQ(failed_publish.error().code, DiagnosticCode::resource_unavailable);
+
+        const auto prior_reload = stable_store.load_snapshot(*prior_locator);
+        ASSERT_TRUE(prior_reload) << prior_reload.error().message;
+        EXPECT_EQ(*prior_reload, prior_snapshot);
+
+        const auto failed_locator = fixture_snapshot_locator(failed_snapshot);
+        const auto absent_failed_generation = stable_store.load_snapshot(failed_locator);
+        ASSERT_FALSE(absent_failed_generation);
+        EXPECT_EQ(absent_failed_generation.error().code, DiagnosticCode::resource_unavailable);
+
+        SemanticSnapshotQuotaLedger ledger{directory.path()};
+        const auto accounted_bytes = ledger.total_bytes();
+        ASSERT_TRUE(accounted_bytes) << accounted_bytes.error().message;
+        EXPECT_EQ(*accounted_bytes, prior_snapshot.size())
+            << "A failed disk operation must refund the reserved generation bytes.";
+        EXPECT_FALSE(std::filesystem::exists(directory.path() / ".semantic-snapshot-stream.tmp"));
+        EXPECT_FALSE(std::ranges::any_of(std::filesystem::directory_iterator{directory.path()},
+                                         [](const std::filesystem::directory_entry& entry) {
+                                             return entry.path().filename().string().starts_with(".pending-");
+                                         })) << "Failed publication must leave no partial generation directory.";
+
+        const auto captured = spans.spans();
+        EXPECT_TRUE(std::ranges::any_of(captured, [&](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.snapshot_store.publish_stream" && span.outcome == "error" &&
+                   string_span_attribute(span, "recode.error.stage") == scenario.expected_stage &&
+                   string_span_attribute(span, "recode.error.code") == "resource_unavailable";
+        })) << "The failed storage boundary should be visible in the correlated operation span.";
+
+        FileSemanticSnapshotStore retry_store{directory.path(), limits};
+        const auto retry = retry_store.publish_snapshot_stream([&](auto& output) {
+            return output.append(failed_snapshot);
+        });
+        ASSERT_TRUE(retry) << retry.error().message;
+        EXPECT_EQ(*retry, failed_locator);
+        const auto retry_reload = retry_store.load_snapshot(*retry);
+        ASSERT_TRUE(retry_reload) << retry_reload.error().message;
+        EXPECT_EQ(*retry_reload, failed_snapshot);
+    }
+}
+
 /// Confirms an already-requested cancellation and a throwing probe produce typed outcomes without creating a repository.
 /// These preflight cases ensure user callbacks cannot accidentally leave even an empty staging directory behind.
 TEST(ClassRecoverySnapshotStore, RejectsPreflightCancellationAndProbeExceptions) {
@@ -371,6 +516,66 @@ TEST(ClassRecoverySnapshotStore, RejectsPreflightCancellationAndProbeExceptions)
                           *std::get_if<std::string>(&field.value) == "cancelled";
                });
     })) << "Cancellation should remain a typed operation outcome at the snapshot publication span.";
+}
+
+/// Keeps the streamed publish API atomic when the producer fails or cancellation arrives after its bytes were written.
+/// The repository-local scratch file is private to an operation and must be removed before either failure returns.
+TEST(ClassRecoverySnapshotStore, StreamProducerFailureAndCancellationRemoveScratchArtifact) {
+    telemetry::SpanCaptureScope spans;
+    ScopedSnapshotStoreDirectory directory{"stream-failure-cleanup"};
+    FileSemanticSnapshotStore store{directory.path()};
+    const auto scratch_path = directory.path() / ".semantic-snapshot-stream.tmp";
+    const std::string prior_bytes{"previous committed generation"};
+    const auto prior_locator = store.publish_snapshot(prior_bytes);
+    ASSERT_TRUE(prior_locator) << prior_locator.error().message;
+
+    const auto producer_failure = store.publish_snapshot_stream([](auto& output) {
+        const auto appended = output.append("partial but unpublished bytes");
+        if (!appended)
+            return appended;
+        return recode::core::Result<void>{std::unexpected(recode::core::Error::make(
+            DiagnosticCode::invalid_argument, "Fixture stream producer intentionally failed"))};
+    });
+    ASSERT_FALSE(producer_failure);
+    EXPECT_EQ(producer_failure.error().code, DiagnosticCode::invalid_argument);
+    EXPECT_FALSE(std::filesystem::exists(scratch_path));
+
+    constexpr std::string_view cancelled_bytes{"stream cancelled before atomic commit"};
+    std::size_t cancellation_probe_calls{};
+    const auto cancelled = store.publish_snapshot_stream(
+        [&](auto& output) {
+            auto appended = output.append(cancelled_bytes);
+            if (!appended)
+                return appended;
+            return recode::core::Result<void>{};
+        },
+        [&] { return ++cancellation_probe_calls >= 6U; });
+    ASSERT_FALSE(cancelled);
+    EXPECT_EQ(cancelled.error().code, DiagnosticCode::cancelled);
+    EXPECT_FALSE(std::filesystem::exists(scratch_path));
+    EXPECT_EQ(cancellation_probe_calls, 6U);
+    const auto prior_reload = store.load_snapshot(*prior_locator);
+    ASSERT_TRUE(prior_reload) << prior_reload.error().message;
+    EXPECT_EQ(*prior_reload, prior_bytes);
+    const auto cancelled_locator = fixture_snapshot_locator(cancelled_bytes);
+    const auto cancelled_reload = store.load_snapshot(cancelled_locator);
+    ASSERT_FALSE(cancelled_reload);
+    EXPECT_EQ(cancelled_reload.error().code, DiagnosticCode::resource_unavailable);
+    EXPECT_FALSE(std::ranges::any_of(std::filesystem::directory_iterator{directory.path()},
+                                     [](const std::filesystem::directory_entry& entry) {
+                                         const auto name = entry.path().filename().string();
+                                         return name.starts_with(".pending-");
+                                     }));
+
+    const auto captured = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.publish_stream" && span.outcome == "error" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "class_recovery.snapshot_store.cancelled_stage" &&
+                          std::get_if<std::string>(&field.value) &&
+                          *std::get_if<std::string>(&field.value) == "cancelled_before_atomic_publish";
+               });
+    })) << "The store trace should identify cancellation after staging and before atomic publication.";
 }
 
 /// Cancels the one-time legacy quota-index migration at a bounded polling point without creating a new generation.
@@ -537,6 +742,96 @@ TEST(ClassRecoverySnapshotStore, RecoversRenamedPublishAndCommitsItsQuotaRow) {
                string_span_attribute(span, "class_recovery.snapshot_store.recovery_action") ==
                    "complete_published_generation";
     })) << "A renamed generation should become a committed ledger row before load returns.";
+}
+
+/// Exercises a real SQLITE_BUSY failure at transaction COMMIT after the generation directory is already visible.
+/// The returned locator stays usable, the durable journal completes on the next operation, and reserved bytes are not
+/// charged a second time when recovery commits the generation.
+TEST(ClassRecoverySnapshotStore, RecoversAfterQuotaCommitFailureFollowingAtomicRename) {
+    telemetry::SpanCaptureScope spans;
+    ScopedSnapshotStoreDirectory directory{"post-rename-quota-commit-failure"};
+    constexpr SemanticSnapshotStoreLimits limits{4096U, 8192U};
+    const std::string prior_snapshot{"generation committed before injected ledger failure"};
+    const std::string pending_snapshot{"generation visible before its quota row commits"};
+    FileSemanticSnapshotStore stable_store{directory.path(), limits};
+    const auto prior_locator = stable_store.publish_snapshot(prior_snapshot);
+    ASSERT_TRUE(prior_locator) << prior_locator.error().message;
+
+    const auto pending_locator = fixture_snapshot_locator(pending_snapshot);
+    const auto staging_directory = directory.path() / (".pending-" + pending_locator);
+    bool reader_start_attempted{};
+    ScopedSnapshotQuotaReadTransaction reader{directory.path()};
+    int reader_start_result{SQLITE_MISUSE};
+    FileSemanticSnapshotStore publishing_store{directory.path(), limits};
+    const auto published = publishing_store.publish_snapshot_stream(
+        [&](auto& output) { return output.append(pending_snapshot); }, [&] {
+            std::error_code filesystem_error;
+            const bool staged_payload_exists =
+                std::filesystem::exists(staging_directory / "snapshot.psm", filesystem_error);
+            if (!reader_start_attempted && staged_payload_exists && !filesystem_error) {
+                reader_start_attempted = true;
+                reader_start_result = reader.begin_and_read();
+            }
+            // The reader is acquired after quota reservation and payload staging. A setup failure cancels safely;
+            // otherwise the real directory rename proceeds and SQLite's COMMIT is blocked by this shared lock.
+            return reader_start_attempted && reader_start_result != SQLITE_OK;
+        });
+    ASSERT_TRUE(published) << published.error().message;
+    EXPECT_EQ(*published, pending_locator);
+    ASSERT_TRUE(reader_start_attempted) << "The SQLite reader must start after quota reservation and staging.";
+    ASSERT_EQ(reader_start_result, SQLITE_OK);
+    EXPECT_TRUE(std::filesystem::exists(directory.path() / pending_locator / "snapshot.psm"));
+
+    SemanticSnapshotQuotaLedger ledger{directory.path()};
+    const auto reserved_generation = ledger.find_generation(pending_locator);
+    ASSERT_TRUE(reserved_generation) << reserved_generation.error().message;
+    ASSERT_TRUE(*reserved_generation);
+    EXPECT_EQ((**reserved_generation).state, SnapshotQuotaGenerationState::reserved);
+    const auto pending_operation = ledger.pending_operation();
+    ASSERT_TRUE(pending_operation) << pending_operation.error().message;
+    ASSERT_TRUE(*pending_operation);
+    EXPECT_EQ((**pending_operation).operation, SnapshotQuotaJournalEntry::Operation::publish);
+    EXPECT_EQ((**pending_operation).locator, pending_locator);
+    const auto reserved_total = ledger.total_bytes();
+    ASSERT_TRUE(reserved_total) << reserved_total.error().message;
+    EXPECT_EQ(*reserved_total, prior_snapshot.size() + pending_snapshot.size());
+
+    ASSERT_EQ(reader.release(), SQLITE_OK)
+        << "The blocking read transaction must be released before the recovery operation.";
+    FileSemanticSnapshotStore recovery_store{directory.path(), limits};
+    const auto recovered_snapshot = recovery_store.load_snapshot(pending_locator);
+    ASSERT_TRUE(recovered_snapshot) << recovered_snapshot.error().message;
+    EXPECT_EQ(*recovered_snapshot, pending_snapshot);
+
+    const auto committed_generation = ledger.find_generation(pending_locator);
+    ASSERT_TRUE(committed_generation) << committed_generation.error().message;
+    ASSERT_TRUE(*committed_generation);
+    EXPECT_EQ((**committed_generation).state, SnapshotQuotaGenerationState::committed);
+    const auto cleared_operation = ledger.pending_operation();
+    ASSERT_TRUE(cleared_operation) << cleared_operation.error().message;
+    EXPECT_FALSE(*cleared_operation);
+
+    const auto prior_reload = recovery_store.load_snapshot(*prior_locator);
+    ASSERT_TRUE(prior_reload) << prior_reload.error().message;
+    EXPECT_EQ(*prior_reload, prior_snapshot);
+    const auto repeated_reload = recovery_store.load_snapshot(pending_locator);
+    ASSERT_TRUE(repeated_reload) << repeated_reload.error().message;
+    EXPECT_EQ(*repeated_reload, pending_snapshot);
+    const auto final_total = ledger.total_bytes();
+    ASSERT_TRUE(final_total) << final_total.error().message;
+    EXPECT_EQ(*final_total, prior_snapshot.size() + pending_snapshot.size())
+        << "Recovery commits the existing reservation and must not add the payload bytes again.";
+
+    const auto captured = spans.spans();
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.publish_stream" && span.outcome == "ok" &&
+               bool_span_attribute(span, "class_recovery.snapshot_store.ledger_finalization_deferred") == true;
+    })) << "The successful publication span should report that SQLite finalization was deferred.";
+    EXPECT_TRUE(std::ranges::any_of(captured, [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.snapshot_store.load" && span.outcome == "ok" &&
+               string_span_attribute(span, "class_recovery.snapshot_store.recovery_action") ==
+                   "complete_published_generation";
+    })) << "The recovery load should record completion of the renamed generation.";
 }
 
 /// Finishes a journaled erasure after a process already removed the generation directory but not its ledger row.

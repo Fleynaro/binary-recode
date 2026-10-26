@@ -9,6 +9,7 @@ target_sources(recode_class_recovery
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/src
         FILES
             src/class_recovery_service.cppm
+            src/semantic_node_identity_collision_index.cppm
             src/semantic_packed_value_flow.cppm
             src/semantic_bit_mapping.cppm
             src/semantic_type_constraints.cppm
@@ -17,8 +18,13 @@ target_sources(recode_class_recovery
             src/semantic_query_index_spill.cppm
             src/semantic_snapshot_quota_ledger.cppm
             src/semantic_snapshot_store.cppm
+            src/semantic_source_manifest.cppm
 )
 target_compile_features(recode_class_recovery PUBLIC cxx_std_23)
+if(BUILD_TESTING)
+    # Keep deterministic filesystem-failure injection out of production service builds.
+    target_compile_definitions(recode_class_recovery PRIVATE RECODE_CLASS_RECOVERY_TESTING=1)
+endif()
 if(MSVC)
     # The analyzer's contract implementation combines many independently instrumented query and solver stages.
     # Large-object COFF support keeps incremental service growth below the default section-count ceiling.

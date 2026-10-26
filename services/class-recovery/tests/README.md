@@ -7,21 +7,38 @@ documentation-only oracles and are never passed to the analyzer.
 ## Contents
 
 - [CMakeLists.txt](CMakeLists.txt) builds and registers class_recovery_tests with CTest.
+- [class_recovery_service_call_test_helpers.cppm](class_recovery_service_call_test_helpers.cppm) keeps common public
+  service-build calls in a small test module. The snapshot-codec and opaque-callback integration tests use these
+  wrappers to keep MSVC translation-unit compiler pressure bounded without changing test behavior.
+- [class_recovery_identity_collision_tests.cppm](class_recovery_identity_collision_tests.cppm) verifies exact
+  duplicate-anchor detection after identity-row sorting, complete-byte comparison for near-collision anchors,
+  malformed handle rejection, and scratch release for the compact temporary identity index.
+- [class_recovery_loader_identity_integration_tests.cppm](class_recovery_loader_identity_integration_tests.cppm) loads the checked-in PE fixture through the real PE loader service and the production PE-to-PSM source-manifest adapter, then proves PSM function/node anchors remain identical when the same module image is mapped at a different base. It also checks multi-module identity ordering/rebasing, partial-inventory conservatism, malformed and mixed-architecture rejection, the adapter's telemetry, and maximum-count 4,096-module source lookup and machine-data aggregation. The target is separate from the large aggregate test executable and runs with the focused `class_recovery_loader_identity` build mode.
 - [class_recovery_snapshot_store_tests.cppm](class_recovery_snapshot_store_tests.cppm) verifies content-addressed PSM
   snapshot publication, atomic generation reuse, reload integrity, path-safe locators, concurrent same-byte writers,
   per-record and aggregate disk budgets, one-time migration of legacy generations and untracked files, O(1) quota reuse,
   cross-process serialization of competing quota decisions, migration cancellation, and crash recovery after
-  interrupted publish/erase transitions. It also checks bounded lock, migration, and recovery telemetry without
-  rebuilding DFGs. Its filtered child-process worker is launched by the parent integration test and is skipped during
-  ordinary standalone discovery.
+  interrupted publish/erase transitions. Deterministic ENOSPC injection at scratch flush/close, staging creation,
+  streamed-file promotion, and generation rename verifies rollback, quota refund, preservation of an earlier
+  generation, retry, and failure-stage telemetry. The suite also checks bounded lock, migration, and recovery telemetry
+  without rebuilding DFGs. Its filtered
+  child-process worker is launched by the parent integration test and is skipped during ordinary standalone discovery.
 - [class_recovery_snapshot_codec_tests.cppm](class_recovery_snapshot_codec_tests.cppm) verifies deterministic
-  snapshot bytes, a decode/encode canonical round trip, table splitting across bounded JSON row batches, cancellation
-  during large model validation and parser events, typed callback failures, duplicate-key, wrong-table-type, and
-  truncated-document rejection, row/parser counters, and correlated service/codec span outcomes using a 10,000-operation Low P-code
-  fixture. The fixture deliberately crosses a table-batch boundary so the report counters cannot pass on an
-  unchunked small input. Separate boundary coverage inserts an ignored 3 MiB row extension to prove a single batch may
-  exceed the 4 MiB target, confirms its canonical round trip, rejects a 33 MiB row that exceeds the 64 MiB estimate,
-  and rejects a 600-level nested extension above the parser depth limit.
+  diagnostic JSON encoding, bounded table splitting, cancellation during large model validation and parser events,
+  typed callback failures, row/parser counters, and correlated service/codec span outcomes using a 10,000-operation
+  Low P-code fixture. The fixture deliberately crosses a table-batch boundary so report counters cannot pass on an
+  unchunked small input. Boundary coverage inserts an ignored 3 MiB row extension to prove one batch may exceed the
+  4 MiB target, confirms canonical round trip, rejects a 33 MiB row above the 64 MiB estimate, and rejects a 600-level
+  nested extension above the parser depth limit. Producer-failure cleanup and cancellation after staging are covered
+  by the snapshot-store suite.
+- [class_recovery_compact_snapshot_tests.cppm](class_recovery_compact_snapshot_tests.cppm) verifies compact CBOR
+  table encoding, deterministic and lossless decode/encode identity, checksummed corruption rejection, and exact
+  byte equivalence between streaming publication and the compatibility store API. It also checks bounded codec span
+  attributes. `ClassRecoverySnapshotPublication.BuildsAndPublishesCompactGenerationEndToEnd` remains in the aggregate
+  test module and exercises public build-to-store orchestration plus reload through a fresh store instance.
+- [class_recovery_snapshot_input_validation_tests.cppm](class_recovery_snapshot_input_validation_tests.cppm) rejects
+  duplicate schema properties, wrong table value types, and truncated JSON before any partial semantic model can be
+  returned.
 - [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
   exact Low P-code operations, ABI pointer width, direct/indirect call boundaries, field ranges, relations, and explicit
   unresolved frontiers. Its raw validation returns an assertion result that each fixture must check before semantic
@@ -41,7 +58,7 @@ documentation-only oracles and are never passed to the analyzer.
   [its semantic report](reports/semantic_model/OrdinaryFieldReadRetainsExactComputedStoreSource.md) and
   [its raw CFG/DFG report](reports/global_dfg/control_flow/OrdinaryFieldReadRetainsExactComputedStoreSource.md).
 - [class_recovery_dependency_resume_tests.cppm](class_recovery_dependency_resume_tests.cppm) proves that budget-limited
-  pointer-adjustment and high-fanout worklists survive schema-v46 serialization without process-local graph handles,
+  pointer-adjustment and high-fanout worklists survive schema-v51 serialization without process-local graph handles,
   reject a zero resume budget and stale model digest, and drain through bounded immutable delta generations. It checks
   one deterministic adjacency cursor per source membership, exact points-to propagation across every fan-out branch,
   retirement of the pointer-worklist frontier after drainage, and resume-span work counters. It also round-trips the
@@ -74,7 +91,7 @@ documentation-only oracles and are never passed to the analyzer.
   [OrdinaryFieldStoreAcrossTransitiveCalls](reports/semantic_model/OrdinaryFieldStoreAcrossTransitiveCalls.md) and
   [the interprocedural Global DFG report](reports/global_dfg/interprocedural/OrdinaryFieldStoreAcrossTransitiveCalls.md).
   Packed interprocedural cases store one qword in a callee, read only its upper dword in the caller, and then extract
-  bits [3,8). They check little-endian source bits [32,64) → dword bits [0,32), plus four separate big-endian byte
+  bits [3,8). They check little-endian source bits [32,64) в†’ dword bits [0,32), plus four separate big-endian byte
   mappings and the corresponding [27,32) physical lane. The little-endian case also round-trips the sliced mapping
   through the snapshot codec. See [the little-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossDirectCall.md),
   [the big-endian semantic report](reports/semantic_model/PackedFieldSourceFragmentAcrossBigEndianDirectCall.md),
@@ -84,7 +101,42 @@ documentation-only oracles and are never passed to the analyzer.
   resident and spill-budget/cancellation behavior, verifies copy-on-write detachment and mapping cleanup, and compares
   public queries plus canonical snapshot round trips between resident and spill-backed models. The storage-equivalence
   test also verifies both table families are remapped after snapshot decode and storage policy is independent of
-  durable semantic identity.
+  durable semantic identity. The same spill case checks that unified stable-node/occurrence rows, their shared digest/
+  preimage arena, and the compact occurrence-to-row permutation are budgeted and mapped together, retain lookup data
+  after backing, and detach independently on edit. Digest-only static-image LOAD facts are also checked for fixed-row
+  plus shared-text byte accounting, zero-allocation indexed lookup, budget/cancellation atomicity, and copy-on-write
+  behavior after backing. Unresolved frontiers are covered as authoritative evidence too: the test checks fixed-row and
+  shared-text byte accounting, optional handles/context/bit-range round trips, occurrence-only lookup, batch text-range
+  rebasing, copy-on-write, and spill telemetry without emitting explanation text. Each mapped segment's bytes are checked, and a copied backed
+  directory is edited to verify copy-on-write leaves the published generation unchanged. The node-index unit tests
+  also prove that sorting the identity rows does not change dense occurrence order or membership updates.
+  `CfgEdgesTagsAndObservedLayoutsUseCompactRowsAndSharedSpill` covers durable CFG-edge identities, semantic-tag
+  assignments, canonical observed-layout shapes, candidate object groups, source-body ranges, and optional ABI
+  virtual-table metadata: it checks exact packed-bit mappings, array strides, value kinds,
+  object/support memberships, decoded-batch rebasing, budget and cancellation atomicity, all seven mapped layout
+  segments, exact payload bytes, bounded telemetry, and copy-on-write detachment. The mega interprocedural snapshot
+  fixture compares the complete owning observed-shape row before and after reload. The arithmetic-domain snapshot test
+  also verifies that repeated tag labels survive encode/decode as two differently scoped assignments while remaining
+  represented by one interned dictionary entry. The module-relocation identity test compares every edge field across
+  snapshot reload. The same spill test also checks candidate object-group rows, every flat membership/origin segment,
+  repeated address-space interning, exact mapped bytes, staging/compact batch append, budget and cancellation atomicity,
+  bounded payload telemetry, mapped reads, and copy-on-write isolation; the storage-origin stress test compares every
+  complete object group across snapshot reload. The same spill fixture covers `SemanticSourceBodyRangeTable` with
+  mapped and absolute ranges, an empty per-function segment, decoded-batch offset rebasing, all three mapped segments,
+  exact payload telemetry, budget/cancellation atomicity, and reads after backing. The same fixture verifies all four
+  virtual-table metadata segments, mapped payload byte totals, failed-spill atomicity, digest-only provenance reads,
+  and copy-on-write after backing; `VirtualTableMetadataFactTableCompactsMergedProvenance` proves replacement compacts
+  superseded CALLIND/read/text payload without changing the public owning fact. Source-body provenance tests verify
+  the unchanged snapshot range shape across reload and reject an RVA that conflicts with the mapped address.
+  `ImplicitEntryPortsUseBoundedFactPages` forces symbolic call-input ports through a one-page cache, reads after
+  eviction, checks the exact register/stack range and telemetry, and verifies the explicit primary-mapping opt-out.
+  The 200,000-function fan-in test checks that every caller port is page-backed and reads exact first, middle, and tail
+  ranges through the production model build path.
+  `AuthoritativeFieldAndScalarFactsShareTheBoundedMapping` also pages points-to support handles, exact-value group
+  headers/members, and semantic-domain headers/members/rules together, checks lifetime-safe reads under a one-page
+  cache, asserts bounded-family telemetry, and compares canonical snapshot bytes across resident and paged models.
+  `ClassRecoveryNodeIndexTest.SharesIdentityTextAndSortsFixedRows` checks deterministic row ordering, bounded-batch
+  append, compatibility materialization, and key-preserving identity replacement.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
@@ -104,13 +156,14 @@ documentation-only oracles and are never passed to the analyzer.
   identities remain stable across two image bases; it also asserts that function-owner lookups use binary search over
   the sorted staged-function vector. Its telemetry assertions verify that the canonical two-module manifest is moved
   into the durable model with its sorted order intact and no module rows left in build staging.
-  The same regression checks that the paged inventory is reduced to one exact function/revision guard, that its row
-  count is preserved with zero rich metadata rows remaining, and that telemetry reports positive descriptor capacity
-  reclaimed alongside the released continuation key. It also checks that the final inventory reread is released after
-  the ordered revision comparison and leaves zero descriptor rows in its staging snapshot; the compact revision guard
-  is also released only after the same exact comparison and reports zero remaining rows. The test pins empty
-  caller-owned target and memory overlays to both relocated services, then verifies their identities/pointers are
-  unchanged after the builder releases its own final query environment and overlay handles.
+  The same regression checks that each paged inventory is converted directly into exact compact identity/revision
+  rows, without retaining a whole source-descriptor vector beside `FunctionWork`. It verifies row parity, bounded
+  source-page and compact capacities, interned address-space identity, and release of the source page before the reader
+  returns. The final source check must report `exact_paged_validation` and compare every entity string, address space,
+  entry offset, and graph revision against the original compact guard; the guard itself reports zero dynamic payload
+  after that comparison. A separate same-offset/different-address-space case protects the key's space component. The
+  test pins empty caller-owned target and memory overlays to both relocated services, then verifies their
+  identities/pointers are unchanged after the builder releases its own final query environment and overlay handles.
   `ClassRecoveryIdentityTest.OverlappingOperationAndValueIdsRemainKindQualified` also checks direct dense local-ID
   indexing and the durable-identity span's fixed base/count descriptor estimate; the estimate excludes model-owned
   identity strings. `ClassRecoveryIdentityTest.MovesIdentityPayloadIntoFunctionManifestWithoutDuplicateStringStorage`
@@ -127,19 +180,26 @@ documentation-only oracles and are never passed to the analyzer.
   memory-state, use-role, and abstract-memory passes have finished. The
   `ClassRecoveryResidencyTest.GraphProjectionsAreReleasedBeforeGuardNormalization` regression compares released row
   counts to the exact source graph, checks that graph rows and the large `FunctionWork` array are gone before guard
-  normalization, and verifies the moved alpha-slot directory survives through normalization before reaching zero.
-  Field evidence and scan statistics remain intact. The test also checks function-index parity, positive reclaimed
-  outer-container capacity, checked positional alpha-directory lookup, and avoidance of the former
-  one-pointer-per-function directory in stage and build telemetry.
-  `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies three exact-address
-  memory observations remain visible after the temporary per-function access-to-field join switches to a sorted flat
-  pair vector; it also checks the compact-row and duplicate-ID telemetry. The same case verifies that all three join
-  rows and their capacity estimate are reported and released after discriminator analysis, before the memory-state
-  span starts, with structured-log parity and unchanged output observations. The
+  normalization, and verifies that the shared flat alpha-slot arena and fixed per-function slice directory survive
+  through normalization before both are released. Field evidence and scan statistics remain intact. The test also
+  checks flat-arena capacity accounting, function-index parity, positive reclaimed outer-container capacity,
+  checked positional alpha-directory lookup, and avoidance of the former one-pointer-per-function directory in stage
+  and build telemetry. It also compares the source graph's reverse-use row/capacity totals with handoff telemetry and
+  proves the detached projection keeps zero reverse-use rows while preserving observed field evidence. This guards
+  the forward-input-only projection contract. `ClassRecoveryIdentityTest.FunctionLocalUniqueSlotsRemainIsolatedInSharedArena` builds two
+  functions that reuse the same unique-space offsets but encounter them in opposite first-use order, then compares
+  each function's stable node identities when built alone versus in one multi-function model. This guards against
+  accidentally resolving a local temporary through another function's slice.
+  `ClassRecoveryResidencyTest.FieldAccessIndexUsesCompactRowsAndPreservesObservations` verifies two functions with
+  repeated graph-local memory-access IDs retain three exact-address observations apiece, while a third function has an
+  empty slice. It checks that the shared flat directory preserves operation provenance per function, reports two
+  populated slices and six rows, and accounts for the replaced per-function vector headers. The same case verifies
+  that all six rows are released after discriminator analysis, before the memory-state span starts, with
+  structured-log parity and unchanged output observations. The
   `ClassRecoveryStress.HiddenSretAndExplicitReceiverKeepAbiPortsSeparate` case verifies an ABI-preserved RSP call effect
   retains its exact 64-bit relation and MAY certainty after the resolver-only predecessor map is released. It checks
-  the map's nonempty row count, estimate, zero-row remainder, release-before-memory-stage ordering, and lifecycle-log
-  parity. The
+  the map's nonempty row count, sparse owner count, inline-container savings, zero-row/map-owner remainder,
+  release-before-memory-stage ordering, and lifecycle-log parity. The
   `ClassRecoveryAddressExpressionIntegration.ComposesAdjustorDeltaAcrossCallAndRebuildsFieldRoute` case also verifies
   that pointer-adjustment deduplication keys end at candidate-scan completion and that fixpoint states, relations,
   candidates, and context caches end after durable relation/type materialization. Both boundaries report populated
@@ -174,7 +234,7 @@ documentation-only oracles and are never passed to the analyzer.
   `call_target` and `branch_target` observations, with exact stream-join counters on the span and build log.
   `ClassRecoveryUseObservationIntegration.IndexesMemoryAndControlRolesWithProvenance` checks address-versus-content
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
-  schema-v46 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
+  schema-v51 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
   replace the detailed field/range or interprocedural relation tables.
   `ClassRecoveryMemoryStateIntegration.RetainsGuardedCalleeStoreInvocationRoute` follows a guarded caller through a
   relay to a callee that overwrites the discriminator. It checks Global DFG retains both call guards, Class Recovery
@@ -186,7 +246,7 @@ documentation-only oracles and are never passed to the analyzer.
   a matching ABI row is optional corroboration. The snapshot and report keep this evidence in caller scope and do not
   inject the guard into the callee's local context. A separate no-write-call case proves that a known direct leaf with no
   memory writes preserves caller memory without inventing a pointer substitution and retains each guarded callsite's
-  typed caller context, while an unresolved indirect target remains partial. Current schema-v46 round-trip preserves
+  typed caller context, while an unresolved indirect target remains partial. Current schema-v51 round-trip preserves
   the route and its scoped guard-field proof. The memory-state span/log checks also assert that two unique caller-to-
   callee edges survive while the redundant per-function forward membership rows are removed by dense last-caller
   stamps. It also checks that the call-effect stage reuses and then releases the lifetime pass's exact function-entry
@@ -197,7 +257,7 @@ documentation-only oracles and are never passed to the analyzer.
   interprocedural current-memory route table beside the ordinary field/CFG and raw Global DFG reports.
   `ClassRecoveryMemoryStateIntegration.ExternalMemoryNoWriteContractPreservesAndExportsCurrentState` compares the
   uncontracted open query with a PSM-owned exact direct-target no-write contract. It verifies the resulting complete
-  MUST field state and source STORE, contract-sensitive model identity, schema-v46 round-trip plus schema-v44
+  MUST field state and source STORE, contract-sensitive model identity, schema-v51 round-trip plus schema-v44
   migration, overlay export back into Global DFG, and bounded OTel span/log counts. The paired reports are
   [semantic](reports/semantic_model/ExternalMemoryNoWriteContractPreservesCurrentState.md) and
   [raw Global DFG](reports/global_dfg/memory/ExternalMemoryNoWriteContractPreservesCurrentState.md); the contract
@@ -215,14 +275,14 @@ documentation-only oracles and are never passed to the analyzer.
   It also checks that local STORE range summaries are populated and released after the LOAD-source candidate scan,
   verifies the lifecycle estimate/log parity and zero remainder, and keeps the original interprocedural writer count
   and composed memory alternative intact.
-   The fixture also checks schema-v46 round-trip, composed-alternative telemetry, and paired reports at
+   The fixture also checks schema-v51 round-trip, composed-alternative telemetry, and paired reports at
   [the semantic model report](reports/semantic_model/InterproceduralMemoryFragmentsComposeOneRead.md) and
   [the raw Global DFG report](reports/global_dfg/memory/InterproceduralMemoryFragmentsComposeOneRead.md).
   `ClassRecoveryMemoryStateIntegration.ComposesCallerRelayAndLeafFragmentsAcrossNestedRoute` extends this chain with
   a caller-seeded dword, a relay byte overwrite, and a nested leaf's two-byte overwrite. It verifies that the raw
   resolver removes only the paired uncovered-entry marker after exact fragments cover all queried bytes, while
   retaining unrelated unknown effects; Class Recovery then reconstructs `0x11aabb88` from three STORE sources,
-  preserves the two-hop invocation route, and round-trips exact source-to-memory mappings through schema v46. Paired
+  preserves the two-hop invocation route, and round-trips exact source-to-memory mappings through schema v51. Paired
   reports are [here for the semantic model](reports/semantic_model/InterproceduralCallerRelayLeafFragmentsComposeOneRead.md)
   and [here for raw Global DFG](reports/global_dfg/control_flow/InterproceduralCallerRelayLeafFragmentsComposeOneRead.md).
   `ClassRecoveryMemoryStateIntegration.KeepsInterproceduralBranchWriteAlternativesSeparate` seeds a caller dword,
@@ -256,7 +316,7 @@ documentation-only oracles and are never passed to the analyzer.
   duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
   `DerivesRelocationNormalizedModuleDataIdentity` verifies a complete 64-byte module at two load bases with mutated
   relocation placeholder bytes, stable RVA-based normalized IDs, exact-byte identity changes, partial coverage,
-  unmapped fallback ranges, current schema-v46 persistence, conservative schema-v25 migration, schema-v22 migration, and a
+  unmapped fallback ranges, current schema-v51 persistence, conservative schema-v25 migration, schema-v22 migration, and a
   paired detailed semantic/Global DFG report.
   `DerivesImageSetIdentityAcrossRelocationFormulaKinds` checks absolute cross-module, place-relative, and image-relative
   formulas across rebased complete modules whose runtime address order can reverse, confirms formula and architecture
@@ -337,6 +397,11 @@ documentation-only oracles and are never passed to the analyzer.
   owner groups and one shared layout shape. Both origins then reach one untyped reader through separate callsites and
   through a real two-edge PHI. Resolver, relation, traversal, and paired-report assertions preserve source provenance
   without promoting layout compatibility to SameType or SameObject.
+  `SymbolicUntouchedRegisterGetsStableSemanticPort` covers a direct call whose caller never reads or copies RCX: it
+  verifies that the resolver's sparse implicit entry becomes a stable semantic endpoint with exact storage and
+  source-to-callee bit ranges, survives snapshot reload, and emits the aggregate discovery span. Its paired reports are
+  [semantic-model](reports/semantic_model/SymbolicImplicitEntryPortWithoutCallerCopy.md) and
+  [raw Global DFG](reports/global_dfg/control_flow/SymbolicImplicitEntryPortWithoutCallerCopy.md).
 - [class_recovery_virtual_family_integration_tests.cppm](class_recovery_virtual_family_integration_tests.cppm) begins
   S2.1 with an oracle-only Entity/Vehicle/Ped source family and explicitly encoded 0x20-byte base, derived payloads,
   and three-slot image tables. Generic Low P-code names, read-only image regions, and absolute relocations drive two
@@ -360,6 +425,58 @@ documentation-only oracles and are never passed to the analyzer.
   capability and value-to-memory map persistence plus schema-v31 migration without losing directional type bounds, captures aggregate
   propagation spans/logs, and writes a paired semantic-model/Global DFG report under
   [reports/semantic_model/](reports/semantic_model/) and [reports/global_dfg/](reports/global_dfg/).
+  Its code-pointer constraint test checks that an unsized `code_pointer` use crosses a known-width exact transfer in
+  the direction required by its lower/upper polarity, preserves semantic width zero, rejects unknown-width data-pointer
+  evidence, and does not traverse a computed dependency. It also verifies the dedicated OTel count.
+  Its exact-local-memory round trip stores one dword, reads that same current-memory version, and consumes the result
+  as f32. It verifies the memory-reaching-definition derivation, full `[0,32)` mapping, backward type-use propagation,
+  and dedicated projection span/log. The paired report is
+  [semantic](reports/semantic_model/ExactLocalMemoryRoundTripCarriesTypeUse.md) and
+  [raw Global DFG](reports/global_dfg/memory/ExactLocalMemoryRoundTripCarriesTypeUse.md).
+  `PropagatesTypeUseAcrossSharedCrossFunctionFieldSlot` adds a second route: a reader constrains an exact `+0x10/4B`
+  field to f32 and a separate writer stores an XMM1 value through the same caller-owned object view. It checks that
+  a provenance-backed MAY `type_assignability` relation carries the use constraint across functions while creating
+  neither exact-bit nor nominal-type identity. The schema-v53 round-trip preserves the directed rule, and a v50 marker
+  on that relation is rejected. A direct bounded-pass check confirms an exhausted field-row scan publishes a partial frontier.
+  The pass caps its scan at 2,000,000 rows, candidate storage at 250,000 fixed-size rows, and output at 100,000
+  relations, further limited by the build work budget. Its paired reports are
+  [semantic](reports/semantic_model/SharedCrossFunctionFieldSlotCarriesTypeUse.md) and
+  [raw Global DFG](reports/global_dfg/control_flow/SharedCrossFunctionFieldSlotCarriesTypeUse.md).
+  `KeepsGuardedFieldSlotTypeUseWithinTheExactContext` exercises the same rule boundary on a compact synthetic fact
+  model: the complete `type == 1` context propagates an f32 upper use between a LOAD result and a STORE value, while
+  the separate `type == 2` context remains unlinked. This helper-level regression has no graph fixture or paired
+  report because it directly constructs the canonical typed-context facts that the integration tests already cover.
+  It also includes a guarded read/write pair whose predicate compares an unrelated local value; the solver rejects
+  both rows and reports the `unrelated_guard_rejection_count` instead of attaching their type relation to the owner.
+  `PropagatesGuardedFieldConstraintsThroughASharedCalleeByCallsite` builds two Low P-code callers that guard the same
+  object field with different discriminator values, store different scalar interpretations, and pass the receiver to
+  one shared reader. It checks that each STORE-to-LOAD MAY assignability relation uses its own caller's complete guard,
+  exact receiver call-argument binding, and callsite provenance, with no sibling-route leakage or `ExactBits`/`SameType`
+  inference. Its report includes both the raw Global DFG and a Mermaid route diagram with each call binding and
+  context-qualified type-constraint edge:
+  [semantic](reports/semantic_model/GuardedCallsiteFieldSlotConstraintsRemainPolymorphic.md) and
+  [raw Global DFG](reports/global_dfg/interprocedural/GuardedCallsiteFieldSlotConstraintsRemainPolymorphic.md).
+  `RelatesRepeatedUnguardedFieldReadsWithinOneFunction` covers two independent unguarded LOAD results from one exact
+  owner-relative slot: their scalar lower/upper constraints interact through one MAY `compatible_type` relation, with
+  both LOADs preserved as support and no `ExactBits` or `SameType` claim. Its aggregate span and lifecycle log expose
+  the `same_function_unguarded_slot_count`. Rule set v35 records this additional slot-constraint behavior without a
+  snapshot-schema change.
+  `PropagatesTypeBoundsByStoreToLoadDirection` separately pins polarity: a STORE lower alternative reaches a LOAD,
+  a LOAD upper requirement reaches the STORE, and the reverse lower/upper routes remain absent. It also protects the
+  legacy symmetric rule for same-direction compatible observations. `PropagatesTypeUseAcrossMatchingPackedFieldCoordinates` proves that an identical packed lane map carries lower/upper
+type use across its STORE/LOAD pair while an adjacent lane in the same word stays separate; it also checks the packed-map
+work budget and telemetry. This canonical-fact regression complements the Low P-code packed extraction and recomposition
+fixtures. `CarriesPointeeRequirementsAcrossFieldAssignability` proves that a STORE-side pointer alternative flows to the
+LOAD and that distinct read/write pointee requirements flow backward through the same directed slot constraint without
+creating value identity. `ConvergesDirectionalBoundsAcrossRecursiveAssignabilityCycle` checks that seeded lower
+alternatives and upper requirements reach only the directionally reachable states in a recursive SCC, that a disconnected
+rootless SCC invents no types, and that the certainty-aware worklist deduplicates cycle returns.
+`ReportsFrontierWhenRecursiveConstraintPathExceedsBound` confirms a truncated type path marks the model incomplete and
+names the first omitted value. Both tests assert the relevant span/log counters; these synthetic constraint tests do not
+require report fixtures.
+`BoundsTypeUseTransferWorkAndReportsFrontiers` forces the relation-row scan, eligible-relation, seed-row, unique-state,
+and transition-attempt limits independently. It verifies that the deterministic analyzed prefix remains available,
+unprocessed values are named by the matching frontier, and each partial outcome is reflected in aggregate telemetry.
 - [class_recovery_regular_type_graph_tests.cppm](class_recovery_regular_type_graph_tests.cppm) verifies the public
   bounded regular type-shape query over machine-built fields and points-to facts. Its self-linked stack-local Node
   fixture requires a finite self-reference backed by a real pointer-field STORE and points-to membership, and checks
@@ -370,7 +487,17 @@ documentation-only oracles and are never passed to the analyzer.
   edge-budget and type-evidence-budget frontiers plus zero-budget rejection. A second Low-P-code integration invokes
   one guarded helper from two independent callers, verifies zero-adjustment field projection, and checks that caller
   and helper contexts remain separate while the graph attaches the helper's exact local pointee-use route. A synthetic
-  sibling-edge case confirms that identical guard display text cannot bypass typed CFG-edge matching; see the paired
+  pointer-slot fixture verifies read covariance, write contravariance, open-target certainty weakening, sibling-context
+  rejection, upper-bound/capability filtering, separate provenance handles, OTel output counts, and the explicit type-
+  constraint work budget. Opposing read/write requirements are also classified as a recursive SCC in the directed
+  constraint graph, while a one-way covariance edge stays acyclic and neither is confused with recursive object layout;
+  span and structured-log counters expose that distinction. These shape constraints never become points-to or identity
+  edges. Recursive common-field projection now has a synthetic nested pointer pair whose regular equation self-closes;
+  the test checks the parent-to-child and self-dependency provenance, recursive equation SCC labeling, and absence of
+  `SameType`/`ExactBits` fabrication. A packed decoy maps equal-width values to different physical lanes and must not
+  decompose, while a six-by-six points-to alternative fixture proves the recursive work cap returns a partial prefix
+  with every retained proof edge. Affine slots remain outside this decomposition. A sibling-edge case confirms
+  that identical guard display text cannot bypass typed CFG-edge matching; see the paired
   [semantic-model report](reports/semantic_model/RegularTypeGraphGuardedSharedHelperProjection.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphGuardedSharedHelperProjection.md). A
   three-function A -> B -> C -> A fixture then verifies that a field view crosses two callsites, keeps one ordered
@@ -527,18 +654,18 @@ documentation-only oracles and are never passed to the analyzer.
   remainders, and matching lifecycle logs.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through current schema-v46 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through current schema-v51 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
   `ClassRecoveryOpaqueCallbackIntegration.KeepsRegistryUnknownUntilOneScopedRelationIsInstalled` registers one
   callback with two different captured contexts, proves that the default graph leaves all opaque effects unknown, and
   applies a contract to only the first registration plus one later dispatcher. It checks the callback pointer,
   captured context and event-value source ranges, the guarded callback field read, hypothesis strength, exact callsite
-  provenance, schema-v46 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
+  provenance, schema-v51 round-trip, structured span/log counters, and paired categorized reports. The diagrams keep
   asynchronous context/event relations separate from synchronous call edges.
   `ClassRecoveryVirtualFamilyIntegration.ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`
   starts from each CALLIND's exact object-vptr relocation, distinguishes its table address point from the selected
   method slot, validates the Itanium `type_info` and MSVC x64 Complete Object Locator shapes, and keeps mapped arbitrary
-  bytes unresolved. It checks digest-only provenance, query explanations, current schema-v46 persistence and schema-v23
+  bytes unresolved. It checks digest-only provenance, query explanations, current schema-v51 persistence and schema-v23
   migration, structured spans/logs, and emits paired semantic-model and raw Global DFG reports. See
   [the metadata report](reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and its paired
   [raw graph report](reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md).
@@ -625,7 +752,10 @@ documentation-only oracles and are never passed to the analyzer.
   storage identity separate from pointee identity; a companion case keeps two unrelated writers as distinct may
   alternatives when a third function reads the shared slot. A loaded pointer-slot fixture proves the second LOAD's
   +0x08 field has a distinct pointee owner and renders the forward path from pointer contents through address
-  arithmetic to the child LOAD. Identity tests verify insertion-order and unrelated image-revision stability, plus
+  arithmetic to the child LOAD. `ClassRecoveryStress.MultipleBackedgePointerPhiPreservesEveryEdgeAlternative` adds
+  an entry value plus two separate loop back-edge inputs to one receiver PHI, verifies their +0x10/+0x20 pointer
+  updates and post-exit-guard +0x08 read, rejects false must-same-object conclusions, and writes paired raw-DFG and
+  semantic-model traversal reports. Identity tests verify insertion-order and unrelated image-revision stability, plus
   invalidation after Low P-code, ABI-profile, or machine-effect-profile changes. Tag propagation also checks that a
   later stronger alternative proof reaches downstream bindings. Both global-slot cases write explicit cross-function
   traversals in the semantic-model and raw Global DFG reports. A scalar typing fixture keeps float/integer comparison
@@ -724,7 +854,7 @@ documentation-only oracles and are never passed to the analyzer.
   Global DFG schema v6; schema-v5 operations default to non-atomic.
 - `ClassRecoveryStress.PackedCurrentMemoryAlternativesRetainBitRanges` builds two guarded CFG read-modify-write routes
   to one joined packed LOAD. It records the selected physical bits `[3,6)`, preserves each reaching STORE and its exact
-  value-to-byte mapping, traverses the producer without flattening `INT_OR` into a whole-value copy, and checks schema-v46
+  value-to-byte mapping, traverses the producer without flattening `INT_OR` into a whole-value copy, and checks schema-v51
   round-trip plus rejection of out-of-range or incomplete mappings. A fragmented-map codec case proves adjacent STORE
   fragments may jointly cover a selected lane. The paired semantic report shows current-memory alternatives and packed
   provenance; the categorized raw report shows the CFG and value-flow routes.
@@ -741,9 +871,55 @@ documentation-only oracles and are never passed to the analyzer.
 - `ClassRecoveryScale.TenThousandFunctionRelayUsesIterativePointerTransfer` batch-publishes a 10,000-function chain,
   verifies every adjacent RCX argument binding, checks leaf-to-root pointer typing beyond the nested-field limit,
   validates the root call's exact RCX local-entry binding with the resolver, and generates paired semantic-model/raw-
-  graph reports. Its semantic report evenly samples detail sections at 128 rows while preserving whole-model counts
-  and full-model test assertions. The acceptance check deliberately measures iterative semantic propagation; materializing every
-  context-expanded slice edge across the entire chain is a separate Global DFG query scalability case.
+  graph reports. It also checks the compact function-work lookup telemetry: all graph-backed functions are indexed,
+  lookups are observed, binary comparisons stay within a bounded logarithmic-search budget, and functions with no
+  preserved stack-pointer effect do not allocate an empty hash map. Its semantic report
+  evenly samples detail sections at 128 rows while preserving whole-model counts and full-model test assertions. The
+  acceptance check deliberately measures iterative semantic propagation; materializing every context-expanded slice
+  edge across the entire chain is a separate Global DFG query scalability case.
+- `ClassRecoveryScale.HundredThousandCallerSitesFeedSharedHandler` publishes 100,000 direct callsites from 1,000
+  caller bodies into one shared handler. It checks one static callee RCX occurrence, a call-argument relation and
+  typed invocation context per callsite, a bounded tail query over the full fan-in posting, and that this fixture
+  contributes no field observations. Separate smaller tests cover field-memory routes. The standard CTest suite runs
+  this scale gate; its paired reports render one handler graph and sample the full semantic model without expanding
+  the 100,000-call fan-in into a giant diagram.
+- `ClassRecoveryScale.TwoHundredThousandFunctionInventoryKeepsPerCallContexts` reaches the configured 200,000-function
+  admission limit using bounded publication batches: 199,999 callers each perform an identity `COPY RCX, RCX` and pass
+  the unchanged value to one shared handler. It checks exact operation and function coverage, every RCX call-argument
+  relation, distinct callsite contexts, a bounded tail query, and the absence of synthetic fields. Its paired reports
+  render two callers and the handler while sampling semantic details and retaining whole-model counts; the DFG
+  traversal follows RCX through the call into the handler without expanding the full fan-in. Deep interprocedural
+  relay depth is measured separately by the 10,000-function relay test. This gate measures function count and high
+  callsite density; it does not claim the separate 10-million-instruction/500,000-reference workload until that
+  denser workload is measured. The fixture uses a test-owned append-only body-store spool and the production 512 MiB
+  Global DFG body-cache limit, so the 200k memory sample exercises graph-body eviction rather than no-store compatibility
+  retention. Its generated performance report records process RSS, encoded body-store bytes, and the detached graph
+  projection's tracked row/vector/string estimate (excluding allocator slack and shared guard payloads). The handoff
+  also asserts and reports how many P-code input/output storage descriptors were omitted only after exact SSA-storage
+  equivalence, including avoided input-vector capacity. It records point-in-time memory samples after selected
+  aggregate stages (excluding per-batch spans) to help attribute retained working data.
+- `ClassRecoveryScale.TenThousandFunctionInventoryKeepsRepresentativeOperationDensity` complements the sparse 200k
+  inventory with 10,000 independent functions containing 50 ordered Low P-code operations each (500,000 total),
+  published in batches of 256. It asserts whole-model function/operation/occurrence counts and exact repeated-COPY
+  relations, while a 128-row report cap keeps the sampled semantic relation diagram under Mermaid's parser limit.
+  Its paired [semantic model report](reports/semantic_model/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md)
+  and [raw Global DFG report](reports/global_dfg/control_flow/TenThousandFunctionInventoryKeepsRepresentativeOperationDensity.md)
+  show the first, middle, and last graph. The generated performance artifact measures publication and model-build
+  memory separately; this 10k-density sample complements but does not satisfy the 200k-function/10-million-operation
+  gate.
+- `ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity` is the
+  explicitly invoked L11 dense tier: 200,000 independent functions × 50 ordered Low P-code operations, published in
+  batches of 256, with paired reports sampling the first, middle, and last graph. It checks the full 10-million
+  operation and semantic-index counts and records process memory at graph publication, model construction, and report
+  generation. Its test-only append-only body store flushes once per graph batch, avoiding a forced stream flush for
+  every one of the 200,000 function records. The default CTest suite leaves this high-memory, long-running tier
+  opt-in. It requires 24 GiB of available system commit at startup, rechecks every 4,096 functions and before the
+  semantic-model phase, and skips with an explicit reason if the headroom is insufficient. Run it with
+  `build\services\class-recovery\tests\class_recovery_tests.exe --gtest_also_run_disabled_tests
+  --gtest_filter=ClassRecoveryScale.DISABLED_TwoHundredThousandFunctionInventoryKeepsRepresentativeOperationDensity`.
+  Its measured linear estimate from the 10k sample is about 20 GiB, so the actual run records rather than assumes the
+  resulting peak. The 10k and 200k cases share one fixture implementation, keeping their operation shape and report
+  assertions identical.
 - The unaligned packed-bitfield fixture uses one 16-bit LOAD/STORE at byte offset `+3`, extracts adjacent 3-, 7-, and
   6-bit lanes with shifts and masks, increments two lanes, then rebuilds the value with INSERT. It checks backward and
   forward value-flow maps, composed field ranges, computed-versus-exact relations, and that read/write observations

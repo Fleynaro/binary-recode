@@ -7,16 +7,17 @@ A receiver vptr and a vtable slot are loaded from a read-only image region. Exac
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v21-f1fa65fb272a84f96f407d25dc78f90ce1a27dee18a0554890d6d40c797a7c06` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-d4d446d061730c0ad891a3f8585d9bdc2c51795f91c1e60abb42549ecba787c3` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 18 / 28 |
+| Symbolic implicit-entry ports | 2 |
 | Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 39 / 6 / 30 / 6 |
+| Relations / fields / type uses / frontiers | 45 / 8 / 34 / 6 |
 | Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -37,7 +38,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-af966b1cd89778b6...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-d68be057368e01fe...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-5d004043dc792e4b...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-5da5f06b4db558f1...` |
 | Derived complete image-set identity | `unavailable` |
@@ -359,6 +360,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G3 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G4 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C3: true)<br/>data pointer (unspecified width, must, C3: true) | `true` | must | machine observation |
 | G5 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G10 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O4 / actual O9223372036854775854 / delta 0 |
+| G11 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O6 / actual O9223372036854775855 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -366,7 +369,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0, G1 | 1 | yes | +0x20/4B / R | F0, F1 |
+| S0 | G0, G1, G10, G11 | 1 | yes | +0x20/4B / R | F0, F1, F6, F7 |
 | S1 | G2, G4 | 1 | yes | +0x0/8B / R / data pointer | F2, F4 |
 | S2 | G3 | 1 | yes | +0x8/8B / R / code pointer | F3 |
 | S3 | G5 | 1 | yes | +0x8/4B / R | F5 |
@@ -387,6 +390,8 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G7 | unknown origin | - | - | unknown |
 | G8 | unknown origin | - | - | unknown |
 | G9 | unknown origin | - | - | unknown |
+| G10 | unknown origin | - | - | unknown |
+| G11 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -424,14 +429,27 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O25 (relocation_virtual_dispatch_caller / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O21 (relocation_virtual_dispatch_caller / op4)` |
 | `O38 (relative_relocation_virtual_dispatch_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
 | `O41 (relative_relocation_virtual_dispatch_caller / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O35 (relative_relocation_virtual_dispatch_caller / op6)` |
+| `O47 (relative_relocation_virtual_dispatch_caller / V9223372036854775855)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-df588a3e03de5d2916dad02247d91997978ca7044574886002d9bdb7875c0066,op=6) && (true)` | `O35 (relative_relocation_virtual_dispatch_caller / op6)` |
+| `O46 (relocation_virtual_dispatch_caller / V9223372036854775854)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-9401d7da292631c42eeaa3056899b3fabfeba55dd4ae5bdd1bfaca8ca05342d8,op=4) && (true)` | `O21 (relocation_virtual_dispatch_caller / op4)` |
 | `O5 (relocation_virtual_method_B / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (relocation_virtual_method_B / op2)` |
 | `O14 (relocation_virtual_method_A / V3)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O10 (relocation_virtual_method_A / op2)` |
 | `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C2 / `true` | `O20 (relocation_virtual_dispatch_caller / op3)` |
 | `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C3 / `true` | `O32 (relative_relocation_virtual_dispatch_caller / op3)` |
+| `O47 (relative_relocation_virtual_dispatch_caller / V9223372036854775855)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-df588a3e03de5d2916dad02247d91997978ca7044574886002d9bdb7875c0066,op=6) && (true)` | `O35 (relative_relocation_virtual_dispatch_caller / op6)` |
+| `O46 (relocation_virtual_dispatch_caller / V9223372036854775854)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-9401d7da292631c42eeaa3056899b3fabfeba55dd4ae5bdd1bfaca8ca05342d8,op=4) && (true)` | `O21 (relocation_virtual_dispatch_caller / op4)` |
 | `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | lower alternative | none | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
 | `O23 (relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | upper requirement | none | must | C2 / `true` | `O18 (relocation_virtual_dispatch_caller / op1)` |
 | `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | lower alternative | none | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
 | `O37 (relative_relocation_virtual_dispatch_caller / V1)` | data pointer | unspecified | upper requirement | none | must | C3 / `true` | `O30 (relative_relocation_virtual_dispatch_caller / op1)` |
+
+## Invocation-context field views
+
+Each exact constant or normalized affine receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Affine rows retain each symbolic index occurrence and byte stride; they describe coordinates and never imply exact-copy or same-object identity. Opaque or ambiguous receiver routes remain unprojected.
+
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
+|---|---|---|---|
+| field #0 / local observation / relocation_virtual_method_B / G0 +0x20 / 4 bytes / operation relocation_virtual_method_B O2 / constant address / original guard C0 `true` | field #6 / relative_relocation_virtual_dispatch_caller / G11 +0x20 / 4 bytes (delta +0x0, may; constant address) | relative_relocation_virtual_dispatch_caller O9223372036854775855 -> relocation_virtual_method_B O3 | C5 / relative_relocation_virtual_dispatch_caller / `callsite(psm-function-sha256-v1-df588a3e03de5d2916dad02247d91997978ca7044574886002d9bdb7875c0066,op=6) && (true)` |
+| field #1 / local observation / relocation_virtual_method_A / G1 +0x20 / 4 bytes / operation relocation_virtual_method_A O2 / constant address / original guard C1 `true` | field #7 / relocation_virtual_dispatch_caller / G10 +0x20 / 4 bytes (delta +0x0, may; constant address) | relocation_virtual_dispatch_caller O9223372036854775854 -> relocation_virtual_method_A O3 | C4 / relocation_virtual_dispatch_caller / `callsite(psm-function-sha256-v1-9401d7da292631c42eeaa3056899b3fabfeba55dd4ae5bdd1bfaca8ca05342d8,op=4) && (true)` |
 
 ## Typed guard atoms
 
@@ -439,12 +457,22 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
-| - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+| C4 | 0 | yes | F2 | O14 | - | - | No typed atoms | - | - | - | - |
+| C5 | 0 | yes | F3 | O5 | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O46 | F2 | `register:0x8:8` |
+| O47 | F3 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O3["F0 / V1"]
@@ -471,6 +499,8 @@ flowchart LR
   O42["F3 / V6"]
   O43["F3 / V7"]
   O44["F3 / V8"]
+  O46["F2 / implicit input register:0x8:8"]
+  O47["F3 / implicit input register:0x8:8"]
   O5 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
   O14 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O10| O12
   O23 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O20| O24
@@ -498,6 +528,12 @@ flowchart LR
   O39 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O33| O40
   O38 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O34| O41
   O40 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O34| O41
+  O46 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4 / boundary O21| O14
+  O46 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4 / boundary O21| O14
+  O47 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5 / boundary O35| O5
+  O47 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5 / boundary O35| O5
+  O46 -.->|same object / call argument transfer / 0..64 to 0..64 / c4 / boundary O21| O14
+  O47 -.->|same object / call argument transfer / 0..64 to 0..64 / c5 / boundary O35| O5
   O5 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O3
   O14 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c1 / boundary O10| O12
   O23 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O20| O24
@@ -541,6 +577,12 @@ flowchart LR
 | computed dependency | address calculation | O39 | unspecified | O40 | unspecified | - | `true` | may | 33 |
 | computed dependency | address calculation | O38 | unspecified | O41 | unspecified | - | `true` | may | 34 |
 | computed dependency | address calculation | O40 | unspecified | O41 | unspecified | - | `true` | may | 34 |
+| call argument | call argument transfer | O46 | [0,64) | O14 | [0,64) | 4 | `true` | may | 21 |
+| exact bits | call argument transfer | O46 | [0,64) | O14 | [0,64) | 4 | `true` | may | 21 |
+| call argument | call argument transfer | O47 | [0,64) | O5 | [0,64) | 5 | `true` | may | 35 |
+| exact bits | call argument transfer | O47 | [0,64) | O5 | [0,64) | 5 | `true` | may | 35 |
+| same object | call argument transfer | O46 | [0,64) | O14 | [0,64) | 4 | `true` | may | 21 |
+| same object | call argument transfer | O47 | [0,64) | O5 | [0,64) | 5 | `true` | may | 35 |
 | subobject / delta +32 bytes | address calculation | O5 | unspecified | O3 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +32 bytes | address calculation | O14 | unspecified | O12 | unspecified | 1 | `true` | must | 10 |
 | subobject / delta +8 bytes | address calculation | O23 | unspecified | O24 | unspecified | 2 | `true` | must | 20 |
@@ -572,8 +614,8 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **call_target_residual_unknown** at `relocation_virtual_dispatch_caller/O4`: The call has an unresolved target alternative; known targets remain indexed separately.
-- **call_target_residual_unknown** at `relative_relocation_virtual_dispatch_caller/O6`: The call has an unresolved target alternative; known targets remain indexed separately.
+- **call_target_residual_unknown** at `relocation_virtual_dispatch_caller/O4` / context C4: The call has an unresolved target alternative; known targets remain indexed separately.
+- **call_target_residual_unknown** at `relative_relocation_virtual_dispatch_caller/O6` / context C5: The call has an unresolved target alternative; known targets remain indexed separately.
 - **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O1` / G2 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **local_store_not_proven_reaching** at `relocation_virtual_dispatch_caller/O3` / G3 / context C2: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.
 - **local_store_not_proven_reaching** at `relative_relocation_virtual_dispatch_caller/O1` / G4 / context C3: No proven set of local or interprocedural STORE fragments could be mapped exactly to the ordinary LOAD container.

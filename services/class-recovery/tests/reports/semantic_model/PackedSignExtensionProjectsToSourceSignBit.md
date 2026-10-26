@@ -7,12 +7,13 @@ The upper byte selected from a sign-extended one-byte LOAD depends on its origin
 | Item | Value |
 |---|---|
 | Program identity | `packed-sign-extension-reader-v1` |
-| Model identity | `psm-model-sha256-v21-23ffd20fb976a5a3ff4cfb2b3ad270e3108b88f7bd60d3c1167b7d5385222229` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-7547aae138c1c454b07ebef2f6750cda1966d510006ff56ee90a4a6ad8ffa5ef` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 1 / 9 / 14 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 1 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

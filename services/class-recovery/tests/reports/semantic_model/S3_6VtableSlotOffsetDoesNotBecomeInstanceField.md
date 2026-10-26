@@ -7,12 +7,13 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v21-0b11ae9eb747616f6b3cf30796685aa3080b2e554825c4be53268700e5e7b57d` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-01b0ace3be665133995e23520f79bbe5cb574dec8ed16d6abba9fb55f98a4644` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 11 / 16 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
@@ -35,7 +36,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-aae3a85288d135e2...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-ee675a3013498f88...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-94c9ba37f1841b61...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-889edb8d58c3e9ea...` |
 | Derived complete image-set identity | `unavailable` |

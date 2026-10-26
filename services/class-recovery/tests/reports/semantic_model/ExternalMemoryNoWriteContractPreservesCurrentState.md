@@ -7,16 +7,17 @@ A function stores 0x5a6b7c8d to receiver field +0x10, calls an unavailable exact
 | Item | Value |
 |---|---|
 | Program identity | `external-memory-no-write-model-v1` |
-| Model identity | `psm-model-sha256-v21-ddc6c256a3be57c30afc5336141e9377fb8d9e3372d2eed5f4e9f293487d918e` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-defa976ec6de8ecb45a0291e1b96f6bb43f9d54e097eb160e89d467ed47ff505` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 6 / 8 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 11 / 2 / 13 / 2 |
+| Relations / fields / type uses / frontiers | 12 / 2 / 13 / 2 |
 | Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -184,6 +185,7 @@ flowchart LR
   O9["F0 / V4"]
   O10["F0 / V5"]
   O11["F0 / V6"]
+  O12["F0 / V7"]
   O9 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O6
   O9 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O3| O6
   O9 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O6
@@ -195,6 +197,7 @@ flowchart LR
   O9 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O3| O6
   O9 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O6
   O9 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O6
+  O12 -->|exact bits / memory load / 0..32 to 0..32 / c0 / boundary O3| O7
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -210,6 +213,7 @@ flowchart LR
 | subobject / delta +16 bytes | address calculation | O9 | unspecified | O6 | unspecified | 0 | `true` | must | 3 |
 | address expression / delta +16 bytes | address calculation | O9 | unspecified | O6 | unspecified | 0 | `true` | must | 0 |
 | subobject / delta +16 bytes | address calculation | O9 | unspecified | O6 | unspecified | 0 | `true` | must | 0 |
+| exact bits | memory load | O12 | [0,32) | O7 | [0,32) | 0 | `true` | must | 3 |
 
 ## Independent machine oracle
 

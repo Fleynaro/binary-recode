@@ -36,6 +36,12 @@ the opaque propagation state needed to restore asynchronous work. `telemetry::Sp
 also accepts an `enabled` flag so work already covered by a bounded aggregate
 span can avoid allocating one child span per item; disabled spans do not attach
 contexts, export records, or appear in span-capture scopes.
+Test-only span, required-log, and typed-event capture buffers each retain at
+most 4,096 rows and expose omitted-row counts, so stress tests cannot turn
+instrumentation assertions into an unbounded in-memory log. The SDK internal
+diagnostic handler reports only the first warning/error's source basename and
+line, followed by bounded occurrence summaries; SDK message bodies and
+attributes remain discarded.
 
 ## Build and tests
 

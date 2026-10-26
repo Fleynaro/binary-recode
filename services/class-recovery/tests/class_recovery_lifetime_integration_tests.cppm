@@ -310,7 +310,12 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
     };
 
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
-    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    // Force query-index spill so escape facts exercise the default bounded fact-page policy.
+    SemanticQueryIndexSpillOptions spill_options;
+    spill_options.maximum_resident_bytes = 0U;
+    spill_options.page_size_bytes = 16U;
+    spill_options.maximum_page_cache_bytes = 16U;
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service(spill_options);
     const auto graph_batch = global_dfg->build_functions(inputs);
     ASSERT_TRUE(graph_batch) << graph_batch.error().message;
     ASSERT_EQ(graph_batch->size(), inputs.size());
@@ -385,9 +390,12 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
     EXPECT_EQ(pointer_publication->inputs[2], stack_base->id)
         << "The absolute global STORE must carry the computed local stack base as its stored value.";
 
-    const auto model_result = semantic_service->build(*global_dfg, "s1-15-stack-origin-lifetimes-v1");
+    const auto model_result = semantic_service->build(
+        *global_dfg, "s1-15-stack-origin-lifetimes-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    ASSERT_TRUE(model.escape_facts.is_paged_backed());
 
     /// Resolves a fixture function to the stable function ordinal used by model occurrence rows.
     /// @param key Function identity captured from the installed Low P-code graph.
@@ -497,6 +505,17 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
 
     const auto escaped_regions = semantic_service->query_escape_facts(model, std::nullopt, stack_base_index);
     ASSERT_TRUE(escaped_regions) << escaped_regions.error().message;
+    ASSERT_FALSE(escaped_regions->rows.empty());
+    const auto escaped_region_scan = semantic_service->query_escape_facts(model, publisher_frame_target->region_id,
+                                                                           std::nullopt);
+    ASSERT_TRUE(escaped_region_scan) << escaped_region_scan.error().message;
+    EXPECT_TRUE(std::ranges::any_of(escaped_region_scan->rows, [&](const auto& fact) {
+        return fact.sink == SemanticEscapeSink::global_storage &&
+               fact.region_id == publisher_frame_target->region_id &&
+               fact.boundary_occurrence == pointer_slot_write_field->operation_occurrence &&
+               fact.strength == SemanticEvidenceStrength::must &&
+               fact.byte_displacement == std::optional<std::int64_t>{-0x20};
+    })) << "A full-table page-backed read must retain the same concrete global escape evidence.";
     EXPECT_TRUE(std::ranges::any_of(escaped_regions->rows, [&](const auto& fact) {
         return fact.sink == SemanticEscapeSink::global_storage &&
                fact.region_id == publisher_frame_target->region_id &&
@@ -518,11 +537,27 @@ TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpi
     EXPECT_NE(encoded_model->find("\"region_displacement\":-32"), std::string::npos);
     const auto decoded_model = semantic_service->decode_snapshot(*encoded_model);
     ASSERT_TRUE(decoded_model) << decoded_model.error().message;
+    const auto& decoded_semantic_model = **decoded_model;
+    ASSERT_TRUE(decoded_semantic_model.escape_facts.is_paged_backed());
+    ASSERT_EQ(decoded_semantic_model.abstract_regions.size(), model.abstract_regions.size())
+        << "Snapshot reload must preserve the authoritative abstract-region inventory, not only the points-to rows "
+           "that reference it.";
+    EXPECT_EQ(decoded_semantic_model.abstract_regions.get(publisher_frame_target->region_id),
+              model.abstract_regions.get(publisher_frame_target->region_id))
+        << "The stack-frame region's stable identity, function scope, lifetime, and uncertainty must round-trip.";
+    EXPECT_EQ(decoded_semantic_model.abstract_regions.get(*global_slot_region),
+              model.abstract_regions.get(*global_slot_region))
+        << "The absolute global-storage address and its interned address-space identity must round-trip.";
     const auto decoded_targets = semantic_service->query_points_to_facts(**decoded_model, stack_base_index);
     ASSERT_TRUE(decoded_targets) << decoded_targets.error().message;
     EXPECT_TRUE(std::ranges::any_of(decoded_targets->rows, [&](const auto& fact) {
         return fact.region_id == publisher_frame_target->region_id && fact.byte_displacement == -0x20;
     })) << "The durable query index must reconstruct the same field-sensitive pointer target.";
+    const auto decoded_escapes = semantic_service->query_escape_facts(**decoded_model, std::nullopt,
+                                                                       stack_base_index);
+    ASSERT_TRUE(decoded_escapes) << decoded_escapes.error().message;
+    EXPECT_EQ(decoded_escapes->rows, escaped_regions->rows)
+        << "Snapshot reload must preserve escape rows under bounded page storage.";
     const auto schema_v28 = recode::services::class_recovery::tests::schema_v28_snapshot_from_v29(*encoded_model);
     ASSERT_TRUE(schema_v28);
     const auto decoded_v28 = semantic_service->decode_snapshot(*schema_v28);
@@ -772,26 +807,28 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
     /// Finds the stack view scoped to one machine function and validates that the recursive SCC marker is durable.
     /// @param fixture_index Index of the corresponding input in the model manifest.
     /// @return Candidate stack-frame group, or no value when no stack origin was recovered.
-    const auto stack_view_for = [&](std::size_t fixture_index) -> const SemanticObjectGroup* {
+    const auto stack_view_for = [&](std::size_t fixture_index) -> std::optional<SemanticObjectGroup> {
         const auto function = std::ranges::find(model.functions, inputs[fixture_index].function.key,
                                                 &SemanticFunctionManifest::function);
         if (function == model.functions.end())
-            return nullptr;
+            return std::nullopt;
         const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
-        const auto view = std::ranges::find_if(model.object_groups, [&](const SemanticObjectGroup& group) {
-            return group.origin && group.origin->kind == SemanticObjectOriginKind::stack_frame &&
-                   group.origin->function_scope == function_index;
-        });
-        return view == model.object_groups.end() ? nullptr : &*view;
+        for (std::size_t group_index = 0U; group_index < model.object_groups.size(); ++group_index) {
+            const auto group = model.object_groups.get(group_index);
+            if (group.origin && group.origin->kind == SemanticObjectOriginKind::stack_frame &&
+                group.origin->function_scope == function_index)
+                return group;
+        }
+        return std::nullopt;
     };
     for (std::size_t recursive_index = 0U; recursive_index < 3U; ++recursive_index) {
-        const auto* view = stack_view_for(recursive_index);
-        ASSERT_NE(view, nullptr) << inputs[recursive_index].function.name;
+        const auto view = stack_view_for(recursive_index);
+        ASSERT_TRUE(view) << inputs[recursive_index].function.name;
         EXPECT_TRUE(view->stack_activation_ambiguous) << inputs[recursive_index].function.name;
         EXPECT_TRUE(view->incomplete) << inputs[recursive_index].function.name;
     }
-    const auto* acyclic_view = stack_view_for(3U);
-    ASSERT_NE(acyclic_view, nullptr);
+    const auto acyclic_view = stack_view_for(3U);
+    ASSERT_TRUE(acyclic_view);
     EXPECT_FALSE(acyclic_view->stack_activation_ambiguous);
     const auto recursive_group_view = semantic_service->get_group(
         model, model.fields[*self_first].owner_group);
@@ -805,7 +842,7 @@ TEST(ClassRecoveryLifetimeIntegration, RecursiveStackFramesKeepAliasCertaintyOpe
 
     const auto encoded = semantic_service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_LT(model.fields[*self_first].owner_group, (*decoded)->object_groups.size());

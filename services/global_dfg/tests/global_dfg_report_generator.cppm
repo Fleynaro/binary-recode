@@ -2446,9 +2446,17 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                     << "Every reported consumer endpoint must be part of the returned slice.";
             }
         }
-        // An unresolved ABI or budget boundary can legitimately leave only an origin and an explicit partial marker.
-        EXPECT_TRUE(!observation.backward.edges.empty() || observation.backward.incomplete)
-            << "Backward traversal must expose a path edge or explain why no dependency edge is known.";
+        // Constants are source-less graph values: a complete empty backward slice is the correct result, while all
+        // other data origins must expose a dependency edge or an explicit uncertainty/budget frontier.
+        if (value->kind == recode::core::contracts::GlobalDfgValueKind::constant) {
+            EXPECT_TRUE(observation.backward.edges.empty())
+                << "A constant value must not acquire a fabricated producer edge.";
+            EXPECT_FALSE(observation.backward.incomplete)
+                << "A constant value has a complete empty backward slice because it has no producer.";
+        } else {
+            EXPECT_TRUE(!observation.backward.edges.empty() || observation.backward.incomplete)
+                << "Backward traversal must expose a path edge or explain why no dependency edge is known.";
+        }
         EXPECT_TRUE(!observation.forward.edges.empty() || observation.forward.incomplete)
             << "Forward traversal must expose a path edge or explain why no consumer edge is known.";
         if (value->kind == recode::core::contracts::GlobalDfgValueKind::phi ||

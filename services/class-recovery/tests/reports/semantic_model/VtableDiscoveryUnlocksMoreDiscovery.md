@@ -7,16 +7,17 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v21-0da49110f1fc61c1c1400fe92ad440e5ec91db91ec6f649b3a940fe4bfbb0837` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-aec9d5ecf2d1c093444f083fc403be373e28fad6f6801e7bd37d41b6a6a4cc58` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 13 / 21 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 24 / 5 / 16 / 7 |
+| Relations / fields / type uses / frontiers | 24 / 5 / 17 / 7 |
 | Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-49a4442ac76b0e79...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-8071bee47df1bf60...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-4cb7b517e9280fef...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-0f0455206b66cfda...` |
 | Derived complete image-set identity | `unavailable` |
@@ -262,7 +263,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G0 | 0 | 8 bytes | whole access |  | write | code pointer (unspecified width, may) | `true` | must | machine observation |
 | G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
@@ -274,7 +275,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x0/8B / W | F0 |
+| S0 | G0 | 1 | yes | +0x0/8B / W / code pointer | F0 |
 | S1 | G1, G8 | 1 | yes | +0x20/4B / R | F1, F4 |
 | S2 | G2, G3 | 1 | yes | +0x0/8B / R / code pointer | F2, F3 |
 
@@ -324,6 +325,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O29 (feedback_dispatch_driver / V6)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O17 (feedback_dispatch_driver / op1)` |
 | `O25 (feedback_dispatch_driver / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O19 (feedback_dispatch_driver / op3)` |
 | `O29 (feedback_dispatch_driver / V6)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-b2772933b0abba6b52cd5a8cf13aca8a269d2c1317a73191a14cc1f3a32a433e,op=3) && (target(feedback_target_writer_A@ram:14033152) && true)` | `O17 (feedback_dispatch_driver / op1)` |
+| `O4 (feedback_target_writer_A / V3)` | code pointer | unspecified | upper requirement | none | may | - | `O21 (feedback_dispatch_driver / op5)` |
 
 ## Invocation-context field views
 

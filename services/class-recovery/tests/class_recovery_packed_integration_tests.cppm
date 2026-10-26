@@ -1093,7 +1093,9 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianRangesAndKeepsUnknownEndia
     ASSERT_TRUE(big_endian_masked_value);
     ASSERT_TRUE(unknown_endian_value);
 
-    const auto model_result = class_recovery->build(*global_dfg, "packed-endian-projection-v1");
+    const auto model_result = class_recovery->build(
+        *global_dfg, "packed-endian-projection-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     // Resolve function scope first because graph-local operation/value IDs may repeat across functions.
@@ -1322,7 +1324,9 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianScatteredReadAndWriteRange
     ASSERT_TRUE(logical_lane);
     ASSERT_TRUE(updated_lane);
 
-    const auto model_result = class_recovery->build(*global_dfg, "packed-big-endian-scatter-v1");
+    const auto model_result = class_recovery->build(
+        *global_dfg, "packed-big-endian-scatter-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     const auto function = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& candidate) {
@@ -1403,7 +1407,7 @@ TEST(ClassRecoveryPackedIntegration, ProjectsBigEndianScatteredReadAndWriteRange
 
     const auto encoded = class_recovery->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = class_recovery->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*decoded)->fields, [&](const SemanticFieldObservation& field) {

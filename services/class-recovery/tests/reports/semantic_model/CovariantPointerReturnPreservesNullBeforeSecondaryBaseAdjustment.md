@@ -7,16 +7,17 @@ A covariant-return thunk converts a derived pointer to a secondary-base view. Th
 | Item | Value |
 |---|---|
 | Program identity | `covariant-null-preserving-return-v1` |
-| Model identity | `psm-model-sha256-v21-b0604befad33304de92b3cded6680d985e6d3e1eef2c38aea7af28ca2e69ddbf` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-de3a893ac8cf1d4f96d6e6222cdd398f2031a928044bcb61fdb9b70d4ebd61b3` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 3 / 15 / 20 |
+| Symbolic implicit-entry ports | 2 |
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
-| Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 29 / 1 / 31 / 0 |
+| Call input / return queries | 2 / 2 |
+| Relations / fields / type uses / frontiers | 35 / 1 / 35 / 0 |
 | Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -224,6 +225,8 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G4 | unknown origin | - | - | unknown |
 | G5 | unknown origin | - | - | unknown |
 | G6 | unknown origin | - | - | unknown |
+| G7 | unknown origin | - | - | unknown |
+| G8 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -251,25 +254,29 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O12 (covariant_secondary_base_return_thunk / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O0 (covariant_secondary_base_return_thunk / op1)` |
 | `O23 (covariant_secondary_base_return_caller / V2)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O19 (covariant_secondary_base_return_caller / op3)` |
 | `O26 (covariant_secondary_base_return_caller / V5)` | code pointer | unspecified | upper requirement | none | must | - | `O17 (covariant_secondary_base_return_caller / op1)` |
-| `O11 (covariant_secondary_base_return_thunk / V4)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
-| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O11 (covariant_secondary_base_return_thunk / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O17 (covariant_secondary_base_return_caller / op1)` |
 | `O22 (covariant_secondary_base_return_caller / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O19 (covariant_secondary_base_return_caller / op3)` |
-| `O10 (covariant_secondary_base_return_thunk / V3)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O6 (covariant_secondary_base_return_thunk / op7)` |
-| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O30 (covariant_derived_implementation / op1)` |
-| `O11 (covariant_secondary_base_return_thunk / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
-| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O17 (covariant_secondary_base_return_caller / op1)` |
-| `O10 (covariant_secondary_base_return_thunk / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O6 (covariant_secondary_base_return_thunk / op7)` |
-| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O30 (covariant_derived_implementation / op1)` |
-| `O32 (covariant_derived_implementation / V1)` | integer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
+| `O10 (covariant_secondary_base_return_thunk / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O6 (covariant_secondary_base_return_thunk / op7)` |
+| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O30 (covariant_derived_implementation / op1)` |
+| `O11 (covariant_secondary_base_return_thunk / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O35 (covariant_secondary_base_return_thunk / V9223372036854775843)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (true)` | `O0 (covariant_secondary_base_return_thunk / op1)` |
+| `O10 (covariant_secondary_base_return_thunk / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O6 (covariant_secondary_base_return_thunk / op7)` |
+| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O30 (covariant_derived_implementation / op1)` |
+| `O36 (covariant_secondary_base_return_caller / V9223372036854775844)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && (true)` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O35 (covariant_secondary_base_return_thunk / V9223372036854775843)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (true)` | `O0 (covariant_secondary_base_return_thunk / op1)` |
+| `O36 (covariant_secondary_base_return_caller / V9223372036854775844)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && (true)` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O32 (covariant_derived_implementation / V1)` | integer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
 | `O11 (covariant_secondary_base_return_thunk / V4)` | integer | 64 bits | lower alternative | none | must | - | `O6 (covariant_secondary_base_return_thunk / op7)` |
-| `O33 (covariant_derived_implementation / V2)` | integer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
-| `O22 (covariant_secondary_base_return_caller / V1)` | integer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
-| `O8 (covariant_secondary_base_return_thunk / V1)` | data pointer | 64 bits | upper requirement | none | may | C5 / `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | `O5 (covariant_secondary_base_return_thunk / op6)` |
-| `O8 (covariant_secondary_base_return_thunk / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | `O5 (covariant_secondary_base_return_thunk / op6)` |
-| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
-| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
-| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
-| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
+| `O33 (covariant_derived_implementation / V2)` | integer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
+| `O22 (covariant_secondary_base_return_caller / V1)` | integer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O8 (covariant_secondary_base_return_thunk / V1)` | data pointer | 64 bits | upper requirement | none | may | C7 / `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | `O5 (covariant_secondary_base_return_thunk / op6)` |
+| `O8 (covariant_secondary_base_return_thunk / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | `O5 (covariant_secondary_base_return_thunk / op6)` |
+| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
+| `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
+| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
+| `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
 
 ## Invocation-context field views
 
@@ -277,8 +284,8 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #0 / local observation / covariant_secondary_base_return_caller / G0 +0x8 / 4 bytes / operation covariant_secondary_base_return_caller O3 / constant address / original guard C0 `true` | — | covariant_secondary_base_return_thunk O4 -> covariant_secondary_base_return_caller O1 | C2 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` |
-| field #0 / local observation / covariant_secondary_base_return_caller / G0 +0x8 / 4 bytes / operation covariant_secondary_base_return_caller O3 / constant address / original guard C0 `true` | — | covariant_derived_implementation O1 -> covariant_secondary_base_return_caller O1 | C3 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` |
+| field #0 / local observation / covariant_secondary_base_return_caller / G0 +0x8 / 4 bytes / operation covariant_secondary_base_return_caller O3 / constant address / original guard C0 `true` | вЂ” | covariant_secondary_base_return_thunk O4 -> covariant_secondary_base_return_caller O1 | C4 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` |
+| field #0 / local observation / covariant_secondary_base_return_caller / G0 +0x8 / 4 bytes / operation covariant_secondary_base_return_caller O3 / constant address / original guard C0 `true` | вЂ” | covariant_derived_implementation O1 -> covariant_secondary_base_return_caller O1 | C5 / covariant_secondary_base_return_caller / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` |
 
 ## Typed guard atoms
 
@@ -286,16 +293,27 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
-| C1 | 0 | yes | F0 | O8 | - | - | No typed atoms | - | - | - | - |
-| C2 | 0 | yes | F1 | O22 | - | - | No typed atoms | - | - | - | - |
-| C3 | 0 | yes | F1 | O22 | - | - | No typed atoms | - | - | - | - |
-| C4 | 0 | yes | F0 | - | B1 | e2 | `!=` | O8 (64) | O13 (64) | O1 | may |
-| C5 | 0 | yes | F0 | - | B1 | e2 | `!=` | O8 (64) | O13 (64) | O1 | may |
+| C1 | 0 | yes | F0 | O33 | - | - | No typed atoms | - | - | - | - |
+| C2 | 0 | yes | F0 | O8 | - | - | No typed atoms | - | - | - | - |
+| C3 | 0 | yes | F1 | O35 | - | - | No typed atoms | - | - | - | - |
+| C4 | 0 | yes | F1 | O22 | - | - | No typed atoms | - | - | - | - |
+| C5 | 0 | yes | F1 | O22 | - | - | No typed atoms | - | - | - | - |
+| C6 | 0 | yes | F0 | - | B1 | e2 | `!=` | O8 (64) | O13 (64) | O1 | may |
+| C7 | 0 | yes | F0 | - | B1 | e2 | `!=` | O8 (64) | O13 (64) | O1 | may |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O35 | F0 | `register:0x8:8` |
+| O36 | F1 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O8["F0 / V1"]
@@ -312,6 +330,8 @@ flowchart LR
   O28["F1 / V7"]
   O32["F2 / V1"]
   O33["F2 / V2"]
+  O35["F0 / implicit input register:0x8:8"]
+  O36["F1 / implicit input register:0x8:8"]
   O22 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O19| O23
   O8 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O1| O9
   O13 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O1| O9
@@ -325,21 +345,27 @@ flowchart LR
   O23 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O19| O24
   O24 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O20| O25
   O33 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O30| O32
-  O32 -.->|call return / call return transfer / 0..64 to 0..64 / c1 / boundary O0| O8
-  O32 -.->|exact bits / call return transfer / 0..64 to 0..64 / c1 / boundary O0| O8
-  O11 -.->|call return / call return transfer / 0..64 to 0..64 / c2 / boundary O17| O22
-  O11 -.->|exact bits / call return transfer / 0..64 to 0..64 / c2 / boundary O17| O22
-  O32 -.->|call return / call return transfer / 0..64 to 0..64 / c3 / boundary O17| O22
-  O32 -.->|exact bits / call return transfer / 0..64 to 0..64 / c3 / boundary O17| O22
+  O35 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1 / boundary O0| O33
+  O35 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1 / boundary O0| O33
+  O32 -.->|call return / call return transfer / 0..64 to 0..64 / c2 / boundary O0| O8
+  O32 -.->|exact bits / call return transfer / 0..64 to 0..64 / c2 / boundary O0| O8
+  O36 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3 / boundary O17| O35
+  O36 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3 / boundary O17| O35
+  O11 -.->|call return / call return transfer / 0..64 to 0..64 / c4 / boundary O17| O22
+  O11 -.->|exact bits / call return transfer / 0..64 to 0..64 / c4 / boundary O17| O22
+  O32 -.->|call return / call return transfer / 0..64 to 0..64 / c5 / boundary O17| O22
+  O32 -.->|exact bits / call return transfer / 0..64 to 0..64 / c5 / boundary O17| O22
   O10 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O6| O11
   O33 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O30| O32
-  O11 -.->|same object / call return transfer / 0..64 to 0..64 / c2 / boundary O17| O22
-  O32 -.->|same object / call return transfer / 0..64 to 0..64 / c3 / boundary O17| O22
+  O35 -.->|same object / call argument transfer / 0..64 to 0..64 / c1 / boundary O0| O33
+  O36 -.->|same object / call argument transfer / 0..64 to 0..64 / c3 / boundary O17| O35
+  O11 -.->|same object / call return transfer / 0..64 to 0..64 / c4 / boundary O17| O22
+  O32 -.->|same object / call return transfer / 0..64 to 0..64 / c5 / boundary O17| O22
   O22 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O19| O23
-  O8 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c5 / boundary O5| O10
+  O8 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c7 / boundary O5| O10
   O22 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O18| O23
-  O32 -.->|same object / call return transfer / 0..64 to 0..64 / c1 / boundary O0| O8
-  O8 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c5 / boundary O5| O10
+  O32 -.->|same object / call return transfer / 0..64 to 0..64 / c2 / boundary O0| O8
+  O8 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c7 / boundary O5| O10
   O22 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O18| O23
 ```
 
@@ -358,21 +384,27 @@ flowchart LR
 | computed dependency | memory load | O23 | unspecified | O24 | unspecified | - | `true` | may | 19 |
 | exact bits | exact identity | O24 | [0,32) | O25 | [0,32) | - | `true` | must | 20 |
 | exact bits | exact identity | O33 | [0,64) | O32 | [0,64) | - | `true` | must | 30 |
-| call return | call return transfer | O32 | [0,64) | O8 | [0,64) | 1 | `target(covariant_derived_implementation@ram:13762560)` | may | 0 |
-| exact bits | call return transfer | O32 | [0,64) | O8 | [0,64) | 1 | `target(covariant_derived_implementation@ram:13762560)` | may | 0 |
-| call return | call return transfer | O11 | [0,64) | O22 | [0,64) | 2 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8))` | may | 17 |
-| exact bits | call return transfer | O11 | [0,64) | O22 | [0,64) | 2 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8))` | may | 17 |
-| call return | call return transfer | O32 | [0,64) | O22 | [0,64) | 3 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560)))` | may | 17 |
-| exact bits | call return transfer | O32 | [0,64) | O22 | [0,64) | 3 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560)))` | may | 17 |
+| call argument | call argument transfer | O35 | [0,64) | O33 | [0,64) | 1 | `true` | may | 0 |
+| exact bits | call argument transfer | O35 | [0,64) | O33 | [0,64) | 1 | `true` | may | 0 |
+| call return | call return transfer | O32 | [0,64) | O8 | [0,64) | 2 | `target(covariant_derived_implementation@ram:13762560)` | may | 0 |
+| exact bits | call return transfer | O32 | [0,64) | O8 | [0,64) | 2 | `target(covariant_derived_implementation@ram:13762560)` | may | 0 |
+| call argument | call argument transfer | O36 | [0,64) | O35 | [0,64) | 3 | `true` | may | 17 |
+| exact bits | call argument transfer | O36 | [0,64) | O35 | [0,64) | 3 | `true` | may | 17 |
+| call return | call return transfer | O11 | [0,64) | O22 | [0,64) | 4 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8))` | may | 17 |
+| exact bits | call return transfer | O11 | [0,64) | O22 | [0,64) | 4 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8))` | may | 17 |
+| call return | call return transfer | O32 | [0,64) | O22 | [0,64) | 5 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560)))` | may | 17 |
+| exact bits | call return transfer | O32 | [0,64) | O22 | [0,64) | 5 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560)))` | may | 17 |
 | same object | exact identity | O10 | [0,64) | O11 | [0,64) | - | `true` | must | 6 |
 | same object | exact identity | O33 | [0,64) | O32 | [0,64) | - | `true` | must | 30 |
-| same object | call return transfer | O11 | [0,64) | O22 | [0,64) | 2 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8))` | may | 17 |
-| same object | call return transfer | O32 | [0,64) | O22 | [0,64) | 3 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560)))` | may | 17 |
+| same object | call argument transfer | O35 | [0,64) | O33 | [0,64) | 1 | `true` | may | 0 |
+| same object | call argument transfer | O36 | [0,64) | O35 | [0,64) | 3 | `true` | may | 17 |
+| same object | call return transfer | O11 | [0,64) | O22 | [0,64) | 4 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8))` | may | 17 |
+| same object | call return transfer | O32 | [0,64) | O22 | [0,64) | 5 | `(target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) || (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560)))` | may | 17 |
 | subobject / delta +8 bytes | address calculation | O22 | unspecified | O23 | unspecified | 0 | `true` | must | 19 |
-| address expression / delta +16 bytes | address calculation | O8 | unspecified | O10 | unspecified | 5 | `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | may | 5 |
+| address expression / delta +16 bytes | address calculation | O8 | unspecified | O10 | unspecified | 7 | `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | may | 5 |
 | address expression / delta +8 bytes | address calculation | O22 | unspecified | O23 | unspecified | 0 | `true` | must | 18 |
-| same object | call return transfer | O32 | [0,64) | O8 | [0,64) | 1 | `target(covariant_derived_implementation@ram:13762560)` | may | 0 |
-| subobject / delta +16 bytes | address calculation | O8 | unspecified | O10 | unspecified | 5 | `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | may | 5 |
+| same object | call return transfer | O32 | [0,64) | O8 | [0,64) | 2 | `target(covariant_derived_implementation@ram:13762560)` | may | 0 |
+| subobject / delta +16 bytes | address calculation | O8 | unspecified | O10 | unspecified | 7 | `(callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))) && ((true && value:v1[register:0:8] != const:0:8))` | may | 5 |
 | subobject / delta +8 bytes | address calculation | O22 | unspecified | O23 | unspecified | 0 | `true` | must | 18 |
 
 ## Independent machine oracle

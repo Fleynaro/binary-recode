@@ -7,12 +7,13 @@ The volatile and atomic fixtures each store the constant tag value 2 after a his
 | Item | Value |
 |---|---|
 | Program identity | `stress-volatile-atomic-tag-stores-v1` |
-| Model identity | `psm-model-sha256-v21-ff24616a07f31c3f502655e8eaccc452704660409a7b72fc4a04b298dffe9cb6` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-3441e207c790d803a18da9cd7eda74d59a12b8563544a1a3917145f8acbbfa52` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 30 / 36 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 10 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

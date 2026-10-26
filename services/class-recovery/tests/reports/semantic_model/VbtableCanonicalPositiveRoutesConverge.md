@@ -7,16 +7,17 @@ The canonical image places the left and right vbptr slots at complete-object +0x
 | Item | Value |
 |---|---|
 | Program identity | `canonical-vbtable-diamond-positive-v1` |
-| Model identity | `psm-model-sha256-v21-5534778a0a9f8dfba17f6b39d2bde4b6b8fe906252457a01b82b90ce02c5e3a4` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-1095f95122565f4e8c6ca73d4c65c70b85ff55e02c1763cc9165892f14e40db8` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
 | Functions / operations / values | 1 / 19 / 24 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 65 / 6 / 40 / 0 |
+| Relations / fields / type uses / frontiers | 66 / 6 / 40 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -34,7 +35,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-8742c56a32220bb1...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-34386d6b673b6d7c...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-fe280b226506005f...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-b8d70aea4804ab37...` |
 | Derived complete image-set identity | `unavailable` |
@@ -393,6 +394,7 @@ flowchart LR
   O19 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O29
   O30 -->|subobject / delta +4 bytes / address calculation / unspecified to unspecified / c0 / boundary O12| O31
   O34 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O16| O35
+  O28 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O36
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -462,6 +464,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O19 | unspecified | O29 | unspecified | 0 | `true` | must | 10 |
 | subobject / delta +4 bytes | address calculation | O30 | unspecified | O31 | unspecified | 0 | `true` | must | 12 |
 | subobject / delta +8 bytes | address calculation | O34 | unspecified | O35 | unspecified | 0 | `true` | must | 16 |
+| compatible type | unspecified | O28 | unspecified | O36 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

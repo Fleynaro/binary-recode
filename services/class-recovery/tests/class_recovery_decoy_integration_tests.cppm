@@ -1230,4 +1230,149 @@ TEST(ClassRecoveryScale, LongCopyAddChainRetainsFieldRoute) {
     })) << "The aggregate build span must report the whole helper workload without per-operation telemetry.";
 }
 
+/// Keeps a callee input binding when the caller's sparse entry has no local graph value or identity COPY.
+TEST(ClassRecoveryInterproceduralInputs, SymbolicUntouchedRegisterGetsStableSemanticPort) {
+    constexpr std::uint64_t callee_entry = 0x1a000U;
+    constexpr std::uint64_t caller_entry = 0x1b000U;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+
+    auto callee_input = function_input("symbolic_entry_callee", "ram", callee_entry, {
+        recode::services::global_dfg::tests::one_operation_instruction(
+            "symbolic_entry_callee", "ram", callee_entry,
+            operation(PcodeOpcode::copy, storage("register", 0U, 8U),
+                      {storage("register", 0x08U, 8U)})),
+        recode::services::global_dfg::tests::one_operation_instruction(
+            "symbolic_entry_callee", "ram", callee_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("register", 0U, 8U)}), return_flow()),
+    });
+    callee_input.calling_convention_profile = profile;
+    auto caller_input = function_input("symbolic_entry_caller", "ram", caller_entry, {
+        recode::services::global_dfg::tests::one_operation_instruction(
+            "symbolic_entry_caller", "ram", caller_entry,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry}, std::nullopt, true, false}),
+        recode::services::global_dfg::tests::one_operation_instruction(
+            "symbolic_entry_caller", "ram", caller_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller_input.calling_convention_profile = profile;
+
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    recode::services::class_recovery::SemanticQueryIndexSpillOptions spill_options;
+    spill_options.maximum_resident_bytes = 0U;
+    auto semantic_service =
+        recode::services::class_recovery::make_class_recovery_service(spill_options);
+    std::array inputs{callee_input, caller_input};
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), 2U);
+    ASSERT_TRUE((*graph_batch)[0U]);
+    ASSERT_TRUE((*graph_batch)[1U]);
+    const auto& callee_graph = *(*graph_batch)[0U];
+    const auto& caller_graph = *(*graph_batch)[1U];
+    EXPECT_EQ(std::ranges::count_if(caller_graph.values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry &&
+               value.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+    }), 0U) << "The fixture must not materialize or copy the untouched caller RCX entry.";
+    const auto* callee_rcx = find_value(
+        callee_graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    ASSERT_NE(callee_rcx, nullptr);
+
+    const auto model_result = semantic_service->build(*global_dfg, "symbolic-implicit-entry-port-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_TRUE(model.complete);
+    ASSERT_EQ(model.implicit_entry_ports.size(), 1U);
+    ASSERT_EQ(model.implicit_entry_port_address_spaces.size(), 1U);
+    EXPECT_EQ(model.implicit_entry_port_address_spaces.front(), "register");
+    const auto caller_manifest = std::ranges::find_if(
+        model.functions, [&](const SemanticFunctionManifest& function) {
+            return function.function == caller_graph.function;
+        });
+    const auto callee_manifest = std::ranges::find_if(
+        model.functions, [&](const SemanticFunctionManifest& function) {
+            return function.function == callee_graph.function;
+        });
+    ASSERT_NE(caller_manifest, model.functions.end());
+    ASSERT_NE(callee_manifest, model.functions.end());
+    const auto caller_index = static_cast<std::uint32_t>(caller_manifest - model.functions.begin());
+    const auto callee_index = static_cast<std::uint32_t>(callee_manifest - model.functions.begin());
+    const auto port_result = model.implicit_entry_ports.read(0U);
+    ASSERT_TRUE(port_result) << port_result.error().message;
+    const auto port = *port_result;
+    EXPECT_TRUE(model.implicit_entry_ports.is_paged_backed())
+        << "Published symbolic inputs must use the bounded fact-page cache.";
+    ASSERT_LT(port.occurrence_index, model.occurrences.size());
+    const auto port_occurrence = model.occurrences[port.occurrence_index];
+    EXPECT_EQ(port_occurrence.kind, SemanticNodeKind::implicit_entry_port);
+    EXPECT_EQ(port_occurrence.function_index, caller_index);
+    EXPECT_TRUE(port_occurrence.stable_anchor.starts_with("psm-node-sha256-v1-"));
+    EXPECT_EQ(semantic_implicit_entry_port_storage(model, port.occurrence_index),
+              std::optional<StorageLocation>{storage("register", 0x08U, 8U)});
+
+    const auto callee_rcx_occurrence = std::ranges::find_if(
+        model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == callee_index && occurrence.kind == SemanticNodeKind::value &&
+                   occurrence.local_id == callee_rcx->id;
+        });
+    ASSERT_NE(callee_rcx_occurrence, model.occurrences.end());
+    const auto callee_rcx_occurrence_id =
+        static_cast<std::uint32_t>(callee_rcx_occurrence - model.occurrences.begin());
+    const auto binding = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.source_occurrence == port.occurrence_index &&
+               relation.destination_occurrence == callee_rcx_occurrence_id;
+    });
+    ASSERT_NE(binding, model.relations.end())
+        << "The implicit caller entry must remain connected to the callee's exact RCX input.";
+    ASSERT_TRUE(binding->source_bits.has_value());
+    ASSERT_TRUE(binding->destination_bits.has_value());
+    EXPECT_EQ(*binding->source_bits, (SemanticBitRange{0U, 64U}));
+    EXPECT_EQ(*binding->destination_bits, (SemanticBitRange{0U, 64U}));
+
+    const auto stable_port = stable_node_reference(model, port.occurrence_index);
+    ASSERT_TRUE(stable_port) << stable_port.error().message;
+    EXPECT_EQ(stable_port->kind, SemanticNodeKind::implicit_entry_port);
+    const auto views = semantic_service->find_node_views(model, *stable_port);
+    ASSERT_TRUE(views) << views.error().message;
+
+    const auto encoded = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->implicit_entry_ports.size(), 1U);
+    const auto decoded_port = (*decoded)->implicit_entry_ports.read(0U);
+    ASSERT_TRUE(decoded_port) << decoded_port.error().message;
+    EXPECT_EQ(*decoded_port, port);
+    EXPECT_TRUE((*decoded)->implicit_entry_ports.is_paged_backed())
+        << "Snapshot reload must reapply the current bounded storage policy.";
+    EXPECT_EQ((*decoded)->implicit_entry_port_address_spaces, model.implicit_entry_port_address_spaces);
+    EXPECT_EQ((*decoded)->model_id, model.model_id);
+    EXPECT_EQ(semantic_implicit_entry_port_storage(**decoded, port.occurrence_index),
+              std::optional<StorageLocation>{storage("register", 0x08U, 8U)});
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.index_symbolic_entry_ports" && span.outcome == "ok";
+    })) << "Symbolic port discovery must expose an aggregate OpenTelemetry stage.";
+
+    verify_semantic_reports(
+        *global_dfg, "SymbolicImplicitEntryPortWithoutCallerCopy",
+        "The caller never reads or copies RCX locally. Global DFG therefore resolves its call input as a symbolic "
+        "function-entry slice, and the semantic model must retain that exact register range as a durable endpoint "
+        "linked to the callee's RCX entry value.",
+        {SemanticReportFunction{callee_input, (*graph_batch)[0U], "uint64_t symbolic_entry_callee(uint64_t p) { "
+                                "return p; }"},
+         SemanticReportFunction{caller_input, (*graph_batch)[1U], "void symbolic_entry_caller(void) { "
+                                "symbolic_entry_callee(/* incoming RCX */); }"}},
+        model,
+        {"No identity COPY is required in the caller to preserve the call-argument relation.",
+         "The symbolic caller source is a stable semantic port with exact register:0x8:8 storage.",
+         "The port's source bits map exactly to the callee's 64-bit RCX input."},
+        {},
+        {"A synthetic port is represented as a local Global DFG SSA value."});
+}
+
 } // namespace recode::services::class_recovery::decoy_integration_tests

@@ -7,12 +7,13 @@ The caller selects an element using `base + index * 0x20`, copies that computed 
 | Item | Value |
 |---|---|
 | Program identity | `affine-call-receiver-v1` |
-| Model identity | `psm-model-sha256-v21-d238f5265cc291435f3202ad7e192de1456c556334abdc330e0a0a175d7c0c78` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-a8b9169a7077c02269965d51b7d0a36898a83fab2ea6339f4226b6081e46a7b6` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 2 / 9 / 17 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |

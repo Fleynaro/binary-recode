@@ -67,6 +67,14 @@ set(RECODE_CORE_MODULES
     contracts/decompiler.cppm
     contracts/global_dfg.cppm
     contracts/semantic_table.cppm
+    contracts/semantic_row_page_store.cppm
+    contracts/semantic_paged_row_view.cppm
+    contracts/semantic_virtual_table_metadata.cppm
+    contracts/semantic_shared_profile.cppm
+    contracts/semantic_function_manifest.cppm
+    contracts/semantic_function_manifest_table.cppm
+    contracts/semantic_program_data_record_table.cppm
+    contracts/semantic_program_data_manifest.cppm
     contracts/class_recovery.cppm
     contracts/function_id.cppm
     contracts/function_id_database.cppm

@@ -7,12 +7,13 @@ An unknown one-byte write overlaps byte +1 of a four-byte discriminator after a 
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-store-v1` |
-| Model identity | `psm-model-sha256-v21-f81726c8ba776c5be592e306362c5581c521a4cb94b93eb1eae92f2ab5cf3984` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-08c6b295a06f3650e841ce4e215ecff0d2c7653dbc81e829017e234434e0177b` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 16 / 20 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 5 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |

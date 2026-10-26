@@ -7,16 +7,17 @@ A calls an RCX-adjusting thunk B with a fifth pointer argument in its outgoing s
 | Item | Value |
 |---|---|
 | Program identity | `s3-7-tail-adjustor-matched-continuation` |
-| Model identity | `psm-model-sha256-v21-13b22c7131a0b422b21601a834abb02df6ac614400e0742cf9e1e2f0f4685fc5` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-e3a971814ee2ea1bdf2927147fd8ca7226a84e609ef136a490c5e99ed8b8191e` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 3 / 17 / 28 |
+| Symbolic implicit-entry ports | 1 |
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 38 / 3 / 33 / 0 |
+| Relations / fields / type uses / frontiers | 41 / 4 / 35 / 0 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -213,6 +214,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 32 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
 | G1 | 64 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
 | G4 | 16 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O3 / actual O2 / delta -16 |
+| G8 | 16 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | prior row #2 / original machine field #0 / source guard context C0 `true` via call O3 / actual O9223372036854775853 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -222,7 +224,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x20/8B / R / integer | F0 |
 | S1 | G1 | 1 | yes | +0x40/8B / R / integer | F1 |
-| S2 | G4 | 1 | yes | +0x10/8B / R / integer | F2 |
+| S2 | G4, G8 | 1 | yes | +0x10/8B / R / integer | F2, F3 |
 
 ## Object origin evidence
 
@@ -238,6 +240,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G5 | unknown origin | - | - | unknown |
 | G6 | unknown origin | - | - | unknown |
 | G7 | unknown origin | - | - | unknown |
+| G8 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -280,12 +283,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O26 (tail_adjustor_method / V11)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O10 (tail_adjustor_method / op3)` |
 | `O5 (tail_adjustor_thunk / V3)` | data pointer | 64 bits | upper requirement | none | may | C1 / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` | `O2 (tail_adjustor_thunk / op3)` |
 | `O3 (tail_adjustor_thunk / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` | `O1 (tail_adjustor_thunk / op2)` |
+| `O45 (tail_adjustor_caller / V9223372036854775853)` | data pointer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && (true)` | `O31 (tail_adjustor_caller / op3)` |
 | `O5 (tail_adjustor_thunk / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C1 / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` | `O2 (tail_adjustor_thunk / op3)` |
+| `O45 (tail_adjustor_caller / V9223372036854775853)` | data pointer | 64 bits | upper requirement | read pointee | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && (true)` | `O31 (tail_adjustor_caller / op3)` |
 | `O22 (tail_adjustor_method / V7)` | integer | 64 bits | lower alternative | none | must | - | `O14 (tail_adjustor_method / op7)` |
 | `O39 (tail_adjustor_caller / V5)` | integer | 64 bits | lower alternative | none | must | - | `O33 (tail_adjustor_caller / op5)` |
-| `O22 (tail_adjustor_method / V7)` | integer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
-| `O35 (tail_adjustor_caller / V1)` | integer | 64 bits | lower alternative | none | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
-| `O21 (tail_adjustor_method / V6)` | integer | 64 bits | upper requirement | none | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O14 (tail_adjustor_method / op7)` |
+| `O22 (tail_adjustor_method / V7)` | integer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
+| `O35 (tail_adjustor_caller / V1)` | integer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
+| `O21 (tail_adjustor_method / V6)` | integer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O14 (tail_adjustor_method / op7)` |
 
 ## Invocation-context field views
 
@@ -294,6 +299,7 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
 | field #0 / local observation / tail_adjustor_method / G0 +0x20 / 8 bytes / operation tail_adjustor_method O2 / constant address / original guard C0 `true` | field #2 / tail_adjustor_thunk / G4 +0x10 / 8 bytes (delta -0x10, may; constant address) | tail_adjustor_thunk O2 -> tail_adjustor_method O8 | C1 / tail_adjustor_thunk / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` |
+| field #2 / immediate parent #0 / tail_adjustor_thunk / G4 +0x10 / 8 bytes / operation tail_adjustor_method O2 / constant address / original guard C0 `true` | field #3 / tail_adjustor_caller / G8 +0x10 / 8 bytes (delta +0x0, may; constant address) | tail_adjustor_caller O9223372036854775853 -> tail_adjustor_thunk O3 | C2 / tail_adjustor_caller / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -302,12 +308,21 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
 | C1 | 0 | yes | F0 | O23 | - | - | No typed atoms | - | - | - | - |
-| C2 | 0 | yes | F2 | O35 | - | - | No typed atoms | - | - | - | - |
+| C2 | 0 | yes | F2 | O5 | - | - | No typed atoms | - | - | - | - |
+| C3 | 0 | yes | F2 | O35 | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O45 | F2 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O3["F0 / V1"]
@@ -334,6 +349,7 @@ flowchart LR
   O40["F2 / V6"]
   O41["F2 / V7"]
   O43["F2 / V9"]
+  O45["F2 / implicit input register:0x8:8"]
   O23 -->|address expression / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O9| O16
   O18 -->|address expression / delta +64 bytes / address calculation / unspecified to unspecified / c0 / boundary O12| O19
   O5 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O3
@@ -360,11 +376,14 @@ flowchart LR
   O4 -.->|call argument / call argument transfer / 0..64 to 0..64 / c1 / boundary O2| O23
   O4 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c1 / boundary O2| O23
   O5 -.->|address expression / delta -16 bytes / address calculation / unspecified to unspecified / c1 / boundary O2| O3
-  O22 -.->|call return / call return transfer / 0..64 to 0..64 / c2 / boundary O31| O35
-  O22 -.->|exact bits / call return transfer / 0..64 to 0..64 / c2 / boundary O31| O35
+  O45 -.->|call argument / call argument transfer / 0..64 to 0..64 / c2 / boundary O31| O5
+  O45 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c2 / boundary O31| O5
+  O22 -.->|call return / call return transfer / 0..64 to 0..64 / c3 / boundary O31| O35
+  O22 -.->|exact bits / call return transfer / 0..64 to 0..64 / c3 / boundary O31| O35
   O3 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O1| O4
   O26 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O10| O18
   O4 -.->|same object / call argument transfer / 0..64 to 0..64 / c1 / boundary O2| O23
+  O45 -.->|same object / call argument transfer / 0..64 to 0..64 / c2 / boundary O31| O5
   O23 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c0 / boundary O9| O16
   O18 -->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c0 / boundary O12| O19
   O3 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c1 / boundary O2| O5
@@ -402,11 +421,14 @@ flowchart LR
 | call argument | call argument transfer | O4 | [0,64) | O23 | [0,64) | 1 | `true` | may | 2 |
 | exact bits | call argument transfer | O4 | [0,64) | O23 | [0,64) | 1 | `true` | may | 2 |
 | address expression / delta -16 bytes | address calculation | O5 | unspecified | O3 | unspecified | 1 | `true` | may | 2 |
-| call return | call return transfer | O22 | [0,64) | O35 | [0,64) | 2 | `(target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072))` | may | 31 |
-| exact bits | call return transfer | O22 | [0,64) | O35 | [0,64) | 2 | `(target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072))` | may | 31 |
+| call argument | call argument transfer | O45 | [0,64) | O5 | [0,64) | 2 | `true` | may | 31 |
+| exact bits | call argument transfer | O45 | [0,64) | O5 | [0,64) | 2 | `true` | may | 31 |
+| call return | call return transfer | O22 | [0,64) | O35 | [0,64) | 3 | `(target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072))` | may | 31 |
+| exact bits | call return transfer | O22 | [0,64) | O35 | [0,64) | 3 | `(target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072))` | may | 31 |
 | same object | exact identity | O3 | [0,64) | O4 | [0,64) | - | `true` | must | 1 |
 | same object | exact identity | O26 | [0,64) | O18 | [0,64) | - | `true` | must | 10 |
 | same object | call argument transfer | O4 | [0,64) | O23 | [0,64) | 1 | `true` | may | 2 |
+| same object | call argument transfer | O45 | [0,64) | O5 | [0,64) | 2 | `true` | may | 31 |
 | subobject / delta +32 bytes | address calculation | O23 | unspecified | O16 | unspecified | 0 | `true` | must | 9 |
 | subobject / delta +64 bytes | address calculation | O18 | unspecified | O19 | unspecified | 0 | `true` | must | 12 |
 | subobject / delta +16 bytes | address calculation | O3 | unspecified | O5 | unspecified | 1 | `true` | may | 2 |

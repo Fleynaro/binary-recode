@@ -7,16 +7,17 @@ One function stores an object pointer into an absolute global slot; another load
 | Item | Value |
 |---|---|
 | Program identity | `stress-global-pointer-slot-v1` |
-| Model identity | `psm-model-sha256-v21-c14075ff9c708cf68d2e30703fe71b7ec8272bfa3561dcc14cd0df7c8ab7a98b` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-19e60babfa7e5ac6eed99924cd327d3e0ebf7678a4541fefaa14a67d2a126181` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 6 / 11 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 13 / 3 / 10 / 2 |
+| Relations / fields / type uses / frontiers | 14 / 3 / 10 / 2 |
 | Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -221,6 +222,7 @@ flowchart LR
   O4 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O5
   O4 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O5
   O4 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O5
+  O15 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O4
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -238,6 +240,7 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O4 | unspecified | O5 | unspecified | 0 | `true` | must | 2 |
 | address expression / delta +8 bytes | address calculation | O4 | unspecified | O5 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +8 bytes | address calculation | O4 | unspecified | O5 | unspecified | 0 | `true` | must | 1 |
+| type assignability | unspecified | O15 | unspecified | O4 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

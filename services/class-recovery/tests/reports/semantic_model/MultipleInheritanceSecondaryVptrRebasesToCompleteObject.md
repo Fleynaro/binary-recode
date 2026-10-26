@@ -7,12 +7,13 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v21-1393025e7e3305d6442f0f07bed07f6d4b494a7692d988d423e1790cb1ee3635` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-ccf75a52da8a6334ab5c45af1042df51e0817916e26a04982c9d24d0d93a4ab9` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 5 / 24 / 34 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 6 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
@@ -38,7 +39,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-d8d70983f5138096...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-02c233e7971d18ec...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-8eaa483a12fd3dd9...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-16092582a63c034c...` |
 | Derived complete image-set identity | `unavailable` |

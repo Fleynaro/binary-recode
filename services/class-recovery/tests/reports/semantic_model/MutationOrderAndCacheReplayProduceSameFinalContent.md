@@ -7,16 +7,17 @@ Two valid traces installed the same caller and target in different orders, tempo
 | Item | Value |
 |---|---|
 | Program identity | `mutation-order-replay-v1` |
-| Model identity | `psm-model-sha256-v21-f3cc7b4bf44dd2a0621168dcf234c531aeb4edbc58c90b5bb76b098f9b73107b` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-40188c1227deff53cac28270f109a878904409e8f8c7d2dc6ebad68a35661f43` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 3 / 3 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 1 / 0 / 1 / 1 |
+| Relations / fields / type uses / frontiers | 1 / 0 / 2 / 1 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -152,6 +153,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
 |---|---|---:|---|---|---|---|---|
 | `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (late_body_dispatch_caller / op2)` |
+| `O4 (late_body_dispatch_caller / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O0 (late_body_dispatch_caller / op1)` |
 
 ## Typed guard atoms
 

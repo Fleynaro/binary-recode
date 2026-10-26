@@ -7,12 +7,13 @@ The same mutable VRight vbptr slot is written first with a base-constructor vbta
 | Item | Value |
 |---|---|
 | Program identity | `vbptr-construction-phases-v1` |
-| Model identity | `psm-model-sha256-v21-3dce83bd768406a5fe990c5dcfb5a08fb49f7c737d67e92565a708514dc3b6cf` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-996b509d5ca46e22a191584be336964186b624fe86c9b47908742063f63af2da` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 34 / 42 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 14 / 14 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-c30d895357fdd045...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-a95ed450206da009...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-05cfeef4b36b7158...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-d9364aa0028912af...` |
 | Derived complete image-set identity | `unavailable` |

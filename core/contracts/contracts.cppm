@@ -11,6 +11,8 @@ export import recode.core.contracts.pcode_decoder;
 export import recode.core.contracts.pe_loader;
 export import recode.core.contracts.decompiler;
 export import recode.core.contracts.global_dfg;
+export import recode.core.contracts.semantic_row_page_store;
+export import recode.core.contracts.semantic_paged_row_view;
 export import recode.core.contracts.class_recovery;
 export import recode.core.contracts.function_id;
 export import recode.core.contracts.function_id_database;

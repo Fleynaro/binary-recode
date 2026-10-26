@@ -7,12 +7,13 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v21-3e14ff69160d44833545dc46eb55f663d87743910567851003c99fc5d835b21d` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-d7b5f0e62e102f3d464d061417d43637e35ce1fa7eff37f28bfc574eeff4fc73` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
 | Functions / operations / values | 2 / 18 / 26 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
@@ -35,7 +36,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-3aa93de0fce02f51...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-ff32b164af76ea1d...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-d6287425deace9f6...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-c706df3a6b9b44b3...` |
 | Derived complete image-set identity | `unavailable` |

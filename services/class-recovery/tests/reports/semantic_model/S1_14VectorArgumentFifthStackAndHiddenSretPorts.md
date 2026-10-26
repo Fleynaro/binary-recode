@@ -7,12 +7,13 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v21-308e680f449da4b6763e26a6e258d49acfcb941f377cbb11febd7d5e14cc8850` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-6c5d29c1d1f7cc4ae9c36a37a0df2391f52c23e0eb112310b48393b83c857faa` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 8 / 39 / 66 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 6 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 1 |

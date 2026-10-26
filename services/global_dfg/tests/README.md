@@ -242,7 +242,29 @@ revision is returned afterward.
   resolved from the child callee exit and its CALL operation appears as the visible transit relay instead of an
   artificial self-copy. The recursive case verifies that the exact base-case RAX producer survives alongside an
   Unknown alternative at the recursive cycle boundary, and that mid-cycle RCX and RAX values traverse the parameter
-  cycle and returned value in both directions with explicit bounded frontiers; the fastcall
+  cycle and returned value in both directions with explicit bounded frontiers. A two-member mutually recursive
+  computed-return case checks independent base producers plus symbolic `INT_ADD` outputs, exact matched call-site
+  provenance, raw-reference parity, and traversal through both members. A bounded component summary is accepted only
+  for a complete acyclic member CFG whose recursive routes perform a straight-line chain of full-width literal
+  `INT_ADD`/`INT_SUB` operations rooted in that exact call result, with an independent literal-copy base in the SCC.
+  Each next operation must consume the exact SSA output of the preceding transform; every operation remains represented
+  by its original output and provenance. `MutualRecursiveComputedReturnsWithoutBaseRemainUngrounded` checks the negative
+  case: an arithmetic-only A <-> B cycle yields an explicit partial Unknown and cannot ground itself. Their
+  [positive report](reports/interprocedural/MutualRecursiveComputedReturnsKeepBothSymbolicExpressionRoutes.md) and
+  [negative report](reports/interprocedural/MutualRecursiveComputedReturnsWithoutBaseRemainUngrounded.md) render
+  each local CFG/DFG and the returned-value traversals. This narrow result summary does not complete the general
+  recursive value/memory lattice. A mixed two-member case also checks one unchanged A-to-B return edge beside
+  computed arithmetic edges that close the A <-> B SCC. Its report asserts that B's producer retains the A-call
+  predicate as an invocation context while B's own local guard remains separate; simple identity paths are bounded by
+  the proof-item budget and an identity-only cycle becomes a partial Unknown frontier. A paired no-base fixture
+  keeps the result partial Unknown. See the [grounded mixed report](reports/interprocedural/MixedIdentityAndComputedRecursiveReturnsKeepInvocationContexts.md)
+  and [ungrounded mixed report](reports/interprocedural/MixedIdentityAndComputedRecursiveReturnsWithoutBaseRemainUngrounded.md).
+  `MixedRecursiveIdentityCycleReturnKeepsGroundedProducersAndFrontier` adds an A <-> B identity-only cycle alongside
+  computed edges. It keeps the four concrete base/computed producers reached on simple paths, adds a guarded Unknown
+  at the cycle-closing edge, and marks the result partial until recursive invocation-context widening is implemented.
+  Its [cycle-frontier report](reports/interprocedural/MixedRecursiveIdentityCycleReturnKeepsGroundedProducersAndFrontier.md)
+  shows the local graphs, retained call predicates, and bounded traversal frontier.
+  The fastcall
   case includes both callee entry binding and returned call-effect flow; the diamond and
   loop cases assert that every selected PHI input reaches the backward graph. The global-variable case indexes a
   fixed `ram:0x600000` range across installed function graphs: one eight-byte LOAD fans backward into two overlapping
@@ -305,10 +327,18 @@ revision is returned afterward.
   and verifies the dedicated summary span. Its
   [interprocedural report](reports/interprocedural/GroundedRecursiveReturnFixedPointUsesTerminalValue.md) renders the
   local CFG/DFGs and both traversal directions. `RecursiveReturnValueTransformRejectsGroundedRelayFixedPoint`
-  pairs it with an `INT_ADD` after the recursive call; the ordinary computed RAX output remains symbolic and the
-  fixed-point span is absent. Its
-  [fallback report](reports/interprocedural/RecursiveReturnValueTransformRejectsGroundedRelayFixedPoint.md) shows
-  that computed route. `GroundedMutualRecursiveReturnComponentUsesAllTerminalValues` uses the pinned call-component
+  pairs it with an `INT_ADD` after the recursive call and an independent literal base. The bounded component solver
+  now summarizes this one-self-call equation while retaining the computed RAX output and base COPY as separate
+  symbolic producers; the exact-relay fixed-point span remains absent. Its
+  [interprocedural report](reports/interprocedural/RecursiveReturnValueTransformRejectsGroundedRelayFixedPoint.md)
+  shows the computed route, base route, and recursive frontier with report-only traversal depth capped at one call.
+  `SingleCallComputedRecursiveReturnWithoutBaseRemainsUnknown` complements it with the same one-self-call computed
+  shape but no independent base; it checks that the optimized query retains an Unknown frontier, the raw reference
+  produces no constant, and telemetry does not claim a complete symbolic equation. Its
+  [interprocedural report](reports/interprocedural/SingleCallComputedRecursiveReturnWithoutBaseRemainsUnknown.md)
+  shows the ungrounded cycle and its operation provenance.
+  `GroundedMutualRecursiveReturnComponentUsesAllTerminalValues`
+  uses the pinned call-component
   index for A -> B -> C -> A, joins three independent RAX constants, compares all producers with
   `recursive_reference`, and checks backward traversal from the caller's return effect reaches every member while
   forward traversal reaches its RAX consumer. Its
@@ -324,9 +354,27 @@ revision is returned afterward.
   verifies that backward exit resolution enumerates the base and both recursive paths at one RETURN, allowing the
   component solver to return A's grounded base as a May value without a false Unknown frontier. Its
   [report](reports/interprocedural/GroundedBranchingMutualRecursiveReturnComponentMergesAtSharedReturn.md) shows the
-  merged CFG, fixed-point outcome, and traversal from the caller's RAX effect. Computed transforms after recursive
-  calls, open or multi-target indirect edges, local loops, and more complex recursive SCCs remain on the bounded
-  reference path. Exact closed singleton CALLIND edges can participate in the grounded constant-base component proof.
+  merged CFG, fixed-point outcome, and traversal from the caller's RAX effect. GuardedBranchingRecursiveComputedReturnRoutesPreserveEachGuard
+  verifies a singleton self-recursive SCC with two exclusive full-width RAX arithmetic call sites and an independent literal base.
+  It compares optimized and recursive-reference producer identities and guards, checks one-member/two-edge telemetry, and
+  traverses backward from the caller's RAX effect to all three producers. Its
+  [report](reports/interprocedural/GuardedBranchingRecursiveComputedReturnRoutesPreserveEachGuard.md) caps only the
+  presentation traversal at three call frames and 512 states; direct resolver assertions use the default policy.
+  This is a bounded branch-selected transform subset. Branches inside a post-call computed expression, local loops,
+  open or multi-target indirect edges and general symbolic arithmetic remain unsupported. The one exact constant-
+  overwrite recursive-memory equation is covered by `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle`;
+  multi-member memory SCCs, symbolic ranges, variable stores, local loops, and general recursive MemorySSA remain
+  unsupported.
+  `GuardedRecursiveBitVectorTransformChainsKeepOperationsAndProvenance` extends the literal transform subset with
+  `INT_MULT`, `INT_OR`, `INT_XOR`, `INT_AND`, `INT_LEFT`, `INT_RIGHT`, and `INT_SRIGHT` on two mutually exclusive
+  self-call routes. The shift counts are four-byte constants while RAX is eight bytes wide. It checks the exact final
+  producers, every intermediate operation and matched call in provenance, distinct guards, optimized versus
+  recursive-reference agreement, and traversal through each route. Its presentation traversal stops after one
+  recursive call frame so the cycle frontier stays visible without repeating the same function context many times;
+  direct resolver assertions use the default query policy. The categorized
+  [bit-vector report](reports/control_flow/GuardedRecursiveBitVectorTransformChainsKeepOperationsAndProvenance.md)
+  includes both local graphs and the bounded traversal.
+  Exact closed singleton CALLIND edges can participate in the grounded constant-base component proof.
   `ReplacedRecursiveComponentMemberUsesNewGroundedReturnProducer` queries a grounded A/B component, replaces B in the
   same service under a new graph revision, and checks that the fixed-point span, result, recursive-reference result,
   and caller-rooted traversal all use the replacement producer. Its
@@ -340,7 +388,9 @@ revision is returned afterward.
   the negative counterpart: exact A <-> B CALLIND edges overwrite each member's staged RAX constant, so no
   independent terminal producer exists and the result must remain Unknown. Its
   [report](reports/interprocedural/UngroundedIndirectRecursiveReturnComponentRemainsUnknown.md) shows the unresolved
-  cycle frontier and caller-side route.
+  cycle frontier and caller-side route. Mixed identity/computed SCCs, unsupported or multi-operation transforms,
+  local CFG loops, open or multi-target edges, memory-return equations, and general symbolic arithmetic still use the
+  bounded reference path.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the

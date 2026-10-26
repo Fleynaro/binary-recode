@@ -206,6 +206,8 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto spill_options = recode::services::class_recovery::SemanticQueryIndexSpillOptions{};
     spill_options.maximum_resident_bytes = 0U;
+    spill_options.page_back_pending_dependencies = true;
+    spill_options.page_back_points_to_facts = true;
     auto semantic_service = recode::services::class_recovery::make_class_recovery_service(spill_options);
     const auto graph = global_dfg->build_function(input);
     ASSERT_TRUE(graph) << graph.error().message;
@@ -223,6 +225,11 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
         << ", type_evidence=" << partial.type_evidence.size() << ", frontiers=" << partial.frontiers.size();
     ASSERT_TRUE(partial.pending_dependencies.is_backed())
         << "Zero resident capacity must map the canonical resumable cursor rows before publication.";
+    ASSERT_TRUE(partial.pending_dependencies.is_paged_backed())
+        << "The configured fact-page path must keep resumable cursor rows outside the resident table allocation.";
+    ASSERT_FALSE(partial.points_to_facts.empty());
+    ASSERT_TRUE(partial.points_to_facts.is_paged_backed())
+        << "The configured page policy must also bound the canonical points-to membership rows.";
     ASSERT_FALSE(partial.pending_dependency_session_identity.empty());
     ASSERT_FALSE(partial.pending_dependencies.empty());
     ASSERT_FALSE(partial.memory_state_facts.empty())
@@ -254,13 +261,26 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     EXPECT_NE(encoded->find("\"pending_use_observation_relation_index\":null"), std::string::npos);
     EXPECT_NE(encoded->find("\"memory_state_epoch_identity\""), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->pending_dependencies.is_backed());
+    ASSERT_TRUE((*decoded)->pending_dependencies.is_paged_backed())
+        << "Snapshot decode must rebind the canonical cursor rows to the same configured page-store policy.";
+    ASSERT_TRUE((*decoded)->points_to_facts.is_paged_backed())
+        << "Snapshot decode must rebind canonical points-to rows to the bounded page store.";
     ASSERT_TRUE(std::ranges::equal((*decoded)->pending_dependencies, partial.pending_dependencies));
+    const auto first_points_to_row = (*decoded)->points_to_facts.read(0U);
+    ASSERT_TRUE(first_points_to_row) << first_points_to_row.error().message;
+    const auto queried_points_to_rows = semantic_service->query_points_to_facts(
+        **decoded, first_points_to_row->pointer_occurrence);
+    ASSERT_TRUE(queried_points_to_rows) << queried_points_to_rows.error().message;
+    EXPECT_TRUE(std::ranges::any_of(queried_points_to_rows->rows, [&](const SemanticPointsToFact& fact) {
+        return fact.pointer_occurrence == first_points_to_row->pointer_occurrence &&
+               fact.region_id == first_points_to_row->region_id;
+    })) << "The public points-to query must materialize provenance from a paged canonical row.";
     EXPECT_EQ((*decoded)->pending_dependency_session_identity, partial.pending_dependency_session_identity);
     EXPECT_EQ((*decoded)->memory_state_epoch_identity, partial.memory_state_epoch_identity)
         << "Snapshot reload must preserve the exact epoch that owns memory facts and queued handles.";
@@ -269,7 +289,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
 
     // Schema v42 persisted pointer cursors but had neither the explicit memory epoch nor relation-use cursor.
     auto schema_v42_snapshot = *encoded;
-    const auto current_schema_marker = std::string{"\"schema\":46"};
+    const auto current_schema_marker = std::string{"\"schema\":53"};
     const auto current_schema_position = schema_v42_snapshot.find(current_schema_marker);
     ASSERT_NE(current_schema_position, std::string::npos);
     schema_v42_snapshot.replace(current_schema_position, current_schema_marker.size(), "\"schema\":42");
@@ -288,10 +308,11 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     // Schema v43 had no relation-use cursor or grouped relation provenance. Its migration must derive a new identity
     // from the older information set and bind memory state to that migrated generation.
     auto schema_v43_snapshot = *encoded;
-    const auto schema_v46_marker = std::string{"\"schema\":46"};
-    const auto schema_v46_position = schema_v43_snapshot.find(schema_v46_marker);
-    ASSERT_NE(schema_v46_position, std::string::npos);
-    schema_v43_snapshot.replace(schema_v46_position, schema_v46_marker.size(), "\"schema\":43");
+    const auto current_schema_marker_for_v43 = std::string{"\"schema\":53"};
+    const auto current_schema_position_for_v43 = schema_v43_snapshot.find(current_schema_marker_for_v43);
+    ASSERT_NE(current_schema_position_for_v43, std::string::npos);
+    schema_v43_snapshot.replace(current_schema_position_for_v43, current_schema_marker_for_v43.size(),
+                                "\"schema\":43");
     ASSERT_TRUE(erase_snapshot_scalar_property(schema_v43_snapshot, "pending_use_observation_relation_index"));
     ASSERT_TRUE(erase_snapshot_scalar_property(
         schema_v43_snapshot, "pending_use_observation_drain_restores_completeness"));
@@ -299,7 +320,7 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     ASSERT_TRUE(migrated_schema_v43) << migrated_schema_v43.error().message;
     EXPECT_FALSE((*migrated_schema_v43)->pending_use_observation_relation_index);
     EXPECT_NE((*migrated_schema_v43)->model_id, (*decoded)->model_id);
-    EXPECT_TRUE((*migrated_schema_v43)->model_id.starts_with("psm-model-sha256-v20-"));
+    EXPECT_TRUE((*migrated_schema_v43)->model_id.starts_with("psm-model-sha256-v24-"));
     EXPECT_EQ((*migrated_schema_v43)->memory_state_epoch_identity,
               semantic_memory_state_epoch_identity((*migrated_schema_v43)->model_id));
     auto tampered_epoch_snapshot = *encoded;
@@ -344,6 +365,8 @@ TEST(ProgramSemanticModelDependencyResume, SnapshotPreservesAndDrainsPointerDelt
     }
     ASSERT_LT(resume_passes, 64U) << "The finite pointer-adjustment chain must reach a fixed point.";
     EXPECT_TRUE(current->pending_dependencies.empty());
+    ASSERT_TRUE(current->points_to_facts.is_paged_backed())
+        << "Resumed generations must keep canonical points-to facts under the configured bounded cache.";
     EXPECT_TRUE(current->pending_dependency_session_identity.empty());
     EXPECT_TRUE(current->complete)
         << "Draining the only budget frontier must restore the model's pre-budget completeness.";
@@ -684,7 +707,14 @@ TEST(ProgramSemanticModelDependencyResume, EscapeSnapshotIsReleasedAfterWidening
     EXPECT_TRUE(std::ranges::find(queried_points_to_facts->rows, original_points_to_fact) !=
                 queried_points_to_facts->rows.end())
         << "The rebuilt occurrence posting must materialize the same owning points-to query value.";
-    const auto original_escape_facts = (*decoded)->escape_facts;
+    ASSERT_FALSE((*decoded)->escape_facts.empty());
+    std::vector<SemanticEscapeFact> original_escape_facts;
+    original_escape_facts.reserve((*decoded)->escape_facts.size());
+    for (std::size_t index = 0U; index < (*decoded)->escape_facts.size(); ++index) {
+        const auto escape_fact = (*decoded)->escape_facts.read(index);
+        ASSERT_TRUE(escape_fact) << escape_fact.error().message;
+        original_escape_facts.push_back(*escape_fact);
+    }
     const auto queried_escape_facts = semantic_service->query_escape_facts(
         **decoded, std::nullopt, original_escape_facts.front().pointer_occurrence);
     ASSERT_TRUE(queried_escape_facts) << queried_escape_facts.error().message;
@@ -702,8 +732,15 @@ TEST(ProgramSemanticModelDependencyResume, EscapeSnapshotIsReleasedAfterWidening
     }
     ASSERT_LT(resume_passes, 64U);
     EXPECT_TRUE(current->pending_dependencies.empty());
+    std::vector<SemanticEscapeFact> resumed_escape_facts;
+    resumed_escape_facts.reserve(current->escape_facts.size());
+    for (std::size_t index = 0U; index < current->escape_facts.size(); ++index) {
+        const auto escape_fact = current->escape_facts.read(index);
+        ASSERT_TRUE(escape_fact) << escape_fact.error().message;
+        resumed_escape_facts.push_back(*escape_fact);
+    }
     EXPECT_TRUE(std::ranges::all_of(original_escape_facts, [&](const SemanticEscapeFact& original) {
-        return std::ranges::find(current->escape_facts, original) != current->escape_facts.end();
+        return std::ranges::find(resumed_escape_facts, original) != resumed_escape_facts.end();
     })) << "Escape widening may append contextual alternatives, but every preexisting escape fact must remain durable.";
     const auto resumed_points_to_facts = semantic_service->query_points_to_facts(
         *current, original_points_to_fact.pointer_occurrence);
@@ -801,7 +838,7 @@ TEST(ProgramSemanticModelDependencyResume, RelationUseCursorSurvivesSnapshotAndD
 
     const auto encoded = semantic_service->encode_snapshot(partial);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto decoded = semantic_service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->pending_use_observation_relation_index,

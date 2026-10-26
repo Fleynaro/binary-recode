@@ -7,16 +7,17 @@ A self-recursive function and a mutually recursive pair each access function-rel
 | Item | Value |
 |---|---|
 | Program identity | `recursive-stack-alias-certainty-v1` |
-| Model identity | `psm-model-sha256-v21-eb785d79e4fca47dbc3c29a45603379462191d890d4d63573e00c163253071e8` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-f69f16918c776a35210a88e79bb9ab445f2a44ac6992afbc7c38dd862d4f7e2d` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 36 / 59 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 12 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 3 |
-| Relations / fields / type uses / frontiers | 157 / 12 / 96 / 3 |
+| Relations / fields / type uses / frontiers | 161 / 12 / 96 / 3 |
 | Source instructions / exact encodings / observed bytes | 36 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -660,6 +661,10 @@ flowchart LR
   O81 -->|subobject / delta +32 bytes / address calculation / unspecified to unspecified / c3 / boundary O72| O82
   O82 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O76| O85
   O80 -.->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c6 / boundary O78| O87
+  O12 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O13
+  O36 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O37
+  O59 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O61
+  O83 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O84
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -821,6 +826,10 @@ flowchart LR
 | subobject / delta +32 bytes | address calculation | O81 | unspecified | O82 | unspecified | 3 | `true` | must | 72 |
 | subobject / delta +8 bytes | address calculation | O82 | unspecified | O85 | unspecified | 3 | `true` | must | 76 |
 | subobject / delta +64 bytes | address calculation | O80 | unspecified | O87 | unspecified | 6 | `callsite(psm-function-sha256-v1-e6a37a9dbc9b4e2e7803733a44f58628cb5046c8094ae468699e0be50a24a116,op=4) && (target(self_recursive_stack@ram:10621952) && true)` | may | 78 |
+| compatible type | unspecified | O12 | unspecified | O13 | unspecified | - | `true` | may | - |
+| compatible type | unspecified | O36 | unspecified | O37 | unspecified | - | `true` | may | - |
+| compatible type | unspecified | O59 | unspecified | O61 | unspecified | - | `true` | may | - |
+| compatible type | unspecified | O83 | unspecified | O84 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

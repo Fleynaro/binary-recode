@@ -7,12 +7,13 @@ One external function injects a concrete object pointer into an A-to-B-to-C-to-A
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v21-c20f3f24b51baaa962995f81e84bde45dffb057ee0b05a5f51bfa4365e504405` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-2cd0e794e6b78f6a9b6f727cb0181aa83701f429dd05b3efe29405d409bc69d2` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
 | Functions / operations / values | 4 / 15 / 25 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 0 |
@@ -329,10 +330,10 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 | field #5 / immediate parent #1 / recursive_member_A / G0 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | field #8 / recursive_external_support / G6 +0x28 / 4 bytes (delta +0x0, may; constant address) | recursive_external_support O1 -> recursive_member_A O3 | C5 / recursive_external_support / `callsite(psm-function-sha256-v1-e6b1d5370fbf5375baadb9268fa6da8a6fab661084218bc45f661c4e6a0f49ad,op=2) && (true)` |
 | field #5 / immediate parent #1 / recursive_member_A / G0 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | field #9 / recursive_member_C / G2 +0x28 / 4 bytes (delta +0x0, may; constant address) | recursive_member_C O3 -> recursive_member_A O3 | C6 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
 | field #6 / immediate parent #2 / recursive_member_B / G1 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | field #10 / recursive_member_A / G0 +0x30 / 4 bytes (delta +0x0, may; constant address) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
-| field #7 / immediate parent #4 / recursive_member_B / G1 +0x20 / 4 bytes / operation recursive_member_A O2 / constant address / original guard C0 `true` | — | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
-| field #9 / immediate parent #5 / recursive_member_C / G2 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | — | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| field #7 / immediate parent #4 / recursive_member_B / G1 +0x20 / 4 bytes / operation recursive_member_A O2 / constant address / original guard C0 `true` | вЂ” | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| field #9 / immediate parent #5 / recursive_member_C / G2 +0x28 / 4 bytes / operation recursive_member_B O2 / constant address / original guard C1 `true` | вЂ” | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
 | field #10 / immediate parent #6 / recursive_member_A / G0 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | field #11 / recursive_external_support / G6 +0x30 / 4 bytes (delta +0x0, may; constant address) | recursive_external_support O1 -> recursive_member_A O3 | C5 / recursive_external_support / `callsite(psm-function-sha256-v1-e6b1d5370fbf5375baadb9268fa6da8a6fab661084218bc45f661c4e6a0f49ad,op=2) && (true)` |
-| field #10 / immediate parent #6 / recursive_member_A / G0 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | — | recursive_member_C O3 -> recursive_member_A O3 | C6 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
+| field #10 / immediate parent #6 / recursive_member_A / G0 +0x30 / 4 bytes / operation recursive_member_C O2 / constant address / original guard C2 `true` | вЂ” | recursive_member_C O3 -> recursive_member_A O3 | C6 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
 
 ## Typed guard atoms
 

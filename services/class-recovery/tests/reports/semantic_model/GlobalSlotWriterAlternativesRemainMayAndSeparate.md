@@ -7,16 +7,17 @@ Two unrelated functions may store distinct object pointers into one global slot;
 | Item | Value |
 |---|---|
 | Program identity | `stress-global-slot-alternatives-v1` |
-| Model identity | `psm-model-sha256-v21-5f28c612cb994cf59d59d56cb5d0044d377295ac20493a710c67665019e93596` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-7d4d9931f4df95843b83441e481d091b3082b1a8fe99d59a51cabcf3647e3ead` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 8 / 15 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 17 / 4 / 12 / 4 |
+| Relations / fields / type uses / frontiers | 19 / 4 / 12 / 4 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -267,6 +268,8 @@ flowchart LR
   O10 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O8| O11
   O10 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O7| O11
   O10 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O7| O11
+  O4 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O10
+  O4 -.->|compatible type / unspecified / unspecified to unspecified / c- / boundary none| O21
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -288,6 +291,8 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O10 | unspecified | O11 | unspecified | 1 | `true` | must | 8 |
 | address expression / delta +8 bytes | address calculation | O10 | unspecified | O11 | unspecified | 1 | `true` | must | 7 |
 | subobject / delta +8 bytes | address calculation | O10 | unspecified | O11 | unspecified | 1 | `true` | must | 7 |
+| type assignability | unspecified | O4 | unspecified | O10 | unspecified | - | `true` | may | - |
+| compatible type | unspecified | O4 | unspecified | O21 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

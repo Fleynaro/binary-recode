@@ -37,6 +37,9 @@ struct GlobalDfgRegisterWriteRule final {
     StorageLocation full_storage;
     /// Architectural rule applied to bits outside the written slice.
     GlobalDfgRegisterWriteMode mode{GlobalDfgRegisterWriteMode::preserve_unwritten_bits};
+
+    /// Compares the exact architectural register-write rule retained in machine-effect profiles.
+    friend bool operator==(const GlobalDfgRegisterWriteRule&, const GlobalDfgRegisterWriteRule&) = default;
 };
 
 /// Supplies only machine-level facts needed to interpret a specific caller/callee boundary.
@@ -55,6 +58,9 @@ struct GlobalDfgMachineEffectProfile final {
     std::vector<GlobalDfgRegisterWriteRule> register_write_rules;
     /// True only when the input's calling convention is known to follow this profile.
     bool convention_is_established{};
+
+    /// Compares every stack, preservation, volatility, and register-alias effect exactly.
+    friend bool operator==(const GlobalDfgMachineEffectProfile&, const GlobalDfgMachineEffectProfile&) = default;
 };
 
 /// Identifies the branch meaning attached to one CFG edge.
@@ -276,18 +282,22 @@ public:
     /// Persists one bounded encoded function-input record under a caller-generated content locator.
     /// @param locator Stable, filesystem-safe identity for the encoded function revision.
     /// @param encoded_record Checksummed canonical JSON returned by the Global DFG snapshot codec.
+    /// @param aggregate_telemetry Suppresses per-record spans when a bulk publisher reports one aggregate stage.
     /// @return Success when this exact immutable record is present after the call.
     /// @errors Returns invalid_argument for invalid locators or record sizes, unavailable for storage failures, and
     ///         conflict when a locator already names different bytes.
     [[nodiscard]] virtual Result<void> write_function_body_record(std::string_view locator,
-                                                                  std::string_view encoded_record) = 0;
+                                                                  std::string_view encoded_record,
+                                                                  bool aggregate_telemetry = false) = 0;
 
     /// Reads one canonical function-input record for revision-checked graph reconstruction.
     /// @param locator Stable locator previously accepted by write_function_body_record.
+    /// @param aggregate_telemetry Suppresses per-record spans when a bulk reader reports one aggregate stage.
     /// @return Encoded record bytes; callers must decode and validate its checksum before use.
     /// @errors Returns unavailable when no record exists or storage cannot be read, and invalid_argument when the
     ///         stored record exceeds the service's bounded record size.
-    [[nodiscard]] virtual Result<std::string> read_function_body_record(std::string_view locator) const = 0;
+    [[nodiscard]] virtual Result<std::string> read_function_body_record(std::string_view locator,
+                                                                        bool aggregate_telemetry = false) const = 0;
 
     /// Removes one immutable function-body record after its owning function revision is retired.
     /// @param locator Stable locator of the record to remove; deleting a missing locator is idempotent.
@@ -979,12 +989,22 @@ struct GlobalDfgQueryPolicy final {
     GlobalDfgExitPolicy exit_policy{GlobalDfgExitPolicy::all_reachable_paths_including_divergence};
     /// Return-value route implementation; this controls only exact relay acceleration and leaves other summaries intact.
     GlobalDfgReturnResolutionMode return_resolution_mode{GlobalDfgReturnResolutionMode::iterative_relay_summaries};
+    /// Suppresses per-call and nested cold-body reload/store spans when a bulk caller emits aggregate stage spans and
+    /// counters instead. Keep disabled for ordinary queries so standalone calls retain detailed telemetry.
+    bool aggregate_call_boundary_query_telemetry{};
 
     /// Binds compatibility preconditions to one immutable query environment.
     /// @param environment Target/image revisions and optional overlays captured from one inventory snapshot.
     /// @post The explicit environment and compatibility fields describe the same service, target revision, and views.
     /// @sideeffects Replaces any previously bound environment and its mirrored revision/overlay preconditions.
     void bind_target_environment(std::shared_ptr<const GlobalDfgQueryTargetEnvironment> environment);
+};
+
+/// Controls telemetry detail for local graph-body acquisition.
+struct GlobalDfgGraphLeasePolicy final {
+    /// Suppresses lease and nested cold graph-body reload/store spans when a bulk consumer records aggregate stage
+    /// spans and counts. Keep disabled for standalone graph leases so ordinary graph access retains detailed telemetry.
+    bool aggregate_telemetry{};
 };
 
 /// Describes a local or global symbolic value without requiring graph pointer identity.
@@ -1887,7 +1907,7 @@ enum class GlobalDfgRelocationKind : std::uint8_t {
     unknown
 };
 
-/// Describes one immutable memory-image region available to checked analysis reads.
+/// Describes one immutable memory-image region and its exact loader access metadata.
 struct GlobalDfgMachineDataRegion final {
     /// First address represented by bytes; each byte maps to the following address in this same space.
     Address start;
@@ -1899,6 +1919,8 @@ struct GlobalDfgMachineDataRegion final {
     bool executable{};
     /// Optional byte order for data interpreted from this region; absence must not be guessed by consumers.
     std::optional<bool> memory_big_endian;
+    /// Whether image permissions allow ordinary reads; defaults to readable for legacy in-memory fixtures.
+    bool readable{true};
 };
 
 /// Preserves loader relocation semantics separately from the placeholder bytes at the relocation site.
@@ -1938,6 +1960,8 @@ struct GlobalDfgMachineDataRegionIdentity final {
     bool executable{};
     /// Optional data byte order supplied by the loader for this exact region.
     std::optional<bool> memory_big_endian;
+    /// Whether the image permissions allow ordinary reads.
+    bool readable{true};
 
     /// Compares every digest and range fact represented by the metadata-only row.
     friend bool operator==(const GlobalDfgMachineDataRegionIdentity&,
@@ -1950,7 +1974,7 @@ struct GlobalDfgMachineDataRegionIdentity final {
 struct GlobalDfgMachineDataManifest final {
     /// Monotone service-local revision used only to reject races during a larger semantic build.
     std::uint64_t snapshot_version{};
-    /// Content digest of all exact region bytes, range metadata, permissions, byte order, and relocations.
+    /// Content digest of all exact region bytes, range metadata, read/write/execute permissions, byte order, and relocations.
     std::string content_id;
     /// Sum of all published region bytes; regions are validated non-overlapping before publication.
     std::uint64_t mapped_byte_count{};
@@ -1975,6 +1999,8 @@ struct GlobalDfgMachineDataChunk final {
     bool executable{};
     /// Optional byte order supplied by the loader; missing layout prevents scalar pointer interpretation.
     std::optional<bool> memory_big_endian;
+    /// Whether the mapped image region permits ordinary reads.
+    bool readable{true};
 };
 
 /// Returns byte coverage and relocation provenance for one bounded machine-data request.
@@ -1991,7 +2017,7 @@ struct GlobalDfgMachineDataReadResult final {
     std::vector<GlobalDfgMachineDataRelocation> relocations;
     /// Number of requested bytes covered by chunks, counted without duplicating overlaps.
     std::uint32_t mapped_byte_count{};
-    /// True only when every requested byte was mapped with no overlap ambiguity.
+    /// True only when every requested byte is mapped, readable, and free of overlap ambiguity.
     bool complete{};
 };
 
@@ -2068,12 +2094,14 @@ public:
     /// Acquires one move-only graph-body lease subject to the service's configured active-lease limit.
     /// @param function Stable function identity of the graph to lease.
     /// @param expected_graph_version Optional inventory revision that must still be installed.
+    /// @param policy Allows bulk consumers to replace per-function spans with aggregate telemetry.
     /// @return Immutable graph access whose lifetime returns one slot to the bounded lease budget.
     /// @errors Returns resource_unavailable for a missing graph or exhausted lease/external-pin budget and
     ///         invalid_argument for a stale expected graph revision. Release the lease by moving it out of scope
     ///         before acquiring more bodies.
     [[nodiscard]] virtual Result<GlobalDfgLocalGraphLease> lease_local_graph(
-        const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
+        const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {},
+        GlobalDfgGraphLeasePolicy policy = {}) const = 0;
 
     /// Returns all installed local graphs when they fit the configured compatibility snapshot budgets.
     /// @return Immutable function inventory and target revision suitable for bounded automatic discovery.
@@ -2111,7 +2139,7 @@ public:
     /// @param start First address in the read range.
     /// @param size Requested byte count; must be nonzero and within policy.maximum_bytes.
     /// @param policy Optional image revision pin and allocation bound.
-    /// @return Covered chunks, overlapping relocations, and an exact complete-coverage flag.
+    /// @return Covered chunks, overlapping relocations, and a flag requiring both complete coverage and read permission.
     /// @errors Returns invalid_argument for invalid bounds or stale image revisions that must be refreshed.
     [[nodiscard]] virtual Result<GlobalDfgMachineDataReadResult> read_machine_data(
         const Address& start, std::uint32_t size, GlobalDfgMachineDataReadPolicy policy = {}) const = 0;

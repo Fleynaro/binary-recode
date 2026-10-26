@@ -195,14 +195,16 @@ using recode::services::global_dfg::tests::storage;
 /// @param model Immutable semantic generation with static target evaluation results.
 /// @param caller Stable function key whose indirect call is being inspected.
 /// @return The caller's target row, or null when no indexed CALLIND belongs to that function.
-[[nodiscard]] const SemanticIndirectCallTargetFact* find_call_target(
+[[nodiscard]] std::shared_ptr<const SemanticIndirectCallTargetFact> find_call_target(
     const ProgramSemanticModel& model, const recode::core::FunctionKey& caller) {
     const auto target = std::ranges::find_if(model.indirect_call_targets, [&](const auto& candidate) {
         return candidate.call_occurrence < model.occurrences.size() &&
                model.occurrences[candidate.call_occurrence].function_index < model.functions.size() &&
                model.functions[model.occurrences[candidate.call_occurrence].function_index].function == caller;
     });
-    return target == model.indirect_call_targets.end() ? nullptr : &*target;
+    return target == model.indirect_call_targets.end()
+        ? std::shared_ptr<const SemanticIndirectCallTargetFact>{}
+        : std::make_shared<const SemanticIndirectCallTargetFact>(*target);
 }
 
 /// Verifies one handler can be reached as both Task.callback and a virtual slot without conflating their objects.
@@ -294,15 +296,15 @@ TEST(ClassRecoverySharedHandlerIntegration, PreservesCallbackAndVirtualReceiverP
     EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
     ASSERT_EQ(model.indirect_call_targets.size(), 2U);
 
-    const auto* callback_target = find_call_target(model, inputs[0].function.key);
-    const auto* virtual_target = find_call_target(model, inputs[1].function.key);
+    const auto callback_target = find_call_target(model, inputs[0].function.key);
+    const auto virtual_target = find_call_target(model, inputs[1].function.key);
     ASSERT_NE(callback_target, nullptr);
     ASSERT_NE(virtual_target, nullptr);
     const auto expected_handler = std::ranges::find(model.functions, inputs[2].function.key,
                                                      &SemanticFunctionManifest::function);
     ASSERT_NE(expected_handler, model.functions.end());
     const auto handler_index = static_cast<std::uint32_t>(expected_handler - model.functions.begin());
-    for (const auto* target : {callback_target, virtual_target}) {
+    for (const auto& target : {callback_target, virtual_target}) {
         ASSERT_EQ(target->candidate_entries,
                   (std::vector<Address>{Address{AddressSpaceId{"ram"}, handler_entry}}));
         EXPECT_EQ(target->candidate_function_indexes, (std::vector<std::uint32_t>{handler_index}));

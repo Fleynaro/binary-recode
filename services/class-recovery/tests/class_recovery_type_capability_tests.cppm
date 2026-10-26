@@ -20,6 +20,7 @@ import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.class_recovery;
 import recode.service.class_recovery.tests;
+import recode.service.class_recovery.type_constraints;
 import recode.service.global_dfg;
 import global_dfg.test_support;
 
@@ -121,7 +122,9 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesReadAndWriteRequirementsT
     ASSERT_TRUE(writer_graph) << writer_graph.error().message;
     const auto caller_graph = global_dfg->build_function(caller);
     ASSERT_TRUE(caller_graph) << caller_graph.error().message;
-    const auto model_result = service->build(*global_dfg, "pointee-read-write-capabilities-v1");
+    const auto model_result = service->build(
+        *global_dfg, "pointee-read-write-capabilities-v1",
+        recode::services::class_recovery::tests::schema_migration_uncapped_build_policy());
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
 
@@ -275,7 +278,7 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesReadAndWriteRequirementsT
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":46"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
     const auto restored = service->decode_snapshot(*encoded);
     ASSERT_TRUE(restored) << restored.error().message;
     EXPECT_TRUE(std::ranges::any_of((*restored)->type_evidence, [](const SemanticTypeEvidence& evidence) {
@@ -325,6 +328,1460 @@ TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesReadAndWriteRequirementsT
         {"A read requirement is not copied into the writer call context, and a write requirement is not copied into "
          "the reader call context.",
          "No absent capability is interpreted as a proof that the memory cannot be accessed in that way."});
+}
+
+/// Carries a floating consumer requirement backward through an exact local STORE-to-LOAD memory version.
+/// The fixture ensures the durable memory fact, rather than an artificial COPY edge, justifies the value transfer.
+TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossExactLocalMemoryRoundTrip) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+
+    constexpr std::uint64_t entry = 0x846400U;
+    const std::string function_name{"store_load_float_round_trip"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    const auto loaded_value = storage("unique", entry + 0x108U, 4U);
+    const auto multiplied_value = storage("unique", entry + 0x110U, 4U);
+    auto fixture = function_input(function_name, "ram", entry, {
+        one_operation_instruction(function_name, "ram", entry,
+            operation(PcodeOpcode::int_add, address, {rcx, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), address, xmm0},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(function_name, "ram", entry + 2U,
+            operation(PcodeOpcode::load, loaded_value,
+                      {storage("const", 1U, 8U), address},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(function_name, "ram", entry + 3U,
+            operation(PcodeOpcode::float_mult, multiplied_value,
+                      {loaded_value, storage("const", 0x40000000U, 4U)})),
+        one_operation_instruction(function_name, "ram", entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    fixture.memory_big_endian = false;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    fixture.calling_convention_profile = **profile_result;
+
+    const auto graph = global_dfg->build_function(fixture);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto model_result = service->build(*global_dfg, "local-memory-type-flow-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto store_operation = std::ranges::find_if((**graph).operations, [](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    const auto load_operation = std::ranges::find_if((**graph).operations, [](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    const auto float_operation = std::ranges::find_if((**graph).operations, [](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::float_mult;
+    });
+    ASSERT_NE(store_operation, (**graph).operations.end());
+    ASSERT_NE(load_operation, (**graph).operations.end());
+    ASSERT_NE(float_operation, (**graph).operations.end());
+    ASSERT_EQ(store_operation->inputs.size(), 3U);
+    ASSERT_TRUE(load_operation->output);
+    ASSERT_EQ(float_operation->inputs.front(), *load_operation->output);
+
+    /// Resolves one local graph node to the model's durable occurrence handle.
+    /// @param kind Node namespace to match, keeping operation IDs separate from value IDs.
+    /// @param local_id Graph-local ID assigned to the selected Low P-code node.
+    /// @return The model occurrence index, or no value when the builder omitted the node.
+    const auto occurrence_for = [&](SemanticNodeKind kind, GlobalDfgId local_id)
+        -> std::optional<std::uint32_t> {
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const auto& candidate) {
+            return candidate.kind == kind && candidate.local_id == local_id &&
+                   candidate.function_index < model.functions.size() &&
+                   model.functions[candidate.function_index].function == fixture.function.key;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto store_occurrence = occurrence_for(SemanticNodeKind::operation, store_operation->id);
+    const auto load_occurrence = occurrence_for(SemanticNodeKind::operation, load_operation->id);
+    const auto source_occurrence = occurrence_for(SemanticNodeKind::value, store_operation->inputs[2]);
+    const auto destination_occurrence = occurrence_for(SemanticNodeKind::value, *load_operation->output);
+    ASSERT_TRUE(store_occurrence);
+    ASSERT_TRUE(load_occurrence);
+    ASSERT_TRUE(source_occurrence);
+    ASSERT_TRUE(destination_occurrence);
+
+    const auto memory_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *source_occurrence &&
+               relation.destination_occurrence == *destination_occurrence &&
+               relation.transformation == SemanticTransformationKind::memory_load &&
+               relation.boundary_occurrence == *load_occurrence &&
+               std::ranges::any_of(relation.support_bundles, [](const auto& bundle) {
+                   return bundle.rule_id == SemanticRelationRuleId::memory_reaching_definition;
+               });
+    });
+    ASSERT_NE(memory_relation, model.relations.end())
+        << "The exact local memory version must create a provenance-backed STORE-to-LOAD relation.";
+    EXPECT_EQ(memory_relation->source_bits, (std::optional<SemanticBitRange>{{0U, 32U}}));
+    EXPECT_EQ(memory_relation->destination_bits, (std::optional<SemanticBitRange>{{0U, 32U}}));
+    EXPECT_EQ(memory_relation->strength, SemanticEvidenceStrength::must);
+    EXPECT_TRUE(std::ranges::find(memory_relation->support_occurrences, *store_occurrence) !=
+                memory_relation->support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(memory_relation->support_occurrences, *load_occurrence) !=
+                memory_relation->support_occurrences.end());
+
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *source_occurrence &&
+               evidence.kind == SemanticTypeKind::floating_point && evidence.bit_width == 32U &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.provenance_occurrence == *load_occurrence;
+    })) << "The FLOAT_MULT consumer's f32 requirement must reach the value written before the LOAD.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.memory_state_type_transfers" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.memory_state_type_transfer.accepted_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               });
+    })) << "The stage span reports one exact memory-to-type relation without per-node telemetry.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Projected exact local memory value transfers into type constraints";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {fixture, *graph,
+         "struct Sample { float field_0x08; };\n"
+         "float store_load_float_round_trip(Sample *p, float input) {\n"
+         "    p->field_0x08 = input;\n"
+         "    return p->field_0x08 * 2.0f;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "ExactLocalMemoryRoundTripCarriesTypeUse",
+        "A four-byte value is stored to a receiver field, read back from the same current-memory version, and used "
+        "by floating multiplication. The report shows the exact memory provenance and the propagated f32 use.",
+        report_functions, model,
+        {"The STORE source and subsequent LOAD result are related only because the current-memory resolver proves "
+         "one exact full-width byte mapping.",
+         "The FLOAT_MULT f32 upper requirement propagates backward from the LOAD result to the stored SSA value."},
+        {"This test covers one same-function, full-width byte transfer with matching path context."},
+        {"Packed partial ranges and interprocedural memory routes remain in their canonical fact forms and are not "
+         "claimed as full-width type identity by this projection."});
+}
+
+/// Propagates scalar type constraints between two functions that access one exact caller-owned field slot.
+/// The relation is a compatibility constraint derived from the projected owner view, not an exact value-flow edge.
+TEST(ClassRecoveryTypeCapabilityIntegration, PropagatesTypeUseAcrossSharedCrossFunctionFieldSlot) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t caller_entry = 0x846700U;
+    constexpr std::uint64_t reader_entry = 0x846800U;
+    constexpr std::uint64_t writer_entry = 0x846900U;
+    constexpr std::uint64_t object_address = 0x920000U;
+    const std::string caller_name{"use_shared_float_field"};
+    const std::string reader_name{"read_shared_float_field"};
+    const std::string writer_name{"write_shared_float_field"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto xmm0 = storage("register", 0x100U, 4U);
+    const auto xmm1 = storage("register", 0x108U, 4U);
+    const auto reader_address = storage("unique", reader_entry + 0x100U, 8U);
+    const auto loaded_value = storage("unique", reader_entry + 0x108U, 4U);
+    const auto multiplied_value = storage("unique", reader_entry + 0x110U, 4U);
+    const auto writer_address = storage("unique", writer_entry + 0x100U, 8U);
+    const auto caller_object = storage("unique", caller_entry + 0x100U, 8U);
+
+    auto reader = function_input(reader_name, "ram", reader_entry, {
+        one_operation_instruction(reader_name, "ram", reader_entry,
+            operation(PcodeOpcode::int_add, reader_address, {rcx, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(reader_name, "ram", reader_entry + 1U,
+            operation(PcodeOpcode::load, loaded_value,
+                      {storage("const", 1U, 8U), reader_address},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(reader_name, "ram", reader_entry + 2U,
+            operation(PcodeOpcode::float_mult, multiplied_value,
+                      {loaded_value, storage("const", 0x40000000U, 4U)})),
+        one_operation_instruction(reader_name, "ram", reader_entry + 3U,
+            operation(PcodeOpcode::copy, xmm0, {multiplied_value})),
+        one_operation_instruction(reader_name, "ram", reader_entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    reader.memory_big_endian = false;
+
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        one_operation_instruction(writer_name, "ram", writer_entry,
+            operation(PcodeOpcode::int_add, writer_address, {rcx, storage("const", 0x10U, 8U)})),
+        one_operation_instruction(writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), writer_address, xmm1},
+                      recode::services::global_dfg::tests::memory_space("ram"))),
+        one_operation_instruction(writer_name, "ram", writer_entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    writer.memory_big_endian = false;
+
+    const auto reader_target = storage("const", reader_entry, 8U);
+    const auto writer_target = storage("const", writer_entry, 8U);
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::copy, caller_object, {storage("const", object_address, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::copy, rcx, {caller_object})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            operation(PcodeOpcode::call, std::nullopt, {reader_target})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::copy, rcx, {caller_object})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::copy, xmm1, {storage("const", 0x3f800000U, 4U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::call, std::nullopt, {writer_target})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller.memory_big_endian = false;
+    reader.calling_convention_profile = profile;
+    writer.calling_convention_profile = profile;
+    caller.calling_convention_profile = profile;
+
+    const auto reader_graph = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph) << reader_graph.error().message;
+    const auto writer_graph = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    const auto caller_graph = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    const auto model_result = service->build(*global_dfg, "shared-cross-function-field-type-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto reader_load = std::ranges::find_if((**reader_graph).operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    const auto writer_store = std::ranges::find_if((**writer_graph).operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    ASSERT_NE(reader_load, (**reader_graph).operations.end());
+    ASSERT_NE(writer_store, (**writer_graph).operations.end());
+    ASSERT_TRUE(reader_load->output);
+    ASSERT_EQ(writer_store->inputs.size(), 3U);
+    const auto reader_loaded_value = std::ranges::find_if((**reader_graph).values, [&](const auto& candidate) {
+        return candidate.kind == GlobalDfgValueKind::operation_output && candidate.storage == loaded_value;
+    });
+    ASSERT_NE(reader_loaded_value, (**reader_graph).values.end());
+    EXPECT_EQ(*reader_load->output, reader_loaded_value->id);
+
+    /// Resolves one graph node into the model's durable value occurrence.
+    /// @param function Function input that owns the node identity.
+    /// @param graph Built local graph containing the selected node.
+    /// @param kind Value classification that distinguishes entry parameters from operation outputs.
+    /// @param location Register or unique storage expected on that value.
+    /// @return Durable occurrence handle, or no value when the source node was not indexed.
+    const auto occurrence_for = [&](const auto& function, const GlobalDfgLocalGraph& graph,
+                                    GlobalDfgValueKind kind, const StorageLocation& location)
+        -> std::optional<std::uint32_t> {
+        const auto value = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& candidate) {
+            return candidate.kind == kind && candidate.storage == location;
+        });
+        if (value == graph.values.end())
+            return std::nullopt;
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& candidate) {
+            return candidate.kind == SemanticNodeKind::value && candidate.local_id == value->id &&
+                   candidate.function_index < model.functions.size() &&
+                   model.functions[candidate.function_index].function == function.function.key;
+        });
+        return occurrence == model.occurrences.end()
+            ? std::nullopt
+            : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    const auto writer_formal = occurrence_for(writer, **writer_graph, GlobalDfgValueKind::local_entry, xmm1);
+    const auto reader_value = occurrence_for(reader, **reader_graph, GlobalDfgValueKind::operation_output,
+                                             storage("unique", reader_entry + 0x108U, 4U));
+    ASSERT_TRUE(writer_formal);
+    ASSERT_TRUE(reader_value);
+
+    const auto slot_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::type_assignability &&
+               relation.source_occurrence == *writer_formal &&
+               relation.destination_occurrence == *reader_value &&
+               relation.context_id == std::numeric_limits<std::uint32_t>::max() &&
+               std::ranges::any_of(relation.support_bundles, [](const auto& bundle) {
+                   return bundle.rule_id == SemanticRelationRuleId::field_slot_type_assignability &&
+                          bundle.premise_composition == SemanticPremiseComposition::all_of;
+               });
+    });
+    ASSERT_NE(slot_relation, model.relations.end())
+        << "The shared projected field slot must carry a provenance-backed type constraint.";
+    ASSERT_GT(model.fields.size(), 1U)
+        << "The synthetic bounded scan must have a second row whose omission can be observed.";
+    auto bounded_model = model;
+    const std::vector<std::uint32_t> unknown_widths(bounded_model.occurrences.size());
+    const std::vector<std::uint8_t> nonconstant_values(bounded_model.occurrences.size());
+    const auto bounded_summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        bounded_model, unknown_widths, nonconstant_values, 10U, 1U);
+    EXPECT_EQ(bounded_summary.scanned_field_count, 1U);
+    EXPECT_TRUE(bounded_summary.budget_exhausted);
+    EXPECT_FALSE(bounded_model.complete);
+    EXPECT_TRUE(std::ranges::any_of(bounded_model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "field_slot_type_constraint_budget";
+    })) << "The pass must mark an explicit frontier when the scanned-row budget leaves fields unexamined.";
+    EXPECT_FALSE(slot_relation->source_bits.has_value());
+    EXPECT_FALSE(slot_relation->destination_bits.has_value());
+    EXPECT_EQ(slot_relation->transformation, SemanticTransformationKind::unspecified);
+    EXPECT_EQ(slot_relation->strength, SemanticEvidenceStrength::may);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return (relation.kind == SemanticRelationKind::exact_bits ||
+                relation.kind == SemanticRelationKind::same_type) &&
+               std::min(relation.source_occurrence, relation.destination_occurrence) ==
+                   std::min(*writer_formal, *reader_value) &&
+               std::max(relation.source_occurrence, relation.destination_occurrence) ==
+                   std::max(*writer_formal, *reader_value);
+    })) << "A shared field-type constraint must not become exact bit identity or nominal type equality.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *reader_value &&
+               evidence.kind == SemanticTypeKind::floating_point && evidence.bit_width == 32U &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement;
+    })) << "The LOAD result receives its f32 upper requirement from FLOAT_MULT before slot propagation.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *writer_formal &&
+               evidence.kind == SemanticTypeKind::floating_point && evidence.bit_width == 32U &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement;
+    })) << "The reader's FLOAT_MULT use must constrain the writer's XMM1 field value through the shared slot.";
+
+    // Schema v51 introduces directional slot assignability; preserve it and reject it under schema v50.
+    const auto encoded = service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":53"), std::string::npos);
+    const auto restored = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(restored) << restored.error().message;
+    EXPECT_TRUE(std::ranges::any_of((*restored)->relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::type_assignability &&
+               relation.source_occurrence == slot_relation->source_occurrence &&
+               relation.destination_occurrence == slot_relation->destination_occurrence &&
+               std::ranges::any_of(relation.support_bundles, [](const SemanticRelationSupportBundle& bundle) {
+                   return bundle.rule_id == SemanticRelationRuleId::field_slot_type_assignability &&
+                          bundle.premise_composition == SemanticPremiseComposition::all_of;
+               });
+    })) << "Schema v51 must preserve directional slot semantics and its proof bundle.";
+    auto mislabeled_v49 = *encoded;
+    const auto current_schema = mislabeled_v49.find("\"schema\":53");
+    ASSERT_NE(current_schema, std::string::npos);
+    mislabeled_v49.replace(current_schema, std::string_view{"\"schema\":53"}.size(), "\"schema\":50");
+    EXPECT_FALSE(service->decode_snapshot(mislabeled_v49))
+        << "Schema v50 predates directed field-slot assignability and must reject its rule identifier.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.field_slot_type_relation_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.field_slot_type_scanned_field_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    })) << "The aggregate span reports bounded shared-slot type propagation.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Derived context-safe type constraints for shared memory field slots";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {reader, *reader_graph,
+         "float read_shared_float_field(const Record *p) {\n"
+         "    return p->field_0x10 * 2.0f;\n"
+         "}"},
+        {writer, *writer_graph,
+         "void write_shared_float_field(Record *p, float value) {\n"
+         "    p->field_0x10 = value;\n"
+         "}"},
+        {caller, *caller_graph,
+         "void use_shared_float_field(Record *p) {\n"
+         "    (void)read_shared_float_field(p);\n"
+         "    write_shared_float_field(p, 1.0f);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "SharedCrossFunctionFieldSlotCarriesTypeUse",
+        "Two separate helpers access the same exact unguarded field through one caller-owned object view. The slot "
+        "constraint carries the reader's floating-point use to the writer value while preserving separate machine "
+        "values and operation provenance.",
+        report_functions, model,
+        {"The reader loads four bytes from offset +0x10 and uses the result in FLOAT_MULT.",
+         "The writer stores its four-byte XMM1 value to the same projected field slot.",
+         "The model emits a MAY compatible-type relation supported by the two memory operations; no ExactBits or "
+         "SameType relation is introduced."},
+        {"The fixture has no branch guard on either field access, so both callsite projections describe one "
+         "unconditional field-slot interpretation."},
+        {"The field-slot relation is a type constraint only. It does not claim that the reader observes the writer's "
+         "particular runtime value or that the two source values have nominally equal types."});
+}
+
+/// Keeps field-slot type use inside one complete typed guard route and separates a sibling guard alternative.
+/// The synthetic fact model isolates the rule boundary: matching contexts may share a MAY type constraint, while
+/// another branch's value must receive neither that relation nor the resulting type-use requirement.
+TEST(ClassRecoveryTypeCapabilityConstraints, KeepsGuardedFieldSlotTypeUseWithinTheExactContext) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    SemanticObjectGroup owner;
+    owner.id = 0U;
+    model.object_groups.push_back(std::move(owner));
+
+    std::vector<std::uint32_t> value_widths;
+    std::vector<std::uint8_t> constant_values;
+    /// Appends one function-local semantic occurrence and the parallel width/constant metadata used by the solver.
+    /// @param kind Whether this stable handle denotes a value or its defining operation.
+    /// @param local_id Synthetic graph-local identity unique within the one function.
+    /// @param width_bits Value width, or zero for an operation occurrence.
+    /// @param is_constant Whether a value is a constant and therefore ineligible as a field payload candidate.
+    /// @return Dense model occurrence assigned to this fact.
+    const auto append_occurrence = [&](SemanticNodeKind kind, GlobalDfgId local_id,
+                                       std::uint32_t width_bits = 0U, bool is_constant = false) {
+        const auto index = static_cast<std::uint32_t>(model.occurrences.size());
+        model.occurrences.push_back(SemanticOccurrence{0U, kind, local_id});
+        value_widths.push_back(width_bits);
+        constant_values.push_back(static_cast<std::uint8_t>(is_constant));
+        return index;
+    };
+
+    const auto tag_value = append_occurrence(SemanticNodeKind::value, 1U, 32U);
+    const auto branch_value = append_occurrence(SemanticNodeKind::value, 2U, 1U);
+    const auto first_constant = append_occurrence(SemanticNodeKind::value, 3U, 32U, true);
+    const auto second_constant = append_occurrence(SemanticNodeKind::value, 4U, 32U, true);
+    const auto first_comparison = append_occurrence(SemanticNodeKind::operation, 5U);
+    const auto second_comparison = append_occurrence(SemanticNodeKind::operation, 6U);
+    const auto first_load = append_occurrence(SemanticNodeKind::operation, 7U);
+    const auto first_loaded_value = append_occurrence(SemanticNodeKind::value, 8U, 32U);
+    const auto first_store = append_occurrence(SemanticNodeKind::operation, 9U);
+    const auto first_stored_value = append_occurrence(SemanticNodeKind::value, 10U, 32U);
+    const auto sibling_store = append_occurrence(SemanticNodeKind::operation, 11U);
+    const auto sibling_value = append_occurrence(SemanticNodeKind::value, 12U, 32U);
+    const auto tag_load = append_occurrence(SemanticNodeKind::operation, 13U);
+    const auto unrelated_guard_value = append_occurrence(SemanticNodeKind::value, 14U, 32U);
+    const auto unrelated_branch_value = append_occurrence(SemanticNodeKind::value, 15U, 1U);
+    const auto unrelated_constant = append_occurrence(SemanticNodeKind::value, 16U, 32U, true);
+    const auto unrelated_comparison = append_occurrence(SemanticNodeKind::operation, 17U);
+    const auto unrelated_load = append_occurrence(SemanticNodeKind::operation, 18U);
+    const auto unrelated_loaded_value = append_occurrence(SemanticNodeKind::value, 19U, 32U);
+    const auto unrelated_store = append_occurrence(SemanticNodeKind::operation, 20U);
+    const auto unrelated_stored_value = append_occurrence(SemanticNodeKind::value, 21U, 32U);
+
+    /// Adds one complete edge-qualified equality context to the fact model.
+    /// @param id Dense context ID shared by the field rows in this route.
+    /// @param constant Occurrence compared with the loaded discriminator.
+    /// @param comparison Operation that computes the route condition.
+    /// @param edge Stable local edge identity that distinguishes sibling alternatives.
+    /// @return No value; context storage owns the flattened predicate and route records.
+    const auto append_guard_context = [&](std::uint32_t id, std::uint32_t subject,
+                                          std::uint32_t constant, std::uint32_t comparison,
+                                          std::uint32_t condition, GlobalDfgId edge) {
+        SemanticGuardPredicate predicate;
+        predicate.left_occurrence = subject;
+        predicate.right_occurrence = constant;
+        predicate.branch_condition_occurrence = condition;
+        predicate.comparison_operation_occurrence = comparison;
+        predicate.alternative_group = 20U;
+        predicate.controlling_edge = edge;
+        predicate.predicate = GlobalDfgPredicateOperator::equal;
+        predicate.strength = SemanticEvidenceStrength::may;
+        predicate.left_width_bits = 32U;
+        predicate.right_width_bits = 32U;
+
+        SemanticContextFact context;
+        context.id = id;
+        context.subject_occurrence = subject;
+        context.predicate = id == 0U ? "type == 1" : id == 1U ? "type == 2" : "unrelated_limit == 5";
+        context.strength = SemanticEvidenceStrength::may;
+        context.function_index = 0U;
+        context.typed_predicates.push_back(predicate);
+        context.guard_alternatives.push_back(SemanticGuardAlternative{{predicate}, true});
+        model.contexts.push_back(std::move(context));
+    };
+    append_guard_context(0U, tag_value, first_constant, first_comparison, branch_value, 21U);
+    append_guard_context(1U, tag_value, second_constant, second_comparison, branch_value, 22U);
+    append_guard_context(2U, unrelated_guard_value, unrelated_constant, unrelated_comparison,
+                         unrelated_branch_value, 23U);
+
+    /// Adds one exact byte-slot observation with its source-local guard context.
+    /// @param operation Occurrence of the LOAD or STORE that observed this slot.
+    /// @param value Occurrence carrying the loaded or stored bits.
+    /// @param context_id Typed execution context that qualifies the access.
+    /// @param is_write Whether the operation stores the value to memory.
+    /// @return No value; the field table retains the compact owner, coordinate, and provenance handles.
+    const auto append_field = [&](std::uint32_t operation, std::uint32_t value,
+                                  std::uint32_t context_id, bool is_write, std::int64_t byte_offset = 0x10) {
+        SemanticFieldObservation field;
+        field.owner_group = 0U;
+        field.byte_offset = byte_offset;
+        field.access_width_bytes = 4U;
+        field.operation_occurrence = operation;
+        field.content_occurrence = value;
+        field.guard = context_id == std::numeric_limits<std::uint32_t>::max()
+            ? "true" : context_id == 0U ? "type == 1" : context_id == 1U ? "type == 2"
+                                                                           : "unrelated_limit == 5";
+        field.strength = SemanticEvidenceStrength::may;
+        field.context_id = context_id;
+        field.is_write = is_write;
+        model.fields.push_back(std::move(field));
+    };
+    // The tag LOAD establishes that type predicates are sourced from this owner view.
+    append_field(tag_load, tag_value, std::numeric_limits<std::uint32_t>::max(), false, 0x08);
+    append_field(first_load, first_loaded_value, 0U, false);
+    append_field(first_store, first_stored_value, 0U, true);
+    append_field(sibling_store, sibling_value, 1U, true);
+    // This read/write pair shares a complete local guard, but that guard reads no value from the owner.
+    append_field(unrelated_load, unrelated_loaded_value, 2U, false, 0x18);
+    append_field(unrelated_store, unrelated_stored_value, 2U, true, 0x18);
+
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        first_loaded_value, SemanticTypeKind::floating_point, 32U, first_load,
+        SemanticEvidenceStrength::may, 0U, SemanticTypeBoundKind::upper_requirement});
+
+    const auto summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        model, value_widths, constant_values, 8U, 8U);
+    ASSERT_EQ(summary.candidate_count, 4U);
+    ASSERT_EQ(summary.shared_slot_count, 1U);
+    ASSERT_EQ(summary.relation_count, 1U);
+    ASSERT_EQ(summary.assignability_relation_count, 1U);
+    EXPECT_EQ(summary.guarded_rejection_count, 2U);
+    EXPECT_EQ(summary.unrelated_guard_rejection_count, 2U);
+    const auto relation = std::ranges::find_if(model.relations, [](const auto& candidate) {
+        return candidate.kind == SemanticRelationKind::type_assignability &&
+            std::ranges::any_of(candidate.support_bundles, [](const auto& bundle) {
+                return bundle.rule_id == SemanticRelationRuleId::field_slot_type_assignability;
+            });
+    });
+    ASSERT_NE(relation, model.relations.end());
+    EXPECT_EQ(relation->context_id, 0U);
+    EXPECT_EQ(relation->guard, "type == 1");
+    EXPECT_EQ(relation->strength, SemanticEvidenceStrength::may);
+    EXPECT_EQ(relation->source_occurrence, first_stored_value);
+    EXPECT_EQ(relation->destination_occurrence, first_loaded_value);
+    EXPECT_FALSE(relation->source_bits.has_value());
+    EXPECT_FALSE(relation->destination_bits.has_value());
+    EXPECT_NE(std::min(relation->source_occurrence, relation->destination_occurrence), sibling_value);
+    EXPECT_NE(std::max(relation->source_occurrence, relation->destination_occurrence), sibling_value);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& candidate) {
+        return (candidate.kind == SemanticRelationKind::same_type ||
+                candidate.kind == SemanticRelationKind::exact_bits) &&
+            (candidate.source_occurrence == first_stored_value ||
+             candidate.destination_occurrence == first_stored_value ||
+             candidate.source_occurrence == sibling_value || candidate.destination_occurrence == sibling_value);
+    }));
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == first_stored_value && evidence.context_id == 0U &&
+            evidence.kind == SemanticTypeKind::floating_point && evidence.bit_width == 32U &&
+            evidence.bound_kind == SemanticTypeBoundKind::upper_requirement;
+    })) << "The matched route carries the f32 use while preserving its typed guard context.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == sibling_value;
+    })) << "The type requirement must not leak into the distinct `type == 2` alternative.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& candidate) {
+        return candidate.source_occurrence == unrelated_loaded_value ||
+            candidate.destination_occurrence == unrelated_loaded_value ||
+            candidate.source_occurrence == unrelated_stored_value ||
+            candidate.destination_occurrence == unrelated_stored_value;
+    })) << "An unrelated local condition cannot establish a guarded type relation for this object field.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+            std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.field_slot_type_relation_count" &&
+                    std::get_if<std::int64_t>(&attribute.value) &&
+                    *std::get_if<std::int64_t>(&attribute.value) == 1;
+            });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+            std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                return attribute.key == "class_recovery.field_slot_type_unrelated_guard_rejection_count" &&
+                    std::get_if<std::int64_t>(&attribute.value) &&
+                    *std::get_if<std::int64_t>(&attribute.value) == 2;
+            });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+            record.message == "Derived context-safe type constraints for shared memory field slots";
+    }));
+
+    auto formula_bounded_model = model;
+    const auto relation_count_before_formula_budget = formula_bounded_model.relations.size();
+    const auto formula_budget_summary =
+        recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+            formula_bounded_model, value_widths, constant_values, 8U, 8U, 8U, 0U);
+    EXPECT_TRUE(formula_budget_summary.budget_exhausted);
+    EXPECT_EQ(formula_budget_summary.scanned_guard_formula_token_count, 0U);
+    EXPECT_EQ(formula_bounded_model.relations.size(), relation_count_before_formula_budget)
+        << "Exhausting the guard-key budget must not publish a partial conditional slot relation.";
+    EXPECT_FALSE(formula_bounded_model.complete);
+    EXPECT_TRUE(std::ranges::any_of(formula_bounded_model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "field_slot_type_constraint_budget";
+    }));
+}
+
+/// Relates repeated unguarded observations of one field slot inside a single function.
+/// @test Distinct LOAD values from the same owner-relative slot share type constraints without value identity.
+/// @invariants The relation remains MAY, keeps both access operations as provenance, and never adds ExactBits or
+///             SameType; type alternatives and requirements remain independently represented.
+TEST(ClassRecoveryTypeCapabilityConstraints, RelatesRepeatedUnguardedFieldReadsWithinOneFunction) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-local-unguarded-field-slot-types";
+    model.complete = true;
+    SemanticObjectGroup owner;
+    owner.id = 0U;
+    model.object_groups.push_back(std::move(owner));
+
+    std::vector<std::uint32_t> value_widths;
+    std::vector<std::uint8_t> constant_values;
+    /// Adds one local DFG occurrence and its parallel solver metadata.
+    /// @param kind Whether the handle denotes a LOAD operation or its SSA value.
+    /// @param local_id Stable synthetic local identity.
+    /// @param width_bits Storage width for a value; zero for an operation.
+    /// @return Dense occurrence handle used by field and type evidence rows.
+    const auto append_occurrence = [&](SemanticNodeKind kind, GlobalDfgId local_id,
+                                       std::uint32_t width_bits = 0U) {
+        const auto index = static_cast<std::uint32_t>(model.occurrences.size());
+        model.occurrences.push_back(SemanticOccurrence{0U, kind, local_id});
+        value_widths.push_back(width_bits);
+        constant_values.push_back(0U);
+        return index;
+    };
+    const auto first_load = append_occurrence(SemanticNodeKind::operation, 0x100U);
+    const auto first_value = append_occurrence(SemanticNodeKind::value, 0x101U, 32U);
+    const auto second_load = append_occurrence(SemanticNodeKind::operation, 0x200U);
+    const auto second_value = append_occurrence(SemanticNodeKind::value, 0x201U, 32U);
+
+    /// Adds an unguarded full-width read from the same owner-relative slot.
+    /// @param operation LOAD occurrence supporting this read.
+    /// @param value Loaded SSA value whose type interpretation is constrained.
+    /// @return No value; appends one machine-grounded field observation.
+    const auto append_read = [&](std::uint32_t operation, std::uint32_t value) {
+        SemanticFieldObservation field;
+        field.owner_group = 0U;
+        field.byte_offset = 0x10;
+        field.access_width_bytes = 4U;
+        field.operation_occurrence = operation;
+        field.content_occurrence = value;
+        field.guard = "true";
+        field.strength = SemanticEvidenceStrength::must;
+        field.context_id = std::numeric_limits<std::uint32_t>::max();
+        model.fields.push_back(std::move(field));
+    };
+    append_read(first_load, first_value);
+    append_read(second_load, second_value);
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        first_value, SemanticTypeKind::integer, 32U, first_load, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        second_value, SemanticTypeKind::floating_point, 32U, second_load, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+
+    const auto summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        model, value_widths, constant_values, 8U);
+    EXPECT_EQ(summary.candidate_count, 2U);
+    EXPECT_EQ(summary.same_function_unguarded_slot_count, 1U);
+    EXPECT_EQ(summary.shared_slot_count, 1U);
+    EXPECT_EQ(summary.relation_count, 1U);
+    ASSERT_EQ(model.relations.size(), 1U);
+    const auto& relation = model.relations[0U];
+    EXPECT_EQ(relation.kind, SemanticRelationKind::compatible_type);
+    EXPECT_EQ(relation.source_occurrence, first_value);
+    EXPECT_EQ(relation.destination_occurrence, second_value);
+    EXPECT_EQ(relation.context_id, std::numeric_limits<std::uint32_t>::max());
+    EXPECT_EQ(relation.strength, SemanticEvidenceStrength::may);
+    EXPECT_TRUE(std::ranges::find(relation.support_occurrences, first_load) != relation.support_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(relation.support_occurrences, second_load) != relation.support_occurrences.end());
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& candidate) {
+        return candidate.kind == SemanticRelationKind::exact_bits ||
+               candidate.kind == SemanticRelationKind::same_type;
+    }));
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == second_value && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bound_kind == SemanticTypeBoundKind::lower_alternative &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    })) << "The first read's produced interpretation contributes an alternative for the same field slot.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == first_value && evidence.kind == SemanticTypeKind::floating_point &&
+               evidence.bound_kind == SemanticTypeBoundKind::upper_requirement &&
+               evidence.strength == SemanticEvidenceStrength::may;
+    })) << "The second read's consumer requirement constrains the same slot without erasing other alternatives.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& candidate) {
+        return candidate.kind == SemanticRelationKind::exact_bits ||
+               candidate.kind == SemanticRelationKind::same_type;
+    }));
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.field_slot_type_same_function_unguarded_slot_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) == 1;
+               });
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Derived context-safe type constraints for shared memory field slots" &&
+               std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                   return field.key == "same_function_unguarded_slot_count" &&
+                          std::get_if<std::int64_t>(&field.value) &&
+                          *std::get_if<std::int64_t>(&field.value) == 1;
+               });
+    }));
+}
+
+/// Verifies slot assignability polarity while preserving older symmetric compatible-type rules.
+/// @test A field write is the source and a field read is the destination of a type constraint, not a value equality.
+/// @invariants Lower alternatives move from write to read, upper requirements move back, and legacy compatibility
+///             constraints remain symmetric without acquiring exact-bit or nominal-type semantics.
+TEST(ClassRecoveryTypeCapabilityConstraints, PropagatesTypeBoundsByStoreToLoadDirection) {
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-directed-slot-type-bounds";
+    model.complete = true;
+    for (GlobalDfgId local_id = 0U; local_id < 4U; ++local_id)
+        model.occurrences.push_back(SemanticOccurrence{0U, SemanticNodeKind::value, local_id});
+
+    /// Adds one compatible-type relation with an explicit producer rule.
+    /// @param source Value that supplies a lower alternative or receives a backward upper requirement.
+    /// @param destination Value constrained by the relation's directed interpretation.
+    /// @param rule Rule that selects directional slot semantics or legacy symmetric compatibility.
+    /// @return No value; the synthetic fact model owns the proof recipe.
+    const auto append_type_relation = [&](std::uint32_t source, std::uint32_t destination,
+                                          SemanticRelationRuleId rule) {
+        SemanticRelationFact relation;
+        relation.kind = rule == SemanticRelationRuleId::field_slot_type_assignability
+            ? SemanticRelationKind::type_assignability : SemanticRelationKind::compatible_type;
+        relation.source_occurrence = source;
+        relation.destination_occurrence = destination;
+        relation.strength = SemanticEvidenceStrength::may;
+        relation.guard = "true";
+        relation.support_occurrences = {source, destination};
+        relation.support_bundles.push_back(SemanticRelationSupportBundle{
+            relation.support_occurrences, rule, 1U, SemanticPremiseComposition::all_of,
+            relation.support_occurrences});
+        model.relations.push_back(std::move(relation));
+    };
+    append_type_relation(0U, 1U, SemanticRelationRuleId::field_slot_type_assignability);
+    append_type_relation(2U, 3U, SemanticRelationRuleId::field_slot_type_compatibility);
+
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        0U, SemanticTypeKind::code_pointer, 64U, 0U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        1U, SemanticTypeKind::data_pointer, 64U, 1U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement,
+        SemanticPointerAccessCapability::read_pointee});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        1U, SemanticTypeKind::integer, 64U, 1U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        0U, SemanticTypeKind::boolean_value, 64U, 0U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        2U, SemanticTypeKind::integer, 32U, 2U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+
+    const std::array<std::uint32_t, 4U> value_widths{64U, 64U, 32U, 32U};
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+
+    /// Checks whether a bound with the selected semantic role exists at one occurrence.
+    /// @param occurrence Durable value occurrence expected to carry the bound.
+    /// @param kind Interpretation category whose lower/upper evidence is queried.
+    /// @param bound Whether the evidence is a produced alternative or a consumer requirement.
+    /// @param capability Pointee effect required by this pointer interpretation.
+    /// @return True when the exact contextual fact is present in the propagated model.
+    const auto has_evidence = [&](std::uint32_t occurrence, SemanticTypeKind kind,
+                                  SemanticTypeBoundKind bound,
+                                  SemanticPointerAccessCapability capability =
+                                      SemanticPointerAccessCapability::none) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence && evidence.kind == kind &&
+                   evidence.bound_kind == bound && evidence.pointer_capability == capability;
+        });
+    };
+    EXPECT_TRUE(has_evidence(1U, SemanticTypeKind::code_pointer, SemanticTypeBoundKind::lower_alternative))
+        << "A stored value's lower alternative flows forward to the value read from the field slot.";
+    EXPECT_TRUE(has_evidence(0U, SemanticTypeKind::data_pointer, SemanticTypeBoundKind::upper_requirement,
+                             SemanticPointerAccessCapability::read_pointee))
+        << "A loaded pointer's read-pointee requirement constrains possible values written into the slot.";
+    EXPECT_FALSE(has_evidence(0U, SemanticTypeKind::integer, SemanticTypeBoundKind::lower_alternative))
+        << "An alternative observed after a load cannot flow backward and be fabricated as a stored value.";
+    EXPECT_FALSE(has_evidence(1U, SemanticTypeKind::boolean_value, SemanticTypeBoundKind::upper_requirement))
+        << "A producer-side upper requirement does not flow forward to a later read.";
+    EXPECT_TRUE(has_evidence(3U, SemanticTypeKind::integer, SemanticTypeBoundKind::lower_alternative))
+        << "Historical symmetric compatible-type relations retain their documented bidirectional behavior.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type || relation.kind == SemanticRelationKind::exact_bits;
+    })) << "Field-slot assignability is a type constraint, not machine identity or nominal type equality.";
+}
+
+/// Checks lower and upper type bounds reach a fixed point through a cyclic assignability component.
+/// @test A grounded three-value cycle propagates only along the relation direction and a disconnected cycle stays empty.
+/// @invariants Revisited states terminate the worklist; cycles do not create SameType, ExactBits, or unsupported type facts.
+TEST(ClassRecoveryTypeCapabilityConstraints, ConvergesDirectionalBoundsAcrossRecursiveAssignabilityCycle) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-cyclic-type-assignability";
+    model.complete = true;
+    for (GlobalDfgId local_id = 0U; local_id < 6U; ++local_id)
+        model.occurrences.push_back(SemanticOccurrence{0U, SemanticNodeKind::value, local_id});
+
+    /// Adds one directed may-assignability edge inside a synthetic recursive type constraint SCC.
+    /// @param source Value whose produced lower alternatives may reach the destination.
+    /// @param destination Value whose upper requirements may flow back to the source.
+    /// @return No value; retains a minimal producer bundle for the constraint.
+    const auto append_assignability = [&](std::uint32_t source, std::uint32_t destination) {
+        SemanticRelationFact relation;
+        relation.kind = SemanticRelationKind::type_assignability;
+        relation.source_occurrence = source;
+        relation.destination_occurrence = destination;
+        relation.strength = SemanticEvidenceStrength::may;
+        relation.guard = "true";
+        relation.support_occurrences = {source, destination};
+        relation.support_bundles.push_back(SemanticRelationSupportBundle{
+            relation.support_occurrences, SemanticRelationRuleId::field_slot_type_assignability, 1U,
+            SemanticPremiseComposition::all_of, relation.support_occurrences});
+        model.relations.push_back(std::move(relation));
+    };
+    append_assignability(0U, 1U);
+    append_assignability(1U, 2U);
+    append_assignability(2U, 0U);
+    append_assignability(3U, 4U);
+    append_assignability(4U, 5U);
+    append_assignability(5U, 3U);
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        0U, SemanticTypeKind::integer, 32U, 0U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        0U, SemanticTypeKind::floating_point, 32U, 0U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+
+    const std::array<std::uint32_t, 6U> value_widths{32U, 32U, 32U, 32U, 32U, 32U};
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+
+    /// Finds a type bound only when its subject, interpretation, and polarity match the expected fixed-point member.
+    /// @param occurrence Value occurrence expected to carry the propagated type fact.
+    /// @param kind Type interpretation carried around the SCC.
+    /// @param bound Produced alternative or consumer requirement.
+    /// @return True when the exact lower/upper fact exists in the model.
+    const auto has_bound = [&](std::uint32_t occurrence, SemanticTypeKind kind, SemanticTypeBoundKind bound) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence && evidence.kind == kind &&
+                   evidence.bound_kind == bound;
+        });
+    };
+    for (std::uint32_t occurrence = 0U; occurrence < 3U; ++occurrence) {
+        EXPECT_TRUE(has_bound(occurrence, SemanticTypeKind::integer,
+                              SemanticTypeBoundKind::lower_alternative));
+        EXPECT_TRUE(has_bound(occurrence, SemanticTypeKind::floating_point,
+                              SemanticTypeBoundKind::upper_requirement));
+    }
+    for (std::uint32_t occurrence = 3U; occurrence < 6U; ++occurrence) {
+        EXPECT_FALSE(has_bound(occurrence, SemanticTypeKind::integer,
+                               SemanticTypeBoundKind::lower_alternative));
+        EXPECT_FALSE(has_bound(occurrence, SemanticTypeKind::floating_point,
+                               SemanticTypeBoundKind::upper_requirement));
+    }
+    EXPECT_TRUE(model.complete);
+    EXPECT_EQ(model.type_evidence.size(), 6U);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type || relation.kind == SemanticRelationKind::exact_bits;
+    })) << "Constraint-cycle convergence must preserve the distinction between type use and value identity.";
+
+    const auto captured_spans = spans.spans();
+    const auto span = std::ranges::find_if(captured_spans, [](const auto& record) {
+        return record.name == "class_recovery.value_type_constraints";
+    });
+    ASSERT_NE(span, captured_spans.end());
+    /// Reads one aggregate integer metric emitted for the bounded type-use worklist.
+    /// @param name Fully qualified span attribute key.
+    /// @return Captured metric, or no value when the attribute is absent or has the wrong representation.
+    const auto metric = [&](std::string_view name) -> std::optional<std::int64_t> {
+        const auto found = std::ranges::find_if(span->attributes, [&](const telemetry::Field& attribute) {
+            return attribute.key == name;
+        });
+        if (found == span->attributes.end())
+            return std::nullopt;
+        if (const auto* value = std::get_if<std::int64_t>(&found->value))
+            return *value;
+        return std::nullopt;
+    };
+    EXPECT_EQ(metric("class_recovery.type_transfer_processed_state_count"), 6);
+    EXPECT_EQ(metric("class_recovery.type_transfer_candidate_transition_count"), 6);
+    EXPECT_EQ(metric("class_recovery.type_transfer_deduplicated_transition_count"), 2);
+    EXPECT_EQ(metric("class_recovery.type_transfer_depth_frontier_count"), 0);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Propagated machine type uses through exact value and call alternatives" &&
+               std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                   return field.key == "deduplicated_transition_count" &&
+                          std::get_if<std::int64_t>(&field.value) &&
+                          *std::get_if<std::int64_t>(&field.value) == 2;
+               });
+    })) << "The aggregate log exposes cycle/convergence deduplication without per-edge logging.";
+}
+
+/// Ensures a recursive type-use path stops at its configured bound and exposes the omitted continuation.
+/// @test A three-value assignability chain with depth one derives one bound and reports the unresolved next value.
+/// @invariants A work limit cannot silently make a partial constraint component appear complete.
+TEST(ClassRecoveryTypeCapabilityConstraints, ReportsFrontierWhenRecursiveConstraintPathExceedsBound) {
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-bounded-type-assignability";
+    model.complete = true;
+    for (GlobalDfgId local_id = 0U; local_id < 3U; ++local_id)
+        model.occurrences.push_back(SemanticOccurrence{0U, SemanticNodeKind::value, local_id});
+
+    /// Adds a directed assignability edge used by the bounded-path regression.
+    /// @param source Producer value occurrence.
+    /// @param destination Consumer value occurrence.
+    /// @return No value; appends one supported type constraint.
+    const auto append_assignability = [&](std::uint32_t source, std::uint32_t destination) {
+        SemanticRelationFact relation;
+        relation.kind = SemanticRelationKind::type_assignability;
+        relation.source_occurrence = source;
+        relation.destination_occurrence = destination;
+        relation.strength = SemanticEvidenceStrength::may;
+        relation.guard = "true";
+        relation.support_occurrences = {source, destination};
+        relation.support_bundles.push_back(SemanticRelationSupportBundle{
+            relation.support_occurrences, SemanticRelationRuleId::field_slot_type_assignability, 1U,
+            SemanticPremiseComposition::all_of, relation.support_occurrences});
+        model.relations.push_back(std::move(relation));
+    };
+    append_assignability(0U, 1U);
+    append_assignability(1U, 2U);
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        0U, SemanticTypeKind::integer, 32U, 0U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    const std::array<std::uint32_t, 3U> value_widths{32U, 32U, 32U};
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 1U);
+
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == 1U && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bound_kind == SemanticTypeBoundKind::lower_alternative;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == 2U && evidence.kind == SemanticTypeKind::integer &&
+               evidence.bound_kind == SemanticTypeBoundKind::lower_alternative;
+    }));
+    EXPECT_FALSE(model.complete);
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "type_transfer_depth" && frontier.occurrence == std::optional<std::uint32_t>{2U};
+    }));
+}
+
+/// Enforces independent cardinality limits for relation indexing, solver states, and edge visits.
+/// @test Five small fact models exhaust one limit apiece while retaining every result derived before that boundary.
+/// @invariants Every exhausted limit marks the model partial, names the first omitted occurrence, and reports bounded
+///             work in one aggregate span/log; no ExactBits or SameType relation is synthesized.
+TEST(ClassRecoveryTypeCapabilityConstraints, BoundsTypeUseTransferWorkAndReportsFrontiers) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+
+    /// Creates a model with dense value occurrences for one isolated work-budget scenario.
+    /// @param value_count Number of synthetic SSA values.
+    /// @return Complete model whose rows contain no source-language identity claims.
+    const auto make_model = [](std::uint32_t value_count) {
+        ProgramSemanticModel model;
+        model.model_id = "synthetic-type-transfer-work-budget";
+        model.complete = true;
+        for (GlobalDfgId local_id = 0U; local_id < value_count; ++local_id)
+            model.occurrences.push_back(SemanticOccurrence{0U, SemanticNodeKind::value, local_id});
+        return model;
+    };
+
+    /// Adds a MAY shared-type constraint between two exact-width values.
+    /// @param model Model that owns both values.
+    /// @param source First endpoint.
+    /// @param destination Second endpoint.
+    /// @return No value; appends the relation row to the model.
+    const auto append_compatibility = [](ProgramSemanticModel& model, std::uint32_t source,
+                                         std::uint32_t destination) {
+        SemanticRelationFact relation;
+        relation.kind = SemanticRelationKind::compatible_type;
+        relation.source_occurrence = source;
+        relation.destination_occurrence = destination;
+        relation.strength = SemanticEvidenceStrength::may;
+        relation.guard = "true";
+        model.relations.push_back(std::move(relation));
+    };
+
+    /// Adds a grounded integer lower alternative to one value.
+    /// @param model Model that owns the value.
+    /// @param occurrence Value receiving the seed.
+    /// @return No value; appends one exact-width type-use fact.
+    const auto append_integer_seed = [](ProgramSemanticModel& model, std::uint32_t occurrence) {
+        model.type_evidence.push_back(SemanticTypeEvidence{
+            occurrence, SemanticTypeKind::integer, 32U, occurrence, SemanticEvidenceStrength::must,
+            std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    };
+    const auto has_integer_lower = [](const ProgramSemanticModel& model, std::uint32_t occurrence) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence && evidence.kind == SemanticTypeKind::integer &&
+                evidence.bound_kind == SemanticTypeBoundKind::lower_alternative;
+        });
+    };
+    const std::array<std::uint32_t, 4U> widths{32U, 32U, 32U, 32U};
+
+    // Relation-row truncation still solves the complete indexed prefix and identifies the next row.
+    auto relation_limited = make_model(4U);
+    append_compatibility(relation_limited, 0U, 1U);
+    append_compatibility(relation_limited, 2U, 3U);
+    append_integer_seed(relation_limited, 0U);
+    recode::services::class_recovery::detail::SemanticTypeTransferWorkBudget relation_budget;
+    relation_budget.relation_rows = 1U;
+    recode::services::class_recovery::detail::propagate_type_use_constraints(
+        relation_limited, widths, 8U, relation_budget);
+    EXPECT_TRUE(has_integer_lower(relation_limited, 1U));
+    EXPECT_FALSE(has_integer_lower(relation_limited, 3U));
+    EXPECT_FALSE(relation_limited.complete);
+    EXPECT_TRUE(std::ranges::any_of(relation_limited.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "type_transfer_relation_row_budget" &&
+            frontier.occurrence == std::optional<std::uint32_t>{2U};
+    }));
+
+    // Eligible-relation truncation limits the duplicated worklist adjacency independently of row scanning.
+    auto transfer_relation_limited = make_model(4U);
+    append_compatibility(transfer_relation_limited, 0U, 1U);
+    append_compatibility(transfer_relation_limited, 2U, 3U);
+    append_integer_seed(transfer_relation_limited, 0U);
+    recode::services::class_recovery::detail::SemanticTypeTransferWorkBudget transfer_relation_budget;
+    transfer_relation_budget.relations = 1U;
+    recode::services::class_recovery::detail::propagate_type_use_constraints(
+        transfer_relation_limited, widths, 8U, transfer_relation_budget);
+    EXPECT_TRUE(has_integer_lower(transfer_relation_limited, 1U));
+    EXPECT_FALSE(has_integer_lower(transfer_relation_limited, 3U));
+    EXPECT_FALSE(transfer_relation_limited.complete);
+    EXPECT_TRUE(std::ranges::any_of(transfer_relation_limited.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "type_transfer_relation_budget" &&
+            frontier.occurrence == std::optional<std::uint32_t>{2U};
+    }));
+
+    // Duplicate or numerous type-use seeds cannot make solver initialization scan an unbounded evidence table.
+    auto seed_limited = make_model(4U);
+    append_compatibility(seed_limited, 0U, 1U);
+    append_compatibility(seed_limited, 2U, 3U);
+    append_integer_seed(seed_limited, 0U);
+    append_integer_seed(seed_limited, 2U);
+    recode::services::class_recovery::detail::SemanticTypeTransferWorkBudget seed_budget;
+    seed_budget.seed_rows = 1U;
+    recode::services::class_recovery::detail::propagate_type_use_constraints(
+        seed_limited, widths, 8U, seed_budget);
+    EXPECT_TRUE(has_integer_lower(seed_limited, 1U));
+    EXPECT_FALSE(has_integer_lower(seed_limited, 3U));
+    EXPECT_FALSE(seed_limited.complete);
+    EXPECT_TRUE(std::ranges::any_of(seed_limited.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "type_transfer_seed_row_budget" &&
+            frontier.occurrence == std::optional<std::uint32_t>{2U};
+    }));
+
+    // The distinct-state cap retains a seed but refuses the first state beyond the fixed budget.
+    auto state_limited = make_model(4U);
+    append_compatibility(state_limited, 0U, 1U);
+    append_integer_seed(state_limited, 0U);
+    recode::services::class_recovery::detail::SemanticTypeTransferWorkBudget state_budget;
+    state_budget.states = 1U;
+    recode::services::class_recovery::detail::propagate_type_use_constraints(
+        state_limited, widths, 8U, state_budget);
+    EXPECT_FALSE(has_integer_lower(state_limited, 1U));
+    EXPECT_FALSE(state_limited.complete);
+    EXPECT_TRUE(std::ranges::any_of(state_limited.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "type_transfer_state_budget" &&
+            frontier.occurrence == std::optional<std::uint32_t>{1U};
+    }));
+
+    // Transition truncation preserves the first deterministic branch but leaves the second explicitly open.
+    auto transition_limited = make_model(4U);
+    append_compatibility(transition_limited, 0U, 1U);
+    append_compatibility(transition_limited, 0U, 2U);
+    append_integer_seed(transition_limited, 0U);
+    recode::services::class_recovery::detail::SemanticTypeTransferWorkBudget transition_budget;
+    transition_budget.transitions = 1U;
+    recode::services::class_recovery::detail::propagate_type_use_constraints(
+        transition_limited, widths, 8U, transition_budget);
+    EXPECT_TRUE(has_integer_lower(transition_limited, 1U));
+    EXPECT_FALSE(has_integer_lower(transition_limited, 2U));
+    EXPECT_FALSE(transition_limited.complete);
+    EXPECT_TRUE(std::ranges::any_of(transition_limited.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "type_transfer_transition_budget" &&
+            frontier.occurrence == std::optional<std::uint32_t>{2U};
+    }));
+
+    EXPECT_FALSE(std::ranges::any_of(transition_limited.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type || relation.kind == SemanticRelationKind::exact_bits;
+    }));
+
+    const auto captured_spans = spans.spans();
+    const auto has_boolean_attribute = [&](std::string_view name) {
+        return std::ranges::any_of(captured_spans, [&](const auto& record) {
+            return record.name == "class_recovery.value_type_constraints" &&
+                std::ranges::any_of(record.attributes, [&](const telemetry::Field& attribute) {
+                    const auto* value = std::get_if<bool>(&attribute.value);
+                    return attribute.key == name && value && *value;
+                });
+        });
+    };
+    EXPECT_TRUE(has_boolean_attribute("class_recovery.type_transfer_relation_row_budget_exhausted"));
+    EXPECT_TRUE(has_boolean_attribute("class_recovery.type_transfer_relation_budget_exhausted"));
+    EXPECT_TRUE(has_boolean_attribute("class_recovery.type_transfer_seed_row_budget_exhausted"));
+    EXPECT_TRUE(has_boolean_attribute("class_recovery.type_transfer_state_budget_exhausted"));
+    EXPECT_TRUE(has_boolean_attribute("class_recovery.type_transfer_transition_budget_exhausted"));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+            record.message == "Propagated machine type uses through exact value and call alternatives" &&
+            std::ranges::any_of(record.fields, [](const telemetry::Field& field) {
+                const auto* value = std::get_if<bool>(&field.value);
+                return field.key == "transition_budget_exhausted" && value && *value;
+            });
+    }));
+}
+
+/// Propagates type requirements through one exact packed lane while keeping an adjacent bitfield independent.
+/// Exact coordinate equality is required before the shared-slot solver may connect a STORE value to a LOAD value.
+TEST(ClassRecoveryTypeCapabilityConstraints, PropagatesTypeUseAcrossMatchingPackedFieldCoordinates) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-packed-field-type-constraints";
+    model.complete = true;
+    SemanticObjectGroup owner;
+    owner.id = 0U;
+    model.object_groups.push_back(std::move(owner));
+    std::vector<std::uint32_t> value_widths;
+    std::vector<std::uint8_t> constant_values;
+    /// Adds an operation/value occurrence and its parallel machine metadata.
+    /// @param function_index Function-local identity for this occurrence.
+    /// @param kind Whether this row represents an operation or an SSA value.
+    /// @param local_id Synthetic graph-local handle unique inside its function.
+    /// @param width_bits Value width, or zero for an operation.
+    /// @return Dense semantic occurrence index assigned to the new row.
+    const auto append_occurrence = [&](std::uint32_t function_index, SemanticNodeKind kind,
+                                       GlobalDfgId local_id, std::uint32_t width_bits = 0U) {
+        const auto index = static_cast<std::uint32_t>(model.occurrences.size());
+        model.occurrences.push_back(SemanticOccurrence{function_index, kind, local_id});
+        value_widths.push_back(width_bits);
+        constant_values.push_back(0U);
+        return index;
+    };
+    const auto store_operation = append_occurrence(0U, SemanticNodeKind::operation, 10U);
+    const auto stored_value = append_occurrence(0U, SemanticNodeKind::value, 11U, 8U);
+    const auto load_operation = append_occurrence(1U, SemanticNodeKind::operation, 20U);
+    const auto loaded_value = append_occurrence(1U, SemanticNodeKind::value, 21U, 8U);
+    const auto adjacent_load = append_occurrence(2U, SemanticNodeKind::operation, 30U);
+    const auto adjacent_value = append_occurrence(2U, SemanticNodeKind::value, 31U, 8U);
+    /// Adds one packed field observation and its exact logical-to-physical map.
+    /// @param operation Supporting LOAD or STORE operation occurrence.
+    /// @param value Logical eight-bit value carrying the selected field.
+    /// @param write Whether the memory observation stores this value.
+    /// @param memory_bits Physical lane selected from the two-byte container.
+    /// @return No value; appends a canonical owner-relative packed field fact.
+    const auto append_packed_field = [&](std::uint32_t operation, std::uint32_t value, bool write,
+                                         SemanticBitRange memory_bits) {
+        SemanticFieldObservation field;
+        field.owner_group = 0U;
+        field.byte_offset = 0x10;
+        field.access_width_bytes = 2U;
+        field.logical_bits = memory_bits;
+        field.bit_mappings.push_back(SemanticBitRangeMapping{{0U, 4U}, memory_bits});
+        field.operation_occurrence = operation;
+        field.content_occurrence = value;
+        field.guard = "true";
+        field.is_write = write;
+        model.fields.push_back(std::move(field));
+    };
+    const SemanticBitRange stored_lane{4U, 8U};
+    const SemanticBitRange adjacent_lane{8U, 12U};
+    append_packed_field(store_operation, stored_value, true, stored_lane);
+    append_packed_field(load_operation, loaded_value, false, stored_lane);
+    append_packed_field(adjacent_load, adjacent_value, false, adjacent_lane);
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        stored_value, SemanticTypeKind::integer, 8U, store_operation, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        loaded_value, SemanticTypeKind::floating_point, 8U, load_operation, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+    auto bounded_input = model;
+
+    const auto summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        model, value_widths, constant_values, 16U);
+    ASSERT_EQ(summary.candidate_count, 3U);
+    EXPECT_EQ(summary.packed_candidate_count, 3U);
+    EXPECT_EQ(summary.scanned_bit_mapping_count, 3U);
+    EXPECT_EQ(summary.shared_slot_count, 1U);
+    EXPECT_EQ(summary.relation_count, 1U);
+    EXPECT_EQ(summary.assignability_relation_count, 1U);
+    ASSERT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& candidate) {
+        return candidate.kind == SemanticRelationKind::type_assignability &&
+               candidate.source_occurrence == stored_value && candidate.destination_occurrence == loaded_value &&
+               std::ranges::any_of(candidate.support_bundles, [](const SemanticRelationSupportBundle& bundle) {
+                   return bundle.rule_id == SemanticRelationRuleId::field_slot_type_assignability;
+               });
+    })) << "Only the matching packed read/write coordinate pair creates the directed relation.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& candidate) {
+        return candidate.source_occurrence == adjacent_value || candidate.destination_occurrence == adjacent_value;
+    })) << "The adjacent lane in the same word must remain a different logical field slot.";
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+    const auto has_type = [&](std::uint32_t value, SemanticTypeKind kind, SemanticTypeBoundKind bound) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == value && evidence.kind == kind && evidence.bound_kind == bound;
+        });
+    };
+    EXPECT_TRUE(has_type(loaded_value, SemanticTypeKind::integer, SemanticTypeBoundKind::lower_alternative));
+    EXPECT_TRUE(has_type(stored_value, SemanticTypeKind::floating_point, SemanticTypeBoundKind::upper_requirement));
+    EXPECT_FALSE(has_type(adjacent_value, SemanticTypeKind::integer, SemanticTypeBoundKind::lower_alternative));
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& candidate) {
+        return candidate.kind == SemanticRelationKind::exact_bits || candidate.kind == SemanticRelationKind::same_type;
+    })) << "Packed type compatibility does not assert exact value identity or nominal type equality.";
+
+    const auto budget = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        bounded_input, value_widths, constant_values, 16U, 64U, 2U);
+    EXPECT_TRUE(budget.budget_exhausted);
+    EXPECT_EQ(budget.scanned_bit_mapping_count, 2U);
+    EXPECT_EQ(budget.packed_candidate_count, 2U);
+    EXPECT_FALSE(bounded_input.complete);
+    EXPECT_TRUE(std::ranges::any_of(bounded_input.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "field_slot_type_constraint_budget";
+    })) << "The packed-coordinate work cap leaves an explicit incomplete frontier.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.field_slot_type_packed_candidate_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 3;
+               }) &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.field_slot_type_scanned_bit_mapping_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 3;
+               });
+    })) << "Aggregate telemetry exposes accepted packed rows and mapping work.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Derived context-safe type constraints for shared memory field slots";
+    }));
+}
+
+/// Carries distinct pointee read and write requirements backward across a directed field-slot assignment.
+/// The requirements constrain the pointer stored in the slot without merging its memory identity or effect roles.
+TEST(ClassRecoveryTypeCapabilityConstraints, CarriesPointeeRequirementsAcrossFieldAssignability) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-field-pointer-capability-constraints";
+    model.complete = true;
+    SemanticObjectGroup owner;
+    owner.id = 0U;
+    model.object_groups.push_back(std::move(owner));
+
+    std::vector<std::uint32_t> value_widths;
+    std::vector<std::uint8_t> constant_values;
+    /// Adds one synthetic graph occurrence and its parallel storage metadata.
+    /// @param function_index Function-local identity for the occurrence.
+    /// @param kind Operation or SSA value row kind.
+    /// @param local_id Graph-local identity unique in the selected function.
+    /// @param width_bits Exact machine width, or zero for an operation.
+    /// @return Dense model occurrence index assigned to this row.
+    const auto append_occurrence = [&](std::uint32_t function_index, SemanticNodeKind kind,
+                                       GlobalDfgId local_id, std::uint32_t width_bits = 0U) {
+        const auto index = static_cast<std::uint32_t>(model.occurrences.size());
+        model.occurrences.push_back(SemanticOccurrence{function_index, kind, local_id});
+        value_widths.push_back(width_bits);
+        constant_values.push_back(0U);
+        return index;
+    };
+    const auto store_operation = append_occurrence(0U, SemanticNodeKind::operation, 10U);
+    const auto stored_pointer = append_occurrence(0U, SemanticNodeKind::value, 11U, 64U);
+    const auto load_operation = append_occurrence(1U, SemanticNodeKind::operation, 20U);
+    const auto loaded_pointer = append_occurrence(1U, SemanticNodeKind::value, 21U, 64U);
+
+    /// Adds a full-width memory observation of the shared eight-byte pointer slot.
+    /// @param operation Operation establishing the observation.
+    /// @param value Pointer value stored or loaded at that operation.
+    /// @param is_write True for STORE and false for LOAD.
+    /// @return No value; appends one exact-width field fact.
+    const auto append_pointer_field = [&](std::uint32_t operation, std::uint32_t value, bool is_write) {
+        SemanticFieldObservation field;
+        field.owner_group = 0U;
+        field.byte_offset = 0x20;
+        field.access_width_bytes = 8U;
+        field.operation_occurrence = operation;
+        field.content_occurrence = value;
+        field.guard = "true";
+        field.is_write = is_write;
+        model.fields.push_back(std::move(field));
+    };
+    append_pointer_field(store_operation, stored_pointer, true);
+    append_pointer_field(load_operation, loaded_pointer, false);
+
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        stored_pointer, SemanticTypeKind::data_pointer, 64U, store_operation, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        loaded_pointer, SemanticTypeKind::data_pointer, 64U, load_operation, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement,
+        SemanticPointerAccessCapability::read_pointee});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        loaded_pointer, SemanticTypeKind::data_pointer, 64U, load_operation, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement,
+        SemanticPointerAccessCapability::write_pointee});
+
+    const auto summary = recode::services::class_recovery::detail::derive_field_slot_type_constraints(
+        model, value_widths, constant_values, 8U);
+    ASSERT_EQ(summary.assignability_relation_count, 1U);
+    ASSERT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::type_assignability &&
+               relation.source_occurrence == stored_pointer && relation.destination_occurrence == loaded_pointer;
+    }));
+
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, value_widths, 8U);
+    /// Finds one pointer bound without collapsing its pointee access capability.
+    /// @param occurrence Value occurrence expected to carry the bound.
+    /// @param bound Directional lower or upper type constraint.
+    /// @param capability Exact pointee effect retained by the evidence.
+    /// @return True when the requested bound survives on the selected value.
+    const auto has_pointer_evidence = [&](std::uint32_t occurrence, SemanticTypeBoundKind bound,
+                                          SemanticPointerAccessCapability capability) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence && evidence.kind == SemanticTypeKind::data_pointer &&
+                   evidence.bound_kind == bound && evidence.pointer_capability == capability;
+        });
+    };
+    EXPECT_TRUE(has_pointer_evidence(loaded_pointer, SemanticTypeBoundKind::lower_alternative,
+                                     SemanticPointerAccessCapability::none))
+        << "The stored pointer alternative flows forward to the loaded slot value.";
+    EXPECT_TRUE(has_pointer_evidence(stored_pointer, SemanticTypeBoundKind::upper_requirement,
+                                     SemanticPointerAccessCapability::read_pointee))
+        << "A read requirement on the loaded pointer constrains the stored pointer.";
+    EXPECT_TRUE(has_pointer_evidence(stored_pointer, SemanticTypeBoundKind::upper_requirement,
+                                     SemanticPointerAccessCapability::write_pointee))
+        << "A write requirement remains a distinct constraint on the stored pointer.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits || relation.kind == SemanticRelationKind::same_type;
+    })) << "Pointer-effect propagation is a type constraint, not exact value or nominal type identity.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.field_slot_type_constraints";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Propagated machine type uses through exact value and call alternatives";
+    }));
+}
+
+/// Transfers an unsized code-pointer interpretation through known-width exact edges without inventing its type width.
+/// The use requirement travels backward, a produced lower alternative travels forward, and neither a zero-width data
+/// pointer fact nor a computed dependency is accepted as an exact type-preserving route.
+TEST(ClassRecoveryTypeCapabilityConstraints, PropagatesUnsizedCodePointerEvidenceAcrossExactTransfers) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    ProgramSemanticModel model;
+    model.model_id = "synthetic-unsized-code-pointer-transfer";
+    model.complete = true;
+    for (GlobalDfgId local_id = 0U; local_id < 8U; ++local_id)
+        model.occurrences.push_back(SemanticOccurrence{0U, SemanticNodeKind::value, local_id});
+
+    /// Adds one full-width transfer with explicit relation kind and provenance endpoints.
+    /// @param kind Exact value identity or a computed dependency used as a negative control.
+    /// @param source Source occurrence whose value may reach the destination.
+    /// @param destination Destination occurrence reached by the relation.
+    /// @return No value; the staged model owns the relation row.
+    const auto append_relation = [&](SemanticRelationKind kind, std::uint32_t source,
+                                     std::uint32_t destination) {
+        SemanticRelationFact relation;
+        relation.kind = kind;
+        relation.source_occurrence = source;
+        relation.destination_occurrence = destination;
+        relation.strength = SemanticEvidenceStrength::must;
+        relation.guard = "true";
+        relation.support_occurrences = {source, destination};
+        if (kind == SemanticRelationKind::exact_bits) {
+            relation.source_bits = SemanticBitRange{0U, 64U};
+            relation.destination_bits = SemanticBitRange{0U, 64U};
+            relation.transformation = SemanticTransformationKind::exact_identity;
+        }
+        model.relations.push_back(std::move(relation));
+    };
+    append_relation(SemanticRelationKind::exact_bits, 0U, 1U);
+    append_relation(SemanticRelationKind::exact_bits, 2U, 3U);
+    append_relation(SemanticRelationKind::exact_bits, 4U, 5U);
+    append_relation(SemanticRelationKind::computed_dependency, 6U, 7U);
+
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        1U, SemanticTypeKind::code_pointer, 0U, 7U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        2U, SemanticTypeKind::code_pointer, 0U, 7U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::lower_alternative});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        5U, SemanticTypeKind::data_pointer, 0U, 7U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+    model.type_evidence.push_back(SemanticTypeEvidence{
+        7U, SemanticTypeKind::code_pointer, 0U, 7U, SemanticEvidenceStrength::must,
+        std::numeric_limits<std::uint32_t>::max(), SemanticTypeBoundKind::upper_requirement});
+
+    const std::array<std::uint32_t, 8U> machine_widths{64U, 64U, 64U, 64U, 64U, 64U, 64U, 64U};
+    recode::services::class_recovery::detail::propagate_type_use_constraints(model, machine_widths, 8U);
+
+    /// Finds one exact semantic type-use fact without mistaking the transfer width for evidence width.
+    /// @param occurrence Value occurrence expected to carry the type fact.
+    /// @param kind Type interpretation to find.
+    /// @param bound Constraint direction that must be preserved.
+    /// @return True when an unsized fact of the requested type and polarity exists.
+    const auto has_unsized_type = [&](std::uint32_t occurrence, SemanticTypeKind kind,
+                                      SemanticTypeBoundKind bound) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence && evidence.kind == kind &&
+                   evidence.bit_width == 0U && evidence.bound_kind == bound;
+        });
+    };
+    EXPECT_TRUE(has_unsized_type(0U, SemanticTypeKind::code_pointer,
+                                 SemanticTypeBoundKind::upper_requirement))
+        << "The indirect-call target's use requirement reaches its exact producer without gaining a pointee width.";
+    EXPECT_TRUE(has_unsized_type(3U, SemanticTypeKind::code_pointer,
+                                 SemanticTypeBoundKind::lower_alternative))
+        << "A produced code-pointer interpretation follows the exact transfer in value-flow direction.";
+    EXPECT_FALSE(has_unsized_type(4U, SemanticTypeKind::data_pointer,
+                                  SemanticTypeBoundKind::upper_requirement))
+        << "An unsized data-pointer fact remains unknown and cannot borrow a machine width to become transferable.";
+    EXPECT_FALSE(has_unsized_type(6U, SemanticTypeKind::code_pointer,
+                                  SemanticTypeBoundKind::upper_requirement))
+        << "A computed dependency is not an identity-preserving route for a code-pointer use.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type;
+    })) << "Type-use propagation never upgrades exact value flow into nominal type equality.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.value_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.type_transfer_code_pointer_count" &&
+                          std::get_if<std::int64_t>(&attribute.value) &&
+                          *std::get_if<std::int64_t>(&attribute.value) == 2;
+               });
+    })) << "The aggregate solver span reports code-pointer propagation separately.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               record.message == "Propagated machine type uses through exact value and call alternatives";
+    })) << "The type-transfer lifecycle log records the solver's bounded outcome.";
 }
 
 } // namespace recode::services::class_recovery::type_capability_tests

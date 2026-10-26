@@ -7,12 +7,13 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v21-8e2ca9fd81a0f7edcbd622c5825dba2f5e3752e129bbf765be43b0e8b76fe7c9` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-fccab69128b00d044678c98127f95a1fbbd18e5426ba296320a466cabc0eceb8` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 13 / 21 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 5 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-ffb2c5afbf2d7033...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-7a6ba6ffd4fb3126...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-36d3fa28b4ed7b2c...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-c1eba2c774a51d86...` |
 | Derived complete image-set identity | `unavailable` |

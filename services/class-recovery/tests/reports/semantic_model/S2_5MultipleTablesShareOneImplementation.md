@@ -7,16 +7,17 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v21-f185d590ac723f5ce0a1bf7b162e3e8b9cedb85fd3680a1f14e2f8b514bfa859` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-b169132fd10b56f4f74646a502e5791d76b352e7a2c440390bc768e11bfe00fe` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 18 / 26 |
+| Symbolic implicit-entry ports | 2 |
 | Memory accesses / transparent queries | 5 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 0 |
-| Relations / fields / type uses / frontiers | 42 / 7 / 38 / 6 |
+| Relations / fields / type uses / frontiers | 46 / 7 / 38 / 6 |
 | Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-d217e516b732aa4c...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-b4b597187ac0493d...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-aa9e0df56a21e8ca...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-683c18ea9e86d6c5...` |
 | Derived complete image-set identity | `unavailable` |
@@ -409,6 +410,15 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O44 | F0 | `register:0x10:4` |
+| O45 | F2 | `register:0x10:4` |
 ```mermaid
 flowchart LR
   O6["F0 / V1"]
@@ -434,6 +444,8 @@ flowchart LR
   O40["F2 / V5"]
   O41["F2 / V6"]
   O42["F2 / V7"]
+  O44["F0 / implicit input register:0x10:4"]
+  O45["F2 / implicit input register:0x10:4"]
   O6 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O7
   O25 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O15| O20
   O36 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c2 / boundary O32| O37
@@ -461,8 +473,12 @@ flowchart LR
   O41 -->|exact bits / exact identity / 0..64 to 0..64 / c- / boundary O33| O39
   O9 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3 / boundary O4| O25
   O9 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3 / boundary O4| O25
+  O44 -.->|call argument / call argument transfer / 0..32 to 0..32 / c3 / boundary O4| O28
+  O44 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c3 / boundary O4| O28
   O39 -.->|call argument / call argument transfer / 0..64 to 0..64 / c4 / boundary O34| O25
   O39 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c4 / boundary O34| O25
+  O45 -.->|call argument / call argument transfer / 0..32 to 0..32 / c4 / boundary O34| O28
+  O45 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c4 / boundary O34| O28
   O11 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O3| O9
   O41 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O33| O39
   O9 -.->|same object / call argument transfer / 0..64 to 0..64 / c3 / boundary O4| O25
@@ -507,8 +523,12 @@ flowchart LR
 | exact bits | exact identity | O41 | [0,64) | O39 | [0,64) | - | `true` | must | 33 |
 | call argument | call argument transfer | O9 | [0,64) | O25 | [0,64) | 3 | `true` | may | 4 |
 | exact bits | call argument transfer | O9 | [0,64) | O25 | [0,64) | 3 | `true` | may | 4 |
+| call argument | call argument transfer | O44 | [0,32) | O28 | [0,32) | 3 | `true` | may | 4 |
+| exact bits | call argument transfer | O44 | [0,32) | O28 | [0,32) | 3 | `true` | may | 4 |
 | call argument | call argument transfer | O39 | [0,64) | O25 | [0,64) | 4 | `true` | may | 34 |
 | exact bits | call argument transfer | O39 | [0,64) | O25 | [0,64) | 4 | `true` | may | 34 |
+| call argument | call argument transfer | O45 | [0,32) | O28 | [0,32) | 4 | `true` | may | 34 |
+| exact bits | call argument transfer | O45 | [0,32) | O28 | [0,32) | 4 | `true` | may | 34 |
 | same object | exact identity | O11 | [0,64) | O9 | [0,64) | - | `true` | must | 3 |
 | same object | exact identity | O41 | [0,64) | O39 | [0,64) | - | `true` | must | 33 |
 | same object | call argument transfer | O9 | [0,64) | O25 | [0,64) | 3 | `true` | may | 4 |

@@ -7,16 +7,17 @@ An RSP-relative slot is reused after an unknown-effect call, a local object's ad
 | Item | Value |
 |---|---|
 | Program identity | `s1-15-stack-origin-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v21-366f6fae789a7eb5c64a6f9cf465ab1fc932ca791f70ea331bd8a74feca33b11` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-a033f852a6c9e38feb993049a2704cae10feb4f0e4cb5a8af57e5601fc0f87ab` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 27 / 43 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 10 / 9 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 98 / 10 / 89 / 9 |
+| Relations / fields / type uses / frontiers | 100 / 10 / 91 / 9 |
 | Source instructions / exact encodings / observed bytes | 27 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -253,7 +254,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Bit mapping (value -> memory) | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | -24 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
-| G0 | -24 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G0 | -24 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C0: true) | `true` | must | machine observation |
 | G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, may, C3: true)<br/>data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C1: true)<br/>data pointer (64 bits, may, C3: true)<br/>data pointer (64 bits, must, C3: true) | `true` | must | machine observation |
@@ -301,6 +302,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G15 | unknown origin | - | - | unknown |
 | G16 | unknown origin | - | - | unknown |
 | G17 | unknown origin | - | - | unknown |
+| G18 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -405,6 +407,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O10 (receiver_spill_and_object_field / V3)` | data pointer | unspecified | upper requirement | none | must | C0 / `true` | `O3 (receiver_spill_and_object_field / op4)` |
 | `O24 (stack_address_escape_reader / V1)` | data pointer | unspecified | lower alternative | none | must | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
 | `O24 (stack_address_escape_reader / V1)` | data pointer | unspecified | upper requirement | none | must | C1 / `true` | `O20 (stack_address_escape_reader / op1)` |
+| `O18 (receiver_spill_and_object_field / V11)` | data pointer | 64 bits | upper requirement | none | may | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
+| `O18 (receiver_spill_and_object_field / V11)` | data pointer | 64 bits | upper requirement | read pointee | may | C0 / `true` | `O2 (receiver_spill_and_object_field / op3)` |
 
 ## Typed guard atoms
 
@@ -430,6 +434,7 @@ flowchart LR
   O15["F0 / V8"]
   O16["F0 / V9"]
   O17["F0 / V10"]
+  O18["F0 / V11"]
   O24["F1 / V1"]
   O25["F1 / V2"]
   O26["F1 / V3"]
@@ -552,6 +557,8 @@ flowchart LR
   O59 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O53| O60
   O59 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O53| O60
   O58 -->|subobject / delta +64 bytes / address calculation / unspecified to unspecified / c3 / boundary O56| O61
+  O18 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O10
+  O59 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O24
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -654,6 +661,8 @@ flowchart LR
 | subobject / delta +8 bytes | address calculation | O59 | unspecified | O60 | unspecified | 1 | `true` | may | 53 |
 | subobject / delta +8 bytes | address calculation | O59 | unspecified | O60 | unspecified | 3 | `true` | must | 53 |
 | subobject / delta +64 bytes | address calculation | O58 | unspecified | O61 | unspecified | 3 | `true` | must | 56 |
+| type assignability | unspecified | O18 | unspecified | O10 | unspecified | - | `true` | may | - |
+| type assignability | unspecified | O59 | unspecified | O24 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

@@ -7,12 +7,13 @@ Derive a load-base-independent identity for two complete modules using every kno
 | Item | Value |
 |---|---|
 | Program identity | `relocation-stable-image-set-v1` |
-| Model identity | `psm-model-sha256-v21-f0911da5e6771b16882782c34572607df2e5c9388c97cf8be0e6d4b3d5435b68` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-2874c7c309777ac3b3b641fb54311438b9b516899f232f4cc925ac03a3dcf7d2` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
 | Functions / operations / values | 1 / 3 / 5 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
@@ -55,7 +56,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-227ebd39194a5960...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-103bb948ba1c1391...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-8064f7df775c874e...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-4238c8c661fb407c...` |
 | Derived complete image-set identity | `psm-derived-image-set-sha256-v2-22a9c06a22287444...` |

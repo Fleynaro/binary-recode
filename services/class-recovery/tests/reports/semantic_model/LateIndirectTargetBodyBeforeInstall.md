@@ -7,16 +7,17 @@ The CALLIND expression names a code address for which this program view has no i
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v21-8604218d35ef7da9eeb22fe130a38d1cb51d2a55260a51bcaf332a56120019a9` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-a3aa20fdd51f014178cecaf6f2361b1e79507b57362808be7cf736293d0c95a9` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 1 / 3 / 3 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 1 / 0 / 1 / 1 |
+| Relations / fields / type uses / frontiers | 1 / 0 / 2 / 1 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -152,6 +153,7 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | Subject occurrence | Use | Width | Bound | Pointee capability | Strength | Context | Provenance occurrence |
 |---|---|---:|---|---|---|---|---|
 | `O3 (late_body_dispatch_caller / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O1 (late_body_dispatch_caller / op2)` |
+| `O4 (late_body_dispatch_caller / V2)` | code pointer | unspecified | upper requirement | none | must | - | `O0 (late_body_dispatch_caller / op1)` |
 
 ## Typed guard atoms
 

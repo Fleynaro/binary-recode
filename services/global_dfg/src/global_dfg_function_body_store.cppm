@@ -28,12 +28,13 @@ public:
     /// @errors Returns invalid_argument for malformed locators or oversized/empty records, unavailable for I/O
     ///         failures, and conflict when a locator is reused for different bytes.
     [[nodiscard]] recode::core::Result<void> write_function_body_record(
-        std::string_view locator, std::string_view encoded_record) override {
+        std::string_view locator, std::string_view encoded_record, bool aggregate_telemetry = false) override {
         using recode::core::DiagnosticCode;
         using recode::core::Error;
         constexpr std::size_t maximum_record_bytes = 128U * 1024U * 1024U;
         recode::runtime::telemetry::Span span{"global_dfg.body_store.write", recode::runtime::telemetry::current_operation_id(),
-                                              recode::runtime::telemetry::SpanKind::internal, "global_dfg"};
+                                              recode::runtime::telemetry::SpanKind::internal, "global_dfg", nullptr,
+                                              !aggregate_telemetry};
         span.attribute("recode.global_dfg.body_record.locator_valid", is_valid_locator(locator));
         span.attribute("recode.global_dfg.body_record.size_bytes", static_cast<std::int64_t>(
                                                                          std::min<std::size_t>(
@@ -142,12 +143,14 @@ public:
     /// @return Encoded canonical input record.
     /// @errors Returns invalid_argument for malformed locators or an oversized file and unavailable for a missing
     ///         record or filesystem read failure.
-    [[nodiscard]] recode::core::Result<std::string> read_function_body_record(std::string_view locator) const override {
+    [[nodiscard]] recode::core::Result<std::string> read_function_body_record(
+        std::string_view locator, bool aggregate_telemetry = false) const override {
         using recode::core::DiagnosticCode;
         using recode::core::Error;
         constexpr std::size_t maximum_record_bytes = 128U * 1024U * 1024U;
         recode::runtime::telemetry::Span span{"global_dfg.body_store.read", recode::runtime::telemetry::current_operation_id(),
-                                              recode::runtime::telemetry::SpanKind::internal, "global_dfg"};
+                                              recode::runtime::telemetry::SpanKind::internal, "global_dfg", nullptr,
+                                              !aggregate_telemetry};
         span.attribute("recode.global_dfg.body_record.locator_valid", is_valid_locator(locator));
         if (!is_valid_locator(locator)) {
             auto error = Error::make(DiagnosticCode::invalid_argument,

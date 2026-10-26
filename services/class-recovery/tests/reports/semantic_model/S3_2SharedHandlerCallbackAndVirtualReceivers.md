@@ -7,12 +7,13 @@ The same installed machine handler is a supported target of an ordinary Task cal
 | Item | Value |
 |---|---|
 | Program identity | `S3.2_shared_callback_and_virtual_handler` |
-| Model identity | `psm-model-sha256-v21-d84a59c97ad8fdb486e408ab29e04f4835e2c2b77988bd9cdf070795550e36f0` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-e41b227339b963395a0567e130176b55416b3ee1cdacd46332bf8661f8a7345e` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 3 / 15 / 21 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 3 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
@@ -36,7 +37,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-c1d72b2c89bdbaf1...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-31814479212d04b6...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-3bd63268939fc0ed...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-bd0d777fda0f6d17...` |
 | Derived complete image-set identity | `unavailable` |

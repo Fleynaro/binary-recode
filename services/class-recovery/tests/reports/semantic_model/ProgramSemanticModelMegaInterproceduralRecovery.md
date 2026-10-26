@@ -7,16 +7,17 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v21-4f50d3e37d02b8506c5e90a04f1cb22f8c21cb05ea8f688833feb845e2a5821c` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-e2b42c6e6a717a7e28147de32a461215b3a9e722c096d1ced69b0f02ce17168c` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 18 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 18 / 136 / 215 |
+| Symbolic implicit-entry ports | 7 |
 | Memory accesses / transparent queries | 30 / 4 |
 | Current memory-state facts | 0 |
-| Call input / return queries | 18 / 8 |
-| Relations / fields / type uses / frontiers | 425 / 74 / 372 / 15 |
+| Call input / return queries | 20 / 8 |
+| Relations / fields / type uses / frontiers | 439 / 74 / 372 / 15 |
 | Source instructions / exact encodings / observed bytes | 32 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -1569,9 +1570,9 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 | field #58 / immediate parent #19 / psm_shared_object_relay / G27 +0x38 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C13 `true` | field #71 / psm_vehicle_relay_guarded_caller / G1 +0x38 / 4 bytes (delta +0x0, may; constant address) | psm_vehicle_relay_guarded_caller O8 -> psm_shared_object_relay O2 | C23 / psm_vehicle_relay_guarded_caller / `callsite(psm-function-sha256-v1-37476905cdc2170b330db3a5b85aae1af58a15d3c351e69665cea61a4a340a7a,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
 | field #59 / immediate parent #19 / psm_adjusted_object_relay / G36 +0x48 / 4 bytes / operation psm_shared_object_reader O13 / constant address / original guard C13 `true` | field #72 / psm_ped_adjusted_relay_caller / G12 +0x48 / 4 bytes (delta +0x0, may; constant address) | psm_ped_adjusted_relay_caller O8 -> psm_adjusted_object_relay O3 | C31 / psm_ped_adjusted_relay_caller / `callsite(psm-function-sha256-v1-828119432484e6422dd94ca20c641fabd924fdb3aef1818d53c51f29b100a132,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
 | field #62 / immediate parent #20 / psm_recursive_A / G3 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C14 `true` | field #73 / psm_recursive_C / G6 +0x18 / 4 bytes (delta +0x0, may; constant address) | psm_recursive_C O5 -> psm_recursive_A O5 | C26 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
-| field #63 / immediate parent #36 / psm_recursive_B / G16 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C3 `true` | — | psm_recursive_A O5 -> psm_recursive_B O5 | C24 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
-| field #64 / immediate parent #41 / psm_recursive_A / G3 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C5 `true` | — | psm_recursive_C O5 -> psm_recursive_A O5 | C26 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
-| field #73 / immediate parent #62 / psm_recursive_C / G6 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C14 `true` | — | psm_recursive_B O5 -> psm_recursive_C O5 | C32 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
+| field #63 / immediate parent #36 / psm_recursive_B / G16 +0x8 / 4 bytes / operation psm_recursive_A O2 / constant address / original guard C3 `true` | вЂ” | psm_recursive_A O5 -> psm_recursive_B O5 | C24 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
+| field #64 / immediate parent #41 / psm_recursive_A / G3 +0x20 / 4 bytes / operation psm_recursive_C O2 / constant address / original guard C5 `true` | вЂ” | psm_recursive_C O5 -> psm_recursive_A O5 | C26 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
+| field #73 / immediate parent #62 / psm_recursive_C / G6 +0x18 / 4 bytes / operation psm_recursive_B O2 / constant address / original guard C14 `true` | вЂ” | psm_recursive_B O5 -> psm_recursive_C O5 | C32 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
 
 ## Typed guard atoms
 
@@ -1617,6 +1618,20 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O351 | F0 | `register:0x10:4` |
+| O352 | F2 | `register:0x10:4` |
+| O353 | F3 | `register:0x10:4` |
+| O354 | F6 | `register:0x10:4` |
+| O355 | F9 | `register:0x10:4` |
+| O356 | F11 | `register:0x10:4` |
+| O357 | F16 | `register:0x10:4` |
 ```mermaid
 flowchart LR
   O3["F0 / V1"]
@@ -1797,6 +1812,13 @@ flowchart LR
   O345["F17 / V11"]
   O349["F17 / V15"]
   O350["F17 / V16"]
+  O351["F0 / implicit input register:0x10:4"]
+  O352["F2 / implicit input register:0x10:4"]
+  O353["F3 / implicit input register:0x10:4"]
+  O354["F6 / implicit input register:0x10:4"]
+  O355["F9 / implicit input register:0x10:4"]
+  O356["F11 / implicit input register:0x10:4"]
+  O357["F16 / implicit input register:0x10:4"]
   O14 -->|address expression / delta +48 bytes / address calculation / unspecified to unspecified / c0 / boundary O10| O15
   O47 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O31| O41
   O40 -->|address expression / delta +80 bytes / address calculation / unspecified to unspecified / c2 / boundary O37| O44
@@ -2010,15 +2032,23 @@ flowchart LR
   O350 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O333| O341
   O4 -.->|call argument / call argument transfer / 0..64 to 0..64 / c21 / boundary O1| O238
   O4 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c21 / boundary O1| O238
+  O351 -.->|call argument / call argument transfer / 0..32 to 0..32 / c21 / boundary O1| O244
+  O351 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c21 / boundary O1| O244
   O27 -.->|call argument / call argument transfer / 0..64 to 0..64 / c22 / boundary O24| O238
   O27 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c22 / boundary O24| O238
+  O352 -.->|call argument / call argument transfer / 0..32 to 0..32 / c22 / boundary O24| O244
+  O352 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c22 / boundary O24| O244
   O47 -.->|call argument / call argument transfer / 0..64 to 0..64 / c23 / boundary O35| O27
   O47 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c23 / boundary O35| O27
+  O353 -.->|call argument / call argument transfer / 0..32 to 0..32 / c23 / boundary O35| O352
+  O353 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c23 / boundary O35| O352
   O67 -.->|call argument / call argument transfer / 0..64 to 0..64 / c24 / boundary O59| O258
   O67 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c24 / boundary O59| O258
   O100 -.->|call argument / call argument transfer / 0..64 to 0..64 / c25 / boundary O97| O238
   O100 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c25 / boundary O97| O238
   O101 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c25 / boundary O97| O99
+  O354 -.->|call argument / call argument transfer / 0..32 to 0..32 / c25 / boundary O97| O244
+  O354 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c25 / boundary O97| O244
   O114 -.->|call argument / call argument transfer / 0..64 to 0..64 / c26 / boundary O107| O67
   O114 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c26 / boundary O107| O67
   O66 -.->|call return / call return transfer / 0..64 to 0..64 / c27 / boundary O107| O110
@@ -2027,16 +2057,22 @@ flowchart LR
   O136 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c28 / boundary O124| O89
   O161 -.->|call argument / call argument transfer / 0..64 to 0..64 / c29 / boundary O149| O238
   O161 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c29 / boundary O149| O238
+  O355 -.->|call argument / call argument transfer / 0..32 to 0..32 / c29 / boundary O149| O244
+  O355 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c29 / boundary O149| O244
   O175 -.->|call argument / call argument transfer / 0..64 to 0..64 / c30 / boundary O173| O14
   O175 -->|exact bits / call argument transfer / 0..64 to 0..64 / c30 / boundary O173| O14
   O200 -.->|call argument / call argument transfer / 0..64 to 0..64 / c31 / boundary O188| O101
   O200 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c31 / boundary O188| O101
+  O356 -.->|call argument / call argument transfer / 0..32 to 0..32 / c31 / boundary O188| O354
+  O356 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c31 / boundary O188| O354
   O258 -.->|call argument / call argument transfer / 0..64 to 0..64 / c32 / boundary O251| O114
   O258 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c32 / boundary O251| O114
   O66 -.->|call return / call return transfer / 0..64 to 0..64 / c33 / boundary O251| O254
   O66 -.->|exact bits / call return transfer / 0..64 to 0..64 / c33 / boundary O251| O254
   O317 -.->|call argument / call argument transfer / 0..64 to 0..64 / c34 / boundary O305| O238
   O317 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c34 / boundary O305| O238
+  O357 -.->|call argument / call argument transfer / 0..32 to 0..32 / c34 / boundary O305| O244
+  O357 -.->|exact bits / call argument transfer / 0..32 to 0..32 / c34 / boundary O305| O244
   O342 -.->|call argument / call argument transfer / 0..64 to 0..64 / c35 / boundary O330| O89
   O342 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c35 / boundary O330| O89
   O177 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O170| O175
@@ -2439,15 +2475,23 @@ flowchart LR
 | computed dependency | computed | O350 | unspecified | O341 | unspecified | - | `true` | may | 333 |
 | call argument | call argument transfer | O4 | [0,64) | O238 | [0,64) | 21 | `true` | may | 1 |
 | exact bits | call argument transfer | O4 | [0,64) | O238 | [0,64) | 21 | `true` | may | 1 |
+| call argument | call argument transfer | O351 | [0,32) | O244 | [0,32) | 21 | `true` | may | 1 |
+| exact bits | call argument transfer | O351 | [0,32) | O244 | [0,32) | 21 | `true` | may | 1 |
 | call argument | call argument transfer | O27 | [0,64) | O238 | [0,64) | 22 | `true` | may | 24 |
 | exact bits | call argument transfer | O27 | [0,64) | O238 | [0,64) | 22 | `true` | may | 24 |
+| call argument | call argument transfer | O352 | [0,32) | O244 | [0,32) | 22 | `true` | may | 24 |
+| exact bits | call argument transfer | O352 | [0,32) | O244 | [0,32) | 22 | `true` | may | 24 |
 | call argument | call argument transfer | O47 | [0,64) | O27 | [0,64) | 23 | `value:v3[unique:slot1:4] == const:1:4` | may | 35 |
 | exact bits | call argument transfer | O47 | [0,64) | O27 | [0,64) | 23 | `value:v3[unique:slot1:4] == const:1:4` | may | 35 |
+| call argument | call argument transfer | O353 | [0,32) | O352 | [0,32) | 23 | `value:v3[unique:slot1:4] == const:1:4` | may | 35 |
+| exact bits | call argument transfer | O353 | [0,32) | O352 | [0,32) | 23 | `value:v3[unique:slot1:4] == const:1:4` | may | 35 |
 | call argument | call argument transfer | O67 | [0,64) | O258 | [0,64) | 24 | `value:v2[unique:slot1:4] != const:0:4` | may | 59 |
 | exact bits | call argument transfer | O67 | [0,64) | O258 | [0,64) | 24 | `value:v2[unique:slot1:4] != const:0:4` | may | 59 |
 | call argument | call argument transfer | O100 | [0,64) | O238 | [0,64) | 25 | `true` | may | 97 |
 | exact bits | call argument transfer | O100 | [0,64) | O238 | [0,64) | 25 | `true` | may | 97 |
 | address expression / delta +16 bytes | address calculation | O101 | unspecified | O99 | unspecified | 25 | `true` | may | 97 |
+| call argument | call argument transfer | O354 | [0,32) | O244 | [0,32) | 25 | `true` | may | 97 |
+| exact bits | call argument transfer | O354 | [0,32) | O244 | [0,32) | 25 | `true` | may | 97 |
 | call argument | call argument transfer | O114 | [0,64) | O67 | [0,64) | 26 | `true` | may | 107 |
 | exact bits | call argument transfer | O114 | [0,64) | O67 | [0,64) | 26 | `true` | may | 107 |
 | call return | call return transfer | O66 | [0,64) | O110 | [0,64) | 27 | `(target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4))` | may | 107 |
@@ -2456,16 +2500,22 @@ flowchart LR
 | exact bits | call argument transfer | O136 | [0,64) | O89 | [0,64) | 28 | `value:v3[unique:slot1:4] == const:3:4` | may | 124 |
 | call argument | call argument transfer | O161 | [0,64) | O238 | [0,64) | 29 | `value:v3[unique:slot1:4] == const:2:4` | may | 149 |
 | exact bits | call argument transfer | O161 | [0,64) | O238 | [0,64) | 29 | `value:v3[unique:slot1:4] == const:2:4` | may | 149 |
+| call argument | call argument transfer | O355 | [0,32) | O244 | [0,32) | 29 | `value:v3[unique:slot1:4] == const:2:4` | may | 149 |
+| exact bits | call argument transfer | O355 | [0,32) | O244 | [0,32) | 29 | `value:v3[unique:slot1:4] == const:2:4` | may | 149 |
 | call argument | call argument transfer | O175 | [0,64) | O14 | [0,64) | 30 | `true` | must | 173 |
 | exact bits | call argument transfer | O175 | [0,64) | O14 | [0,64) | 30 | `true` | must | 173 |
 | call argument | call argument transfer | O200 | [0,64) | O101 | [0,64) | 31 | `value:v3[unique:slot1:4] == const:2:4` | may | 188 |
 | exact bits | call argument transfer | O200 | [0,64) | O101 | [0,64) | 31 | `value:v3[unique:slot1:4] == const:2:4` | may | 188 |
+| call argument | call argument transfer | O356 | [0,32) | O354 | [0,32) | 31 | `value:v3[unique:slot1:4] == const:2:4` | may | 188 |
+| exact bits | call argument transfer | O356 | [0,32) | O354 | [0,32) | 31 | `value:v3[unique:slot1:4] == const:2:4` | may | 188 |
 | call argument | call argument transfer | O258 | [0,64) | O114 | [0,64) | 32 | `true` | may | 251 |
 | exact bits | call argument transfer | O258 | [0,64) | O114 | [0,64) | 32 | `true` | may | 251 |
 | call return | call return transfer | O66 | [0,64) | O254 | [0,64) | 33 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 251 |
 | exact bits | call return transfer | O66 | [0,64) | O254 | [0,64) | 33 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 251 |
 | call argument | call argument transfer | O317 | [0,64) | O238 | [0,64) | 34 | `value:v3[unique:slot1:4] == const:1:4` | may | 305 |
 | exact bits | call argument transfer | O317 | [0,64) | O238 | [0,64) | 34 | `value:v3[unique:slot1:4] == const:1:4` | may | 305 |
+| call argument | call argument transfer | O357 | [0,32) | O244 | [0,32) | 34 | `value:v3[unique:slot1:4] == const:1:4` | may | 305 |
+| exact bits | call argument transfer | O357 | [0,32) | O244 | [0,32) | 34 | `value:v3[unique:slot1:4] == const:1:4` | may | 305 |
 | call argument | call argument transfer | O342 | [0,64) | O89 | [0,64) | 35 | `value:v3[unique:slot1:4] == const:4:4` | may | 330 |
 | exact bits | call argument transfer | O342 | [0,64) | O89 | [0,64) | 35 | `value:v3[unique:slot1:4] == const:4:4` | may | 330 |
 | same object | exact identity | O177 | [0,64) | O175 | [0,64) | - | `true` | must | 170 |

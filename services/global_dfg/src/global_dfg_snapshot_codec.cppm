@@ -132,7 +132,8 @@ using Json = nlohmann::json;
         bytes.push_back(static_cast<std::uint32_t>(byte));
     return Json{{"start", encode_address(region.start)}, {"bytes", std::move(bytes)},
                 {"readOnly", region.read_only}, {"executable", region.executable},
-                {"memoryBigEndian", region.memory_big_endian ? Json(*region.memory_big_endian) : Json{}}};
+                {"memoryBigEndian", region.memory_big_endian ? Json(*region.memory_big_endian) : Json{}},
+                {"readable", region.readable}};
 }
 
 /// Decodes one checked image range and rejects absent or overflowing mapped bytes.
@@ -157,6 +158,12 @@ using Json = nlohmann::json;
     }
     region.read_only = value.at("readOnly").get<bool>();
     region.executable = value.at("executable").get<bool>();
+    // Older snapshots omit this additive permission field; their former contract implied readable bytes.
+    if (value.contains("readable")) {
+        if (!value.at("readable").is_boolean())
+            throw std::invalid_argument("machine-data readable permission is not a boolean");
+        region.readable = value.at("readable").get<bool>();
+    }
     if (value.contains("memoryBigEndian") && !value.at("memoryBigEndian").is_null()) {
         if (!value.at("memoryBigEndian").is_boolean())
             throw std::invalid_argument("machine-data byte order is not a boolean");

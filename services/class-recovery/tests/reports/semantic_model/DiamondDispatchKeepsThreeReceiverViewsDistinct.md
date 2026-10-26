@@ -7,12 +7,13 @@ Three independent vfptr routes call one shared method body through VLeft*, VRigh
 | Item | Value |
 |---|---|
 | Program identity | `diamond-three-receiver-vfptr-routes-v1` |
-| Model identity | `psm-model-sha256-v21-b9d6e60a83af752045e8d153fd46b6432f9dcec483385b4df4b11fad45dd7861` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-cff34f72ab617eaa5b3a16792af53e41d0f3ce562f63d61cd0a88f59b2149b83` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 30 / 33 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 8 / 7 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
@@ -35,7 +36,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 
 | Inventory fact | Value |
 |---|---|
-| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-f320ac2cd54ab3c9...` |
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v3-fc088850bcef9419...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-d0ab5c346e233a43...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-d5060b38becbd0d4...` |
 | Derived complete image-set identity | `unavailable` |

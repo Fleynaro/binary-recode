@@ -7,16 +7,17 @@ The caller seeds record+0x10 with zero, skips the loop when the incoming count i
 | Item | Value |
 |---|---|
 | Program identity | `p4-loop-carried-callee-memory-state-v1` |
-| Model identity | `psm-model-sha256-v21-0fe9d42a6c0723571d8c65752c46a1be16935229946f55597e2eff2397bd98a2` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-a8a316c56cc0421bbeab58185705b7da140936d21556c74839ef49d5ae21c2ac` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 2 / 22 / 31 |
+| Symbolic implicit-entry ports | 0 |
 | Memory accesses / transparent queries | 4 / 4 |
 | Current memory-state facts | 1 |
 | Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 50 / 4 / 38 / 7 |
+| Relations / fields / type uses / frontiers | 51 / 4 / 40 / 7 |
 | Source instructions / exact encodings / observed bytes | 22 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -191,8 +192,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `unknown(widened:(true && value:v4[register:24:8] == const:0:8))` | unknown | machine observation |
-| G2 | 16 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G2 | 16 | 4 bytes | whole access |  | write | integer (32 bits, must) | `true` | must | machine observation |
+| G2 | 16 | 4 bytes | whole access |  | read | integer (32 bits, may)<br/>integer (32 bits, must) | `true` | must | machine observation |
+| G2 | 16 | 4 bytes | whole access |  | write | integer (32 bits, may)<br/>integer (32 bits, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -277,6 +278,8 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O48 (counted_loop_memory_increment / V4)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O41 (counted_loop_memory_increment / op2)` |
 | `O29 (counted_loop_memory_driver / V13)` | data pointer | 64 bits | upper requirement | write pointee | must | C0 / `true` | `O0 (counted_loop_memory_driver / op1)` |
 | `O30 (counted_loop_memory_driver / V14)` | integer | 64 bits | upper requirement | none | must | - | `O1 (counted_loop_memory_driver / op2)` |
+| `O46 (counted_loop_memory_increment / V2)` | integer | 32 bits | lower alternative | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
+| `O47 (counted_loop_memory_increment / V3)` | integer | 32 bits | upper requirement | none | may | - | `O41 (counted_loop_memory_increment / op2)` |
 
 ## Invocation-context field views
 
@@ -284,8 +287,8 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #2 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O2 / constant address / original guard C2 `true` | — | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
-| field #3 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O4 / constant address / original guard C2 `true` | — | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
+| field #2 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O2 / constant address / original guard C2 `true` | вЂ” | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
+| field #3 / local observation / counted_loop_memory_increment / G2 +0x10 / 4 bytes / operation counted_loop_memory_increment O4 / constant address / original guard C2 `true` | вЂ” | counted_loop_memory_driver O7 -> counted_loop_memory_increment O4 | C7 / counted_loop_memory_driver / `callsite(psm-function-sha256-v1-4048b8abb284ecd87be2b1f0a13c8af6c608242abfd6677f1ac71d6de4348b05,op=9) && (unknown(widened:(true && value:v4[register:24:8] != const:0:8)))` |
 
 ## Typed guard atoms
 
@@ -391,6 +394,7 @@ flowchart LR
   O48 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O40| O45
   O19 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O21
   O48 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c2 / boundary O40| O45
+  O47 -.->|type assignability / unspecified / unspecified to unspecified / c- / boundary none| O46
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -445,6 +449,7 @@ flowchart LR
 | address expression / delta +16 bytes | address calculation | O48 | unspecified | O45 | unspecified | 2 | `true` | must | 40 |
 | subobject / delta +16 bytes | address calculation | O19 | unspecified | O21 | unspecified | 0 | `true` | must | 2 |
 | subobject / delta +16 bytes | address calculation | O48 | unspecified | O45 | unspecified | 2 | `true` | must | 40 |
+| type assignability | unspecified | O47 | unspecified | O46 | unspecified | - | `true` | may | - |
 
 ## Independent machine oracle
 

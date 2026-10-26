@@ -104,7 +104,7 @@ public:
     /// @param encoded_record Checksummed canonical function input to persist.
     /// @return The backing store's write result without changing its error semantics.
     [[nodiscard]] Result<void> write_function_body_record(
-        std::string_view locator, std::string_view encoded_record) override {
+        std::string_view locator, std::string_view encoded_record, bool aggregate_telemetry = false) override {
         write_attempt_count_.fetch_add(1U, std::memory_order_relaxed);
         // Resolve durable locators to catalog identities so residency tests can attribute reads without depending
         // on the store's opaque filename format or exposing function names through production telemetry.
@@ -116,13 +116,14 @@ public:
             std::lock_guard lock{mutex_};
             function_identity_by_locator_.insert_or_assign(std::string{locator}, identity);
         }
-        return backing_store_->write_function_body_record(locator, encoded_record);
+        return backing_store_->write_function_body_record(locator, encoded_record, aggregate_telemetry);
     }
 
     /// Pauses the next armed read, then forwards the canonical record request unchanged.
     /// @param locator Opaque body-record identity whose immutable input is requested.
     /// @return The backing store's encoded record or its typed storage error.
-    [[nodiscard]] Result<std::string> read_function_body_record(std::string_view locator) const override {
+    [[nodiscard]] Result<std::string> read_function_body_record(
+        std::string_view locator, bool aggregate_telemetry = false) const override {
         read_attempt_count_.fetch_add(1U, std::memory_order_relaxed);
         {
             std::unique_lock lock{mutex_};
@@ -141,7 +142,7 @@ public:
                 }
             }
         }
-        return backing_store_->read_function_body_record(locator);
+        return backing_store_->read_function_body_record(locator, aggregate_telemetry);
     }
 
     /// Preserves repository cleanup and ownership behavior by forwarding record erasure.
@@ -367,7 +368,8 @@ TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNot
     telemetry::SpanCaptureScope spans;
     const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto root = std::filesystem::temp_directory_path() / ("recode-gdf-zero-body-cache-" + sequence);
-    auto store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto backing_store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    auto store = std::make_shared<BlockingGlobalDfgFunctionBodyStore>(backing_store);
     GlobalDfgServiceOptions options;
     options.function_body_store = store;
     options.maximum_resident_graph_body_bytes = 0U;
@@ -392,6 +394,11 @@ TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNot
     const auto body_reload_count = [&]() {
         return std::ranges::count_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
             return span.name == "global_dfg.service.graph_body_reload";
+        });
+    };
+    const auto function_reload_span_count = [&]() {
+        return std::ranges::count_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.reload_function_body";
         });
     };
     {
@@ -437,6 +444,34 @@ TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNot
     });
     EXPECT_TRUE(verify_reload(operation_id));
     EXPECT_TRUE(verify_reload(operation_id));
+
+    const auto reloads_before_aggregate_lease = body_reload_count();
+    const auto function_reload_spans_before_aggregate_lease = function_reload_span_count();
+    const auto reads_before_aggregate_lease = std::ranges::count_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.body_store.read" && span.outcome == "ok";
+        });
+    const auto read_attempts_before_aggregate_lease = store->read_attempt_count();
+    {
+        const auto aggregate_lease = service.lease_local_graph(
+            function, revision, GlobalDfgGraphLeasePolicy{.aggregate_telemetry = true});
+        ASSERT_TRUE(aggregate_lease)
+            << (aggregate_lease ? std::string{} : aggregate_lease.error().message);
+        EXPECT_EQ((*aggregate_lease)->graph_version, revision);
+    }
+    EXPECT_EQ(body_reload_count(), reloads_before_aggregate_lease)
+        << "Aggregate bulk leases must suppress the nested graph-body reload span as well as the lease span.";
+    EXPECT_EQ(function_reload_span_count(), function_reload_spans_before_aggregate_lease)
+        << "Aggregate bulk leases must suppress the nested local-body reconstruction span.";
+    const auto reads_after_aggregate_lease = std::ranges::count_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.body_store.read" && span.outcome == "ok";
+        });
+    EXPECT_EQ(reads_after_aggregate_lease - reads_before_aggregate_lease, 0)
+        << "An aggregate lease suppresses per-record body-store spans by contract.";
+    EXPECT_EQ(store->read_attempt_count() - read_attempts_before_aggregate_lease, 1U)
+        << "Suppressing per-record spans must not skip the durable body-store read itself.";
+
     {
         const auto lease = service.lease_local_graph(function, revision);
         ASSERT_TRUE(lease) << (lease ? std::string{} : lease.error().message);
@@ -454,11 +489,17 @@ TEST(GlobalDfgServiceBodyResidency, ZeroBudgetReloadsRevisionAndInventoryDoesNot
                });
     });
     EXPECT_EQ(reload_count - reloads_before_handles, 3)
-        << "Each graph-handle or explicit-lease acquisition after release should reconstruct this zero-budget body.";
+        << "Two graph-handle acquisitions and the detailed explicit lease should each reconstruct the body; the "
+           "aggregate explicit lease remains intentionally absent from per-query span counts.";
+    EXPECT_EQ(function_reload_span_count() - function_reload_spans_before_aggregate_lease, 1)
+        << "Only the detailed explicit lease should emit the local-body reconstruction span in this suffix.";
     const auto read_count = std::ranges::count_if(captured, [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "global_dfg.body_store.read" && span.outcome == "ok";
     });
-    EXPECT_EQ(read_count - reads_before_handles, 3);
+    EXPECT_EQ(read_count - reads_before_handles, 3)
+        << "Two graph handles and the detailed lease report reads; the aggregate lease suppresses its per-record span.";
+    EXPECT_EQ(store->read_attempt_count(), 4U)
+        << "All four body acquisitions, including the aggregate lease, must reach the immutable body store.";
     EXPECT_TRUE(std::ranges::all_of(captured, [](const telemetry::CapturedSpanRecord& span) {
         if (span.name != "global_dfg.service.graph_body_reload")
             return true;
@@ -12854,7 +12895,9 @@ TEST(GlobalDfgPersistence, PersistenceReload) {
     GlobalDataFlowService original;
     const auto machine_data_revision = original.replace_machine_data(
         {GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, 0x7a000U},
-                                    {0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U}, true, false}},
+                                    {0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U}, true, false},
+         GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, 0x7a100U}, {0xaaU}, true, false,
+                                    false, false}},
         {GlobalDfgMachineDataRelocation{Address{AddressSpaceId{"ram"}, 0x7a000U}, 8U,
                                         Address{AddressSpaceId{"ram"}, 0x7b000U}, 0,
                                         GlobalDfgRelocationKind::absolute}});
@@ -12884,6 +12927,14 @@ TEST(GlobalDfgPersistence, PersistenceReload) {
     EXPECT_EQ(image_read->relocations.front().target,
               (std::optional<Address>{Address{AddressSpaceId{"ram"}, 0x7b000U}}));
     EXPECT_EQ(image_read->relocations.front().kind, GlobalDfgRelocationKind::absolute);
+    const auto unreadable_image_read = restored.read_machine_data(
+        Address{AddressSpaceId{"ram"}, 0x7a100U}, 1U,
+        GlobalDfgMachineDataReadPolicy{1U, std::nullopt});
+    ASSERT_TRUE(unreadable_image_read);
+    EXPECT_FALSE(unreadable_image_read->complete);
+    ASSERT_EQ(unreadable_image_read->chunks.size(), 1U);
+    EXPECT_FALSE(unreadable_image_read->chunks.front().readable)
+        << "Portable snapshots must preserve no-read permissions instead of restoring legacy readability.";
     const auto restored_caller = restored.get_local_graph(caller.function.key);
     ASSERT_TRUE(restored_caller);
     const auto restored_call = std::ranges::find_if((*restored_caller)->call_boundaries, [](const auto& boundary) {
@@ -13033,7 +13084,7 @@ TEST(GlobalDfgMachineData, PublishesDeterministicDigestOnlyInventory) {
     GlobalDataFlowService service;
     const GlobalDfgMachineDataRegion first_region{Address{AddressSpaceId{"ram"}, 0xa100U},
                                                   {0x01U, 0x02U, 0x03U, 0x04U,
-                                                   0x05U, 0x06U, 0x07U, 0x08U}, true, false, false};
+                                                   0x05U, 0x06U, 0x07U, 0x08U}, true, false, false, false};
     const GlobalDfgMachineDataRegion second_region{Address{AddressSpaceId{"ram"}, 0xa110U},
                                                    {0x10U, 0x20U, 0x30U, 0x40U}, false, true, false};
     const GlobalDfgMachineDataRelocation relocation{Address{AddressSpaceId{"ram"}, 0xa100U}, 4U,
@@ -13053,11 +13104,20 @@ TEST(GlobalDfgMachineData, PublishesDeterministicDigestOnlyInventory) {
     EXPECT_TRUE(initial->regions.front().relocation_normalized_content_id.starts_with(
         "gdf-machine-data-region-relocation-normalized-sha256-v1-"));
     EXPECT_EQ(initial->regions.front().size_bytes, 8U);
+    EXPECT_FALSE(initial->regions.front().readable);
+    EXPECT_TRUE(initial->regions.back().readable);
     ASSERT_EQ(initial->relocations.size(), 1U);
     EXPECT_EQ(initial->relocations.front(), relocation);
     const auto initial_content_id = initial->content_id;
-    EXPECT_TRUE(initial_content_id.starts_with("gdf-machine-data-inventory-sha256-v2-"));
+    EXPECT_TRUE(initial_content_id.starts_with("gdf-machine-data-inventory-sha256-v3-"));
     const auto initial_normalized_region_id = initial->regions.front().relocation_normalized_content_id;
+    const auto unreadable_read = service.read_machine_data(
+        first_region.start, 1U, GlobalDfgMachineDataReadPolicy{1U, *published});
+    ASSERT_TRUE(unreadable_read);
+    EXPECT_FALSE(unreadable_read->complete)
+        << "The byte remains visible as provenance but does not satisfy a runtime memory read on a no-read page.";
+    ASSERT_EQ(unreadable_read->chunks.size(), 1U);
+    EXPECT_FALSE(unreadable_read->chunks.front().readable);
 
     const auto reordered = service.replace_machine_data({first_region, second_region}, {relocation});
     ASSERT_TRUE(reordered);
@@ -13089,6 +13149,14 @@ TEST(GlobalDfgMachineData, PublishesDeterministicDigestOnlyInventory) {
     EXPECT_NE(changed_unrelocated_manifest->regions.front().relocation_normalized_content_id,
               initial_normalized_region_id)
         << "Mutations outside relocation slots remain visible in the rebase-comparable digest.";
+
+    auto changed_permission = first_region;
+    changed_permission.readable = true;
+    ASSERT_TRUE(service.replace_machine_data({changed_permission, second_region}, {relocation}));
+    const auto changed_permission_manifest = service.get_machine_data_manifest();
+    ASSERT_TRUE(changed_permission_manifest);
+    EXPECT_NE(changed_permission_manifest->content_id, initial_content_id)
+        << "Read permission participates in the exact machine-data inventory identity.";
 
     auto changed_relocation = relocation;
     changed_relocation.addend += 1;
@@ -14560,6 +14628,130 @@ TEST(GlobalDfgInventory, BoundedGraphLeasesReleaseOnMoveAndDestruction) {
     const auto disabled = disabled_service.lease_local_graph(disabled_input.function.key);
     ASSERT_FALSE(disabled);
     EXPECT_EQ(disabled.error().code, DiagnosticCode::resource_unavailable);
+}
+
+/// Verifies a bulk caller can suppress one telemetry span per acquired graph without suppressing lease behavior.
+TEST(GlobalDfgInventory, BulkGraphLeaseCanUseAggregateTelemetry) {
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    constexpr std::uint64_t entry = 0xB40300U;
+    const auto input = function_input(
+        "aggregate_graph_lease_telemetry", "ram", entry,
+        {one_operation_instruction("aggregate_graph_lease_telemetry", "ram", entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built) << (built ? std::string{} : built.error().message);
+    const auto function = input.function.key;
+    const auto graph_version = (*built)->graph_version;
+    const auto lease_span_count = [&] {
+        return std::ranges::count_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "global_dfg.service.lease_local_graph";
+        });
+    };
+
+    const auto before_aggregate_lease = lease_span_count();
+    {
+        const auto aggregate_lease = service.lease_local_graph(
+            function, graph_version, GlobalDfgGraphLeasePolicy{.aggregate_telemetry = true});
+        ASSERT_TRUE(aggregate_lease) << (aggregate_lease ? std::string{} : aggregate_lease.error().message);
+        EXPECT_EQ((**aggregate_lease).function, function);
+    }
+    EXPECT_EQ(lease_span_count(), before_aggregate_lease)
+        << "The bulk policy suppresses only the per-graph span; it still returns a bounded RAII lease.";
+
+    {
+        const auto detailed_lease = service.lease_local_graph(function, graph_version);
+        ASSERT_TRUE(detailed_lease) << (detailed_lease ? std::string{} : detailed_lease.error().message);
+        EXPECT_EQ((**detailed_lease).graph_version, graph_version);
+    }
+    EXPECT_EQ(lease_span_count(), before_aggregate_lease + 1)
+        << "Standalone graph leases retain their detailed telemetry by default.";
+}
+
+/// Verifies bulk body-store I/O is summarized while standalone body-store queries retain per-record spans.
+TEST(GlobalDfgServiceBodyResidency, AggregateCallInputSuppressesNestedColdBodySpans) {
+    const auto sequence = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::temp_directory_path() /
+        ("recode-gdf-aggregate-call-input-body-" + sequence);
+    auto store = std::make_shared<FileGlobalDfgFunctionBodyStore>(root);
+    GlobalDfgServiceOptions options;
+    options.function_body_store = store;
+    options.maximum_resident_graph_body_bytes = 0U;
+    GlobalDataFlowService service{options};
+
+    constexpr std::uint64_t callee_entry = 0xB40400U;
+    constexpr std::uint64_t caller_entry = 0xB40500U;
+    const std::string callee_name{"aggregate_call_input_callee"};
+    const std::string caller_name{"aggregate_call_input_caller"};
+    const FlowInfo call_flow{FlowKind::call, Address{AddressSpaceId{"ram"}, callee_entry},
+                             std::nullopt, true, false};
+    telemetry::SpanCaptureScope spans;
+    std::string call_site;
+    {
+        const std::array<GlobalDfgFunctionInput, 2U> inputs{
+            function_input(callee_name, "ram", callee_entry,
+                           {one_operation_instruction(callee_name, "ram", callee_entry,
+                                                      operation(PcodeOpcode::return_op, std::nullopt,
+                                                                {storage("const", 0U)}),
+                                                      return_flow())}),
+            function_input(caller_name, "ram", caller_entry,
+                           {one_operation_instruction(caller_name, "ram", caller_entry,
+                                                      operation(PcodeOpcode::call, std::nullopt,
+                                                                {storage("const", callee_entry, 8U)}),
+                                                      call_flow),
+                            one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                                      operation(PcodeOpcode::return_op, std::nullopt,
+                                                                {storage("const", 0U)}),
+                                                      return_flow())})};
+        const auto batch = service.build_functions(inputs);
+        ASSERT_TRUE(batch) << (batch ? std::string{} : batch.error().message);
+        ASSERT_EQ(batch->size(), 2U);
+        const auto boundary = std::ranges::find_if((*batch)[1U]->call_boundaries, [](const auto& candidate) {
+            return candidate.kind == GlobalDfgCallKind::direct;
+        });
+        ASSERT_NE(boundary, (*batch)[1U]->call_boundaries.end());
+        call_site = boundary->id;
+    }
+
+    const auto count_spans = [&](std::string_view name) {
+        return std::ranges::count_if(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+            return span.name == name;
+        });
+    };
+    const auto count_body_reads = [&] {
+        return count_spans("global_dfg.body_store.read");
+    };
+
+    EXPECT_EQ(count_spans("global_dfg.body_store.write"), 0)
+        << "Bulk publication emits one build_functions span instead of one body-store write span per function.";
+    EXPECT_EQ(count_spans("global_dfg.service.build_functions"), 1);
+
+    GlobalDfgQueryPolicy aggregate_policy;
+    aggregate_policy.aggregate_call_boundary_query_telemetry = true;
+    const auto aggregate_result = service.resolve_call_input(
+        call_site, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}}, aggregate_policy);
+    ASSERT_TRUE(aggregate_result) << (aggregate_result ? std::string{} : aggregate_result.error().message);
+    EXPECT_EQ(count_spans("global_dfg.query.resolve_call_input"), 0);
+    EXPECT_EQ(count_spans("global_dfg.service.graph_body_reload"), 0);
+    EXPECT_EQ(count_spans("global_dfg.service.reload_function_body"), 0)
+        << "A bulk call query suppresses its own span and the nested storage/rebuild spans, while the operation "
+           "still performs normal revision-checked body acquisition.";
+    EXPECT_EQ(count_body_reads(), 0)
+        << "A bulk query suppresses nested per-body I/O spans but still performs normal revision-checked reads.";
+
+    const auto detailed_result = service.resolve_call_input(
+        call_site, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    ASSERT_TRUE(detailed_result) << (detailed_result ? std::string{} : detailed_result.error().message);
+    EXPECT_EQ(count_spans("global_dfg.query.resolve_call_input"), 1);
+    EXPECT_EQ(count_spans("global_dfg.service.graph_body_reload"), 1);
+    EXPECT_EQ(count_spans("global_dfg.service.reload_function_body"), 1)
+        << "Standalone call queries retain detailed cold-body telemetry by default.";
+    EXPECT_EQ(count_body_reads(), 1);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(root, cleanup_error);
+    ASSERT_FALSE(cleanup_error) << cleanup_error.message();
 }
 
 } // namespace recode::services::global_dfg::tests

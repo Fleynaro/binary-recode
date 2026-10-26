@@ -14,6 +14,14 @@ Markdown golden snapshot comparison.
   joined payload access. The current report also links each caller predicate operand to the guarded field only when
   its owner root has storage equal to the exact routed memory base; a materialized ABI row is optional corroboration.
   The paired raw Global DFG report is under `global_dfg/memory/`.
+- [Transitive guarded field-slot constraint report](semantic_model/TransitiveGuardedFieldSlotConstraintsRemainContextual.md)
+  follows a guarded f32 STORE through an unguarded relay to a shared field reader. The MAY type-assignability keeps
+  the writer's guard and both callsite bindings without asserting value identity; paired raw graphs are under
+  `global_dfg/interprocedural/`.
+- [Call-only relay input report](semantic_model/CallOnlyRelayDiscoversImplicitAbiFormals.md) starts with a leaf field
+  read, discovers the otherwise unread RCX formal of an intermediate relay, and shows both caller-to-relay and
+  relay-to-leaf bindings before projecting the field into the outer caller. The paired raw call graph and local DFGs
+  are under `global_dfg/control_flow/`.
 - [Residual shared-callee target report](semantic_model/KnownAndResidualSharedCalleeMemoryRoutesRemainOpen.md) keeps
   the known writer STORE on both guarded routes while showing the relay's residual target as a frontier; the paired
   raw Global DFG report is under `global_dfg/memory/`.

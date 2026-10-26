@@ -7,16 +7,17 @@ One RCX object is read, returned through two call-only relay functions, written 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-1-return-relay-v1` |
-| Model identity | `psm-model-sha256-v21-a81c2ce5f3a02c0657fd9e9d44acf4708777a413194d28670ae1a672f0acf350` |
-| Rule set | `program-semantic-model.rules.v28` |
+| Model identity | `psm-model-sha256-v24-14e4e5fa82d675c8b70c0075ac62c594066c7fd6f7807307f2ddf1569e93dc72` |
+| Rule set | `program-semantic-model.rules.v39` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
 | Functions / operations / values | 4 / 14 / 23 |
+| Symbolic implicit-entry ports | 3 |
 | Memory accesses / transparent queries | 3 / 2 |
 | Current memory-state facts | 0 |
-| Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 38 / 3 / 43 / 1 |
+| Call input / return queries | 3 / 2 |
+| Relations / fields / type uses / frontiers | 47 / 6 / 52 / 1 |
 | Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -226,6 +227,9 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 24 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
+| G7 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #3 / original machine field #0 / source guard context C0 `true` via call O1 / actual O9223372036854775845 / delta 0 |
+| G8 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #4 / original machine field #0 / source guard context C0 `true` via call O1 / actual O9223372036854775846 / delta 0 |
+| G9 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O1 / actual O9223372036854775847 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -233,7 +237,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x10/8B / R | F0 |
+| S0 | G0, G7, G8, G9 | 1 | yes | +0x10/8B / R | F0, F3, F4, F5 |
 | S1 | G1 | 1 | yes | +0x8/4B / R | F1 |
 | S2 | G2 | 1 | yes | +0x18/8B / W | F2 |
 
@@ -250,6 +254,9 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G4 | unknown origin | - | - | unknown |
 | G5 | unknown origin | - | - | unknown |
 | G6 | unknown origin | - | - | unknown |
+| G7 | unknown origin | - | - | unknown |
+| G8 | unknown origin | - | - | unknown |
+| G9 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -284,30 +291,39 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 | `O28 (fx_relay_top / V3)` | code pointer | unspecified | upper requirement | none | must | - | `O22 (fx_relay_top / op1)` |
 | `O35 (fx_relay_middle / V1)` | code pointer | unspecified | upper requirement | none | must | - | `O33 (fx_relay_middle / op1)` |
 | `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | lower alternative | none | must | C0 / `true` | `O2 (fx_relay_leaf / op3)` |
-| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O11 (fx_relay_user / op1)` |
-| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O22 (fx_relay_top / op1)` |
+| `O39 (fx_relay_middle / V9223372036854775847)` | data pointer | 64 bits | upper requirement | none | may | C7 / `callsite(psm-function-sha256-v1-c2f6d21c7dc9f17e6e1ea5212ea854fa158f32af0d118857adf0ad98ff30faa6,op=1) && (true)` | `O33 (fx_relay_middle / op1)` |
+| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O11 (fx_relay_user / op1)` |
+| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O22 (fx_relay_top / op1)` |
 | `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | read pointee | must | C0 / `true` | `O1 (fx_relay_leaf / op2)` |
 | `O15 (fx_relay_user / V1)` | data pointer | 64 bits | upper requirement | read pointee | must | C1 / `true` | `O13 (fx_relay_user / op3)` |
 | `O26 (fx_relay_top / V1)` | data pointer | 64 bits | upper requirement | write pointee | must | C2 / `true` | `O24 (fx_relay_top / op3)` |
-| `O15 (fx_relay_user / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O11 (fx_relay_user / op1)` |
-| `O26 (fx_relay_top / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O22 (fx_relay_top / op1)` |
-| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O2 (fx_relay_leaf / op3)` |
-| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O2 (fx_relay_leaf / op3)` |
-| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O11 (fx_relay_user / op1)` |
-| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O22 (fx_relay_top / op1)` |
+| `O15 (fx_relay_user / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O11 (fx_relay_user / op1)` |
+| `O26 (fx_relay_top / V1)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O22 (fx_relay_top / op1)` |
+| `O37 (fx_relay_top / V9223372036854775845)` | data pointer | 64 bits | upper requirement | none | may | C5 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && (true)` | `O22 (fx_relay_top / op1)` |
+| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O2 (fx_relay_leaf / op3)` |
+| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O2 (fx_relay_leaf / op3)` |
+| `O39 (fx_relay_middle / V9223372036854775847)` | data pointer | 64 bits | upper requirement | read pointee | may | C7 / `callsite(psm-function-sha256-v1-c2f6d21c7dc9f17e6e1ea5212ea854fa158f32af0d118857adf0ad98ff30faa6,op=1) && (true)` | `O33 (fx_relay_middle / op1)` |
+| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O11 (fx_relay_user / op1)` |
+| `O6 (fx_relay_leaf / V3)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O22 (fx_relay_top / op1)` |
 | `O16 (fx_relay_user / V2)` | data pointer | 64 bits | lower alternative | none | may | C1 / `true` | `O13 (fx_relay_user / op3)` |
 | `O27 (fx_relay_top / V2)` | data pointer | 64 bits | lower alternative | none | may | C2 / `true` | `O24 (fx_relay_top / op3)` |
-| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O2 (fx_relay_leaf / op3)` |
-| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O2 (fx_relay_leaf / op3)` |
-| `O4 (fx_relay_leaf / V1)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O0 (fx_relay_leaf / op1)` |
-| `O4 (fx_relay_leaf / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O0 (fx_relay_leaf / op1)` |
-| `O16 (fx_relay_user / V2)` | data pointer | 64 bits | lower alternative | none | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O12 (fx_relay_user / op2)` |
-| `O15 (fx_relay_user / V1)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O12 (fx_relay_user / op2)` |
-| `O27 (fx_relay_top / V2)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O23 (fx_relay_top / op2)` |
-| `O26 (fx_relay_top / V1)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O23 (fx_relay_top / op2)` |
-| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O0 (fx_relay_leaf / op1)` |
-| `O15 (fx_relay_user / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O12 (fx_relay_user / op2)` |
-| `O26 (fx_relay_top / V1)` | data pointer | 64 bits | upper requirement | write pointee | may | C4 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O23 (fx_relay_top / op2)` |
+| `O38 (fx_relay_user / V9223372036854775846)` | data pointer | 64 bits | upper requirement | none | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && (true)` | `O11 (fx_relay_user / op1)` |
+| `O37 (fx_relay_top / V9223372036854775845)` | data pointer | 64 bits | upper requirement | read pointee | may | C5 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && (true)` | `O22 (fx_relay_top / op1)` |
+| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O2 (fx_relay_leaf / op3)` |
+| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O2 (fx_relay_leaf / op3)` |
+| `O38 (fx_relay_user / V9223372036854775846)` | data pointer | 64 bits | upper requirement | read pointee | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && (true)` | `O11 (fx_relay_user / op1)` |
+| `O39 (fx_relay_middle / V9223372036854775847)` | data pointer | 64 bits | upper requirement | write pointee | may | C7 / `callsite(psm-function-sha256-v1-c2f6d21c7dc9f17e6e1ea5212ea854fa158f32af0d118857adf0ad98ff30faa6,op=1) && (true)` | `O33 (fx_relay_middle / op1)` |
+| `O37 (fx_relay_top / V9223372036854775845)` | data pointer | 64 bits | upper requirement | write pointee | may | C5 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && (true)` | `O22 (fx_relay_top / op1)` |
+| `O38 (fx_relay_user / V9223372036854775846)` | data pointer | 64 bits | upper requirement | write pointee | may | C3 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && (true)` | `O11 (fx_relay_user / op1)` |
+| `O4 (fx_relay_leaf / V1)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O0 (fx_relay_leaf / op1)` |
+| `O4 (fx_relay_leaf / V1)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O0 (fx_relay_leaf / op1)` |
+| `O16 (fx_relay_user / V2)` | data pointer | 64 bits | lower alternative | none | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O12 (fx_relay_user / op2)` |
+| `O15 (fx_relay_user / V1)` | data pointer | 64 bits | upper requirement | none | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O12 (fx_relay_user / op2)` |
+| `O27 (fx_relay_top / V2)` | data pointer | 64 bits | lower alternative | none | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O23 (fx_relay_top / op2)` |
+| `O26 (fx_relay_top / V1)` | data pointer | 64 bits | upper requirement | none | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O23 (fx_relay_top / op2)` |
+| `O7 (fx_relay_leaf / V4)` | data pointer | 64 bits | upper requirement | read pointee | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O0 (fx_relay_leaf / op1)` |
+| `O15 (fx_relay_user / V1)` | data pointer | 64 bits | upper requirement | read pointee | may | C4 / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | `O12 (fx_relay_user / op2)` |
+| `O26 (fx_relay_top / V1)` | data pointer | 64 bits | upper requirement | write pointee | may | C6 / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | `O23 (fx_relay_top / op2)` |
 
 ## Invocation-context field views
 
@@ -315,8 +331,11 @@ Each exact constant or normalized affine receiver route, including zero adjustme
 
 | Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| field #1 / local observation / fx_relay_user / G1 +0x8 / 4 bytes / operation fx_relay_user O3 / constant address / original guard C1 `true` | — | fx_relay_leaf O3 -> fx_relay_user O1 | C3 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` |
-| field #2 / local observation / fx_relay_top / G2 +0x18 / 8 bytes / operation fx_relay_top O3 / constant address / original guard C2 `true` | — | fx_relay_leaf O3 -> fx_relay_top O1 | C4 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` |
+| field #0 / local observation / fx_relay_leaf / G0 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #3 / fx_relay_middle / G9 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_relay_middle O9223372036854775847 -> fx_relay_leaf O4 | C7 / fx_relay_middle / `callsite(psm-function-sha256-v1-c2f6d21c7dc9f17e6e1ea5212ea854fa158f32af0d118857adf0ad98ff30faa6,op=1) && (true)` |
+| field #1 / local observation / fx_relay_user / G1 +0x8 / 4 bytes / operation fx_relay_user O3 / constant address / original guard C1 `true` | вЂ” | fx_relay_leaf O3 -> fx_relay_user O1 | C4 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` |
+| field #2 / local observation / fx_relay_top / G2 +0x18 / 8 bytes / operation fx_relay_top O3 / constant address / original guard C2 `true` | вЂ” | fx_relay_leaf O3 -> fx_relay_top O1 | C6 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` |
+| field #3 / immediate parent #0 / fx_relay_middle / G9 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #4 / fx_relay_top / G7 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_relay_top O9223372036854775845 -> fx_relay_middle O9223372036854775847 | C5 / fx_relay_top / `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && (true)` |
+| field #4 / immediate parent #3 / fx_relay_top / G7 +0x10 / 8 bytes / operation fx_relay_leaf O2 / constant address / original guard C0 `true` | field #5 / fx_relay_user / G8 +0x10 / 8 bytes (delta +0x0, may; constant address) | fx_relay_user O9223372036854775846 -> fx_relay_top O9223372036854775845 | C3 / fx_relay_user / `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && (true)` |
 
 ## Typed guard atoms
 
@@ -324,13 +343,26 @@ Path rows are disjunctive alternatives and atoms inside one path are conjunctive
 
 | Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
 |---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
-| C3 | 0 | yes | F1 | O15 | - | - | No typed atoms | - | - | - | - |
-| C4 | 0 | yes | F2 | O26 | - | - | No typed atoms | - | - | - | - |
+| C3 | 0 | yes | F1 | O37 | - | - | No typed atoms | - | - | - | - |
+| C4 | 0 | yes | F1 | O15 | - | - | No typed atoms | - | - | - | - |
+| C5 | 0 | yes | F2 | O39 | - | - | No typed atoms | - | - | - | - |
+| C6 | 0 | yes | F2 | O26 | - | - | No typed atoms | - | - | - | - |
+| C7 | 0 | yes | F3 | O7 | - | - | No typed atoms | - | - | - | - |
 
 ## Context-qualified relation graph
 
 Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
 
+
+## Symbolic function input ports
+
+These semantic endpoints preserve exact caller-entry storage when Global DFG has no local SSA value node. Their identities belong to this semantic model and do not fabricate local graph IDs.
+
+| Semantic node | Function | Exact storage |
+|---|---|---|
+| O37 | F2 | `register:0x8:8` |
+| O38 | F1 | `register:0x8:8` |
+| O39 | F3 | `register:0x8:8` |
 ```mermaid
 flowchart LR
   O4["F0 / V1"]
@@ -347,6 +379,9 @@ flowchart LR
   O26["F2 / V1"]
   O27["F2 / V2"]
   O29["F2 / V4"]
+  O37["F2 / implicit input register:0x8:8"]
+  O38["F1 / implicit input register:0x8:8"]
+  O39["F3 / implicit input register:0x8:8"]
   O7 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O4
   O15 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O13| O16
   O26 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O24| O27
@@ -361,30 +396,39 @@ flowchart LR
   O16 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O13| O17
   O26 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O23| O27
   O29 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O23| O27
-  O6 -.->|call return / call return transfer / 0..64 to 0..64 / c3 / boundary O11| O15
-  O6 -.->|exact bits / call return transfer / 0..64 to 0..64 / c3 / boundary O11| O15
-  O6 -.->|call return / call return transfer / 0..64 to 0..64 / c4 / boundary O22| O26
-  O6 -.->|exact bits / call return transfer / 0..64 to 0..64 / c4 / boundary O22| O26
+  O38 -.->|call argument / call argument transfer / 0..64 to 0..64 / c3 / boundary O11| O37
+  O38 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c3 / boundary O11| O37
+  O6 -.->|call return / call return transfer / 0..64 to 0..64 / c4 / boundary O11| O15
+  O6 -.->|exact bits / call return transfer / 0..64 to 0..64 / c4 / boundary O11| O15
+  O37 -.->|call argument / call argument transfer / 0..64 to 0..64 / c5 / boundary O22| O39
+  O37 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c5 / boundary O22| O39
+  O6 -.->|call return / call return transfer / 0..64 to 0..64 / c6 / boundary O22| O26
+  O6 -.->|exact bits / call return transfer / 0..64 to 0..64 / c6 / boundary O22| O26
+  O39 -.->|call argument / call argument transfer / 0..64 to 0..64 / c7 / boundary O33| O7
+  O39 -.->|exact bits / call argument transfer / 0..64 to 0..64 / c7 / boundary O33| O7
   O7 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O2| O6
-  O6 -.->|same object / call return transfer / 0..64 to 0..64 / c3 / boundary O11| O15
-  O6 -.->|same object / call return transfer / 0..64 to 0..64 / c4 / boundary O22| O26
+  O38 -.->|same object / call argument transfer / 0..64 to 0..64 / c3 / boundary O11| O37
+  O6 -.->|same object / call return transfer / 0..64 to 0..64 / c4 / boundary O11| O15
+  O37 -.->|same object / call argument transfer / 0..64 to 0..64 / c5 / boundary O22| O39
+  O6 -.->|same object / call return transfer / 0..64 to 0..64 / c6 / boundary O22| O26
+  O39 -.->|same object / call argument transfer / 0..64 to 0..64 / c7 / boundary O33| O7
   O7 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O4
   O15 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O13| O16
   O26 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O24| O27
   O7 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O0| O4
   O7 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O0| O4
+  O7 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c6 / boundary O0| O4
   O15 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O12| O16
-  O15 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O12| O16
+  O15 -.->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O12| O16
   O26 -->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O23| O27
-  O26 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O23| O27
+  O26 -.->|address expression / delta +24 bytes / address calculation / unspecified to unspecified / c6 / boundary O23| O27
   O7 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
-  O7 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c3 / boundary O0| O4
   O7 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c4 / boundary O0| O4
+  O7 -.->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c6 / boundary O0| O4
   O15 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c1 / boundary O12| O16
-  O15 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c3 / boundary O12| O16
+  O15 -.->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c4 / boundary O12| O16
   O26 -->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c2 / boundary O23| O27
-  O26 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c4 / boundary O23| O27
+  O26 -.->|subobject / delta +24 bytes / address calculation / unspecified to unspecified / c6 / boundary O23| O27
 ```
 
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
@@ -403,30 +447,39 @@ flowchart LR
 | computed dependency | memory load | O16 | unspecified | O17 | unspecified | - | `true` | may | 13 |
 | computed dependency | address calculation | O26 | unspecified | O27 | unspecified | - | `true` | may | 23 |
 | computed dependency | address calculation | O29 | unspecified | O27 | unspecified | - | `true` | may | 23 |
-| call return | call return transfer | O6 | [0,64) | O15 | [0,64) | 3 | `(target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 11 |
-| exact bits | call return transfer | O6 | [0,64) | O15 | [0,64) | 3 | `(target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 11 |
-| call return | call return transfer | O6 | [0,64) | O26 | [0,64) | 4 | `(target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))` | may | 22 |
-| exact bits | call return transfer | O6 | [0,64) | O26 | [0,64) | 4 | `(target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))` | may | 22 |
+| call argument | call argument transfer | O38 | [0,64) | O37 | [0,64) | 3 | `true` | may | 11 |
+| exact bits | call argument transfer | O38 | [0,64) | O37 | [0,64) | 3 | `true` | may | 11 |
+| call return | call return transfer | O6 | [0,64) | O15 | [0,64) | 4 | `(target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 11 |
+| exact bits | call return transfer | O6 | [0,64) | O15 | [0,64) | 4 | `(target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 11 |
+| call argument | call argument transfer | O37 | [0,64) | O39 | [0,64) | 5 | `true` | may | 22 |
+| exact bits | call argument transfer | O37 | [0,64) | O39 | [0,64) | 5 | `true` | may | 22 |
+| call return | call return transfer | O6 | [0,64) | O26 | [0,64) | 6 | `(target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))` | may | 22 |
+| exact bits | call return transfer | O6 | [0,64) | O26 | [0,64) | 6 | `(target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))` | may | 22 |
+| call argument | call argument transfer | O39 | [0,64) | O7 | [0,64) | 7 | `true` | may | 33 |
+| exact bits | call argument transfer | O39 | [0,64) | O7 | [0,64) | 7 | `true` | may | 33 |
 | same object | exact identity | O7 | [0,64) | O6 | [0,64) | - | `true` | must | 2 |
-| same object | call return transfer | O6 | [0,64) | O15 | [0,64) | 3 | `(target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 11 |
-| same object | call return transfer | O6 | [0,64) | O26 | [0,64) | 4 | `(target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))` | may | 22 |
+| same object | call argument transfer | O38 | [0,64) | O37 | [0,64) | 3 | `true` | may | 11 |
+| same object | call return transfer | O6 | [0,64) | O15 | [0,64) | 4 | `(target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 11 |
+| same object | call argument transfer | O37 | [0,64) | O39 | [0,64) | 5 | `true` | may | 22 |
+| same object | call return transfer | O6 | [0,64) | O26 | [0,64) | 6 | `(target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))` | may | 22 |
+| same object | call argument transfer | O39 | [0,64) | O7 | [0,64) | 7 | `true` | may | 33 |
 | subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 1 |
 | subobject / delta +8 bytes | address calculation | O15 | unspecified | O16 | unspecified | 1 | `true` | must | 13 |
 | subobject / delta +24 bytes | address calculation | O26 | unspecified | O27 | unspecified | 2 | `true` | must | 24 |
 | address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 3 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 0 |
-| address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 4 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 0 |
+| address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 4 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 0 |
+| address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 6 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 0 |
 | address expression / delta +8 bytes | address calculation | O15 | unspecified | O16 | unspecified | 1 | `true` | must | 12 |
-| address expression / delta +8 bytes | address calculation | O15 | unspecified | O16 | unspecified | 3 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 12 |
+| address expression / delta +8 bytes | address calculation | O15 | unspecified | O16 | unspecified | 4 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 12 |
 | address expression / delta +24 bytes | address calculation | O26 | unspecified | O27 | unspecified | 2 | `true` | must | 23 |
-| address expression / delta +24 bytes | address calculation | O26 | unspecified | O27 | unspecified | 4 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 23 |
+| address expression / delta +24 bytes | address calculation | O26 | unspecified | O27 | unspecified | 6 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 23 |
 | subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 3 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 0 |
-| subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 4 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 0 |
+| subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 4 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 0 |
+| subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 6 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 0 |
 | subobject / delta +8 bytes | address calculation | O15 | unspecified | O16 | unspecified | 1 | `true` | must | 12 |
-| subobject / delta +8 bytes | address calculation | O15 | unspecified | O16 | unspecified | 3 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 12 |
+| subobject / delta +8 bytes | address calculation | O15 | unspecified | O16 | unspecified | 4 | `callsite(psm-function-sha256-v1-64b2aa7cd68fb6ec75333edc64e0945ee862c34559cf6ea2edbffffb22fb790f,op=1) && ((target(fx_relay_top@ram:8720640) && (target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152))))` | may | 12 |
 | subobject / delta +24 bytes | address calculation | O26 | unspecified | O27 | unspecified | 2 | `true` | must | 23 |
-| subobject / delta +24 bytes | address calculation | O26 | unspecified | O27 | unspecified | 4 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 23 |
+| subobject / delta +24 bytes | address calculation | O26 | unspecified | O27 | unspecified | 6 | `callsite(psm-function-sha256-v1-b650373be81344a34c162a08c7744681784eef61f7e3cd719f93e9841251a3ac,op=1) && ((target(fx_relay_middle@ram:8720896) && target(fx_relay_leaf@ram:8721152)))` | may | 23 |
 
 ## Independent machine oracle
 

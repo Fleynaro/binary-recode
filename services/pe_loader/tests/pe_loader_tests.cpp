@@ -804,6 +804,41 @@ TEST(PeLoaderSynthetic, ParsesPe32AndVirtualTail) {
     EXPECT_FALSE(gap.has_value());
 }
 
+/// Confirms HIGHADJ consumes and preserves its signed adjustment word instead of decoding it as a second fixup.
+TEST(PeLoaderSynthetic, ParsesHighadjPairAsOneRelocation) {
+    auto bytes = make_extended_pe(false);
+    set_directory(bytes, false, 5, 0x1100, 12);
+    const auto block = section_raw_offset(0x1100);
+    put_u32(bytes, block, 0x1000);
+    put_u32(bytes, block + 4, 12);
+    put_u16(bytes, block + 8, 0x4010); // HIGHADJ targeting RVA 0x1010.
+    put_u16(bytes, block + 10, 0xff80); // Signed paired adjustment -128.
+
+    const auto result = pe::PeLoader::load(bytes);
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->relocations().size(), 1U);
+    ASSERT_EQ(result->relocations()[0].entries.size(), 1U);
+    const auto& entry = result->relocations()[0].entries[0];
+    EXPECT_EQ(entry.type, 4U);
+    EXPECT_EQ(entry.target_rva, 0x1010U);
+    ASSERT_TRUE(entry.highadj_addend.has_value());
+    EXPECT_EQ(*entry.highadj_addend, -128);
+}
+
+/// Rejects a HIGHADJ type word whose required signed adjustment word is absent from its block.
+TEST(PeLoaderSynthetic, RejectsHighadjWithoutPairedAdjustmentWord) {
+    auto bytes = make_extended_pe(false);
+    set_directory(bytes, false, 5, 0x1100, 10);
+    const auto block = section_raw_offset(0x1100);
+    put_u32(bytes, block, 0x1000);
+    put_u32(bytes, block + 4, 10);
+    put_u16(bytes, block + 8, 0x4010);
+
+    const auto result = pe::PeLoader::load(bytes);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, pe::ParseErrorCode::invalid_relocation);
+}
+
 /// Verifies Ghidra-compatible truncation of a declared raw section tail with zero-filled mapping.
 TEST(PeLoaderSynthetic, TruncatesRawSectionAtEof) {
     auto bytes = make_minimal_pe(true);

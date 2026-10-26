@@ -9,7 +9,9 @@ target_sources(class_recovery_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests
         FILES
             class_recovery_tests.cppm
+            class_recovery_identity_collision_tests.cppm
             class_recovery_fixture_oracle.cppm
+            class_recovery_service_call_test_helpers.cppm
             class_recovery_mega_integration_tests.cppm
             class_recovery_packed_integration_tests.cppm
             class_recovery_abi_integration_tests.cppm
@@ -29,6 +31,8 @@ target_sources(class_recovery_tests
             class_recovery_dependency_resume_tests.cppm
             class_recovery_packed_demand_integration_tests.cppm
             class_recovery_snapshot_codec_tests.cppm
+            class_recovery_compact_snapshot_tests.cppm
+            class_recovery_snapshot_input_validation_tests.cppm
             class_recovery_snapshot_store_tests.cppm
             ../../global_dfg/tests/global_dfg_test_support.cppm
             ../../global_dfg/tests/global_dfg_report_generator.cppm
@@ -41,6 +45,7 @@ target_link_libraries(class_recovery_tests PRIVATE
     ReCode::TestReportSnapshots
     GTest::gtest_main
 )
+target_link_libraries(class_recovery_tests PRIVATE Psapi)
 target_compile_features(class_recovery_tests PRIVATE cxx_std_23)
 if(MSVC)
     # This aggregate module test translation unit exceeds the COFF section limit under current MSVC without bigobj.
@@ -54,6 +59,35 @@ target_compile_definitions(class_recovery_tests PRIVATE
 )
 add_test(NAME class_recovery_tests COMMAND class_recovery_tests)
 set_tests_properties(class_recovery_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+)
+
+# Keep the real-loader identity integration independent of the large aggregate PSM test translation unit.
+add_executable(class_recovery_loader_identity_tests)
+target_sources(class_recovery_loader_identity_tests
+    PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests
+        FILES
+            class_recovery_loader_identity_integration_tests.cppm
+            ../../global_dfg/tests/global_dfg_test_support.cppm
+)
+target_link_libraries(class_recovery_loader_identity_tests PRIVATE
+    ReCode::ClassRecovery
+    ReCode::GlobalDfg
+    ReCode::Core
+    ReCode::RuntimeTelemetry
+    ReCode::PeLoaderService
+    GTest::gtest_main
+)
+target_compile_features(class_recovery_loader_identity_tests PRIVATE cxx_std_23)
+target_compile_definitions(class_recovery_loader_identity_tests PRIVATE
+    PE_LOADER_TEST_FIXTURE="${CMAKE_SOURCE_DIR}/services/pe_loader/tests/data/test.exe"
+)
+add_test(NAME class_recovery_loader_identity_tests COMMAND class_recovery_loader_identity_tests)
+set_tests_properties(class_recovery_loader_identity_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
 )
 

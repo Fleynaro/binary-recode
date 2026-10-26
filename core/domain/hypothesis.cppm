@@ -209,6 +209,65 @@ struct HypothesisCandidatePage final {
 /// @return Exactly 64 lowercase hexadecimal characters; throws only if OpenSSL cannot provide SHA-256.
 [[nodiscard]] std::string hypothesis_digest_hex(std::span<const std::uint8_t> bytes);
 
+/// Incrementally computes SHA-256 for durable artifacts that are emitted or read in bounded chunks.
+/// The builder keeps only OpenSSL digest state, so callers can hash large snapshots without loading them into RAM.
+class HypothesisDigestBuilder final {
+public:
+    /// Creates an empty SHA-256 state for one artifact.
+    /// @post The builder accepts byte chunks until finish() is called.
+    /// @errors Throws std::runtime_error only when OpenSSL cannot initialize SHA-256 state.
+    HypothesisDigestBuilder();
+
+    /// Releases the digest state owned by this builder.
+    /// @post Any unfinalized digest is discarded without producing an identity.
+    ~HypothesisDigestBuilder() = default;
+
+    /// Transfers the unfinished digest state without copying its accumulated input.
+    /// @param other Builder whose state becomes owned by this instance.
+    /// @post The moved-from builder is empty and cannot accept or finalize input.
+    HypothesisDigestBuilder(HypothesisDigestBuilder&& other) noexcept;
+
+    /// Discards this builder's prior state and takes ownership of another digest state.
+    /// @param other Builder whose state becomes owned by this instance.
+    /// @return This builder for normal move-assignment chaining.
+    /// @post The moved-from builder is empty and cannot accept or finalize input.
+    HypothesisDigestBuilder& operator=(HypothesisDigestBuilder&& other) noexcept;
+
+    /// Prevents accidental copies of an incremental digest context.
+    HypothesisDigestBuilder(const HypothesisDigestBuilder&) = delete;
+
+    /// Prevents accidental copies of an incremental digest context.
+    HypothesisDigestBuilder& operator=(const HypothesisDigestBuilder&) = delete;
+
+    /// Adds one text or binary chunk without interpreting or normalizing its contents.
+    /// @param bytes Exact bytes in their canonical persisted order.
+    /// @errors Throws std::logic_error after finalization or on a moved-from builder; throws std::runtime_error if
+    ///         OpenSSL rejects the chunk.
+    void update(std::string_view bytes);
+
+    /// Adds one binary chunk without copying it into a temporary text buffer.
+    /// @param bytes Exact immutable bytes to append to the digest input.
+    /// @errors Throws std::logic_error after finalization or on a moved-from builder; throws std::runtime_error if
+    ///         OpenSSL rejects the chunk.
+    void update(std::span<const std::uint8_t> bytes);
+
+    /// Finalizes this byte sequence as the canonical lowercase SHA-256 representation.
+    /// @return Exactly 64 lowercase hexadecimal characters matching hypothesis_digest_hex for concatenated chunks.
+    /// @errors Throws std::logic_error after a prior finish() or on a moved-from builder; throws std::runtime_error
+    ///         if OpenSSL cannot finalize the digest.
+    /// @post The builder is finalized and cannot be reused for another artifact.
+    [[nodiscard]] std::string finish();
+
+private:
+    /// Hides OpenSSL ownership details from clients while keeping one digest context per builder.
+    struct State;
+
+    /// OpenSSL state; absent only after move-out.
+    std::shared_ptr<State> state_;
+    /// Prevents accidental reuse after EVP has finalized this digest context.
+    bool finalized_{};
+};
+
 /// Computes the stable 128-bit public ID from the leading 128 bits of the canonical SHA-256 digest.
 /// Stores retain the full canonical key and fail closed if two unequal keys share the truncated identifier.
 /// @param canonical_key Versioned, length-prefixed identity bytes.
@@ -303,6 +362,86 @@ void canonicalize_ids(std::vector<HypothesisId>& ids) {
 } // namespace recode::core::hypothesis_detail
 
 namespace recode::core {
+
+/// Owns the OpenSSL context backing one incremental digest without exposing EVP types through the public module.
+struct HypothesisDigestBuilder::State final {
+    /// Allocates and initializes one OpenSSL context for an independent SHA-256 stream.
+    /// @errors Throws std::runtime_error if allocation or digest initialization fails.
+    State() : context(EVP_MD_CTX_new()) {
+        if (!context || EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1) {
+            EVP_MD_CTX_free(context);
+            context = nullptr;
+            throw std::runtime_error("OpenSSL could not initialize the required SHA-256 digest");
+        }
+    }
+
+    /// Releases the OpenSSL context regardless of whether the digest was finalized.
+    ~State() { EVP_MD_CTX_free(context); }
+
+    /// OpenSSL context receiving the ordered artifact chunks.
+    EVP_MD_CTX* context{};
+};
+
+/// Creates the private EVP state and leaves the public builder ready for its first byte chunk.
+HypothesisDigestBuilder::HypothesisDigestBuilder() : state_(std::make_shared<State>()) {}
+
+/// Transfers the accumulated EVP state while permanently invalidating the source builder.
+/// @param other Builder whose digest context is moved into this object.
+HypothesisDigestBuilder::HypothesisDigestBuilder(HypothesisDigestBuilder&& other) noexcept
+    : state_(std::move(other.state_)), finalized_(std::exchange(other.finalized_, true)) {}
+
+/// Replaces any partial digest with the moved builder's exact accumulated byte sequence.
+/// @param other Builder whose context becomes owned by this instance.
+/// @return This builder after ownership transfer.
+HypothesisDigestBuilder& HypothesisDigestBuilder::operator=(HypothesisDigestBuilder&& other) noexcept {
+    if (this == &other)
+        return *this;
+    state_ = std::move(other.state_);
+    finalized_ = std::exchange(other.finalized_, true);
+    return *this;
+}
+
+/// Appends one exact string-view byte range to the current EVP digest state.
+/// @param bytes Ordered input bytes; embedded NUL characters are included in the digest.
+/// @errors Throws std::logic_error for a finalized/moved-from object and std::runtime_error on EVP failure.
+void HypothesisDigestBuilder::update(std::string_view bytes) {
+    if (!state_ || finalized_)
+        throw std::logic_error("A finalized or moved-from SHA-256 builder cannot accept bytes");
+    if (!bytes.empty() && EVP_DigestUpdate(state_->context, bytes.data(), bytes.size()) != 1)
+        throw std::runtime_error("OpenSSL could not update the required SHA-256 digest");
+}
+
+/// Appends one exact binary span to the current EVP digest state without an intermediate copy.
+/// @param bytes Ordered binary input bytes.
+/// @errors Throws std::logic_error for a finalized/moved-from object and std::runtime_error on EVP failure.
+void HypothesisDigestBuilder::update(std::span<const std::uint8_t> bytes) {
+    if (!state_ || finalized_)
+        throw std::logic_error("A finalized or moved-from SHA-256 builder cannot accept bytes");
+    if (!bytes.empty() && EVP_DigestUpdate(state_->context, bytes.data(), bytes.size()) != 1)
+        throw std::runtime_error("OpenSSL could not update the required SHA-256 digest");
+}
+
+/// Finalizes the accumulated bytes and renders the standard 32-byte SHA-256 value as lowercase hexadecimal.
+/// @return Exactly 64 lowercase hexadecimal characters.
+/// @errors Throws std::logic_error for a finalized/moved-from object and std::runtime_error on EVP failure.
+std::string HypothesisDigestBuilder::finish() {
+    if (!state_ || finalized_)
+        throw std::logic_error("A finalized or moved-from SHA-256 builder cannot be finalized");
+    finalized_ = true;
+    std::array<unsigned char, 32> digest{};
+    unsigned int digest_size{};
+    if (EVP_DigestFinal_ex(state_->context, digest.data(), &digest_size) != 1 || digest_size != digest.size())
+        throw std::runtime_error("OpenSSL could not finalize the required SHA-256 digest");
+
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string result;
+    result.reserve(digest.size() * 2U);
+    for (const auto byte : digest) {
+        result.push_back(digits[byte >> 4U]);
+        result.push_back(digits[byte & 0x0fU]);
+    }
+    return result;
+}
 
 std::string canonical_hypothesis_key(const HypothesisIdentity& identity) {
     std::string result;
