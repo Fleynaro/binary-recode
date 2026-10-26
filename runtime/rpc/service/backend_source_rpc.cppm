@@ -1353,8 +1353,38 @@ public:
                 *page, EnumerationKind::data_type_files, 0U, 1U);
             !valid)
             throw RpcError{-32001, "Invalid type-file inventory: " + valid.error().message};
-        if (page->total_count <= synchronous_type_file_limit)
-            return source_tree(true);
+        if (page->total_count <= synchronous_type_file_limit) {
+            auto functions = query->project_model_enumeration_page({EnumerationKind::functions}, 0U, 1U);
+            if (!functions) {
+                if (functions.error().code == core::DiagnosticCode::unsupported ||
+                    functions.error().code == core::DiagnosticCode::resource_unavailable) {
+                    if (!source::should_defer_workspace_function_inventory(context_.query_state.functions.size()))
+                        return source_tree(true);
+                    functions = std::unexpected(functions.error());
+                } else {
+                    throw RpcError{-32001, "Unable to inspect function inventory: " + functions.error().message};
+                }
+            } else if (const auto valid = core::contracts::validate_project_model_enumeration_page(
+                           *functions, EnumerationKind::functions, 0U, 1U);
+                       !valid) {
+                throw RpcError{-32001, "Invalid function inventory: " + valid.error().message};
+            } else if (!source::should_defer_workspace_function_inventory(functions->total_count)) {
+                return source_tree(true);
+            }
+
+            telemetry::Span function_inventory_span{"source.workspace_tree.defer_function_inventory",
+                                                    telemetry::current_operation_id(),
+                                                    telemetry::SpanKind::internal, "source"};
+            function_inventory_span.attribute("recode.source.workspace_tree.function_row_count",
+                                              static_cast<std::int64_t>(functions ? functions->total_count
+                                                                                  : context_.query_state.functions.size()));
+            function_inventory_span.attribute("recode.source.workspace_tree.function_inventory_sync_limit",
+                                              static_cast<std::int64_t>(
+                                                  source::synchronous_workspace_function_inventory_limit));
+            auto tree = source_tree(true, false, true);
+            function_inventory_span.result("function_inventory_omitted");
+            return tree;
+        }
 
         telemetry::Span span{"source.workspace_tree.defer_large_project", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "source"};
@@ -1734,7 +1764,8 @@ public:
         }
 
         const bool defer_function_materialization =
-            !function_generation_allowed || pending_function_count != 0U || context_.source_state.generation_pending ||
+            omit_function_inventory || !function_generation_allowed || pending_function_count != 0U ||
+            context_.source_state.generation_pending ||
             (context_.source_state.generation_worker_running && !generation_finalizer) ||
             !context_.source_state.generation_errors.empty();
         const auto generation_state =

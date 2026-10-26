@@ -32,6 +32,15 @@ TEST(SourceTreeGenerationPolicy, DefaultsToOnDemandGeneration) {
     EXPECT_TRUE(source::should_generate_all_functions(1U, true, configuration.automatic_full_generation_limit));
 }
 
+/// Keeps workspace initialization payload size bounded independently of the auto-decompilation policy.
+TEST(SourceTreeGenerationPolicy, DefersLargeWorkspaceFunctionInventories) {
+    EXPECT_FALSE(source::should_defer_workspace_function_inventory(0U));
+    EXPECT_FALSE(source::should_defer_workspace_function_inventory(
+        source::synchronous_workspace_function_inventory_limit));
+    EXPECT_TRUE(source::should_defer_workspace_function_inventory(
+        source::synchronous_workspace_function_inventory_limit + 1U));
+}
+
 /// Ensures only snapshots with durable code ranges enter decompilation progress; empty imported API declarations
 /// remain part of the workspace/search inventory but cannot produce source artifacts.
 TEST(SourceTreeGenerationPolicy, ExcludesFunctionsWithoutSavedBodiesFromSourceGeneration) {

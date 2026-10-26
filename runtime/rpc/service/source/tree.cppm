@@ -218,6 +218,16 @@ struct FunctionGenerationConfiguration final {
     return generate_all || function_count <= automatic_limit;
 }
 
+/// Caps the generated-function file inventory returned synchronously by workspace initialization.
+inline constexpr std::size_t synchronous_workspace_function_inventory_limit{4'096U};
+
+/// Checks whether workspace initialization should omit its project-wide generated-function file inventory.
+/// @param function_count Total canonical function rows in the active project.
+/// @return True when constructing a JSON row for every function would exceed the synchronous cap.
+[[nodiscard]] constexpr bool should_defer_workspace_function_inventory(std::size_t function_count) noexcept {
+    return function_count > synchronous_workspace_function_inventory_limit;
+}
+
 /// Identifies function snapshots with saved machine-code coverage that can produce generated source artifacts.
 /// @param function Imported or analyzed function snapshot whose durable body ranges determine decompilability.
 /// @return True when the function has a nonempty persisted body; declarations and external API records remain in
