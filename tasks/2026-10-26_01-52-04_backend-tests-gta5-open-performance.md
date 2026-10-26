@@ -206,4 +206,452 @@ Run the complete backend test suite in the main checkout. Fix failing tests and 
 - GTA5 opening and interactive latency are not optimized yet. `BackendService::refresh_model()` still materializes all 6.38M instruction snapshots and the global mixed-row position model. Existing SQL candidate/address pages are groundwork and are not connected to the primary `listing/range` path; no speedup is claimed.
 - The existing `C:\RE\projects\gta5-open-perf` dataset is available for the next live run (projection 7,412,449,280 bytes after project open; event log 592,252,470 bytes; total runtime tree about 12.2 GB). The latest backend was stopped after reaching about 5.99 GB private memory. Do not create another full project copy. The measured `project.open` was 9.18s, but `workspace/initialize` did not return in the observation window; no claim of a successful usable open or listing is made. Global search, listing requests, and mutation latency on the current revision remain unmeasured.
 - The command `node tools/launch-real-extension.mjs --help` accidentally started a fixture Extension Development Host because the script does not implement help. Its task-created process tree was stopped. Automatic review blocked recursive removal of the two temporary folders outside the workspace root, totaling about 92 MB; they remain at `C:\Users\Fleynaro\AppData\Local\Temp\re-real-ready-CSsjWG` and `C:\Users\Fleynaro\AppData\Local\Temp\recode-real-vscode-YAYhWF`. No user data was deleted.
+- 12:42-12:50 UTC - Rechecked the current main checkout and traced the primary UI path end-to-end. `listing/info`, `listing/range`, `listing/resolvePosition`, `listing/edges`, and runtime listing overlays still use the global positional snapshot; the WebView aligns/caches requests by `startPosition` and requires `entryCount`. The bounded `listing/candidatePage` and `listing/candidateRange` RPCs use `IProjectQuery::listing_page/listing_range_page`, which jump to the required scope and decode bounded chunk groups, but the normal listing does not call them. `listing_page(offset, limit)` can skip scope groups from their indexed counts and decode only the requested chunk group. By contrast, `listing_range_page` calculates an exact total by visiting all scope groups in the requested address interval, so it is not safe to substitute for broad viewport ranges without changing its count/cursor contract. The full walk exists to construct legacy global positions and their function-owner map; SQLite already indexes function entries, symbols, ranges, and chunk scopes, while chunk instruction payloads remain in object files rather than the ordinary `instructions` entity table. This confirms the user's proposed SQL/chunk-on-demand design is feasible, but removing only the instruction vector would leave the current listing and other snapshot-backed RPC consumers inconsistent. The complete primary path must move to bounded query results and a navigation contract that does not require opening to calculate a project-wide positional map. The user explicitly requested that no full backend suite be run during this optimization phase; only focused checks are permitted. No implementation edits were made in this interval. Two source-reading commands used paths from the other checkout and failed immediately (each under one second); corrected paths were used for the successful inspections.
 - Next required work: replace the primary global-position RAM materialization with SQLite-backed sparse rank/address navigation and bounded mixed-row pages while preserving instruction, function-header, data, segment, and padding semantics; test on `test_analyzers_integration.exe`; then open the existing GTA5 project and use RPC plus Grafana to verify correctness and timings. The <10-second open and <3-second ordinary RPC goals remain unmet.
+
+## Continuation Update - 2026-10-26 14:14 UTC
+
+### Execution Timeline
+
+- 14:03-14:07 UTC - Verified the working tree and the last contract patch. The primary GTA5 bottleneck is still `BackendService::refresh_model()`: it materializes all chunk-backed instructions before building listing rows and function-owner arrays. The address cursors added earlier are not yet connected to the WebView.
+- 14:07-14:10 UTC - Added a bounded, set-oriented function-owner lookup contract and SQLite implementation. One statement resolves the canonical containing function for each of up to 300 requested addresses, then hydrates the selected full-snapshot events in one event-store batch. The 512-address public cap is split into 300-address SQL batches to stay below SQLite's older 999-bind-variable limit.
+- First focused runtime build failed after about 56 seconds. The compiler found two implementation issues: adding row-sequence metadata shifted cursor-page aggregate initializers, and the in-memory function-candidate fallback treated a `Result<vector<...>>` as a vector. Both were corrected.
+- Focused runtime rerun completed in about 62 seconds including incremental build work. The selected GoogleTest cases passed; CTest reported 1/1 selected executable passed in 1.69 seconds.
+- No full backend suite, GTA5 open, or frontend build/test was run in this continuation.
+
+### Implementation Details
+
+- Extended `IProjectQuery` with `function_candidates_containing_batch`, retaining original input ordinals and returning only the canonical earliest-entry owner per input address.
+- Implemented the SQLite query in [`runtime/storage/sqlite_entity_query.cppm`](../runtime/storage/sqlite_entity_query.cppm). It uses `function_current_by_range_address` for exact body-range candidates and `function_current_by_entry` for the stable earliest-entry owner choice; no SQL is issued per displayed instruction.
+- Added the projection decoder and a small in-memory fallback in [`runtime/projections/software_model_projection.cppm`](../runtime/projections/software_model_projection.cppm). Direct instruction cursor pages now retain authoritative event sequences, matching the candidate-vs-event last-writer resolution needed by a future mixed stream.
+- Added focused assertions for overlapping and discontiguous function bodies, a gap with no owner, and `EXPLAIN QUERY PLAN` index selection in [`runtime/tests/event_projection_runtime_tests.cppm`](../runtime/tests/event_projection_runtime_tests.cppm).
+- Documented the bounded batch, indexes, and SQLite parameter chunking in [`runtime/storage/EVENTS_AND_SQLITE_PROJECTION.md`](../runtime/storage/EVENTS_AND_SQLITE_PROJECTION.md).
+
+### Problems and Resolutions
+
+- The first incremental build exposed stale aggregate initializers after adding `row_sequences` and a missing unwrap in the in-memory fallback. The direct SQLite provider and most dependent modules compiled; the focused rerun compiled the corrected projection and test modules successfully.
+- This change is a required primitive for page-level function ownership, but it does not change the large-project open path yet. The exact-count, absolute-position Listing UI still prevents replacing `refresh_model()` with on-demand reads without a cursor-backed mixed-row contract and frontend adaptation.
+
+### Validation
+
+- Failed once: `build.bat runtime --test --gtest_filter=RuntimeInfrastructureTest.SqliteEntityPagesStayPinnedAndHydrateTypedProjectRows:RuntimeInfrastructureTest.SqliteProjectionProvidesAddressOrderedEntityIndexes` - build failed at `software_model_projection.cppm`; elapsed about 56 seconds. This was a code compilation failure, not an environment failure.
+- Passed on focused rerun: same command and filter. Runtime build completed; CTest ran the single selected runtime test executable, 1/1 passed, CTest total 1.69 seconds; wall time about 62 seconds.
+- Passed: `git diff --check` before the documentation update; only pre-existing LF-to-CRLF warnings were printed. Re-run is still needed after the final documentation/report edit.
+- Not run: complete backend suite, frontend tests, GTA5 RPC validation. Full backend testing remains intentionally deferred per the user's latest instruction.
+
+### Performance and Process Reflection
+
+- Elapsed continuation time at this update is about 11 minutes. Approximately 4 minutes went to code-path and SQL/index inspection, 3 minutes to implementation and focused test updates, about 2 minutes to build/test waiting, and the remainder to review and reporting.
+- The first validation ran once and failed at compile time in about 56 seconds. The focused correction rerun ran once and passed in about 62 seconds; the selected test executable took 1.69 seconds. No full test suite was run.
+- The focused build still recompiled 78 Ninja steps after the shared project-query contract changed; the corrected rerun compiled 16 remaining steps. Public C++ module interfaces have a substantial rebuild cost, so the mixed-listing contract should be designed in one batch before further public-interface edits.
+- No retry was spent on an external service, no temporary project was created, and no parallel agent or worktree conflict occurred. A similar iteration would be faster if the cursor-page contract had included event sequence metadata before its first compile.
+
+### Final Outcome
+
+- Completed a tested bounded function-owner batch query and verified its SQLite indexes on the standard runtime fixture.
+- Still incomplete: the main goal to eliminate project-wide instruction hydration, owner maps, and listing-position materialization on GTA5 open. No opening-speed or RAM improvement is claimed from this change alone.
+- Next: implement the cursor-backed mixed listing page (instruction candidates/direct instruction events, function headers, canonical symbols, segments, and lazy padding), adapt the WebView to append cursor pages without requiring a project-wide `entryCount`, and only then switch large SQLite projects away from the eager `refresh_model()` path. Validate with focused fixture tests, then a measured live GTA5 open and bounded listing requests. Do not run the full backend suite until the user asks.
+
+## Continuation Update — 2026-10-26 13:10 UTC
+
+- Reconfirmed the open-path root cause: `open_descriptor()` calls `refresh_model()`, and the current implementation clears/reloads complete function, instruction, and symbol snapshots before sorting and constructing global listing rows. This remains the primary blocker; the current cursor-page work does not yet replace that path.
+- Added the bounded keyset candidate-page contract, SQLite implementation, projection delegation, `listing/cursorPage` RPC, API reference, and focused runtime/RPC coverage. The page uses an inclusive address anchor or exclusive full candidate cursor and returns at most 512 instruction candidates without computing a project-wide count. It is groundwork only; it does not yet represent the mixed logical Listing stream or connect to the WebView.
+- Validation: `build.bat runtime --test --gtest_filter=RuntimeInfrastructureTest.ListingChunkPublicationReplacesScopesIdempotentlyAndReplays` passed (CTest 0.99s; command wall 3.90s). `git diff --check` passed. The focused RPC command `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges` was started at 13:10 UTC and was still building at the 30-second command limit; its result is pending. No full backend tests were run, per user instruction.
+- No GTA5 runtime validation has been done on this continuation. The <10-second usable open and bounded mixed listing goals remain unmet; no optimization claim is made. Next steps are to complete the focused RPC test and replace global listing-row materialization with a bounded mixed-row query/navigation contract, then validate against the integration fixture and the existing GTA5 project without copying it.
+- Workflow reflection: implementation review and call-graph tracing took about 12 minutes; the focused runtime rebuild was effectively cached. The focused RPC build exceeded the 30-second Windows command wait cap and is continuing in its command session. No full suite, retry, or agent/worktree operation occurred.
+
+## Validation Update — 2026-10-26 13:24 UTC
+
+- The first focused RPC build completed after roughly 4.5 minutes of wall time, rebuilding 259 targets because `IProjectQuery` is widely imported. CMake printed non-fatal BMI location disagreement diagnostics during test dyndep generation; compilation and linking continued. CTest ran three registered executables (two patch SDK fixtures plus the RPC executable), but only one GoogleTest case matched the filter. `BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges` failed in 9.21s because the new assertion incorrectly expected keyset pagination to skip alternative decodes sharing an address. The observed same-address continuation is required behavior.
+- Corrected the test to assert the same address and a distinct candidate identity. The focused rerun needed about one minute of incremental rebuild, again printed the non-fatal BMI diagnostics, and passed all 3 selected CTest entries; the RPC executable ran the single requested GoogleTest case in 6.71s. `RuntimeInfrastructureTest.ListingChunkPublicationReplacesScopesIdempotentlyAndReplays` remains green from the focused runtime run (0.96s).
+- The production cursor implementation now compiles and its sequential, anchored, reverse, and same-address alternative behavior has focused coverage. It still serves candidate instructions only. No full backend suite or GTA5 runtime launch was done in this continuation. `refresh_model()` and the legacy positional mixed Listing are unchanged, so the large-project open bottleneck remains.
+- Process reflection: the interface change caused one roughly 4.5-minute broad C++ module rebuild and one roughly one-minute incremental rebuild; this is a material feedback cost. Avoid additional public `IProjectQuery` changes until a complete bounded Listing design is ready and batched. The initial RPC failure required only a test expectation correction, not a production fix.
+
+### Final check
+
+- `git diff --check` passed after the focused rerun. The frontend checkout is clean; the temporary TypeScript API declaration was removed because the cursor endpoint is not connected to the WebView yet. No frontend test or launch was needed.
+
+## Continuation Update - 2026-10-26 13:37 UTC
+
+### Execution Timeline
+
+- 13:37-13:42 UTC - Rechecked the primary `refresh_model()` implementation, the SQL address indexes, the Listing RPC, and the WebView's absolute-position virtualizer. Confirmed that the project-model range API still executes a `COUNT(*)` and uses `OFFSET`, so it is not suitable as a repeated large-project continuation API.
+- 13:42 UTC onward - Added a generic address-keyset query contract for direct instructions, function entries, and symbols. SQLite selects at most 513 index rows per request: up to 512 returned rows and one row used only to determine `has_more`. No whole-tail count or offset is performed.
+- Focused runtime validation passed twice. The first build compiled 78 steps and took about 104 seconds; the selected tests took 0.99 seconds. The second run, after extending coverage for same-address symbol aliases, took 26.31 seconds wall time and the selected tests took 0.81 seconds.
+- Focused RPC validation passed. The public `IProjectQuery` contract change caused a broad dependency rebuild of about 305 steps and took about 6 minutes wall time; CTest ran only the selected Listing integration case plus its two required patch SDK executables, and all three registered entries passed in 13.26 seconds.
+- No full backend suite, GTA5 project open, or frontend launch was run in this continuation, following the user's instruction to keep testing focused while optimizing.
+
+### Implementation Details
+
+- Added `ProjectModelAddressCursorPageRequest` and `ProjectModelAddressCursorPage` in [`core/contracts/project_query.cppm`](../core/contracts/project_query.cppm). The generic contract supports inclusive starts and exclusive `(address, entity_id)` cursors and validates row order, page limits, and cursor identity.
+- Added indexed keyset SQL in [`runtime/storage/sqlite_entity_query.cppm`](../runtime/storage/sqlite_entity_query.cppm). Functions and direct instructions continue through their project/space/address indexes; symbols use `symbols_by_address` and hydrate only selected event rows. The query returns no project-wide total.
+- Added the pinned-snapshot projection implementation in [`runtime/projections/software_model_projection.cppm`](../runtime/projections/software_model_projection.cppm), including a legacy in-memory fallback for providers without SQLite.
+- Added same-address continuation and query-plan assertions in [`runtime/tests/event_projection_runtime_tests.cppm`](../runtime/tests/event_projection_runtime_tests.cppm). The tests confirm that function and symbol aliases at one address are returned in stable identity order and that `EXPLAIN QUERY PLAN` selects the expected indexes.
+- Documented the cursor's bounded read shape in [`runtime/storage/EVENTS_AND_SQLITE_PROJECTION.md`](../runtime/storage/EVENTS_AND_SQLITE_PROJECTION.md).
+
+### Problems and Resolutions
+
+- The first documentation patch did not match the paragraph's exact wording and was rejected immediately; I reopened the exact section and applied the text at the correct location. No source changes were lost.
+- A public core query-contract change rebuilds a large C++ module graph even when only runtime/RPC tests are selected. Runtime feedback was short, but the RPC compile took about six minutes. Related address-cursor APIs should be batched before the next public interface edit.
+
+### Validation
+
+- Passed: `build.bat runtime --test --gtest_filter=RuntimeInfrastructureTest.SqliteProjectionProvidesAddressOrderedEntityIndexes:RuntimeInfrastructureTest.SqliteEntityPagesStayPinnedAndHydrateTypedProjectRows` - run twice; both focused runs passed. The last selected runtime cases took 0.81 seconds.
+- Passed: `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges` - one selected RPC GoogleTest plus two required patch SDK CTest entries; 3/3 registered entries passed, CTest total 13.26 seconds.
+- Passed: `git diff --check` after the implementation and report updates; only Git's LF-to-CRLF warnings remain for existing working-tree files.
+- Not run: full backend tests, GTA5 end-to-end open, or frontend tests. The full suite is intentionally deferred per the user's latest instruction.
+
+### Performance and Process Reflection
+
+- Elapsed continuation wall time at this update is about 18 minutes. Roughly 5 minutes went to call-graph/query investigation and design, 4 minutes to implementation and focused test additions, and about 8 minutes to builds and waiting. The remaining time went to source review and documentation.
+- The first runtime build took about 104 seconds; its focused test execution took 0.99 seconds. The second runtime build/test took 26.31 seconds total, with 0.81 seconds in CTest. The focused RPC build/test took about 6 minutes due to public C++ module invalidation; CTest itself took 13.26 seconds. Each validation command was run once, except the focused runtime command, which was run twice after adding same-address alias coverage.
+- No tests were repeated after success, no full suite was run, and no retry was needed. One documentation patch failed due to mismatched context and cost less than one second.
+- The major workflow cost was the broad compile caused by changing a commonly imported interface. Further query work should reuse or batch this contract change instead of adding another interface layer.
+
+### Final Outcome
+
+- Completed a generic, bounded SQLite keyset query primitive for current functions, direct instruction events, and symbols, with focused correctness and query-plan coverage.
+- The primary Listing still uses the global `refresh_model()` snapshot. This cursor primitive is not yet connected to mixed Listing rows or the WebView; it does not by itself improve GTA5 open time or RAM use, and no performance gain is claimed.
+- Remaining optimization work is to compose chunk-backed canonical instructions with function headers, symbols, segments, and lazily generated padding into a bounded mixed Listing stream, then change the frontend's navigation away from requiring an exact project-wide entry count. After that, remove full `functions()`/`instructions()`/`symbols()` hydration from the interactive open path and validate on the existing GTA5 project and standard integration fixture.
+
+## Continuation Update - 2026-10-26 14:35 UTC
+
+### Execution Timeline
+
+- 14:14-14:20 UTC - Revalidated that the absolute-position WebView contract (`entryCount` plus `listing/range`) still depends on eager model hydration; the cursor APIs are not yet the UI's primary listing path.
+- 14:20-14:25 UTC - Traced the listing function-owner index. `refresh_model()` retained a second `uint32_t` per instruction after building the per-function instruction-index vectors. The SQL entity query already supports one indexed owner lookup for a bounded address batch.
+- 14:25 UTC - Changed `listing/range` to resolve owners for at most 512 visible instruction addresses in one bounded query batch. Removed the whole-project owner-ID array from `refresh_model()` and documented the query shape. Also changed the in-memory fallback to walk the function map once per page rather than once per instruction.
+- The first focused RPC validation ran once and failed on a stale trace assertion that still expected the removed RAM-index metric. Build/relink and selected CTest work took about 442 seconds wall time; Ninja rebuilt 321 steps after the common module graph was invalidated. CTest itself took 8.40 seconds. The new Listing unit test passed; only the integration test's telemetry expectation needed updating.
+- Updated the integration assertion to require the SQL owner-batch metrics and reran the same focused RPC filter. The incremental rebuild took about 30 seconds; 3/3 registered CTest entries passed in 6.28 seconds, including both selected RPC cases.
+- 14:33-14:35 UTC - Queried Tempo. The only recent `rpc.backend.refresh_model` traces are small RPC fixtures at 44.4 ms and 51.7 ms; a search for spans carrying more than one million instructions found none. `rpc-agent discover` found only a live backend in the separate `trace-analysis-service` worktree, so it was not used as GTA5 evidence.
+
+### Implementation Details
+
+- Added a bounded function-owner callback to [`runtime/rpc/service/listing.cppm`](../runtime/rpc/service/listing.cppm). Each `listing/range` page gathers distinct instruction addresses and resolves their canonical containing function in one callback, then formats rows from the returned snapshots.
+- Wired the callback in [`runtime/rpc/backend_service.cppm`](../runtime/rpc/backend_service.cppm) to `IProjectQuery::function_candidates_containing_batch`, which uses the existing indexed SQL body-range query.
+- Removed the additional owner-per-instruction array from `refresh_model()`. This array alone retained 4 bytes per instruction (about 40 MiB at 10 million instructions); its replacement retains at most one page of owner snapshots. The full instruction vector and per-function instruction-index vectors are still eagerly built, so this patch does not yet solve the project-open bottleneck.
+- Added [`RuntimeRpcListing.RangeResolvesFunctionOwnersThroughOneBoundedBatch`](../runtime/rpc/tests/unit/function_listing_tests.cppm) and updated [`BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges`](../runtime/rpc/tests/integration/backend_service_query_tests.cppm) to verify the SQL batch path and absence of per-row fallback scans.
+- Updated the request cost description in [`runtime/rpc/API.md`](../runtime/rpc/API.md). The owner query is capped at 512 addresses and split into SQL batches of at most 300 addresses for older SQLite bind-variable limits.
+
+### Problems and Resolutions
+
+- The first focused run exposed a test that asserted an implementation-specific metric from the old owner array. Updated it to assert the batch address and match metrics emitted by the replacement SQL lookup; the rerun passed.
+- The working backend's detailed `.env` logging is enabled, but the discovered live backend belongs to another worktree. Recent Grafana data contains only small fixture traces, not a GTA5 opening trace. Large-project runtime evidence is therefore unavailable in this continuation.
+- The main open-path problem remains: `refresh_model()` still calls `query->instructions()` and builds complete functions, instructions, symbols, per-function instruction lists, and absolute listing positions. The owner-array removal is a bounded-RAM improvement only; no GTA5 opening-speed or peak-RAM reduction is claimed.
+
+### Validation
+
+- Failed once, then passed on focused rerun: `build.bat rpc --test --gtest_filter=RuntimeRpcListing.RangeResolvesFunctionOwnersThroughOneBoundedBatch:BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges`. First run: 442 seconds wall time, 321 Ninja steps, selected CTest total 8.40 seconds; it failed only because the integration test expected the removed telemetry field. Second run: about 30 seconds incremental build plus CTest, 3/3 registered entries passed in 6.28 seconds.
+- Passed: `git diff --check` after the code, test, and API-reference edits; Git printed only LF-to-CRLF notices for existing modified files.
+- Read-only evidence: `rpc-agent.bat discover` showed no live main-worktree backend; Tempo search returned two small fixture traces (44.4 ms and 51.7 ms) and no trace with over one million instructions. These traces are not GTA5 performance validation.
+- Not run: full backend test suite, frontend tests/build, live GTA5 open, or any GTA5 RPC operation. Full backend tests remain deferred under the user's latest instruction.
+
+### Performance and Process Reflection
+
+- This continuation took about 21 minutes wall time from 14:14 to 14:35 UTC. Roughly 7 minutes were spent inspecting call paths and query/index behavior, 3 minutes editing and reviewing the change, 7 minutes waiting on the first dependency-heavy build, 30 seconds on the focused rerun build, and the remainder on validation, Grafana lookup, and reporting.
+- The focused RPC command ran twice. The first run spent about 442 seconds on a 321-step rebuild and 8.40 seconds in CTest; the second run used an incremental 7-step build and 6.28 seconds in CTest. Full suites were not run. `git diff --check` ran three times and passed each time.
+- A stale telemetry assertion caused the only failed test; no production behavior failure was observed. Ninja printed non-fatal CMake module-location disagreement diagnostics during the incremental dyndep generation. No retry was spent on an external service; Tempo search used one corrected query after an initial syntax error.
+- The expensive compile was caused by changes to common C++20 module surfaces already present in this worktree. Further open-path work should batch the remaining query-contract changes before compiling. The biggest time-saving step is to implement the mixed address-cursor Listing contract and WebView consumer as one coherent change, then run focused listing RPC/frontend checks.
+
+### Final Outcome
+
+- Completed and focused-tested: Listing instruction ownership now uses bounded SQLite queries and no longer retains a project-sized owner-ID array. The in-memory fallback is also set-oriented per page.
+- Incomplete: full chunk-backed instruction hydration, per-function instruction-index construction, whole-listing sorting, and absolute-position UI semantics remain on the open path. The GTA5 opening target is not met, and no speedup is claimed from this continuation.
+- Next: complete the mixed address-cursor Listing RPC and adapt the WebView to load bounded pages and navigate by address; then remove project-wide instruction hydration from `refresh_model()` and validate against the existing GTA5 project plus focused fixture tests. Do not run full backend tests until the user requests them.
+
+## Continuation Update — 2026-10-26 14:43 UTC
+
+### Execution Timeline
+
+- 14:40-14:43 UTC — Reconfirmed the open-path implementation and WebView contract after the user's request to defer full backend tests. No full suite or GTA5 runtime was started.
+- Inspected `BackendService::refresh_model()`: it still eagerly calls `query->functions()`, `query->instructions()`, and `query->symbols()`, sorts snapshots, builds per-function instruction index vectors, and constructs the complete positional listing. The chunk-backed instruction query itself merges the SQLite event stream and candidate stream, but the compatibility method returns every canonical `Instruction` into one vector.
+- Confirmed the WebView still requires an exact `entryCount` and absolute `listing/range` positions; address-keyset SQL APIs added earlier are not wired to the primary listing UI.
+
+### Implementation Details
+
+- No source changes were made in this short status/investigation continuation. The existing bounded owner lookup and address/keyset cursors remain in the worktree; the primary open path remains unchanged.
+- The current architectural blocker is now explicit: the address cursor contracts cover direct instructions, functions, and symbols, and the chunk listing cursor covers candidate instructions, but the runtime has no merged mixed-row cursor (including deterministic canonicalization, segment/data rows, and unknown-byte gaps), and the WebView has no cursor-backed sparse virtualizer mode.
+- References: [`runtime/rpc/backend_service.cppm`](../runtime/rpc/backend_service.cppm), [`runtime/projections/software_model_projection.cppm`](../runtime/projections/software_model_projection.cppm), [`runtime/rpc/service/listing.cppm`](../runtime/rpc/service/listing.cppm), and frontend [`webview/src/state/store.ts`](../../re-vscode/webview/src/state/store.ts) / [`webview/src/components/CodeDataListing.tsx`](../../re-vscode/webview/src/components/CodeDataListing.tsx).
+
+### Problems and Resolutions
+
+- The prior query primitives alone cannot reduce open-time instruction RAM: the existing service contract still consumes whole vectors and positional rows. Avoided switching the backend to a partial mode that would make the existing listing appear empty or misordered. The remaining work is an end-to-end mixed cursor path before removing eager hydration.
+
+### Validation
+
+- Read-only source inspection only; no build or tests run in this continuation. The last focused RPC test run recorded above passed. Full backend tests remain deferred per the user's latest instruction; no GTA5 performance claim is made.
+
+### Performance and Process Reflection
+
+- This continuation took about 3 minutes wall time, spent on source inspection and updating the task report. No build/test wait or retry occurred. It added no implementation feedback cycle; the next useful change should batch the merged Listing cursor contract, runtime endpoint, and WebView consumer before compiling, because public C++ module changes trigger broad rebuilds.
+
+### Final Outcome
+
+- Status only: the confirmed `refresh_model()` bottleneck remains unresolved. The earlier cursor primitives and bounded function-owner lookup are present and focused-tested, but project opening still performs whole-project instruction hydration. Continue with the mixed cursor path; do not run the full backend test suite until the user authorizes it.
+
+## Focused Refresh-Model Optimization — 2026-10-26 14:58 UTC
+
+### Execution Timeline
+
+- 14:49-14:58 UTC — Updated the `IProjectQuery::instructions()` ordering contract and removed the redundant validation/sort path from `refresh_model()`. Ran one focused RPC build and test command; it completed successfully.
+
+### Implementation Details
+
+- `IProjectQuery::instructions()` now states the ascending address-order invariant required by consumers.
+- `refresh_model()` no longer traverses the complete instruction vector solely to check whether it is sorted, and no longer conditionally sorts that vector. It records `recode.project.instruction_order=project_query_contract` in telemetry.
+- Combined detection of the single-address-space Listing fast path with the existing snapshot scans, removing a second full pass over functions and instructions. Expected benefit is one fewer O(N) traversal (up to 10 million instruction comparisons) and no possible O(N log N) repair sort. No additional RAM or disk is used.
+- The dominant cost remains: `query->instructions()` still materializes all instructions, and `refresh_model()` still builds project-wide listing rows and per-function instruction maps. This local optimization does not establish the <10s open target.
+
+### Problems and Resolutions
+
+- The shared `project_query.cppm` contract triggered a broad C++20 module rebuild. Ninja initially reported 267 steps, then dyndep expanded the actual build to 361 steps. The build completed without source errors.
+
+### Validation
+
+- Passed: `git diff --check` before the build.
+- Passed focused command: `CMAKE_BUILD_PARALLEL_LEVEL=6`, `CTEST_PARALLEL_LEVEL=1`, `build.bat rpc --test --gtest_filter=RuntimeInfrastructureTest.ListingCompatibilityScanLoadsEachScopeOnlyOnce:BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges`.
+- Build took approximately 5m30s wall time; the selected CTest invocation ran the two required patch SDK fixtures and the filtered RPC test executable, 3/3 registered entries passed in 8.28s.
+- No full backend suite, GTA5 open, or frontend test was run. This follows the user's request to defer full backend tests while optimizing.
+
+### Performance and Process Reflection
+
+- About 9 minutes wall time elapsed from the edit through this report update: roughly 2 minutes for source review/editing and diff checks, about 5m30s waiting for the dependency-heavy build, 8.28s for CTest, and the remainder for progress reporting and documentation. One focused command was run once; no failure or retry occurred.
+- The broad rebuild cost is caused by the shared C++ module graph. Subsequent optimization should avoid changing widely imported contracts until the complete mixed-cursor interface is ready, then compile that batch once.
+
+### Final Outcome
+
+- Completed and focused-tested: the repeated instruction-order scan/sort path and one duplicate address-space detection pass are removed.
+- Remaining: the main open-time and RAM cost still comes from whole-project instruction materialization, listing-row construction, and full function-instruction maps. Continue with the mixed SQL cursor-backed Listing/runtime path; keep full backend tests deferred.
+
+## Continuation Update — 2026-10-26 15:27 UTC
+
+### Execution Timeline
+
+- 14:58-15:04 UTC — Traced `SoftwareModelProjection::instructions()` and confirmed that SQLite instructions were decoded into a project-sized `std::map<Address, pair<sequence, Instruction>>` before being merged into the final vector. Designed a global keyset cursor using the existing `(project_id, space, address_key)` primary index.
+- 15:04-15:12 UTC — Added a validated cross-address-space direct-instruction cursor contract and SQLite implementation. Reworked compatibility materialization to merge 512-row SQL pages with ordered chunk candidates directly into its result vector. Added a durable-project test covering cursor continuation across address spaces and checked the query plan uses the address index without a temporary sort.
+- 15:12-15:15 UTC — The first focused runtime build failed on a const-qualified lambda iterator. Corrected it and reran the focused runtime cases successfully.
+- 15:15-15:19 UTC — Removed the per-instruction logical Listing-position vector and replaced it with a lower-bound lookup in the already address-sorted mixed Listing rows. This removes one full instruction-count pass and one `size_t` per instruction.
+- 15:19-15:27 UTC — The first focused RPC build failed on converting an `optional<size_t>` before dereferencing its already-checked value. Fixed that compile error and reran the focused RPC Listing tests successfully. CMake printed nonfatal module-location disagreement diagnostics during the incremental rebuild; compilation and tests completed normally.
+
+### Implementation Details
+
+- Added `ProjectModelInstructionCursorPageRequest` and `ProjectModelInstructionCursorPage` in [`core/contracts/project_query.cppm`](../core/contracts/project_query.cppm). The cursor orders all address spaces globally and returns durable event sequences needed to resolve a newer chunk publication against a direct instruction event.
+- Added the indexed global instruction query in [`runtime/storage/sqlite_entity_query.cppm`](../runtime/storage/sqlite_entity_query.cppm). The SQL uses the `instruction_current_by_address` primary index with `ORDER BY space,address_key`, returns at most 512 verified events, and continues with a composite keyset predicate.
+- Implemented the provider method and changed `SoftwareModelProjection::instructions()` in [`runtime/projections/software_model_projection.cppm`](../runtime/projections/software_model_projection.cppm). Direct event pages and chunk candidates are now merged in address order while retaining only one 512-row direct page, one candidate lookahead, and the required final vector. The previous per-instruction map and its duplicated address keys and tree-node allocations are gone. The final full instruction vector is still materialized by this compatibility API.
+- Removed `BackendQueryState::instruction_positions` and its complete post-sort fill pass. [`runtime/rpc/service/listing.cppm`](../runtime/rpc/service/listing.cppm) now resolves a requested instruction's logical position by binary-searching the sorted mixed Listing rows and checking the rows at that address. This removes 8 bytes per instruction (about 51 MB / 48.7 MiB at 6.38 million instructions and 80 MB / 76.3 MiB at 10 million), with no new disk use or retained cache.
+- Added cross-address-space cursor, ordered materialization, and SQLite query-plan assertions to [`runtime/tests/event_projection_runtime_tests.cppm`](../runtime/tests/event_projection_runtime_tests.cppm). Updated focused Listing unit fixtures in [`runtime/rpc/tests/unit/function_listing_tests.cppm`](../runtime/rpc/tests/unit/function_listing_tests.cppm).
+- At the 10-million-instruction planning baseline, eliminating the old `std::map` avoids millions of tree nodes and duplicated address keys; the RAM reduction is expected to be several hundred MiB, depending on allocator and STL node layout. This is an estimate, not a measured peak-RAM result. The final instruction vector and complete `refresh_model()` Listing rows remain, so this change does not yet satisfy the no-project-wide-hydration/open-time requirements.
+
+### Problems and Resolutions
+
+- Focused runtime build attempt 1 failed after about 72 seconds because the page-refill lambda was marked `mutable`, while an enclosing const lambda needed to invoke it. Removed the unnecessary qualifier; focused runtime validation then passed.
+- Focused RPC build attempt 1 failed after about 115 seconds because a newly optional source position was cast before dereferencing. Updated the conversion after the presence check; the focused RPC rerun passed.
+- The RPC dependency build emitted CMake module-location disagreement diagnostics for analyzer IFC files, but Ninja continued and the command exited successfully. No source or test failure remained.
+- No current GTA5 backend instance was opened during this segment. The incremental improvements are correctness-validated on the standard fixtures; no GTA5 open-time or memory improvement is claimed yet.
+
+### Validation
+
+- Passed: `build.bat runtime --test --gtest_filter=RuntimeInfrastructureTest.ProjectQuerySnapshotPinsAllModelReadsToOneRevision:RuntimeInfrastructureTest.ListingCompatibilityScanLoadsEachScopeOnlyOnce` — one focused runtime build/test run after the cursor implementation; build plus CTest took about 90 seconds, and CTest reported 1/1 executable passed in 7.13 seconds. The filter selected two GoogleTest cases.
+- Passed: `build.bat runtime --test --gtest_filter=RuntimeInfrastructureTest.ProjectQuerySnapshotPinsAllModelReadsToOneRevision:RuntimeInfrastructureTest.ListingCompatibilityScanLoadsEachScopeOnlyOnce:RuntimeInfrastructureTest.SqliteEntityPagesStayPinnedAndHydrateTypedProjectRows` — one focused incremental run after adding the query-plan assertion; total command duration about 44 seconds, CTest 1/1 executable passed in 1.29 seconds. The filter selected three GoogleTest cases.
+- Passed: `build.bat rpc --test --gtest_filter=RuntimeRpcListing.UnknownBytesExpandByDefaultAndCompactAsDataRows:RuntimeRpcListing.EdgesReturnEmptyPageWhenReferenceBatchUnavailable:RuntimeRpcListing.RangeResolvesFunctionOwnersThroughOneBoundedBatch` — the corrected rerun built the dependent RPC graph in about 220 seconds; CTest ran only the two required patch SDK executables and the filtered RPC executable, 3/3 entries passed in 0.53 seconds. The GoogleTest filter selected three Listing cases.
+- Failed and corrected: the first runtime build took about 72 seconds before a compile error; the first RPC build took about 115 seconds before a compile error. Neither failure reached CTest.
+- Passed: `git diff --check`; only existing Git LF-to-CRLF notices were printed. `rg` confirms `instruction_positions` no longer exists in runtime RPC state or Listing contexts.
+- Not run: full backend suite (explicitly deferred by the user), frontend checks, GTA5 launch/open, or peak-memory measurement.
+
+### Performance and Process Reflection
+
+- Wall-clock continuation from the previous report is approximately 29 minutes. About 9 minutes were spent waiting on five focused build/test commands (two compile failures included); about 11 minutes on call-graph and SQL/index investigation; about 6 minutes on implementation and focused-test updates; and the remainder on review and reporting. The measurements come from command-session elapsed times and the UTC report timestamps.
+- Focused build/test command counts: runtime command 3 times total (one compile failure, then two passing filtered runs); RPC command 2 times total (one compile failure, then one passing filtered run). No full suite was run and no passing command was repeated solely for reassurance.
+- The common project-query module change invalidated a broad C++20 module graph; using the narrow RPC test filter limited execution time but could not avoid dependency recompilation. The second RPC build also printed nonfatal CMake IFC-location diagnostics. No separate worktree or agent conflicts occurred.
+- For the next optimization step, keep public module changes batched and move Listing reads to bounded SQLite/address-cursor queries before removing the final compatibility instruction vector and project-wide mixed Listing materialization.
+
+### Final Outcome
+
+- Completed and focused-tested: streamed direct instruction-event decoding through a 512-row SQL keyset cursor; removed the temporary address-keyed map from the SQLite compatibility materializer; removed the 8-byte-per-instruction Listing-position array and its O(N) build pass.
+- Still incomplete: opening still materializes the final complete instruction vector, complete functions and symbols, full mixed Listing rows, and unknown-byte descriptors. The under-10-second open requirement and large-project RPC latency targets remain unverified and unmet. Full backend testing remains deferred.
+
+## Continued RPC Hot-Path Optimization — 2026-10-26 15:51 UTC
+
+### Execution Timeline
+
+- 15:31-15:40 UTC (estimated) — Removed the project-wide function-entry `std::map`, switched source-call discovery to the selected function body query, and added a focused ordered-vector lookup test. The first filtered RPC build and test command completed successfully.
+- 15:42-15:51 UTC — Changed function-address resolution to use the indexed `function_containing` query and changed missing-CFG recovery to load only the selected function body. The second filtered RPC build and test command completed successfully.
+- 15:48 UTC — Queried Grafana Tempo for `rpc.backend.refresh_model`; the only matching recent trace was the small `rpc-real-project` integration fixture, not GTA5. It measured `rpc.project.create` at 4.17 seconds and `refresh_model` at 202 ms, so it does not establish GTA5 performance.
+
+### Implementation Details
+
+- Removed the duplicated function-entry map from `BackendQueryState`. `find_function_index_by_entry` now binary-searches the already entry-ordered function vector and preserves the former first-candidate behavior for duplicate entries. At 200,000 functions this avoids 200,000 separately allocated map nodes; memory and open-time savings are expected, not measured.
+- `BackendSourceRpcService::called_functions` now reads instructions for the selected function's body through the pinned project query, whose SQLite implementation seeks the body ranges by address index. A single generated function no longer scans the project-wide instruction vector. The span records the lookup path and selected body row count.
+- `function/resolveAddress` now uses the indexed `IProjectQuery::function_containing` callback, applies current source overlays, and retains the old vector scan only for standalone contexts without a query provider.
+- Missing-CFG recovery now requests the selected function's instruction body through the project query and builds blocks from that bounded result. The legacy full-snapshot fallback is used only when no query snapshot exists.
+- These changes reduce duplicate RAM indexing and selected-function RPC cost. They do not change `refresh_model()`'s full function/instruction/symbol hydration or mixed-listing materialization.
+
+### Problems and Resolutions
+
+- C++ module interface changes caused the RPC target to rebuild most RPC test modules. No compile error occurred in either command. The first command emitted the previously observed nonfatal analyzer IFC location disagreement diagnostics; Ninja continued and completed.
+- The execution report had one raw Windows-1252 em-dash byte from an earlier append. It was normalized to UTF-8 and strict UTF-8 decoding now succeeds.
+
+### Validation
+
+- Passed: `build.bat rpc --test --gtest_filter=RuntimeRpcBackendState.FunctionEntryLookupUsesStableSortedVector:RuntimeRpcFunctionReport.ReportsCrossFunctionTailBranchesAsCallees`. CTest passed 3/3 registered target entries; the RPC executable selected two GoogleTest cases. Total command time was about 2m34s, with CTest taking 1.30s.
+- Passed: `build.bat rpc --test --gtest_filter=RuntimeRpcBackendState.FunctionEntryLookupUsesStableSortedVector:BackendServiceIntegrationTest.FunctionAndDecompilerQueriesExposeNativeFacts:RuntimeRpcFunctionReport.ReportsCrossFunctionTailBranchesAsCallees`. CTest passed 3/3 registered target entries; the RPC executable selected three GoogleTest cases. The command took about 4.5 minutes of build/wait plus 15.24s CTest.
+- Passed: `git diff --check` before the second build. Strict UTF-8 decoding of this report passed after byte normalization.
+- Not run: full backend tests (per the user's instruction), GTA5 launch/open, frontend tests, or a GTA5 memory measurement.
+
+### Performance and Process Reflection
+
+- This continuation took about 24 minutes wall-clock from the previous 15:27 UTC update to 15:51 UTC. Roughly 10 minutes were spent waiting on two focused RPC builds, about 8 minutes on source tracing and edits, and the remainder on progress updates, Grafana inspection, and report maintenance. The estimates use tool wait durations and UTC timestamps.
+- Two focused RPC build/test commands were run; both passed. Neither passing command was repeated. CTest consumed 1.30 seconds and 15.24 seconds respectively; most elapsed time was module recompilation, not test execution.
+- Updating a shared module interface invalidated many dependent test modules. The next mixed-listing interface should be batched across contract, storage, backend, and frontend before building. The report encoding problem was caused by one legacy append and is now corrected.
+
+### Final Outcome
+
+- Completed and focused-tested: removal of the function-entry map, indexed function address resolution, indexed body-range discovery for generated-source call dependencies, and bounded CFG recovery.
+- Still incomplete: `refresh_model()` continues to hydrate whole-project functions, instructions, and symbols and builds a full in-memory mixed listing. The <10-second GTA5 open goal remains unmet and unverified. The next work is the end-to-end cursor-backed mixed listing; full backend tests remain deferred.
+## Build Feedback and Listing Follow-up — 2026-10-26 16:21 UTC
+
+### Execution Timeline
+
+- 15:55-16:08 UTC (estimated) — Traced the project-query ordering contract and confirmed `refresh_model()` redundantly sorted the function stream even though `IProjectQuery::functions()` promises deterministic entry order.
+- 15:58-16:00 UTC (estimated) — Removed that sort and passed the focused `BackendServiceIntegrationTest.FunctionAndDecompilerQueriesExposeNativeFacts` case. The RPC module interface change caused dependent test modules to recompile.
+- 16:08-16:12 UTC — Moved `refresh_model()` out of the exported `backend_service` module interface into `backend_service_refresh.cppm`. CMake reconfigured and performed a broad 619-step dependency/build pass; the new implementation unit compiled and the focused test passed.
+- 16:12-16:15 UTC (estimated) — Moved `rebuild_listing_rows()` into the same implementation unit, corrected function-header ordering to compare full addresses across spaces, and bounded the defensive sorted-order scan to 100,000 code rows.
+- 16:15-16:17 UTC (estimated) — Focused Listing tests passed. The implementation-only address-space change then rebuilt one implementation object and relinked rather than recompiling the dependent RPC test modules.
+
+### Implementation Details
+
+- Removed the redundant `std::ranges::sort(query_state_.functions, ...)` from `refresh_model()`. The project-query contract and SQLite page SQL already deliver stable address/identity order.
+- Extracted the private `refresh_model()` and `rebuild_listing_rows()` definitions from [`runtime/rpc/backend_service.cppm`](../runtime/rpc/backend_service.cppm) into [`runtime/rpc/backend_service_refresh.cppm`](../runtime/rpc/backend_service_refresh.cppm). CMake lists the new source as a private implementation unit, following the existing interface/implementation split used by the decompiler target.
+- The Listing builder now compares function entries and instruction addresses using the same full-address comparator, so multiple address spaces are handled consistently. It validates the code-row ordering only for bounded fixtures of at most 100,000 rows; larger streams rely on the documented function/instruction ordering contracts and avoid a separate pass over millions of rows.
+- Address-space detection now checks the first and last rows of already ordered function and instruction streams instead of traversing every instruction. Addressable symbols and memory regions are still checked independently because their order is not the same address-index order.
+- The build bottleneck is module-interface fan-out, not the number of binary entities. A body edit in the exported `backend_service.cppm` caused 35-37 dependent RPC test modules to recompile. After extracting the hot bodies, an implementation-only edit compiled one object and relinked in about 20.5 seconds, with the focused CTest portion taking 7.12 seconds. The 20.5-second run is an observed incremental result, not a controlled benchmark against every prior run.
+- Expected performance effect: avoid O(F log F) duplicate function sorting, avoid an O(I) address-space discovery pass, and avoid an O(I) listing-order validation pass above the fixed 100,000-row threshold. Retained RAM and disk are unchanged. These effects have not yet been measured on GTA 5.
+
+### Problems and Resolutions
+
+- The first post-CMake-change build reconfigured the existing Ninja graph and ran vcpkg discovery, then rebuilt a broad set of targets. This was a one-time cost of adding the implementation unit and refreshing the generated dependency graph; no dependency package was missing.
+- Changing the `BackendService` class declaration to move its private methods caused another dependent-module rebuild. Both method bodies are now out of the exported class interface; further edits to them should not invalidate their importing test module objects.
+- No live RPC instance was discovered during this continuation, so no current-process startup telemetry or GTA 5 Grafana trace could be collected. The `.env` contains TRACE logging configuration; it takes effect only after a backend restart.
+
+### Validation
+
+- Passed: `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.FunctionAndDecompilerQueriesExposeNativeFacts`. Focused RPC test passed; CTest ran 3 registered target entries and the selected integration case. The interface-change build took approximately 2m07s including the filtered test execution.
+- Passed: `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.FunctionAndDecompilerQueriesExposeNativeFacts` after extracting `refresh_model()`. The broad CMake reconfigure/build took about 3m52s; CTest reported 3/3 targets and 8.48 seconds total, with the selected RPC integration test passing.
+- Passed: `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges:BackendServiceIntegrationTest.ListingIncludesPeSegmentHeadersAndImageExtent` after extracting and changing the Listing builder. CTest reported 3/3 targets and 6.22 seconds total; both selected RPC tests passed. Build/relink time was about 79 seconds.
+- Passed: the same two focused Listing cases after the implementation-only address-space change. Ninja built 8 steps, including one `backend_service_refresh.cppm` object, then linked; total command time was 20.5 seconds and CTest reported 7.12 seconds.
+- Passed: `git diff --check` before the final implementation-only edit. Full backend tests, GTA 5 open, frontend tests, and a GTA 5 memory measurement remain intentionally unrun while optimization work continues.
+
+### Performance and Process Reflection
+
+- This continuation took about 26 minutes wall-clock from the 15:55 UTC checkpoint to 16:21 UTC. Approximately 10 minutes were spent in builds/tests, 9 minutes in source tracing and edits, and the balance in updates and report work; editing/investigation split is estimated from UTC checkpoints.
+- Four focused RPC test/build commands were run; all selected cases passed. The 3m52 reconfigure/build was the most expensive command and followed the CMake source-graph change. Full backend testing was not run per the user's explicit instruction to focus on optimization first.
+- I repeated an interface change by extracting the Listing builder only after already extracting `refresh_model()`. Grouping both extractions with the first boundary change would have saved one dependent-module rebuild. The implementation-only run then confirmed the better iteration boundary: one object compiled instead of dozens of test modules.
+- Future edits to the open/listing hot path should stay in the implementation unit until its public contract changes. Use the smallest RPC filter during iteration, and record GTA 5 stage spans once a current RPC instance is available.
+
+### Final Outcome
+
+- Completed and focused-tested: removal of duplicate function sorting; implementation-unit separation for `refresh_model()` and `rebuild_listing_rows()`; multi-address-space header comparison; bounded validation for large code-row streams; removal of a project-wide instruction pass for address-space detection.
+- Still incomplete: project open still hydrates the full instruction/function/symbol streams and materializes a full mixed Listing. The <10-second large-project open requirement, bounded-RAM goal, full backend test suite, and GTA 5 runtime validation remain pending. No performance claim is made for GTA 5.
+
+## Unified Listing Requirements and Design Review - 2026-10-26 17:12 UTC
+
+### Execution Timeline
+
+- 17:02-17:06 UTC - Reviewed the current 100,000-candidate branch, the private lazy Listing implementation, SQLite listing chunks, and the mixed-row snapshot builder.
+- 17:06 UTC - Confirmed the interim large-project path returns instruction rows only, while the small-project path also emits function headers, data rows, PE section headers, and synthesized unknown-byte rows. Simply removing the threshold would therefore regress real Listing behavior.
+- 17:08 UTC - User clarified that Listing behavior must remain unchanged, the implementation must use one optimized path, and RPC/frontend contracts may change together when needed. The user specifically reaffirmed that function headers must remain supported.
+- 17:12 UTC - Began replacing the thresholded snapshot/query split with one bounded SQLite-backed logical-row stream; no production code for the new unified stream has been written yet.
+- 17:21-17:29 UTC - User reaffirmed function-header support. Verified that headers must participate in logical rank before same-address instructions, then ran a focused baseline covering lazy and eager listing behavior. Refined the storage design to use per-scope expanded/compact summaries and a coarse indexed prefix structure; no implementation for the unified stream has been written yet.
+- 17:30-17:35 UTC - Rechecked the current worktree and exact source locations for the eager row comparator, 100,000-candidate branch, instruction-only serializer, chunk manifest, and existing focused test coverage. Prepared a staged implementation and verification plan for the user; no production code changed in this interval.
+
+### Implementation Details
+
+- The current split is in [`backend_service_refresh.cppm`](../runtime/rpc/backend_service_refresh.cppm): above 100,000 chunk candidates it avoids loading all instructions and skips [`rebuild_listing_rows`](../runtime/rpc/backend_service_refresh.cppm). The large-project serializer is in [`listing_lazy.cppm`](../runtime/rpc/service/listing_lazy.cppm) and currently only serializes instruction candidates. The existing mixed-row contract and serializers are in [`listing_row.cppm`](../runtime/rpc/service/listing_row.cppm) and [`listing.cppm`](../runtime/rpc/service/listing.cppm).
+- The existing mixed listing contains instruction rows, function headers, one canonical data row per eligible symbol address, PE section headers, and gaps synthesized as expanded or compact unknown-byte rows. Function headers precede instruction rows at equal addresses; section headers precede all equal-address rows. Existing absolute logical positions drive frontend virtualization, address navigation, and edge geometry.
+- SQLite already provides address indexes for functions and symbols and stores chunk-backed instruction candidates in immutable listing objects plus a compact active-publication manifest. The unified implementation must page/merge these sources and represent unknown-byte gaps compactly; it must not load a project-wide instruction vector or introduce one SQL row per unknown byte.
+- The design work must produce one Listing row/page contract used for all real project sizes, exact row counts and positions, bounded page reads, indexed address-to-position lookup, function-header support, and a synchronized frontend/RPC change if the existing absolute-offset request cannot express the unified page efficiently. The 100,000 threshold and instruction-only fallback are not acceptable final behavior.
+- Function headers are first-class logical rows in that contract: every executable function entry emits its header before an instruction at the same address, matching the current comparator. Header rows must contribute to `entryCount`, absolute positions, address resolution, section ranges, and edge endpoints. Adding headers only to the page serializer would shift all later rows and is not a valid fix.
+- A key correctness invariant for the rank/select implementation is that symbol data rows replace an otherwise unknown byte at the same address, while instructions replace the byte coverage of their decoded interval and function/segment headers add rows. Therefore the row-count/index model must represent these substitutions explicitly rather than treating candidate count as Listing row count. Compact unknown-byte mode also counts uncovered runs rather than bytes.
+- The unified rank model will keep per-address-scope summaries in SQLite and use an indexed prefix structure over coarse address blocks; a page decodes only the scope(s) intersecting its requested positions. Expanded mode ranks mapped bytes plus per-scope row deltas. Compact mode ranks physical rows plus uncovered-run starts, with leading/trailing coverage flags so gaps merge across scope boundaries. Scope summaries include effective (latest-publication-per-address) instruction count/coverage, function-header rows, canonical symbol rows/coverage, and section headers. This avoids a per-instruction duplicate table and avoids loading all instruction records into RAM at open.
+- At the 10-million-instruction planning baseline, 16 KiB scopes imply at least about 610 populated scopes at the chunk record limit; actual code spans more scopes when instructions average multiple bytes. A deliberately sparse layout with one function per scope could reach 200,000 summaries. At an estimated 80-160 bytes per summary including SQLite index overhead, 610 summaries cost about 49-98 KiB, while 200,000 cost about 16-32 MiB, plus bounded coarse-block rank rows. These are design estimates, not measured results. Scope rebuild work is bounded to the changed scope and its cross-boundary neighbors; a request touches only the blocks/scopes needed to select and return 512 rows.
+
+### Problems and Resolutions
+
+- Problem: the current 100,000 threshold chooses between two row models, not merely two memory strategies. Turning the threshold off directly would omit semantic row kinds on small SQLite-backed projects; retaining it would violate the user's unified-path requirement.
+- Resolution in progress: replace both branches with a single bounded, indexed logical-row source that preserves all current row semantics. The key remaining design work is exact order-statistics over effective (deduplicated) instruction boundaries, function headers, data symbols, section boundaries, and compressed unknown-byte ranges without a project-wide open-time scan. Function headers must be visible in the same merged stream and participate in rank calculation.
+- The first design sketch of per-scope counts is not sufficient by itself: absolute position lookup also needs an indexed prefix-rank mechanism, and compact unknown-byte mode must merge uncovered runs across scope boundaries. These details must be solved and tested before removing the current branch; otherwise the UI's virtual positions, section collapse ranges, and flow edges will disagree.
+- No implementation or validation result is claimed in this section.
+
+### Validation
+
+- Source inspection only: `rg` of Listing/query APIs and targeted reads of [`backend_service_refresh.cppm`](../runtime/rpc/backend_service_refresh.cppm), [`listing.cppm`](../runtime/rpc/service/listing.cppm), [`listing_lazy.cppm`](../runtime/rpc/service/listing_lazy.cppm), [`sqlite_listing_query.cppm`](../runtime/storage/sqlite_listing_query.cppm), [`sqlite_entity_query.cppm`](../runtime/storage/sqlite_entity_query.cppm), and [`CodeDataListing` state management](../../re-vscode/webview/src/state/store.ts). Reconfirmed the header row's ordering/count requirements in the eager serializer and that the large serializer currently returns only instruction rows.
+- Passed focused baseline: `build.bat rpc --test --gtest_filter=RuntimeRpcListing.LazyListingUsesBoundedPagesForMetadataAndRanges:BackendServiceIntegrationTest.ListingQueriesPreserveRowsAndEdges:BackendServiceIntegrationTest.ListingIncludesPeSegmentHeadersAndImageExtent`. The command relinked the current RPC executable and CTest passed all 3 selected target entries; the RPC executable reported 6.10 seconds and CTest 6.14 seconds. This validates current small/eager semantics and the existing instruction-only lazy unit case; it does not prove the required unified behavior.
+- Passed: `git diff --check` (only standard LF-to-CRLF notices were printed).
+- No build or test was run during this design review. Earlier focused RPC Listing tests recorded above passed; the full backend suite remains intentionally deferred per the user's instruction.
+
+### Performance and Process Reflection
+
+- This review and follow-up took about 27 minutes wall-clock (17:02-17:29 UTC): approximately 13 minutes investigating Listing semantics and storage/query contracts, 7 minutes on the focused relink/test, and 7 minutes documenting and checking the rank design. Editing was limited to the task report; no production code was changed.
+- The first frontend search used an incorrect sibling path and was repeated with the correct `../re-vscode` path; this cost under one minute. No processes were started or stopped, and no worktree or agent conflicts occurred.
+- The focused baseline completed quickly, but implementation remains pending because the naive function-header insertion would corrupt every later absolute position. Next, implement the persisted summary/rank path end to end and verify row parity, including function headers, on the integration fixture before deleting either old branch.
+- The latest plan review took about 5 minutes (17:30-17:35 UTC): roughly 3 minutes reconfirming source/test boundaries and 2 minutes writing the staged procedure. No build or test was run in this interval; the focused baseline result from 17:27 UTC remains the latest test evidence.
+
+### Final Outcome
+
+- Confirmed: user requires exact existing Listing behavior, including function headers, on one optimized path for all sizes, with synchronized RPC/frontend changes allowed.
+- Pending: implement and validate the unified SQLite-backed mixed-row page path; remove the threshold and instruction-only branch only after behavioral parity is covered. GTA 5 open latency, memory use, and the <10-second opening requirement remain unverified.
+
+## Listing Data Flow Clarification - 2026-10-26 22:49 YEKT
+
+### Execution Timeline
+
+- 22:49 YEKT - User asked whether Listing pages will invoke Sleigh on demand. Traced the current chunk query implementation and confirmed that it deserializes stored `InstructionChunk` records; it does not call the Sleigh decoder for existing rows.
+
+### Implementation Details
+
+- The existing object-backed Listing read path uses `InstructionChunk::deserialize` in [`sqlite_listing_query.cppm`](../runtime/storage/sqlite_listing_query.cppm). Sleigh decoding is a separate explicit project-session operation in [`project_session.cppm`](../runtime/project/project_session.cppm).
+- The intended unified Listing path continues to use the stored decoded instruction record and fetches functions, symbols, and references through their existing projections. Listing manifest/rank metadata may guide selection, but will not duplicate full instruction, function, or reference records.
+
+### Problems and Resolutions
+
+- The word �decode� referred to both Sleigh interpretation of machine bytes and deserialization of a stored instruction chunk. Clarified that only the former invokes Sleigh, and ordinary Listing viewport reads use the latter.
+
+### Validation
+
+- Source inspection only: confirmed `InstructionChunk::deserialize` in the Listing query path and separate `SleighService::decode` calls in the explicit decoder path. No code or test changed in this clarification.
+
+### Performance and Process Reflection
+
+- Clarification took under 2 minutes; one targeted source search was used. No build, test, process restart, or data generation occurred.
+
+### Final Outcome
+
+- Confirmed: existing Listing rows are not re-decoded with Sleigh on every viewport request. Unified Listing work remains in progress and must retain bounded object reads plus indexed annotations.
+
+## Function Body-Range Effects on Listing Chunks - 2026-10-26 22:56 YEKT
+
+### Execution Timeline
+
+- 22:56 YEKT - User asked how replacing a function/body range affects listing chunks. Traced the function-event reducer, SQLite range-index updates, and page-level owner lookup.
+
+### Implementation Details
+
+- `FunctionStateChanged` replaces the function's indexed entry, name, prototype, and body-range rows in [`sqlite_projection_store.cppm`](../runtime/storage/sqlite_projection_store.cppm); function body ownership is queried through the indexes in [`sqlite_entity_query.cppm`](../runtime/storage/sqlite_entity_query.cppm).
+- Listing chunks contain instruction boundaries and listing snapshots. They are not owned by a function body range, so a range-only function replacement must not rewrite or republish instruction chunks. A new unified Listing index may update only affected function-header/rank summaries and query function ownership from the refreshed indexed body ranges.
+- Function signature/source changes invalidate that function's generated source artifact. Instruction flow/reference facts remain tied to instruction/reference events unless analysis produces new facts.
+
+### Problems and Resolutions
+
+- Risk identified: coupling function body ownership to chunk ownership would cause needless chunk rewrites and risk losing instruction candidates when functions are split or their ranges change. The correct dependency is one-way at query time: listing rows are annotated using current function indexes; chunks remain unchanged.
+
+### Validation
+
+- Source inspection only: confirmed per-function index replacement and bounded SQL function-owner batch lookup. No code or test changed for this clarification.
+
+### Performance and Process Reflection
+
+- Investigation took approximately 2 minutes, using one targeted source search and two focused source reads. No build/test command or process activity occurred.
+
+### Final Outcome
+
+- Confirmed: function body-range replacement affects function indexes, function header placement/ownership annotations, and dependent generated artifacts; it does not affect chunk contents. Incremental listing rank metadata must react only to the old/new function entry rows and directly affected addresses.

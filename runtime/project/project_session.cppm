@@ -1159,6 +1159,11 @@ public:
         recovery_span.attribute("recode.projection.recovery.events_persisted_to_sqlite",
                                 static_cast<std::int64_t>(recovery->events_persisted_to_sqlite));
         recovery_span.result("recovered");
+        if (recovery->strategy == projections::ProjectionRecoveryStrategy::full_rebuild) {
+            // A full replay ran the active listing reducers for every event, so its maintained ranks are complete.
+            if (const auto ready = session->projection_store_->mark_listing_rank_index_ready(); !ready)
+                return fail_open("listing_rank_full_rebuild_completion", ready.error());
+        }
         // Runtime work is not claimable until authoritative history and the disposable projection agree again.
         if (const auto gates = session->task_queue_->release_recovered_batches(session->runtime_session_id_); !gates)
             return fail_open("runtime_task_queue_gate_recovery", gates.error());
@@ -1195,6 +1200,8 @@ public:
         }
         if (const auto started = session->start_dependency_backfill_worker(); !started)
             return fail_open("dependency_backfill_start", started.error());
+        if (const auto started = session->start_listing_rank_backfill_worker(); !started)
+            return fail_open("listing_rank_backfill_start", started.error());
         open_span.attribute("recode.project.open.created", created);
         open_span.attribute("recode.project.open.revision", static_cast<std::int64_t>(session->state_.revision.value));
         open_span.result(created ? "created" : "reopened");
@@ -1213,6 +1220,7 @@ public:
                              "project"};
         span.attribute("recode.project.id", config_.id.value());
         // Join any task handler before closing project-owned resources used by its immutable query and providers.
+        stop_listing_rank_backfill_worker();
         stop_dependency_backfill_worker();
         if (task_dispatcher_)
             task_dispatcher_->stop();
@@ -2085,6 +2093,91 @@ public:
     }
 
 private:
+    /// Starts the resumable exact-rank worker only when the active SQLite projection needs compatibility repair.
+    [[nodiscard]] core::Result<void> start_listing_rank_backfill_worker() {
+        if (listing_rank_backfill_thread_.joinable())
+            return {};
+        if (!projection_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing rank backfill has no SQLite projection store"));
+        const auto ready = projection_store_->listing_rank_index_ready();
+        if (!ready)
+            return std::unexpected(ready.error());
+        if (*ready)
+            return {};
+        const auto parent_context = telemetry::capture_context();
+        try {
+            listing_rank_backfill_thread_ = std::jthread([this, parent_context](std::stop_token stop) {
+                telemetry::ContextScope context_scope{parent_context};
+                run_listing_rank_backfill(stop);
+            });
+        } catch (const std::system_error& error) {
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Unable to start Listing rank backfill worker",
+                error.what()));
+        }
+        telemetry::log(telemetry::Severity::info, "listing", "Started bounded Listing rank compatibility backfill",
+                       std::array{telemetry::Field{"recode.project.id", config_.id.value()}});
+        return {};
+    }
+
+    /// Stops and joins the rank builder before the SQLite writer connection is closed.
+    void stop_listing_rank_backfill_worker() noexcept {
+        if (!listing_rank_backfill_thread_.joinable())
+            return;
+        listing_rank_backfill_thread_.request_stop();
+        if (listing_rank_backfill_thread_.get_id() == std::this_thread::get_id())
+            return;
+        try {
+            listing_rank_backfill_thread_.join();
+        } catch (...) {
+            telemetry::log(telemetry::Severity::error, "listing",
+                           "Listing rank backfill worker could not be joined cleanly",
+                           std::array{telemetry::Field{"recode.project.id", config_.id.value()}});
+        }
+    }
+
+    /// Builds at most one bounded scope batch per SQLite transaction and persists resumable progress between batches.
+    void run_listing_rank_backfill(std::stop_token stop) noexcept {
+        std::uint64_t last_reported_completed{};
+        bool error_reported{};
+        while (!stop.stop_requested()) {
+            const auto progress = projection_store_->backfill_listing_rank_batch(16U, stop);
+            if (!progress) {
+                if (progress.error().code == core::DiagnosticCode::cancelled || stop.stop_requested())
+                    return;
+                if (!error_reported) {
+                    telemetry::log_diagnostic(telemetry::Severity::warning, "listing",
+                                              "Listing rank compatibility backfill failed; it will retry", progress.error());
+                    error_reported = true;
+                }
+                for (unsigned attempt = 0U; attempt < 20U && !stop.stop_requested(); ++attempt)
+                    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                continue;
+            }
+            error_reported = false;
+            if (progress->ready) {
+                telemetry::log(telemetry::Severity::info, "listing", "Listing rank compatibility backfill completed",
+                               std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                          telemetry::Field{"recode.listing.rank_backfill.completed_scopes",
+                                                           static_cast<std::int64_t>(progress->completed_scopes)},
+                                          telemetry::Field{"recode.listing.rank_backfill.total_scopes",
+                                                           static_cast<std::int64_t>(progress->total_scopes)}});
+                return;
+            }
+            if (progress->completed_scopes >= last_reported_completed + 1024U) {
+                last_reported_completed = progress->completed_scopes;
+                telemetry::log(telemetry::Severity::info, "listing", "Listing rank compatibility backfill progress",
+                               std::array{telemetry::Field{"recode.project.id", config_.id.value()},
+                                          telemetry::Field{"recode.listing.rank_backfill.completed_scopes",
+                                                           static_cast<std::int64_t>(progress->completed_scopes)},
+                                          telemetry::Field{"recode.listing.rank_backfill.total_scopes",
+                                                           static_cast<std::int64_t>(progress->total_scopes)}});
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+    }
+
     /// Starts the resumable scanner after recovery; deferred compositions gate admission at the initialization barrier.
     /// @return Success when the worker thread is created, or a resource diagnostic when the runtime cannot start it.
     [[nodiscard]] core::Result<void> start_dependency_backfill_worker() {
@@ -4893,6 +4986,8 @@ private:
     std::unique_ptr<task_queue::DurableTaskDispatcher> task_dispatcher_;
     /// Project-owned resumable scanner joined before either SQLite-backed runtime component is closed.
     std::jthread dependency_backfill_thread_;
+    /// Project-owned count-only Listing rank repair, bounded to 16 address scopes per SQLite transaction.
+    std::jthread listing_rank_backfill_thread_;
     /// Unique runtime-session identity stored on pre-append task dispatch gates.
     std::string runtime_session_id_;
     /// Commit coordinator that serializes event and projection updates.

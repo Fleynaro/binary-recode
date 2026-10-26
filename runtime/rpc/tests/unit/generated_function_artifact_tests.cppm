@@ -498,7 +498,6 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
     branch.flow.kind = core::FlowKind::branch;
     branch.flow.target = callee.key.entry;
     std::vector<core::Instruction> instructions{branch};
-    const std::map<core::Address, std::size_t> function_index_by_entry{{caller.key.entry, 0U}, {callee.key.entry, 1U}};
     const std::vector<std::vector<std::size_t>> function_instruction_indices{{0U}, {}};
     const std::string image_id{"report-tail-branch-image"};
     const std::uint64_t listing_version{};
@@ -523,7 +522,6 @@ TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
     rpc_service::FunctionRpcContext context{
         .functions = functions,
         .instructions = instructions,
-        .function_index_by_entry = function_index_by_entry,
         .function_instruction_indices = function_instruction_indices,
         .image_id = image_id,
         .listing_version = listing_version,

@@ -32,9 +32,11 @@ enum class CacheCategory : std::size_t {
 
 /// Distinguishes interactive reads from one-off scans when deciding whether to admit cached bytes.
 enum class CacheAccessPattern : std::uint8_t {
-    /// Interactive access may use the complete configured resident budget.
+    /// Retained interactive caches leave the bounded transient-read reserve available.
     interactive,
-    /// Sequential scans leave a reserved portion of total resident budget available for interactive reads.
+    /// One-shot bounded reads may use the reserved resident share but are never retained in an LRU.
+    bounded_transient,
+    /// Sequential scans leave their larger reserved portion of total resident budget available for interaction.
     sequential_scan
 };
 
@@ -59,6 +61,8 @@ struct CacheBudgetLimits final {
     std::uint64_t total_mapped_bytes{};
     /// Resident capacity withheld from sequential scans for interactive admissions.
     std::uint64_t interactive_reserve_bytes{};
+    /// Resident capacity withheld from retained interactive caches for bounded one-shot reads.
+    std::uint64_t bounded_transient_reserve_bytes{};
     /// Maximum resident/compressed/mapped footprint for each category, indexed by `CacheCategory`.
     std::array<CacheFootprint, static_cast<std::size_t>(CacheCategory::count)> category_limits{};
 
@@ -167,7 +171,7 @@ public:
     /// Atomically reserves an initial footprint when its category and process limits permit it.
     /// @param category Cache pool that retains the represented bytes.
     /// @param footprint Estimated resident, compressed, and mapped bytes to reserve.
-    /// @param access Interactive access can use the scan reserve; sequential scans must leave it available.
+    /// @param access Admission class that preserves either the transient-read or interactive reserve.
     /// @return A move-only lease, or empty when any configured limit would be exceeded.
     [[nodiscard]] std::optional<CacheBudgetLease> try_reserve(CacheCategory category, CacheFootprint footprint,
                                                               CacheAccessPattern access) const;
@@ -237,7 +241,8 @@ void subtract(CacheFootprint& current, CacheFootprint released) noexcept {
 CacheBudgetLimits::CacheBudgetLimits()
     : total_resident_bytes(256ULL * 1024ULL * 1024ULL), total_compressed_bytes(128ULL * 1024ULL * 1024ULL),
       total_mapped_bytes(512ULL * 1024ULL * 1024ULL), interactive_reserve_bytes(64ULL * 1024ULL * 1024ULL),
-      category_limits{{{224ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
+      bounded_transient_reserve_bytes(32ULL * 1024ULL * 1024ULL),
+      category_limits{{{256ULL * 1024ULL * 1024ULL, 128ULL * 1024ULL * 1024ULL, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {96ULL * 1024ULL * 1024ULL, 0U, 0U},
                        {16ULL * 1024ULL * 1024ULL, 0U, 0U},
@@ -283,7 +288,7 @@ CacheBudgetLease& CacheBudgetLease::operator=(CacheBudgetLease&& other) noexcept
 
 /// Adds bytes only when both aggregate and selected-category limits still permit them.
 /// @param additional New estimated bytes to attach to this pinned owner.
-/// @param access Admission class controlling whether scan capacity is reserved for interactive work.
+/// @param access Admission class controlling the retained-cache, transient-read, or scan reserve.
 /// @return True when every resident/compressed/mapped counter was updated atomically.
 bool CacheBudgetLease::grow(CacheFootprint additional, CacheAccessPattern access) {
     if (!ledger_)
@@ -295,7 +300,11 @@ bool CacheBudgetLease::grow(CacheFootprint additional, CacheAccessPattern access
     const auto& limits = ledger_->limits_;
     const auto& current = ledger_->usage_.by_category[*position];
     auto maximum_resident = limits.total_resident_bytes;
-    if (access == CacheAccessPattern::sequential_scan)
+    if (access == CacheAccessPattern::interactive)
+        maximum_resident = limits.bounded_transient_reserve_bytes >= maximum_resident
+                               ? 0U
+                               : maximum_resident - limits.bounded_transient_reserve_bytes;
+    else if (access == CacheAccessPattern::sequential_scan)
         maximum_resident = limits.interactive_reserve_bytes >= maximum_resident
                                ? 0U
                                : maximum_resident - limits.interactive_reserve_bytes;
@@ -347,7 +356,7 @@ CacheBudgetManager::CacheBudgetManager(CacheBudgetLimits limits)
 /// Reserves bytes through the shared ledger or declines admission without mutating counters.
 /// @param category Cache pool that owns the new lease.
 /// @param footprint Estimated retained bytes for the cache value or temporary pinned block.
-/// @param access Interactive reads or sequential scans with a reserved interactive share.
+/// @param access Retained interactive, bounded transient, or sequential scan admission priority.
 /// @return A lease that must be stored beside the represented allocation, or empty on pressure.
 std::optional<CacheBudgetLease> CacheBudgetManager::try_reserve(CacheCategory category, CacheFootprint footprint,
                                                                 CacheAccessPattern access) const {

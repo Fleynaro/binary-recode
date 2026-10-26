@@ -135,6 +135,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, KeepsPinnedArtifactsChargedAcrossPress
     storage::CacheBudgetLimits limits;
     limits.total_resident_bytes = 1024U * 1024U;
     limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
     const auto generated_category = static_cast<std::size_t>(storage::CacheCategory::generated_artifacts);
     limits.category_limits[generated_category].resident_bytes = 1024U * 1024U;
     auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
@@ -174,6 +175,7 @@ TEST(RuntimeRpcGeneratedSourceRepository, PinsGlobalSymbolsUntilEveryReaderRelea
     storage::CacheBudgetLimits limits;
     limits.total_resident_bytes = 1024U * 1024U;
     limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
     auto manager = std::make_shared<storage::CacheBudgetManager>(limits);
     source::GeneratedSourceRepository repository{manager};
     std::map<std::string, source::GeneratedGlobalSymbol> symbols;

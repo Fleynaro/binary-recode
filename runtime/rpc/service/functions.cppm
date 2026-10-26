@@ -32,8 +32,6 @@ struct FunctionRpcContext final {
     const std::vector<core::FunctionSnapshot>& functions;
     /// Decoded instructions that make up the represented function or range.
     const std::vector<core::Instruction>& instructions;
-    /// Function positions indexed by their unique entry addresses in the current model snapshot.
-    const std::map<core::Address, std::size_t>& function_index_by_entry;
     /// Existing instruction ownership rows built with the model snapshot, avoiding new listing-cache admissions.
     const std::vector<std::vector<std::size_t>>& function_instruction_indices;
     /// Identity of the binary image loaded into the project.
@@ -44,6 +42,8 @@ struct FunctionRpcContext final {
     std::shared_ptr<api::ProjectFacade> facade;
     /// Live query used for bounded lazy reads; each query method owns a short snapshot so decompilation can await commits.
     std::shared_ptr<const core::contracts::IProjectQuery> project_query;
+    /// Callback that resolves the indexed function containing an address without scanning the project snapshot.
+    std::function<std::optional<core::FunctionSnapshot>(core::Address)> function_containing;
     /// Callback that resolves a function identity to its immutable snapshot.
     std::function<const core::FunctionSnapshot&(std::string_view)> find_function;
     /// Callback that builds the summary JSON value for a function.
@@ -182,10 +182,7 @@ public:
                     function_index < context_.functions.size() &&
                     context_.functions[function_index].key.entity == function.key.entity)
                     return context_.function_instruction_indices[function_index].size();
-                return static_cast<std::size_t>(std::ranges::count_if(context_.instructions, [&](const auto& instruction) {
-                    return instruction.key.address.space == function.key.entry.space &&
-                           function.body.contains(instruction.key.address);
-                }));
+                return core::instruction_indices_in_function(function, context_.instructions).size();
             };
             std::vector<std::size_t> report_instruction_counts;
             report_instruction_counts.reserve(selected.size());
@@ -488,12 +485,25 @@ public:
     /// Resolves an address to a containing native function or JSON null.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] JsonValue function_resolve_address(const JsonValue& params) const {
+        telemetry::Span span{"rpc.function.resolve_address", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
         if (required_string(params, "imageId") != context_.image_id)
             throw RpcError{-32602, "Unknown image ID"};
         const auto address = context_.parse_address(required_string(params, "address"));
+        if (context_.function_containing) {
+            const auto function = context_.function_containing(address);
+            span.attribute("recode.function.address_lookup", "indexed_body_range");
+            span.result(function ? "function_found" : "no_function");
+            return function ? context_.function_summary(*function) : JsonValue{};
+        }
         for (const auto& function : context_.functions)
-            if (function.body.contains(address))
+            if (function.body.contains(address)) {
+                span.attribute("recode.function.address_lookup", "legacy_snapshot_scan");
+                span.result("function_found");
                 return context_.function_summary(function);
+            }
+        span.attribute("recode.function.address_lookup", "legacy_snapshot_scan");
+        span.result("no_function");
         return JsonValue{};
     }
 
@@ -505,21 +515,33 @@ public:
         const auto& function = context_.find_function(required_string(params, "functionId"));
         std::vector<core::BasicBlock> recovered_blocks;
         if (function.blocks.empty() && !function.listing_state_stale) {
-            // The function reference belongs to the stable query snapshot, whose per-function instruction indices
-            // were built once during model refresh. Recovering this one CFG avoids eager work across the full project.
+            // Resolve only this function's SQLite body ranges instead of searching the project-wide instruction
+            // snapshot for its members. The range query uses the address index and is proportional to this body.
             const auto function_index = static_cast<std::size_t>(std::addressof(function) - context_.functions.data());
-            if (function_index < context_.function_instruction_indices.size()) {
-                telemetry::Span cfg_recovery_span{"rpc.backend.cfg.recover_missing_blocks",
-                                                  telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                                  "project"};
-                cfg_recovery_span.attribute(
-                    "recode.cfg.candidate_instruction_count",
-                    static_cast<std::int64_t>(context_.function_instruction_indices[function_index].size()));
-                recovered_blocks = core::build_basic_blocks_from_instruction_indices(
-                    function, context_.instructions, context_.function_instruction_indices[function_index]);
-                cfg_recovery_span.attribute("recode.cfg.block_count", static_cast<std::int64_t>(recovered_blocks.size()));
-                cfg_recovery_span.result("recovered");
+            std::vector<core::Instruction> owned_instructions;
+            bool indexed_body_lookup{};
+            if (context_.project_query) {
+                const auto query = context_.project_query->pinned_snapshot();
+                if (query) {
+                    owned_instructions = query->instructions_in(function.body);
+                    indexed_body_lookup = true;
+                }
             }
+            if (!indexed_body_lookup)
+                for (const auto index : core::instruction_indices_in_function(function, context_.instructions))
+                    if (index < context_.instructions.size())
+                        owned_instructions.push_back(context_.instructions[index]);
+            telemetry::Span cfg_recovery_span{"rpc.backend.cfg.recover_missing_blocks",
+                                              telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                              "project"};
+            cfg_recovery_span.attribute("recode.cfg.function_index", static_cast<std::int64_t>(function_index));
+            cfg_recovery_span.attribute("recode.cfg.candidate_instruction_count",
+                                        static_cast<std::int64_t>(owned_instructions.size()));
+            cfg_recovery_span.attribute("recode.cfg.instruction_lookup",
+                                        indexed_body_lookup ? "sqlite_body_ranges" : "legacy_snapshot_scan");
+            recovered_blocks = core::build_basic_blocks(function, owned_instructions);
+            cfg_recovery_span.attribute("recode.cfg.block_count", static_cast<std::int64_t>(recovered_blocks.size()));
+            cfg_recovery_span.result("recovered");
         }
         const auto& function_blocks = recovered_blocks.empty() ? function.blocks : recovered_blocks;
         JsonValue::Array blocks;
@@ -635,7 +657,7 @@ public:
                     .direction = core::contracts::ListingQueryDirection::forward,
                 };
                 const auto page = query->listing_range_page(
-                    range, {}, core::contracts::QueryAccessPattern::interactive);
+                    range, {}, core::contracts::QueryAccessPattern::bounded_transient);
                 if (!page && page.error().code == core::DiagnosticCode::unsupported) {
                     // Older focused providers can still answer through their direct instruction snapshot.
                     lazy_listing_available = false;
@@ -1323,47 +1345,23 @@ private:
     /// @return Address-ordered instructions with duplicate candidate boundaries collapsed to the first active row.
     [[nodiscard]] std::vector<const core::Instruction*>
     function_listing_instructions(const core::FunctionSnapshot& function, std::size_t function_index) const {
-        std::vector<std::pair<std::size_t, std::size_t>> ordered_indices;
         const bool owner_index_available = function_index < context_.function_instruction_indices.size() &&
                                            function_index < context_.functions.size() &&
-                                           context_.functions[function_index].key.entity == function.key.entity;
+                                           context_.functions[function_index].key.entity == function.key.entity &&
+                                           !context_.function_instruction_indices[function_index].empty();
+        std::vector<std::size_t> ordered_indices;
         if (owner_index_available) {
-            const auto& owned_indices = context_.function_instruction_indices[function_index];
-            ordered_indices.reserve(owned_indices.size());
-            for (std::size_t ownership_order{}; ownership_order < owned_indices.size(); ++ownership_order) {
-                const auto instruction_index = owned_indices[ownership_order];
-                if (instruction_index >= context_.instructions.size())
-                    continue;
-                const auto& instruction = context_.instructions[instruction_index];
-                if (instruction.key.address.space == function.key.entry.space &&
-                    function.body.contains(instruction.key.address))
-                    ordered_indices.emplace_back(ownership_order, instruction_index);
-            }
+            ordered_indices = context_.function_instruction_indices[function_index];
+        } else {
+            ordered_indices = core::instruction_indices_in_function(function, context_.instructions);
         }
-        // Keep older or intentionally narrow contexts usable when they do not carry the snapshot ownership index.
-        if (!owner_index_available) {
-            ordered_indices.reserve(context_.instructions.size());
-            for (std::size_t instruction_index{}; instruction_index < context_.instructions.size(); ++instruction_index) {
-                const auto& instruction = context_.instructions[instruction_index];
-                if (instruction.key.address.space == function.key.entry.space &&
-                    function.body.contains(instruction.key.address))
-                    ordered_indices.emplace_back(instruction_index, instruction_index);
-            }
-        }
-
-        std::ranges::sort(ordered_indices, [&](const auto& left, const auto& right) {
-            const auto& left_address = context_.instructions[left.second].key.address;
-            const auto& right_address = context_.instructions[right.second].key.address;
-            if (left_address != right_address)
-                return left_address < right_address;
-            return left.first < right.first;
-        });
 
         std::vector<const core::Instruction*> result;
         result.reserve(ordered_indices.size());
         std::optional<core::Address> previous_address;
-        for (const auto& [ownership_order, instruction_index] : ordered_indices) {
-            static_cast<void>(ownership_order);
+        for (const auto instruction_index : ordered_indices) {
+            if (instruction_index >= context_.instructions.size())
+                continue;
             const auto* instruction = std::addressof(context_.instructions[instruction_index]);
             if (previous_address && *previous_address == instruction->key.address)
                 continue;

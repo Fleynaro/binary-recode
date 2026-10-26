@@ -41,6 +41,18 @@ struct SqliteProjectQuerySnapshot final {
     std::optional<core::Error> listing_error;
 };
 
+/// Progress snapshot for the bounded compatibility rebuild of exact Listing row ranks.
+struct ListingRankBackfillProgress final {
+    /// Whether the exact global rank index is ready for positional Listing requests.
+    bool ready{};
+    /// Whether the persistent scope work queue has been fully populated.
+    bool queue_initialized{};
+    /// Number of completed 16 KiB scopes reported by the current backfill.
+    std::uint64_t completed_scopes{};
+    /// Total 16 KiB scopes queued from the existing SQLite projection.
+    std::uint64_t total_scopes{};
+};
+
 /// Persists a replaceable projection checkpoint and applied-event identity in SQLite.
 class SqliteProjectionStore final : public core::contracts::IProjectionStore {
 public:
@@ -237,6 +249,69 @@ public:
             "scope_start_key);"
             "CREATE INDEX IF NOT EXISTS listing_active_owner ON listing_active_publications(project_id,module_id,producer_id,scope_start);"
             "CREATE INDEX IF NOT EXISTS listing_chunks_publication ON listing_chunks(project_id,publication_id);"
+            // Count-only ranks preserve the Listing's absolute virtual positions without retaining a project-wide
+            // row vector. The data is derived from the canonical entity/chunk projections and is rebuilt alongside
+            // their event transaction; it deliberately is not an active-schema gate for older disposable databases.
+            "CREATE TABLE IF NOT EXISTS listing_scope_row_counts(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "scope_start TEXT NOT NULL,scope_start_key TEXT NOT NULL,expanded_rows INTEGER NOT NULL,"
+            "compact_rows INTEGER NOT NULL,candidate_rows INTEGER NOT NULL DEFAULT 0,instruction_rows INTEGER NOT NULL,"
+            "function_header_rows INTEGER NOT NULL,"
+            "data_rows INTEGER NOT NULL,unknown_bytes INTEGER NOT NULL,unknown_runs INTEGER NOT NULL,"
+            "segment_headers INTEGER NOT NULL,PRIMARY KEY(project_id,space,scope_start));"
+            "CREATE INDEX IF NOT EXISTS listing_scope_row_counts_address ON listing_scope_row_counts(project_id,space,"
+            "scope_start_key);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_dirty_scopes(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "scope_start TEXT NOT NULL,scope_start_key TEXT NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS listing_rank_dirty_scopes_address ON listing_rank_dirty_scopes(project_id,space,"
+            "scope_start_key);"
+            // Fixed 1,024-scope leaves, 1,024-leaf parents, and 1,024-parent levels keep absolute Listing rank
+            // selection within bounded indexed groups. A megablock spans 16 TiB and may still have up to 524,288
+            // siblings across the signed SQLite address range, so gigablocks bound that final search to at most 512
+            // summaries per address space. No instruction-sized RAM index is built or retained.
+            "CREATE TABLE IF NOT EXISTS listing_rank_blocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "block_index INTEGER NOT NULL,superblock_index INTEGER NOT NULL,expanded_rows INTEGER NOT NULL,"
+            "compact_rows INTEGER NOT NULL,candidate_rows INTEGER NOT NULL DEFAULT 0,"
+            "PRIMARY KEY(project_id,space,block_index));"
+            "CREATE INDEX IF NOT EXISTS listing_rank_blocks_super ON listing_rank_blocks(project_id,space,"
+            "superblock_index,block_index);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_superblocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "superblock_index INTEGER NOT NULL,megablock_index INTEGER NOT NULL,expanded_rows INTEGER NOT NULL,"
+            "compact_rows INTEGER NOT NULL,candidate_rows INTEGER NOT NULL DEFAULT 0,"
+            "PRIMARY KEY(project_id,space,superblock_index));"
+            "CREATE INDEX IF NOT EXISTS listing_rank_superblocks_mega ON listing_rank_superblocks(project_id,space,"
+            "megablock_index,superblock_index);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_megablocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "megablock_index INTEGER NOT NULL,expanded_rows INTEGER NOT NULL,compact_rows INTEGER NOT NULL,"
+            "candidate_rows INTEGER NOT NULL DEFAULT 0,"
+            "PRIMARY KEY(project_id,space,megablock_index));"
+            "CREATE TABLE IF NOT EXISTS listing_rank_gigablocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "gigablock_index INTEGER NOT NULL,expanded_rows INTEGER NOT NULL,compact_rows INTEGER NOT NULL,"
+            "candidate_rows INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,space,gigablock_index));"
+            "CREATE TABLE IF NOT EXISTS listing_rank_totals(project_id TEXT PRIMARY KEY,expanded_rows INTEGER NOT NULL,"
+            "compact_rows INTEGER NOT NULL,candidate_rows INTEGER NOT NULL DEFAULT 0);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_schema_state(project_id TEXT PRIMARY KEY,version INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_backfill_state(project_id TEXT PRIMARY KEY,ready INTEGER NOT NULL,"
+            "queue_initialized INTEGER NOT NULL,completed_scopes INTEGER NOT NULL,total_scopes INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_backfill_scopes(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "scope_start TEXT NOT NULL,scope_start_key TEXT NOT NULL,PRIMARY KEY(project_id,space,scope_start));"
+            "CREATE INDEX IF NOT EXISTS listing_rank_backfill_scopes_order ON listing_rank_backfill_scopes(project_id,"
+            "space,scope_start_key);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_dirty_blocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "block_index INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS listing_rank_dirty_blocks_order ON listing_rank_dirty_blocks(project_id,space,"
+            "block_index);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_dirty_superblocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "superblock_index INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS listing_rank_dirty_superblocks_order ON listing_rank_dirty_superblocks(project_id,"
+            "space,superblock_index);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_dirty_megablocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "megablock_index INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS listing_rank_dirty_megablocks_order ON listing_rank_dirty_megablocks(project_id,"
+            "space,megablock_index);"
+            "CREATE TABLE IF NOT EXISTS listing_rank_dirty_gigablocks(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "gigablock_index INTEGER NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS listing_rank_dirty_gigablocks_order ON listing_rank_dirty_gigablocks(project_id,"
+            "space,gigablock_index);"
             "CREATE INDEX IF NOT EXISTS listing_instruction_overlays_address ON listing_instruction_overlays(project_id,"
             "space,address_key,module_id,candidate_id,event_sequence);"
             "CREATE TABLE IF NOT EXISTS functions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, entry_address "
@@ -251,6 +326,82 @@ public:
             "NOT NULL, namespace TEXT NOT NULL, priority INTEGER NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, "
             "global_search_text TEXT NOT NULL);"
             "CREATE INDEX IF NOT EXISTS symbols_by_classification ON symbols(kind,source,entity_id);"
+            // These triggers only enqueue distinct address scopes touched by ordinary entity writes. The projection
+            // transaction drains that small dirty set and recomputes each count row once, avoiding an extra lookup per
+            // imported event while keeping rank changes atomic with the facts they summarize.
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_instruction_insert AFTER INSERT ON instructions BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,NEW.space,CAST((NEW.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(NEW.address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_instruction_update AFTER UPDATE ON instructions BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,OLD.space,CAST((OLD.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(OLD.address/16384)*16384) FROM project_metadata; "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,NEW.space,CAST((NEW.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(NEW.address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_instruction_delete AFTER DELETE ON instructions BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,OLD.space,CAST((OLD.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(OLD.address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_function_insert AFTER INSERT ON functions BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,NEW.space,CAST((NEW.entry_address/16384)*16384 AS TEXT),"
+            "printf('%020d',(NEW.entry_address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_function_update AFTER UPDATE ON functions BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,OLD.space,CAST((OLD.entry_address/16384)*16384 AS TEXT),"
+            "printf('%020d',(OLD.entry_address/16384)*16384) FROM project_metadata; "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,NEW.space,CAST((NEW.entry_address/16384)*16384 AS TEXT),"
+            "printf('%020d',(NEW.entry_address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_function_delete AFTER DELETE ON functions BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,OLD.space,CAST((OLD.entry_address/16384)*16384 AS TEXT),"
+            "printf('%020d',(OLD.entry_address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_symbol_insert AFTER INSERT ON symbols "
+            "WHEN NEW.address IS NOT NULL BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,NEW.space,CAST((NEW.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(NEW.address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_symbol_update AFTER UPDATE ON symbols BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,OLD.space,CAST((OLD.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(OLD.address/16384)*16384) FROM project_metadata WHERE OLD.address IS NOT NULL; "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,NEW.space,CAST((NEW.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(NEW.address/16384)*16384) FROM project_metadata WHERE NEW.address IS NOT NULL; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_symbol_delete AFTER DELETE ON symbols "
+            "WHEN OLD.address IS NOT NULL BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,OLD.space,CAST((OLD.address/16384)*16384 AS TEXT),"
+            "printf('%020d',(OLD.address/16384)*16384) FROM project_metadata; END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_publication_insert AFTER INSERT ON listing_active_publications BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(NEW.project_id,NEW.space,NEW.scope_start,NEW.scope_start_key); END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_publication_update AFTER UPDATE ON listing_active_publications BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(OLD.project_id,OLD.space,OLD.scope_start,OLD.scope_start_key); "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(NEW.project_id,NEW.space,NEW.scope_start,NEW.scope_start_key); END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_publication_delete AFTER DELETE ON listing_active_publications BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(OLD.project_id,OLD.space,OLD.scope_start,OLD.scope_start_key); END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_overlay_insert AFTER INSERT ON listing_instruction_overlays BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(NEW.project_id,NEW.space,CAST((CAST(NEW.address AS INTEGER)/16384)*16384 AS TEXT),"
+            "printf('%020d',(CAST(NEW.address AS INTEGER)/16384)*16384)); END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_overlay_update AFTER UPDATE ON listing_instruction_overlays BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(OLD.project_id,OLD.space,CAST((CAST(OLD.address AS INTEGER)/16384)*16384 AS TEXT),"
+            "printf('%020d',(CAST(OLD.address AS INTEGER)/16384)*16384)); "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(NEW.project_id,NEW.space,CAST((CAST(NEW.address AS INTEGER)/16384)*16384 AS TEXT),"
+            "printf('%020d',(CAST(NEW.address AS INTEGER)/16384)*16384)); END;"
+            "CREATE TRIGGER IF NOT EXISTS listing_rank_overlay_delete AFTER DELETE ON listing_instruction_overlays BEGIN "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "VALUES(OLD.project_id,OLD.space,CAST((CAST(OLD.address AS INTEGER)/16384)*16384 AS TEXT),"
+            "printf('%020d',(CAST(OLD.address AS INTEGER)/16384)*16384)); END;"
             "CREATE VIRTUAL TABLE IF NOT EXISTS symbol_search_fts USING "
             "fts5(name,global_text,tokenize='trigram',detail=none);"
             "CREATE TABLE IF NOT EXISTS analysis_runs(run_id TEXT PRIMARY KEY, status TEXT NOT NULL, sequence INTEGER "
@@ -346,6 +497,127 @@ public:
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
         }
+        // Candidate APIs share the same persistent count-only rank hierarchy as the mixed Listing. Upgrade old
+        // disposable projections additively; no entity rows or payloads are copied into process memory.
+        bool candidate_rank_columns_added{};
+        constexpr std::array candidate_rank_tables{
+            std::string_view{"listing_scope_row_counts"}, std::string_view{"listing_rank_blocks"},
+            std::string_view{"listing_rank_superblocks"}, std::string_view{"listing_rank_megablocks"},
+            std::string_view{"listing_rank_gigablocks"},
+            std::string_view{"listing_rank_totals"}};
+        for (const auto table : candidate_rank_tables) {
+            const auto columns = connection_->query_text_rows("PRAGMA table_info(" + std::string{table} + ");", {});
+            if (!columns) {
+                span.attribute("recode.storage.sqlite.failure_stage", "inspect_listing_candidate_rank_schema");
+                span.fail(columns.error(), "inspect_listing_candidate_rank_schema");
+                return std::unexpected(columns.error());
+            }
+            const auto has_candidate_rows = std::ranges::any_of(*columns, [](const auto& column) {
+                return column.size() > 1U && column[1] == "candidate_rows";
+            });
+            if (has_candidate_rows)
+                continue;
+            const auto altered = connection_->execute("ALTER TABLE " + std::string{table} +
+                                                      " ADD COLUMN candidate_rows INTEGER NOT NULL DEFAULT 0;");
+            if (!altered) {
+                span.attribute("recode.storage.sqlite.failure_stage", "upgrade_listing_candidate_rank_schema");
+                span.fail(altered.error(), "upgrade_listing_candidate_rank_schema");
+                return std::unexpected(altered.error());
+            }
+            candidate_rank_columns_added = true;
+        }
+        if (candidate_rank_columns_added) {
+            const std::vector<std::string> project_value{project.value()};
+            const auto checkpoint_rows = connection_->query_text_rows(
+                "SELECT 1 FROM projection_checkpoint WHERE project_id=? LIMIT 1;", project_value);
+            if (!checkpoint_rows) {
+                span.attribute("recode.storage.sqlite.failure_stage", "inspect_candidate_rank_checkpoint");
+                span.fail(checkpoint_rows.error(), "inspect_candidate_rank_checkpoint");
+                return std::unexpected(checkpoint_rows.error());
+            }
+            if (!checkpoint_rows->empty()) {
+                const auto cleared_queue = connection_->execute_cached(
+                    "DELETE FROM listing_rank_backfill_scopes WHERE project_id=?;",
+                    std::array<SqliteParameter, 1>{project.value()});
+                if (!cleared_queue) {
+                    span.attribute("recode.storage.sqlite.failure_stage", "reset_candidate_rank_backfill_queue");
+                    span.fail(cleared_queue.error(), "reset_candidate_rank_backfill_queue");
+                    return std::unexpected(cleared_queue.error());
+                }
+                const auto reset_state = connection_->execute_cached(
+                    "UPDATE listing_rank_backfill_state SET ready=0,queue_initialized=0,completed_scopes=0,"
+                    "total_scopes=0 WHERE project_id=?;",
+                    std::array<SqliteParameter, 1>{project.value()});
+                if (!reset_state) {
+                    span.attribute("recode.storage.sqlite.failure_stage", "reset_candidate_rank_backfill_state");
+                    span.fail(reset_state.error(), "reset_candidate_rank_backfill_state");
+                    return std::unexpected(reset_state.error());
+                }
+            }
+        }
+        // A higher rank level bounds absolute-position selection even for sparse addresses across the signed 64-bit
+        // space. Existing projections become temporarily unavailable until the cancellable rank worker backfills it.
+        const auto rank_schema = connection_->query_text_rows(
+            "SELECT CAST(version AS TEXT) FROM listing_rank_schema_state WHERE project_id=?;",
+            std::array<std::string, 1>{project.value()});
+        if (!rank_schema) {
+            span.attribute("recode.storage.sqlite.failure_stage", "read_listing_rank_schema_state");
+            span.fail(rank_schema.error(), "read_listing_rank_schema_state");
+            return std::unexpected(rank_schema.error());
+        }
+        if (rank_schema->empty() || rank_schema->size() != 1U || rank_schema->front().size() != 1U ||
+            rank_schema->front().front() != "2") {
+            const std::vector<std::string> project_value{project.value()};
+            const auto checkpoint_rows = connection_->query_text_rows(
+                "SELECT 1 FROM projection_checkpoint WHERE project_id=? LIMIT 1;", project_value);
+            if (!checkpoint_rows) {
+                span.attribute("recode.storage.sqlite.failure_stage", "inspect_listing_rank_schema_checkpoint");
+                span.fail(checkpoint_rows.error(), "inspect_listing_rank_schema_checkpoint");
+                return std::unexpected(checkpoint_rows.error());
+            }
+            if (!checkpoint_rows->empty()) {
+                const auto cleared_queue = connection_->execute_cached(
+                    "DELETE FROM listing_rank_backfill_scopes WHERE project_id=?;",
+                    std::array<SqliteParameter, 1>{project.value()});
+                if (!cleared_queue) {
+                    span.attribute("recode.storage.sqlite.failure_stage", "reset_listing_rank_schema_queue");
+                    span.fail(cleared_queue.error(), "reset_listing_rank_schema_queue");
+                    return std::unexpected(cleared_queue.error());
+                }
+                const auto reset_state = connection_->execute_cached(
+                    "UPDATE listing_rank_backfill_state SET ready=0,queue_initialized=0,completed_scopes=0,"
+                    "total_scopes=0 WHERE project_id=?;",
+                    std::array<SqliteParameter, 1>{project.value()});
+                if (!reset_state) {
+                    span.attribute("recode.storage.sqlite.failure_stage", "reset_listing_rank_schema_state");
+                    span.fail(reset_state.error(), "reset_listing_rank_schema_state");
+                    return std::unexpected(reset_state.error());
+                }
+            }
+            const auto updated_schema = connection_->execute_cached(
+                "INSERT INTO listing_rank_schema_state(project_id,version) VALUES(?,2) "
+                "ON CONFLICT(project_id) DO UPDATE SET version=excluded.version;",
+                std::array<SqliteParameter, 1>{project.value()});
+            if (!updated_schema) {
+                span.attribute("recode.storage.sqlite.failure_stage", "write_listing_rank_schema_state");
+                span.fail(updated_schema.error(), "write_listing_rank_schema_state");
+                return std::unexpected(updated_schema.error());
+            }
+        }
+        // The dirty queue is transaction-local work, not durable projection state. Recreate it without a unique
+        // constraint because SQLite inherits an outer entity upsert's conflict policy inside triggers; duplicate
+        // notifications are collapsed by the bounded DISTINCT drain below.
+        if (const auto reset_dirty_queue = connection_->execute(
+                "DROP TABLE IF EXISTS listing_rank_dirty_scopes;"
+                "CREATE TABLE listing_rank_dirty_scopes(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+                "scope_start TEXT NOT NULL,scope_start_key TEXT NOT NULL);"
+                "CREATE INDEX listing_rank_dirty_scopes_address ON listing_rank_dirty_scopes(project_id,space,"
+                "scope_start_key);");
+            !reset_dirty_queue) {
+            span.attribute("recode.storage.sqlite.failure_stage", "reset_listing_rank_dirty_queue");
+            span.fail(reset_dirty_queue.error(), "reset_listing_rank_dirty_queue");
+            return std::unexpected(reset_dirty_queue.error());
+        }
         if (const auto reference_schema = create_analyzer_reference_projection_schema(*connection_); !reference_schema) {
             span.attribute("recode.storage.sqlite.failure_stage", "create_reference_schema");
             span.fail(reference_schema.error(), "create_reference_schema");
@@ -433,6 +705,57 @@ public:
             span.fail(metadata.error(), "ensure_project_metadata");
             return std::unexpected(metadata.error());
         }
+        const auto listing_totals = connection_->execute(
+            "INSERT OR IGNORE INTO listing_rank_totals(project_id,expanded_rows,compact_rows,candidate_rows) "
+            "VALUES(?,0,0,0);",
+            project_value);
+        if (!listing_totals) {
+            span.attribute("recode.storage.sqlite.failure_stage", "ensure_listing_rank_totals");
+            span.fail(listing_totals.error(), "ensure_listing_rank_totals");
+            return std::unexpected(listing_totals.error());
+        }
+        const auto rank_backfill_state = connection_->query_text_rows(
+            "SELECT ready,queue_initialized,completed_scopes,total_scopes FROM listing_rank_backfill_state "
+            "WHERE project_id=?;",
+            project_value);
+        if (!rank_backfill_state) {
+            span.attribute("recode.storage.sqlite.failure_stage", "read_listing_rank_backfill_state");
+            span.fail(rank_backfill_state.error(), "read_listing_rank_backfill_state");
+            return std::unexpected(rank_backfill_state.error());
+        }
+        if (rank_backfill_state->empty()) {
+            // A checkpoint proves this database already contains current entities. Do not rebuild their exact ranks
+            // on the project-open path; the session starts a resumable bounded worker after recovery completes.
+            const auto checkpoint_rows = connection_->query_text_rows(
+                "SELECT 1 FROM projection_checkpoint WHERE project_id=? LIMIT 1;", project_value);
+            if (!checkpoint_rows) {
+                span.attribute("recode.storage.sqlite.failure_stage", "inspect_listing_rank_checkpoint");
+                span.fail(checkpoint_rows.error(), "inspect_listing_rank_checkpoint");
+                return std::unexpected(checkpoint_rows.error());
+            }
+            const std::vector<SqliteParameter> initialized_values{
+                project.value(), static_cast<std::int64_t>(checkpoint_rows->empty() ? 1 : 0)};
+            const auto initialized = connection_->execute_cached(
+                "INSERT INTO listing_rank_backfill_state(project_id,ready,queue_initialized,completed_scopes,"
+                "total_scopes) VALUES(?,?,0,0,0);",
+                initialized_values);
+            if (!initialized) {
+                span.attribute("recode.storage.sqlite.failure_stage", "initialize_listing_rank_backfill_state");
+                span.fail(initialized.error(), "initialize_listing_rank_backfill_state");
+                return std::unexpected(initialized.error());
+            }
+        } else if (rank_backfill_state->size() != 1U || rank_backfill_state->front().size() != 4U ||
+                   (rank_backfill_state->front()[0] != "0" && rank_backfill_state->front()[0] != "1") ||
+                   (rank_backfill_state->front()[1] != "0" && rank_backfill_state->front()[1] != "1")) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite Listing rank backfill state contains an invalid row");
+            span.attribute("recode.storage.sqlite.failure_stage", "validate_listing_rank_backfill_state");
+            span.fail(error, "validate_listing_rank_backfill_state");
+            return std::unexpected(error);
+        }
+        span.attribute("recode.storage.sqlite.listing_rank_backfill_pending",
+                       rank_backfill_state->empty() || rank_backfill_state->front()[0] == "0");
         span.attribute("recode.storage.sqlite.search_index_rebuilt", search_index_rebuilt);
         span.attribute("recode.storage.sqlite.search_keys_backfilled", search_keys_backfilled);
         span.result("opened");
@@ -452,6 +775,218 @@ public:
     /// @return Aggregate statement statistics, or zero counters while the store is closed.
     [[nodiscard]] SqliteStatementStatistics statement_statistics() const {
         return connection_ ? connection_->statement_statistics() : SqliteStatementStatistics{};
+    }
+
+    /// Reads whether the exact global Listing rank index has completed its compatibility backfill.
+    [[nodiscard]] core::Result<bool> listing_rank_index_ready() const {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank readiness requires an open project database"));
+        std::scoped_lock writer_lock{writer_mutex_};
+        const std::vector<std::string> values{project_->value()};
+        const auto rows = connection_->query_text_rows(
+            "SELECT ready FROM listing_rank_backfill_state WHERE project_id=?;", values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 1U ||
+            (rows->front().front() != "0" && rows->front().front() != "1"))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank readiness row is missing or malformed"));
+        return rows->front().front() == "1";
+    }
+
+    /// Rebuilds a bounded batch of exact Listing scope ranks for an existing projection.
+    /// @param maximum_scopes Maximum 16 KiB scopes processed in this transaction; values above 128 are rejected.
+    /// @param cancellation Cooperative project-close request checked between selected scopes.
+    /// @return Durable progress after one batch, or a storage, object-integrity, cancellation, or state error.
+    [[nodiscard]] core::Result<ListingRankBackfillProgress>
+    backfill_listing_rank_batch(std::size_t maximum_scopes = 16U, std::stop_token cancellation = {}) {
+        telemetry::Span span{"storage.sqlite_listing.rank_backfill_batch", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_ ? project_->value() : std::string{});
+        if (maximum_scopes == 0U || maximum_scopes > 128U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument, "Listing rank backfill batches must contain 1 to 128 scopes"));
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank backfill requires an open project database"));
+        std::scoped_lock writer_lock{writer_mutex_};
+        auto state = listing_rank_backfill_state();
+        if (!state) {
+            span.fail(state.error(), "read_state");
+            return std::unexpected(state.error());
+        }
+        if (state->ready) {
+            span.attribute("recode.listing.rank_backfill.ready", true);
+            span.attribute("recode.listing.rank_backfill.completed_scopes",
+                           static_cast<std::int64_t>(state->completed_scopes));
+            span.attribute("recode.listing.rank_backfill.total_scopes",
+                           static_cast<std::int64_t>(state->total_scopes));
+            span.result("already_ready");
+            return *state;
+        }
+        if (cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Listing rank backfill was cancelled"));
+
+        const auto fail_transaction = [&](const core::Error& error, std::string_view stage)
+            -> core::Result<ListingRankBackfillProgress> {
+            const auto rolled_back = connection_->execute("ROLLBACK;");
+            if (!rolled_back) {
+                auto combined = error;
+                combined.message.append("; SQLite rollback also failed: ");
+                combined.message.append(rolled_back.error().message);
+                span.fail(combined, stage);
+                return std::unexpected(std::move(combined));
+            }
+            span.fail(error, stage);
+            return std::unexpected(error);
+        };
+
+        if (!state->queue_initialized) {
+            if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
+                span.fail(begun.error(), "begin_queue_initialization");
+                return std::unexpected(begun.error());
+            }
+            if (const auto queued = enqueue_listing_rank_backfill_scopes(); !queued)
+                return fail_transaction(queued.error(), "queue_existing_scopes");
+            const std::vector<std::string> project_value{project_->value()};
+            const auto counts = connection_->query_text_rows(
+                "SELECT CAST(COUNT(*) AS TEXT) FROM listing_rank_backfill_scopes WHERE project_id=?;",
+                project_value);
+            if (!counts || counts->size() != 1U || counts->front().size() != 1U)
+                return fail_transaction(counts ? core::Error::make(
+                                                    core::DiagnosticCode::projection_failure,
+                                                    "Listing rank backfill scope count has an invalid result shape")
+                                              : counts.error(),
+                                        "count_queued_scopes");
+            const auto total = parse_decimal(counts->front().front());
+            if (!total || *total > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                return fail_transaction(total ? core::Error::make(
+                                                    core::DiagnosticCode::resource_unavailable,
+                                                    "Listing rank backfill scope count exceeds SQLite integer range")
+                                              : total.error(),
+                                        "validate_queued_scopes");
+            const std::vector<SqliteParameter> values{static_cast<std::int64_t>(*total), project_->value()};
+            const auto initialized = connection_->execute_cached(
+                "UPDATE listing_rank_backfill_state SET queue_initialized=1,total_scopes=? WHERE project_id=?;",
+                values);
+            if (!initialized)
+                return fail_transaction(initialized.error(), "persist_queue_state");
+            if (const auto committed = connection_->execute("COMMIT;"); !committed) {
+                const auto error = committed.error();
+                const auto rolled_back = connection_->execute("ROLLBACK;");
+                if (!rolled_back)
+                    span.fail(rolled_back.error(), "rollback_queue_initialization");
+                span.fail(error, "commit_queue_initialization");
+                return std::unexpected(error);
+            }
+            state = listing_rank_backfill_state();
+            if (!state) {
+                span.fail(state.error(), "read_initialized_state");
+                return std::unexpected(state.error());
+            }
+        }
+
+        if (cancellation.stop_requested())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::cancelled,
+                                                     "Listing rank backfill was cancelled"));
+        if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
+            span.fail(begun.error(), "begin_scope_batch");
+            return std::unexpected(begun.error());
+        }
+        const std::vector<std::string> select_values{project_->value(), std::to_string(maximum_scopes)};
+        const auto selected = connection_->query_text_rows(
+            "SELECT space,scope_start FROM listing_rank_backfill_scopes WHERE project_id=? "
+            "ORDER BY space COLLATE BINARY,scope_start_key LIMIT ?;",
+            select_values);
+        if (!selected)
+            return fail_transaction(selected.error(), "select_scope_batch");
+        for (const auto& row : *selected) {
+            if (cancellation.stop_requested())
+                return fail_transaction(core::Error::make(core::DiagnosticCode::cancelled,
+                                                          "Listing rank backfill was cancelled"),
+                                        "cancel_scope_batch");
+            if (row.size() != 2U || row[0].empty())
+                return fail_transaction(core::Error::make(
+                                            core::DiagnosticCode::event_corrupt,
+                                            "Listing rank backfill queue contains a malformed scope"),
+                                        "validate_scope_batch");
+            const auto start = parse_decimal(row[1]);
+            if (!start)
+                return fail_transaction(start.error(), "parse_scope_start");
+            if (const auto rebuilt = rebuild_listing_scope_row_count(row[0], *start); !rebuilt)
+                return fail_transaction(rebuilt.error(), "rebuild_scope_rank");
+            const std::vector<SqliteParameter> delete_values{project_->value(), row[0], row[1]};
+            const auto removed = connection_->execute_cached(
+                "DELETE FROM listing_rank_backfill_scopes WHERE project_id=? AND space=? AND scope_start=?;",
+                delete_values);
+            if (!removed)
+                return fail_transaction(removed.error(), "remove_completed_scope");
+        }
+        if (const auto blocks = rebuild_dirty_listing_rank_blocks(); !blocks)
+            return fail_transaction(blocks.error(), "rebuild_rank_blocks");
+        if (const auto superblocks = rebuild_dirty_listing_rank_superblocks(); !superblocks)
+            return fail_transaction(superblocks.error(), "rebuild_rank_superblocks");
+        if (const auto megablocks = rebuild_dirty_listing_rank_megablocks(); !megablocks)
+            return fail_transaction(megablocks.error(), "rebuild_rank_megablocks");
+        if (const auto gigablocks = rebuild_dirty_listing_rank_gigablocks(); !gigablocks)
+            return fail_transaction(gigablocks.error(), "rebuild_rank_gigablocks");
+        const std::vector<std::string> remaining_values{project_->value()};
+        const auto remaining = connection_->query_text_rows(
+            "SELECT 1 FROM listing_rank_backfill_scopes WHERE project_id=? LIMIT 1;",
+            remaining_values);
+        if (!remaining)
+            return fail_transaction(remaining.error(), "check_remaining_scopes");
+        const auto ready = remaining->empty();
+        const std::vector<SqliteParameter> progress_values{
+            static_cast<std::int64_t>(selected->size()), static_cast<std::int64_t>(ready), project_->value()};
+        const auto updated = connection_->execute_cached(
+            "UPDATE listing_rank_backfill_state SET completed_scopes=completed_scopes+?,ready=? "
+            "WHERE project_id=?;",
+            progress_values);
+        if (!updated)
+            return fail_transaction(updated.error(), "persist_scope_progress");
+        if (const auto committed = connection_->execute("COMMIT;"); !committed) {
+            const auto error = committed.error();
+            const auto rolled_back = connection_->execute("ROLLBACK;");
+            if (!rolled_back)
+                span.fail(rolled_back.error(), "rollback_scope_batch");
+            span.fail(error, "commit_scope_batch");
+            return std::unexpected(error);
+        }
+        state = listing_rank_backfill_state();
+        if (!state) {
+            span.fail(state.error(), "read_updated_state");
+            return std::unexpected(state.error());
+        }
+        span.attribute("recode.listing.rank_backfill.batch_scopes",
+                       static_cast<std::int64_t>(selected->size()));
+        span.attribute("recode.listing.rank_backfill.completed_scopes",
+                       static_cast<std::int64_t>(state->completed_scopes));
+        span.attribute("recode.listing.rank_backfill.total_scopes",
+                       static_cast<std::int64_t>(state->total_scopes));
+        span.attribute("recode.listing.rank_backfill.ready", state->ready);
+        span.result(state->ready ? "completed" : "progressed");
+        return *state;
+    }
+
+    /// Marks ranks complete after a verified full replay has rebuilt every source scope transactionally.
+    [[nodiscard]] core::Result<void> mark_listing_rank_index_ready() {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank readiness requires an open project database"));
+        std::scoped_lock writer_lock{writer_mutex_};
+        const std::vector<SqliteParameter> values{project_->value()};
+        const auto cleared = connection_->execute_cached(
+            "DELETE FROM listing_rank_backfill_scopes WHERE project_id=?;", values);
+        if (!cleared)
+            return std::unexpected(cleared.error());
+        const auto updated = connection_->execute_cached(
+            "UPDATE listing_rank_backfill_state SET ready=1,queue_initialized=1 WHERE project_id=?;", values);
+        if (!updated)
+            return std::unexpected(updated.error());
+        return {};
     }
 
     /// Persists one event through the same transaction path used for larger commits.
@@ -479,6 +1014,7 @@ public:
         telemetry::Span span{"storage.sqlite_projection.persist_batch", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.storage.sqlite.event_count", static_cast<std::int64_t>(events.size()));
+        std::scoped_lock writer_lock{writer_mutex_};
         if (!connection_ || !project_) {
             auto error = core::Error::make(core::DiagnosticCode::projection_failure,
                                            "SQLite projection store is not open");
@@ -657,6 +1193,13 @@ public:
                 span.fail(error.error(), "persist_event");
                 return error;
             }
+        }
+        if (const auto ranks = rebuild_dirty_listing_scope_row_counts(); !ranks) {
+            span.attribute("recode.storage.sqlite.failure_stage", "rebuild_listing_scope_row_counts");
+            auto error = rollback(ranks.error());
+            record_statement_metrics();
+            span.fail(error.error(), "rebuild_listing_scope_row_counts");
+            return error;
         }
         std::string last_event_id;
         std::string prefix_identity{"unverified-event-store-not-attached"};
@@ -924,6 +1467,1010 @@ public:
     }
 
 private:
+    /// Reads the durable state of the exact-rank compatibility worker.
+    [[nodiscard]] core::Result<ListingRankBackfillProgress> listing_rank_backfill_state() const {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank backfill state requires an open database"));
+        const std::vector<std::string> values{project_->value()};
+        const auto rows = connection_->query_text_rows(
+            "SELECT ready,queue_initialized,CAST(completed_scopes AS TEXT),CAST(total_scopes AS TEXT) "
+            "FROM listing_rank_backfill_state WHERE project_id=?;",
+            values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 4U ||
+            (rows->front()[0] != "0" && rows->front()[0] != "1") ||
+            (rows->front()[1] != "0" && rows->front()[1] != "1"))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank backfill state row is missing or malformed"));
+        const auto completed = parse_decimal(rows->front()[2]);
+        const auto total = parse_decimal(rows->front()[3]);
+        if (!completed || !total)
+            return std::unexpected(!completed ? completed.error() : total.error());
+        return ListingRankBackfillProgress{rows->front()[0] == "1", rows->front()[1] == "1", *completed, *total};
+    }
+
+    /// Seeds the resumable queue from indexed current-state tables without hydrating entity rows into C++ memory.
+    [[nodiscard]] core::Result<void> enqueue_listing_rank_backfill_scopes() {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank scope queue requires an open database"));
+        const std::vector<SqliteParameter> project_value{project_->value()};
+        const auto existing_ranks = connection_->execute_cached(
+            "INSERT OR IGNORE INTO listing_rank_backfill_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,space,scope_start,scope_start_key FROM listing_scope_row_counts WHERE project_id=?;",
+            project_value);
+        if (!existing_ranks)
+            return std::unexpected(existing_ranks.error());
+        const auto published_scopes = connection_->execute_cached(
+            "INSERT OR IGNORE INTO listing_rank_backfill_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,space,scope_start,printf('%020d',CAST(scope_start AS INTEGER)) "
+            "FROM listing_active_publications WHERE project_id=?;",
+            project_value);
+        if (!published_scopes)
+            return std::unexpected(published_scopes.error());
+        const auto instruction_scopes = connection_->execute_cached(
+            "INSERT OR IGNORE INTO listing_rank_backfill_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT ?,space,CAST((address/16384)*16384 AS TEXT),printf('%020d',(address/16384)*16384) "
+            "FROM instructions GROUP BY space,(address/16384)*16384;",
+            project_value);
+        if (!instruction_scopes)
+            return std::unexpected(instruction_scopes.error());
+        const auto function_scopes = connection_->execute_cached(
+            "INSERT OR IGNORE INTO listing_rank_backfill_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT ?,space,CAST((entry_address/16384)*16384 AS TEXT),printf('%020d',(entry_address/16384)*16384) "
+            "FROM functions GROUP BY space,(entry_address/16384)*16384;",
+            project_value);
+        if (!function_scopes)
+            return std::unexpected(function_scopes.error());
+        const auto symbol_scopes = connection_->execute_cached(
+            "INSERT OR IGNORE INTO listing_rank_backfill_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT ?,space,CAST((address/16384)*16384 AS TEXT),printf('%020d',(address/16384)*16384) "
+            "FROM symbols GROUP BY space,(address/16384)*16384;",
+            project_value);
+        if (!symbol_scopes)
+            return std::unexpected(symbol_scopes.error());
+        const auto region_scopes = connection_->execute_cached(
+            "WITH RECURSIVE scopes(space,scope_start,region_end) AS ("
+            "SELECT space,(start_address/16384)*16384,end_address FROM memory_regions "
+            "WHERE provenance='pe_loader' AND start_address<=end_address UNION ALL "
+            "SELECT space,scope_start+16384,region_end FROM scopes "
+            "WHERE scope_start+16384<=(region_end/16384)*16384) "
+            "INSERT OR IGNORE INTO listing_rank_backfill_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT ?,space,CAST(scope_start AS TEXT),printf('%020d',scope_start) FROM scopes;",
+            project_value);
+        if (!region_scopes)
+            return std::unexpected(region_scopes.error());
+        return {};
+    }
+
+    /// Recomputes one bounded 16 KiB Listing scope from current entity rows and immutable chunk boundaries.
+    /// @param address_space Project address-space identity for the selected rank row.
+    /// @param scope_start Inclusive aligned 16 KiB scope start.
+    /// @return Success after replacing the count-only rank, or a query/object integrity diagnostic.
+    [[nodiscard]] core::Result<void> rebuild_listing_scope_row_count(std::string_view address_space,
+                                                                      std::uint64_t scope_start) {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank rebuild requires an open project database"));
+        constexpr std::uint64_t scope_size = listing::instruction_chunk_scope_size;
+        const auto scope_end = scope_start > std::numeric_limits<std::uint64_t>::max() - (scope_size - 1U)
+                                   ? std::numeric_limits<std::uint64_t>::max()
+                                   : scope_start + scope_size - 1U;
+        const auto scope_start_text = std::to_string(scope_start);
+        const auto scope_start_key = padded_decimal(scope_start);
+        struct AddressInterval final {
+            std::uint64_t start{};
+            std::uint64_t end{};
+        };
+        struct Region final {
+            std::uint64_t start{};
+            std::uint64_t end{};
+            bool executable{};
+        };
+        const auto parse_value = [](std::string_view value, std::string_view field)
+            -> core::Result<std::uint64_t> {
+            std::uint64_t parsed{};
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (error != std::errc{} || end != value.data() + value.size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Listing rank contains an invalid " + std::string{field}));
+            return parsed;
+        };
+        const auto query_failure = [](const core::Error& error) -> core::Result<void> {
+            return std::unexpected(error);
+        };
+
+        const std::vector<std::string> region_values{std::string{address_space}, std::to_string(scope_end),
+                                                     scope_start_text};
+        const auto region_rows = connection_->query_text_rows(
+            "SELECT CAST(start_address AS TEXT),CAST(end_address AS TEXT),executable FROM memory_regions "
+            "WHERE space=? AND provenance='pe_loader' AND start_address<=? AND end_address>=? "
+            "ORDER BY start_address,entity_id;",
+            region_values);
+        if (!region_rows)
+            return query_failure(region_rows.error());
+        std::vector<Region> regions;
+        regions.reserve(region_rows->size());
+        for (const auto& row : *region_rows) {
+            if (row.size() != 3U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Listing rank region query returned a malformed row"));
+            const auto start = parse_value(row[0], "region start");
+            const auto end = parse_value(row[1], "region end");
+            if (!start || !end || *start > *end)
+                return std::unexpected(!start ? start.error()
+                                               : !end ? end.error()
+                                                      : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                          "Listing rank region bounds are reversed"));
+            regions.push_back(Region{std::max(*start, scope_start), std::min(*end, scope_end), row[2] == "1"});
+        }
+
+        // Reuse the exact active candidate and sparse-overlay semantics used by interactive reads. Each scope is
+        // decoded once per dirty-batch refresh; alternatives hidden by an active undefine are absent from the rank.
+        SqliteListingQuery listing_query{connection_, object_store_, *project_, checkpoint_revision_};
+        const auto chunked_scope = listing_query.scope_has_publications(address_space, scope_start);
+        if (!chunked_scope)
+            return query_failure(chunked_scope.error());
+        if (*chunked_scope && !object_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Listing rank rebuild cannot read candidate objects without an open object store"));
+
+        std::uint64_t published_candidate_count{};
+        std::vector<AddressInterval> instruction_intervals;
+        if (*chunked_scope) {
+            const auto visited = listing_query.visit_scope_records(
+                address_space, scope_start,
+                [&](const core::contracts::ListingQueryRecord& record) -> core::Result<void> {
+                    if (published_candidate_count == std::numeric_limits<std::uint64_t>::max())
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable,
+                            "Listing rank candidate count exceeds uint64"));
+                    ++published_candidate_count;
+                    const auto start = record.instruction.key.address.offset;
+                    const auto length = std::max<std::uint64_t>(record.instruction.length, 1U);
+                    const auto last = start > std::numeric_limits<std::uint64_t>::max() - (length - 1U)
+                                          ? std::numeric_limits<std::uint64_t>::max()
+                                          : start + length - 1U;
+                    instruction_intervals.push_back(AddressInterval{start, last});
+                    return {};
+                },
+                {}, core::contracts::QueryAccessPattern::sequential_scan);
+            if (!visited)
+                return query_failure(visited.error());
+        }
+
+        // Legacy direct ListingStateChanged rows remain the only instruction source for scopes that have no chunk
+        // publication. This prevents a direct snapshot and its chunked replacement from being counted twice.
+        if (!*chunked_scope) {
+            const std::vector<std::string> instruction_values{std::string{address_space}, scope_start_text,
+                                                              std::to_string(scope_end)};
+            const auto instruction_rows = connection_->query_text_rows(
+                "SELECT CAST(address AS TEXT),length FROM instructions WHERE space=? AND address BETWEEN ? AND ? "
+                "ORDER BY address,entity_id;",
+                instruction_values);
+            if (!instruction_rows)
+                return query_failure(instruction_rows.error());
+            instruction_intervals.reserve(instruction_rows->size());
+            for (const auto& row : *instruction_rows) {
+                if (row.size() != 2U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Direct instruction rank row is malformed"));
+                const auto start = parse_value(row[0], "instruction address");
+                const auto length = parse_value(row[1], "instruction length");
+                if (!start || !length || *length == 0U)
+                    return std::unexpected(!start ? start.error()
+                                                   : !length ? length.error()
+                                                             : core::Error::make(
+                                                                   core::DiagnosticCode::event_corrupt,
+                                                                   "Direct Listing instruction has zero length"));
+                const auto last = *start > std::numeric_limits<std::uint64_t>::max() - (*length - 1U)
+                                      ? std::numeric_limits<std::uint64_t>::max()
+                                      : *start + (*length - 1U);
+                instruction_intervals.push_back(AddressInterval{*start, last});
+            }
+        }
+        const auto candidate_count = *chunked_scope ? published_candidate_count : std::uint64_t{};
+        if (*chunked_scope && candidate_count != instruction_intervals.size())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Listing rank instruction boundaries disagree with the active candidate count"));
+
+        const std::vector<std::string> function_values{std::string{address_space}, scope_start_text,
+                                                       std::to_string(scope_end)};
+        const auto function_rows = connection_->query_text_rows(
+            "SELECT CAST(entry_address AS TEXT),COUNT(*) FROM functions WHERE space=? AND entry_address BETWEEN ? AND ? "
+            "GROUP BY entry_address ORDER BY entry_address;",
+            function_values);
+        if (!function_rows)
+            return query_failure(function_rows.error());
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> function_entries;
+        function_entries.reserve(function_rows->size());
+        for (const auto& row : *function_rows) {
+            if (row.size() != 2U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Listing rank function query returned a malformed row"));
+            const auto address = parse_value(row[0], "function entry");
+            const auto count = parse_value(row[1], "function entry count");
+            if (!address || !count)
+                return std::unexpected(!address ? address.error() : count.error());
+            function_entries.emplace_back(*address, *count);
+        }
+
+        const std::vector<std::string> symbol_values{std::string{address_space}, scope_start_text,
+                                                     std::to_string(scope_end)};
+        const auto symbol_rows = connection_->query_text_rows(
+            "SELECT CAST(address AS TEXT),COUNT(*),SUM(CASE WHEN kind='external' AND source='import' THEN 1 ELSE 0 END) "
+            "FROM symbols WHERE space=? AND address BETWEEN ? AND ? GROUP BY address ORDER BY address;",
+            symbol_values);
+        if (!symbol_rows)
+            return query_failure(symbol_rows.error());
+        std::vector<std::pair<std::uint64_t, bool>> symbol_addresses;
+        symbol_addresses.reserve(symbol_rows->size());
+        for (const auto& row : *symbol_rows) {
+            if (row.size() != 3U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Listing rank symbol query returned a malformed row"));
+            const auto address = parse_value(row[0], "symbol address");
+            const auto count = parse_value(row[1], "symbol count");
+            const auto imported = parse_value(row[2], "imported symbol count");
+            if (!address || !count || !imported)
+                return std::unexpected(!address ? address.error() : !count ? count.error() : imported.error());
+            symbol_addresses.emplace_back(*address, *imported != 0U);
+        }
+
+        const auto executable_address = [&](std::uint64_t address) {
+            return std::ranges::any_of(regions, [&](const Region& region) {
+                return region.executable && region.start <= address && address <= region.end;
+            });
+        };
+        std::uint64_t instruction_rows_count{};
+        for (const auto& interval : instruction_intervals)
+            if (executable_address(interval.start))
+                ++instruction_rows_count;
+        std::uint64_t function_header_rows{};
+        for (const auto& [address, count] : function_entries)
+            if (executable_address(address))
+                function_header_rows += count;
+
+        std::ranges::sort(instruction_intervals, [](const AddressInterval& left, const AddressInterval& right) {
+            return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+        });
+        std::vector<AddressInterval> instruction_coverage;
+        instruction_coverage.reserve(instruction_intervals.size());
+        for (const auto& interval : instruction_intervals) {
+            if (!instruction_coverage.empty() && interval.start <= instruction_coverage.back().end +
+                                                                      (instruction_coverage.back().end !=
+                                                                       std::numeric_limits<std::uint64_t>::max()))
+                instruction_coverage.back().end = std::max(instruction_coverage.back().end, interval.end);
+            else
+                instruction_coverage.push_back(interval);
+        }
+        const auto instruction_covers = [&](std::uint64_t address) {
+            const auto found = std::upper_bound(instruction_coverage.begin(), instruction_coverage.end(), address,
+                                                [](std::uint64_t selected, const AddressInterval& interval) {
+                                                    return selected < interval.start;
+                                                });
+            if (found == instruction_coverage.begin())
+                return false;
+            const auto& interval = *(found - 1);
+            return interval.start <= address && address <= interval.end;
+        };
+        std::uint64_t data_rows{};
+        std::vector<std::uint64_t> symbol_coverage;
+        symbol_coverage.reserve(symbol_addresses.size());
+        for (const auto& [address, has_imported_external] : symbol_addresses) {
+            symbol_coverage.push_back(address);
+            const auto entry = std::ranges::lower_bound(
+                function_entries, address, {}, [](const auto& value) { return value.first; });
+            const bool function_entry = entry != function_entries.end() && entry->first == address;
+            if ((!function_entry || has_imported_external) && !instruction_covers(address))
+                ++data_rows;
+        }
+
+        std::uint64_t unknown_bytes{};
+        std::uint64_t unknown_runs{};
+        std::uint64_t segment_headers{};
+        for (const auto& row : *region_rows) {
+            const auto original_start = parse_value(row[0], "region start");
+            const auto original_end = parse_value(row[1], "region end");
+            if (!original_start || !original_end)
+                return std::unexpected(!original_start ? original_start.error() : original_end.error());
+            const auto region_start = std::max(*original_start, scope_start);
+            const auto region_end = std::min(*original_end, scope_end);
+            if (region_start > region_end)
+                continue;
+            if (*original_start >= scope_start && *original_start <= scope_end)
+                ++segment_headers;
+            std::vector<AddressInterval> coverage;
+            coverage.reserve(instruction_coverage.size() + symbol_coverage.size());
+            if (row[2] == "1")
+                for (const auto& interval : instruction_coverage)
+                    if (interval.end >= region_start && interval.start <= region_end)
+                        coverage.push_back(AddressInterval{std::max(interval.start, region_start),
+                                                           std::min(interval.end, region_end)});
+            for (const auto address : symbol_coverage)
+                if (address >= region_start && address <= region_end)
+                    coverage.push_back(AddressInterval{address, address});
+            std::ranges::sort(coverage, [](const AddressInterval& left, const AddressInterval& right) {
+                return std::tie(left.start, left.end) < std::tie(right.start, right.end);
+            });
+            auto cursor = region_start;
+            bool covered_to_end{};
+            for (const auto& interval : coverage) {
+                if (interval.end < cursor)
+                    continue;
+                if (interval.start > cursor) {
+                    unknown_bytes += interval.start - cursor;
+                    ++unknown_runs;
+                }
+                if (interval.end == std::numeric_limits<std::uint64_t>::max()) {
+                    covered_to_end = true;
+                    break;
+                }
+                cursor = std::max(cursor, interval.end + 1U);
+                if (cursor > region_end) {
+                    covered_to_end = true;
+                    break;
+                }
+            }
+            if (!covered_to_end && cursor <= region_end) {
+                unknown_bytes += region_end - cursor + 1U;
+                ++unknown_runs;
+            }
+        }
+
+        const auto checked_add = [](std::uint64_t left, std::uint64_t right) -> core::Result<std::uint64_t> {
+            if (right > std::numeric_limits<std::uint64_t>::max() - left)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable, "Listing scope row count overflowed uint64"));
+            return left + right;
+        };
+        auto expanded = checked_add(instruction_rows_count, function_header_rows);
+        if (expanded)
+            expanded = checked_add(*expanded, data_rows);
+        if (expanded)
+            expanded = checked_add(*expanded, unknown_bytes);
+        if (expanded)
+            expanded = checked_add(*expanded, segment_headers);
+        auto compact = checked_add(instruction_rows_count, function_header_rows);
+        if (compact)
+            compact = checked_add(*compact, data_rows);
+        if (compact)
+            compact = checked_add(*compact, unknown_runs);
+        if (compact)
+            compact = checked_add(*compact, segment_headers);
+        if (!expanded || !compact)
+            return std::unexpected(!expanded ? expanded.error() : compact.error());
+        if (*expanded > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            *compact > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            candidate_count > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            instruction_rows_count > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            function_header_rows > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            data_rows > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            unknown_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            unknown_runs > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            segment_headers > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing scope row count exceeds SQLite integer range"));
+        if (*expanded == 0U && *compact == 0U && candidate_count == 0U) {
+            const std::vector<SqliteParameter> delete_values{
+                project_->value(), std::string{address_space}, scope_start_text};
+            const auto deleted = connection_->execute_cached(
+                "DELETE FROM listing_scope_row_counts WHERE project_id=? AND space=? AND scope_start=?;",
+                delete_values);
+            if (!deleted)
+                return std::unexpected(deleted.error());
+            return enqueue_listing_rank_block(address_space, scope_start);
+        }
+        const std::vector<SqliteParameter> rank_values{
+            project_->value(), std::string{address_space}, scope_start_text, scope_start_key,
+            static_cast<std::int64_t>(*expanded), static_cast<std::int64_t>(*compact),
+            static_cast<std::int64_t>(candidate_count),
+            static_cast<std::int64_t>(instruction_rows_count), static_cast<std::int64_t>(function_header_rows),
+            static_cast<std::int64_t>(data_rows), static_cast<std::int64_t>(unknown_bytes),
+            static_cast<std::int64_t>(unknown_runs), static_cast<std::int64_t>(segment_headers)};
+        const auto updated = connection_->execute_cached(
+            "INSERT INTO listing_scope_row_counts(project_id,space,scope_start,scope_start_key,expanded_rows,"
+            "compact_rows,candidate_rows,instruction_rows,function_header_rows,data_rows,unknown_bytes,unknown_runs,"
+            "segment_headers) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,space,scope_start) DO UPDATE SET "
+            "scope_start_key=excluded.scope_start_key,expanded_rows=excluded.expanded_rows,"
+            "compact_rows=excluded.compact_rows,candidate_rows=excluded.candidate_rows,"
+            "instruction_rows=excluded.instruction_rows,"
+            "function_header_rows=excluded.function_header_rows,data_rows=excluded.data_rows,"
+            "unknown_bytes=excluded.unknown_bytes,unknown_runs=excluded.unknown_runs,"
+            "segment_headers=excluded.segment_headers;",
+            rank_values);
+        if (!updated)
+            return std::unexpected(updated.error());
+        return enqueue_listing_rank_block(address_space, scope_start);
+    }
+
+    /// Queues one fixed-size Listing rank block after one scope count changes.
+    [[nodiscard]] core::Result<void> enqueue_listing_rank_block(std::string_view address_space,
+                                                                 std::uint64_t scope_start) {
+        constexpr std::uint64_t bytes_per_block =
+            listing::instruction_chunk_scope_size * std::uint64_t{1024U};
+        const auto block_index = scope_start / bytes_per_block;
+        if (block_index > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable, "Listing rank block index exceeds SQLite integer range"));
+        const std::vector<SqliteParameter> values{project_->value(), std::string{address_space},
+                                                   static_cast<std::int64_t>(block_index)};
+        const auto queued = connection_->execute_cached(
+            "INSERT INTO listing_rank_dirty_blocks(project_id,space,block_index) VALUES(?,?,?);", values);
+        if (!queued)
+            return std::unexpected(queued.error());
+        return {};
+    }
+
+    /// Seeds exact unknown-byte counts for a newly mapped PE range without walking every scope in C++.
+    /// @param address_space Address space that contains the memory region.
+    /// @param start Inclusive region start.
+    /// @param end Inclusive region end.
+    /// @return Success after the indexed scope rows are inserted, or a SQLite range error.
+    [[nodiscard]] core::Result<void> seed_listing_region_scope_rows(std::string_view address_space,
+                                                                    std::uint64_t start,
+                                                                    std::uint64_t end) {
+        if (start > end || end > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "SQLite Listing scope ranks currently require signed-address memory regions"));
+        constexpr std::uint64_t scope_size = listing::instruction_chunk_scope_size;
+        const auto first_scope = start - (start % scope_size);
+        const auto last_scope = end - (end % scope_size);
+        const std::vector<SqliteParameter> values{
+            sqlite_integer_or_text(std::to_string(start)), sqlite_integer_or_text(std::to_string(end)),
+            std::string{project_->value()}, std::string{address_space}, sqlite_integer_or_text(std::to_string(start)),
+            sqlite_integer_or_text(std::to_string(end)),
+            sqlite_integer_or_text(std::to_string(first_scope))};
+        const auto inserted = connection_->execute_cached(
+            "WITH RECURSIVE scopes(scope_start) AS ("
+            "SELECT (?1/16384)*16384 UNION ALL SELECT scope_start+16384 FROM scopes WHERE scope_start+16384<=(?2/16384)*16384) "
+            "INSERT OR IGNORE INTO listing_scope_row_counts(project_id,space,scope_start,scope_start_key,expanded_rows,"
+            "compact_rows,instruction_rows,function_header_rows,data_rows,unknown_bytes,unknown_runs,segment_headers) "
+            "SELECT ?3,?4,CAST(scope_start AS TEXT),printf('%020d',scope_start),"
+            "MIN(?6,scope_start+16383)-MAX(?5,scope_start)+1+(scope_start=(?7/16384)*16384),"
+            "1+(scope_start=(?7/16384)*16384),0,0,0,"
+            "MIN(?6,scope_start+16383)-MAX(?5,scope_start)+1,1,(scope_start=(?7/16384)*16384) FROM scopes;",
+            values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        constexpr std::uint64_t bytes_per_rank_block =
+            scope_size * std::uint64_t{1024U};
+        const std::vector<SqliteParameter> rank_values{
+            sqlite_integer_or_text(std::to_string(first_scope / bytes_per_rank_block)),
+            sqlite_integer_or_text(std::to_string(last_scope / bytes_per_rank_block)),
+            project_->value(), std::string{address_space}};
+        const auto queued = connection_->execute_cached(
+            "WITH RECURSIVE blocks(block_index) AS (SELECT ?1 UNION ALL SELECT block_index+1 FROM blocks "
+            "WHERE block_index<?2) INSERT INTO listing_rank_dirty_blocks(project_id,space,block_index) "
+            "SELECT ?3,?4,block_index FROM blocks;",
+            rank_values);
+        if (!queued)
+            return std::unexpected(queued.error());
+        return {};
+    }
+
+    /// Marks already-ranked scopes intersecting a mapped range so region edits refresh only affected summaries.
+    /// @param address_space Address space whose persisted region changed.
+    /// @param start Inclusive lower byte address.
+    /// @param end Inclusive upper byte address.
+    /// @return Success after a bounded indexed insert, or a SQLite error.
+    [[nodiscard]] core::Result<void> mark_listing_region_rank_rows_dirty(std::string_view address_space,
+                                                                          std::uint64_t start,
+                                                                          std::uint64_t end) {
+        if (start > end)
+            return {};
+        constexpr std::uint64_t scope_size = listing::instruction_chunk_scope_size;
+        const auto first_scope = start - (start % scope_size);
+        const auto last_scope = end - (end % scope_size);
+        const std::vector<SqliteParameter> values{
+            project_->value(), std::string{address_space}, padded_decimal(first_scope), padded_decimal(last_scope)};
+        const auto inserted = connection_->execute_cached(
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT project_id,space,scope_start,scope_start_key FROM listing_scope_row_counts "
+            "WHERE project_id=? AND space=? AND scope_start_key BETWEEN ? AND ?;",
+            values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        return {};
+    }
+
+    /// Marks only extant function, instruction, symbol, or chunk scopes intersecting a newly mapped region.
+    /// @param address_space Address space of the region.
+    /// @param start Inclusive lower byte address.
+    /// @param end Inclusive upper byte address.
+    /// @return Success after selecting the sparse affected scope keys with the existing address indexes.
+    [[nodiscard]] core::Result<void> mark_listing_region_entity_scopes_dirty(std::string_view address_space,
+                                                                              std::uint64_t start,
+                                                                              std::uint64_t end) {
+        if (start > end)
+            return {};
+        constexpr std::uint64_t scope_size = listing::instruction_chunk_scope_size;
+        const auto first_scope = start - (start % scope_size);
+        const auto last_scope = end - (end % scope_size);
+        const std::vector<SqliteParameter> values{
+            project_->value(), std::string{address_space}, sqlite_integer_or_text(std::to_string(start)),
+            sqlite_integer_or_text(std::to_string(end)), std::string{address_space},
+            sqlite_integer_or_text(std::to_string(start)), sqlite_integer_or_text(std::to_string(end)),
+            std::string{address_space}, sqlite_integer_or_text(std::to_string(start)),
+            sqlite_integer_or_text(std::to_string(end)), project_->value(), std::string{address_space},
+            padded_decimal(first_scope), padded_decimal(last_scope)};
+        const auto inserted = connection_->execute_cached(
+            "WITH touched(space,scope_start,scope_start_key) AS ("
+            "SELECT space,CAST((entry_address/16384)*16384 AS TEXT),printf('%020d',(entry_address/16384)*16384) "
+            "FROM functions WHERE space=?2 AND entry_address BETWEEN ?3 AND ?4 "
+            "UNION SELECT space,CAST((address/16384)*16384 AS TEXT),printf('%020d',(address/16384)*16384) "
+            "FROM symbols WHERE space=?5 AND address BETWEEN ?6 AND ?7 "
+            "UNION SELECT space,CAST((address/16384)*16384 AS TEXT),printf('%020d',(address/16384)*16384) "
+            "FROM instructions WHERE space=?8 AND address BETWEEN ?9 AND ?10 "
+            "UNION SELECT space,scope_start,scope_start_key FROM listing_active_publications "
+            "WHERE project_id=?11 AND space=?12 AND scope_start_key BETWEEN ?13 AND ?14) "
+            "INSERT OR IGNORE INTO listing_rank_dirty_scopes(project_id,space,scope_start,scope_start_key) "
+            "SELECT ?1,space,scope_start,scope_start_key FROM touched;",
+            values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        return {};
+    }
+
+    /// Rebuilds compact 1,024-scope leaf summaries and applies their count deltas to the exact project totals.
+    [[nodiscard]] core::Result<void> rebuild_dirty_listing_rank_blocks() {
+        constexpr std::uint64_t scopes_per_block{1024U};
+        constexpr std::uint64_t bytes_per_block = listing::instruction_chunk_scope_size * scopes_per_block;
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank block rebuild requires an open project DB"));
+        const std::vector<std::string> project_value{project_->value()};
+        for (;;) {
+            const auto dirty = connection_->query_text_rows(
+                "SELECT DISTINCT space,CAST(block_index AS TEXT) FROM listing_rank_dirty_blocks WHERE project_id=? "
+                "ORDER BY space COLLATE BINARY,block_index LIMIT 128;",
+                project_value);
+            if (!dirty)
+                return std::unexpected(dirty.error());
+            if (dirty->empty())
+                return {};
+            std::string delete_sql{"DELETE FROM listing_rank_dirty_blocks WHERE project_id=? AND ("};
+            std::vector<SqliteParameter> delete_values{project_->value()};
+            for (std::size_t index{}; index < dirty->size(); ++index) {
+                const auto& row = (*dirty)[index];
+                if (row.size() != 2U || row[0].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Dirty Listing rank block is malformed"));
+                const auto parsed_index = parse_decimal(row[1]);
+                if (!parsed_index || *parsed_index > std::numeric_limits<std::uint64_t>::max() / bytes_per_block)
+                    return std::unexpected(!parsed_index ? parsed_index.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Listing rank block address overflowed uint64"));
+                const auto block_index = *parsed_index;
+                const auto block_start = block_index * bytes_per_block;
+                const auto block_end = block_start > std::numeric_limits<std::uint64_t>::max() - (bytes_per_block - 1U)
+                                           ? std::numeric_limits<std::uint64_t>::max()
+                                           : block_start + bytes_per_block - 1U;
+                if (block_end > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Listing rank block exceeds the supported signed SQLite address range"));
+                const auto block_index_i64 = static_cast<std::int64_t>(block_index);
+                const auto old_rows = connection_->query_text_rows(
+                    "SELECT CAST(expanded_rows AS TEXT),CAST(compact_rows AS TEXT),CAST(candidate_rows AS TEXT) "
+                    "FROM listing_rank_blocks "
+                    "WHERE project_id=? AND space=? AND block_index=?;",
+                    std::array<std::string, 3>{project_->value(), row[0], std::to_string(block_index)});
+                if (!old_rows)
+                    return std::unexpected(old_rows.error());
+                if (old_rows->size() > 1U || (!old_rows->empty() && old_rows->front().size() != 3U))
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Listing rank block summary is malformed"));
+                const auto old_expanded = old_rows->empty() ? core::Result<std::uint64_t>{0U}
+                                                             : parse_decimal(old_rows->front()[0]);
+                const auto old_compact = old_rows->empty() ? core::Result<std::uint64_t>{0U}
+                                                            : parse_decimal(old_rows->front()[1]);
+                const auto old_candidates = old_rows->empty() ? core::Result<std::uint64_t>{0U}
+                                                               : parse_decimal(old_rows->front()[2]);
+                if (!old_expanded || !old_compact || !old_candidates)
+                    return std::unexpected(!old_expanded ? old_expanded.error()
+                                                         : !old_compact ? old_compact.error() : old_candidates.error());
+                const auto lower_key = padded_decimal(block_start);
+                const auto upper_key = padded_decimal(block_end);
+                const auto sums = connection_->query_text_rows(
+                    "SELECT CAST(COALESCE(SUM(expanded_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(compact_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(candidate_rows),0) AS TEXT) FROM listing_scope_row_counts "
+                    "WHERE project_id=? AND space=? AND scope_start_key BETWEEN ? AND ?;",
+                    std::array<std::string, 4>{project_->value(), row[0], lower_key, upper_key});
+                if (!sums || sums->size() != 1U || sums->front().size() != 3U)
+                    return std::unexpected(!sums ? sums.error() : core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Listing rank block aggregate is malformed"));
+                const auto expanded = parse_decimal(sums->front()[0]);
+                const auto compact = parse_decimal(sums->front()[1]);
+                const auto candidates = parse_decimal(sums->front()[2]);
+                if (!expanded || !compact || !candidates ||
+                    *expanded > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *compact > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *candidates > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(!expanded ? expanded.error() : !compact ? compact.error()
+                                               : !candidates ? candidates.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Listing rank block exceeds SQLite integer range"));
+                if (*expanded == 0U && *compact == 0U && *candidates == 0U) {
+                    const std::vector<SqliteParameter> values{project_->value(), row[0], block_index_i64};
+                    const auto deleted = connection_->execute_cached(
+                        "DELETE FROM listing_rank_blocks WHERE project_id=? AND space=? AND block_index=?;", values);
+                    if (!deleted)
+                        return std::unexpected(deleted.error());
+                } else {
+                    const auto superblock_index = block_index / scopes_per_block;
+                    if (superblock_index > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                        return std::unexpected(core::Error::make(
+                            core::DiagnosticCode::resource_unavailable, "Listing rank parent index exceeds SQLite range"));
+                    const std::vector<SqliteParameter> values{
+                        project_->value(), row[0], block_index_i64, static_cast<std::int64_t>(superblock_index),
+                        static_cast<std::int64_t>(*expanded), static_cast<std::int64_t>(*compact),
+                        static_cast<std::int64_t>(*candidates)};
+                    const auto updated = connection_->execute_cached(
+                        "INSERT INTO listing_rank_blocks(project_id,space,block_index,superblock_index,expanded_rows,"
+                        "compact_rows,candidate_rows) VALUES(?,?,?,?,?,?,?) "
+                        "ON CONFLICT(project_id,space,block_index) DO UPDATE SET "
+                        "superblock_index=excluded.superblock_index,expanded_rows=excluded.expanded_rows,"
+                        "compact_rows=excluded.compact_rows,candidate_rows=excluded.candidate_rows;",
+                        values);
+                    if (!updated)
+                        return std::unexpected(updated.error());
+                }
+                const auto signed_delta = [](std::uint64_t previous, std::uint64_t next) -> std::int64_t {
+                    return next >= previous ? static_cast<std::int64_t>(next - previous)
+                                            : -static_cast<std::int64_t>(previous - next);
+                };
+                const auto expanded_delta = signed_delta(*old_expanded, *expanded);
+                const auto compact_delta = signed_delta(*old_compact, *compact);
+                const auto candidate_delta = signed_delta(*old_candidates, *candidates);
+                if (expanded_delta != 0 || compact_delta != 0 || candidate_delta != 0) {
+                    const std::vector<SqliteParameter> total_values{
+                        expanded_delta, compact_delta, candidate_delta, project_->value()};
+                    const auto adjusted = connection_->execute_cached(
+                        "UPDATE listing_rank_totals SET expanded_rows=expanded_rows+?,compact_rows=compact_rows+?,"
+                        "candidate_rows=candidate_rows+? WHERE project_id=?;",
+                        total_values);
+                    if (!adjusted)
+                        return std::unexpected(adjusted.error());
+                }
+                const std::vector<SqliteParameter> parent_values{
+                    project_->value(), row[0], static_cast<std::int64_t>(block_index / scopes_per_block)};
+                const auto queued_parent = connection_->execute_cached(
+                    "INSERT INTO listing_rank_dirty_superblocks(project_id,space,superblock_index) VALUES(?,?,?);",
+                    parent_values);
+                if (!queued_parent)
+                    return std::unexpected(queued_parent.error());
+                if (index != 0U)
+                    delete_sql += " OR ";
+                delete_sql += "(space=? AND block_index=?)";
+                delete_values.emplace_back(row[0]);
+                delete_values.emplace_back(block_index_i64);
+            }
+            delete_sql += ");";
+            const auto deleted = connection_->execute_cached(delete_sql, delete_values);
+            if (!deleted)
+                return std::unexpected(deleted.error());
+        }
+    }
+
+    /// Rebuilds a parent summary from no more than 1,024 compact rank blocks.
+    [[nodiscard]] core::Result<void> rebuild_dirty_listing_rank_superblocks() {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank parent rebuild requires an open project DB"));
+        const std::vector<std::string> project_value{project_->value()};
+        for (;;) {
+            const auto dirty = connection_->query_text_rows(
+                "SELECT DISTINCT space,CAST(superblock_index AS TEXT) FROM listing_rank_dirty_superblocks "
+                "WHERE project_id=? ORDER BY space COLLATE BINARY,superblock_index LIMIT 128;",
+                project_value);
+            if (!dirty)
+                return std::unexpected(dirty.error());
+            if (dirty->empty())
+                return {};
+            std::string delete_sql{"DELETE FROM listing_rank_dirty_superblocks WHERE project_id=? AND ("};
+            std::vector<SqliteParameter> delete_values{project_->value()};
+            for (std::size_t index{}; index < dirty->size(); ++index) {
+                const auto& row = (*dirty)[index];
+                if (row.size() != 2U || row[0].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Dirty Listing rank parent is malformed"));
+                const auto parent = parse_decimal(row[1]);
+                if (!parent || *parent > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(!parent ? parent.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Listing rank parent exceeds SQLite range"));
+                const auto sums = connection_->query_text_rows(
+                    "SELECT CAST(COALESCE(SUM(expanded_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(compact_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(candidate_rows),0) AS TEXT) FROM listing_rank_blocks "
+                    "WHERE project_id=? AND space=? AND superblock_index=?;",
+                    std::array<std::string, 3>{project_->value(), row[0], std::to_string(*parent)});
+                if (!sums || sums->size() != 1U || sums->front().size() != 3U)
+                    return std::unexpected(!sums ? sums.error() : core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Listing rank parent aggregate is malformed"));
+                const auto expanded = parse_decimal(sums->front()[0]);
+                const auto compact = parse_decimal(sums->front()[1]);
+                const auto candidates = parse_decimal(sums->front()[2]);
+                if (!expanded || !compact || !candidates ||
+                    *expanded > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *compact > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *candidates > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(!expanded ? expanded.error() : !compact ? compact.error()
+                                               : !candidates ? candidates.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Listing rank parent exceeds SQLite integer range"));
+                if (*expanded == 0U && *compact == 0U && *candidates == 0U) {
+                    const std::vector<SqliteParameter> values{project_->value(), row[0], static_cast<std::int64_t>(*parent)};
+                    const auto removed = connection_->execute_cached(
+                        "DELETE FROM listing_rank_superblocks WHERE project_id=? AND space=? AND superblock_index=?;",
+                        values);
+                    if (!removed)
+                        return std::unexpected(removed.error());
+                } else {
+                    constexpr std::uint64_t blocks_per_megablock{1024U};
+                    const auto megablock_index = *parent / blocks_per_megablock;
+                    const std::vector<SqliteParameter> values{
+                        project_->value(), row[0], static_cast<std::int64_t>(*parent),
+                        static_cast<std::int64_t>(megablock_index),
+                        static_cast<std::int64_t>(*expanded), static_cast<std::int64_t>(*compact),
+                        static_cast<std::int64_t>(*candidates)};
+                    const auto updated = connection_->execute_cached(
+                        "INSERT INTO listing_rank_superblocks(project_id,space,superblock_index,megablock_index,"
+                        "expanded_rows,compact_rows,candidate_rows) VALUES(?,?,?,?,?,?,?) "
+                        "ON CONFLICT(project_id,space,superblock_index) DO UPDATE SET "
+                        "megablock_index=excluded.megablock_index,expanded_rows=excluded.expanded_rows,"
+                        "compact_rows=excluded.compact_rows,candidate_rows=excluded.candidate_rows;",
+                        values);
+                    if (!updated)
+                        return std::unexpected(updated.error());
+                }
+                if (index != 0U)
+                    delete_sql += " OR ";
+                delete_sql += "(space=? AND superblock_index=?)";
+                delete_values.emplace_back(row[0]);
+                delete_values.emplace_back(static_cast<std::int64_t>(*parent));
+                const auto megablock_index = *parent / std::uint64_t{1024U};
+                const std::vector<SqliteParameter> parent_values{
+                    project_->value(), row[0], static_cast<std::int64_t>(megablock_index)};
+                const auto queued_parent = connection_->execute_cached(
+                    "INSERT INTO listing_rank_dirty_megablocks(project_id,space,megablock_index) VALUES(?,?,?);",
+                    parent_values);
+                if (!queued_parent)
+                    return std::unexpected(queued_parent.error());
+            }
+            delete_sql += ");";
+            const auto deleted = connection_->execute_cached(delete_sql, delete_values);
+            if (!deleted)
+                return std::unexpected(deleted.error());
+        }
+    }
+
+    /// Rebuilds the top rank summary from at most 1,024 superblocks per address space.
+    [[nodiscard]] core::Result<void> rebuild_dirty_listing_rank_megablocks() {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank megablock rebuild requires an open project DB"));
+        const std::vector<std::string> project_value{project_->value()};
+        for (;;) {
+            const auto dirty = connection_->query_text_rows(
+                "SELECT DISTINCT space,CAST(megablock_index AS TEXT) FROM listing_rank_dirty_megablocks "
+                "WHERE project_id=? ORDER BY space COLLATE BINARY,megablock_index LIMIT 128;",
+                project_value);
+            if (!dirty)
+                return std::unexpected(dirty.error());
+            if (dirty->empty())
+                return {};
+            std::string delete_sql{"DELETE FROM listing_rank_dirty_megablocks WHERE project_id=? AND ("};
+            std::vector<SqliteParameter> delete_values{project_->value()};
+            for (std::size_t index{}; index < dirty->size(); ++index) {
+                const auto& row = (*dirty)[index];
+                if (row.size() != 2U || row[0].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Dirty Listing rank megablock is malformed"));
+                const auto megablock = parse_decimal(row[1]);
+                if (!megablock || *megablock > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(!megablock ? megablock.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Listing rank megablock exceeds SQLite range"));
+                const auto sums = connection_->query_text_rows(
+                    "SELECT CAST(COALESCE(SUM(expanded_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(compact_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(candidate_rows),0) AS TEXT) FROM listing_rank_superblocks "
+                    "WHERE project_id=? AND space=? AND megablock_index=?;",
+                    std::array<std::string, 3>{project_->value(), row[0], std::to_string(*megablock)});
+                if (!sums || sums->size() != 1U || sums->front().size() != 3U)
+                    return std::unexpected(!sums ? sums.error() : core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Listing rank megablock aggregate is malformed"));
+                const auto expanded = parse_decimal(sums->front()[0]);
+                const auto compact = parse_decimal(sums->front()[1]);
+                const auto candidates = parse_decimal(sums->front()[2]);
+                if (!expanded || !compact || !candidates ||
+                    *expanded > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *compact > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *candidates > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(!expanded ? expanded.error() : !compact ? compact.error()
+                                               : !candidates ? candidates.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Listing rank megablock exceeds SQLite integer range"));
+                const std::vector<SqliteParameter> key_values{
+                    project_->value(), row[0], static_cast<std::int64_t>(*megablock)};
+                if (*expanded == 0U && *compact == 0U && *candidates == 0U) {
+                    const auto removed = connection_->execute_cached(
+                        "DELETE FROM listing_rank_megablocks WHERE project_id=? AND space=? AND megablock_index=?;",
+                        key_values);
+                    if (!removed)
+                        return std::unexpected(removed.error());
+                } else {
+                    std::vector<SqliteParameter> values{project_->value(), row[0], static_cast<std::int64_t>(*megablock),
+                                                        static_cast<std::int64_t>(*expanded),
+                                                        static_cast<std::int64_t>(*compact),
+                                                        static_cast<std::int64_t>(*candidates)};
+                    const auto updated = connection_->execute_cached(
+                        "INSERT INTO listing_rank_megablocks(project_id,space,megablock_index,expanded_rows,compact_rows,"
+                        "candidate_rows) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,space,megablock_index) DO UPDATE SET "
+                        "expanded_rows=excluded.expanded_rows,compact_rows=excluded.compact_rows,"
+                        "candidate_rows=excluded.candidate_rows;",
+                        values);
+                    if (!updated)
+                        return std::unexpected(updated.error());
+                }
+                const auto gigablock_index = *megablock / std::uint64_t{1024U};
+                const std::vector<SqliteParameter> parent_values{
+                    project_->value(), row[0], static_cast<std::int64_t>(gigablock_index)};
+                const auto queued_parent = connection_->execute_cached(
+                    "INSERT INTO listing_rank_dirty_gigablocks(project_id,space,gigablock_index) VALUES(?,?,?);",
+                    parent_values);
+                if (!queued_parent)
+                    return std::unexpected(queued_parent.error());
+                if (index != 0U)
+                    delete_sql += " OR ";
+                delete_sql += "(space=? AND megablock_index=?)";
+                delete_values.emplace_back(row[0]);
+                delete_values.emplace_back(static_cast<std::int64_t>(*megablock));
+            }
+            delete_sql += ");";
+            const auto deleted = connection_->execute_cached(delete_sql, delete_values);
+            if (!deleted)
+                return std::unexpected(deleted.error());
+        }
+    }
+
+    /// Rebuilds a top-level rank summary from at most 1,024 compact megablocks.
+    [[nodiscard]] core::Result<void> rebuild_dirty_listing_rank_gigablocks() {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank gigablock rebuild requires an open project DB"));
+        const std::vector<std::string> project_value{project_->value()};
+        for (;;) {
+            const auto dirty = connection_->query_text_rows(
+                "SELECT DISTINCT space,CAST(gigablock_index AS TEXT) FROM listing_rank_dirty_gigablocks "
+                "WHERE project_id=? ORDER BY space COLLATE BINARY,gigablock_index LIMIT 128;",
+                project_value);
+            if (!dirty)
+                return std::unexpected(dirty.error());
+            if (dirty->empty())
+                return {};
+            std::string delete_sql{"DELETE FROM listing_rank_dirty_gigablocks WHERE project_id=? AND ("};
+            std::vector<SqliteParameter> delete_values{project_->value()};
+            for (std::size_t index{}; index < dirty->size(); ++index) {
+                const auto& row = (*dirty)[index];
+                if (row.size() != 2U || row[0].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Dirty Listing rank gigablock is malformed"));
+                const auto parsed_index = parse_decimal(row[1]);
+                if (!parsed_index || *parsed_index > std::numeric_limits<std::uint64_t>::max() / 1024U)
+                    return std::unexpected(!parsed_index ? parsed_index.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable, "Listing rank gigablock range overflowed uint64"));
+                const auto gigablock_index = *parsed_index;
+                const auto first_megablock = gigablock_index * std::uint64_t{1024U};
+                const auto end_megablock = first_megablock + std::uint64_t{1024U};
+                const auto sums = connection_->query_text_rows(
+                    "SELECT CAST(COALESCE(SUM(expanded_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(compact_rows),0) AS TEXT),"
+                    "CAST(COALESCE(SUM(candidate_rows),0) AS TEXT) FROM listing_rank_megablocks "
+                    "WHERE project_id=? AND space=? AND megablock_index>=? AND megablock_index<?;",
+                    std::array<std::string, 4>{project_->value(), row[0], std::to_string(first_megablock),
+                                               std::to_string(end_megablock)});
+                if (!sums || sums->size() != 1U || sums->front().size() != 3U)
+                    return std::unexpected(!sums ? sums.error() : core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Listing rank gigablock aggregate is malformed"));
+                const auto expanded = parse_decimal(sums->front()[0]);
+                const auto compact = parse_decimal(sums->front()[1]);
+                const auto candidates = parse_decimal(sums->front()[2]);
+                if (!expanded || !compact || !candidates ||
+                    *expanded > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *compact > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+                    *candidates > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    return std::unexpected(!expanded ? expanded.error() : !compact ? compact.error()
+                                               : !candidates ? candidates.error() : core::Error::make(
+                        core::DiagnosticCode::resource_unavailable,
+                        "Listing rank gigablock exceeds SQLite integer range"));
+                const std::vector<SqliteParameter> key_values{
+                    project_->value(), row[0], static_cast<std::int64_t>(gigablock_index)};
+                if (*expanded == 0U && *compact == 0U && *candidates == 0U) {
+                    const auto removed = connection_->execute_cached(
+                        "DELETE FROM listing_rank_gigablocks WHERE project_id=? AND space=? AND gigablock_index=?;",
+                        key_values);
+                    if (!removed)
+                        return std::unexpected(removed.error());
+                } else {
+                    const std::vector<SqliteParameter> values{
+                        project_->value(), row[0], static_cast<std::int64_t>(gigablock_index),
+                        static_cast<std::int64_t>(*expanded), static_cast<std::int64_t>(*compact),
+                        static_cast<std::int64_t>(*candidates)};
+                    const auto updated = connection_->execute_cached(
+                        "INSERT INTO listing_rank_gigablocks(project_id,space,gigablock_index,expanded_rows,compact_rows,"
+                        "candidate_rows) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,space,gigablock_index) DO UPDATE SET "
+                        "expanded_rows=excluded.expanded_rows,compact_rows=excluded.compact_rows,"
+                        "candidate_rows=excluded.candidate_rows;",
+                        values);
+                    if (!updated)
+                        return std::unexpected(updated.error());
+                }
+                if (index != 0U)
+                    delete_sql += " OR ";
+                delete_sql += "(space=? AND gigablock_index=?)";
+                delete_values.emplace_back(row[0]);
+                delete_values.emplace_back(static_cast<std::int64_t>(gigablock_index));
+            }
+            delete_sql += ");";
+            const auto deleted = connection_->execute_cached(delete_sql, delete_values);
+            if (!deleted)
+                return std::unexpected(deleted.error());
+        }
+    }
+
+    /// Drains the event batch's distinct dirty Listing scopes in bounded pages inside its existing SQLite transaction.
+    /// @return Success after rank rows are consistent with current entities, or the first storage/object error.
+    [[nodiscard]] core::Result<void> rebuild_dirty_listing_scope_row_counts() {
+        if (!connection_ || !project_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "Listing rank maintenance requires an open project database"));
+        const std::vector<std::string> project_value{project_->value()};
+        for (;;) {
+            const auto rows = connection_->query_text_rows(
+                "SELECT DISTINCT space,scope_start FROM listing_rank_dirty_scopes WHERE project_id=? "
+                "ORDER BY space COLLATE BINARY,scope_start_key LIMIT 128;",
+                project_value);
+            if (!rows)
+                return std::unexpected(rows.error());
+            if (rows->empty()) {
+                if (const auto blocks = rebuild_dirty_listing_rank_blocks(); !blocks)
+                    return blocks;
+                if (const auto superblocks = rebuild_dirty_listing_rank_superblocks(); !superblocks)
+                    return superblocks;
+                if (const auto megablocks = rebuild_dirty_listing_rank_megablocks(); !megablocks)
+                    return megablocks;
+                return rebuild_dirty_listing_rank_gigablocks();
+            }
+            for (const auto& row : *rows) {
+                if (row.size() != 2U || row[0].empty())
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::event_corrupt, "Dirty Listing rank scope is malformed"));
+                const auto scope_start = parse_decimal(row[1]);
+                if (!scope_start)
+                    return std::unexpected(scope_start.error());
+                if (const auto rebuilt = rebuild_listing_scope_row_count(row[0], *scope_start); !rebuilt)
+                    return rebuilt;
+            }
+            std::string delete_sql{"DELETE FROM listing_rank_dirty_scopes WHERE project_id=? AND ("};
+            std::vector<SqliteParameter> delete_values{project_->value()};
+            for (std::size_t index = 0U; index < rows->size(); ++index) {
+                if (index != 0U)
+                    delete_sql += " OR ";
+                delete_sql += "(space=? AND scope_start=?)";
+                delete_values.emplace_back((*rows)[index][0]);
+                delete_values.emplace_back((*rows)[index][1]);
+            }
+            delete_sql += ");";
+            const auto deleted = connection_->execute_cached(delete_sql, delete_values);
+            if (!deleted)
+                return std::unexpected(deleted.error());
+        }
+    }
+
     /// Recomputes the active listing-object manifest and optionally verifies every referenced immutable pack.
     /// @param verify_objects Whether each object must pass its full content digest and segment checks.
     /// @return Stable digest of current scope-to-publication bindings, or a SQL/object integrity diagnostic.
@@ -1753,6 +3300,21 @@ private:
             auto end = number("end");
             if (!start || !end)
                 return fail((!start ? start.error() : end.error()));
+            const auto start_value = parse_decimal(*start);
+            const auto end_value = parse_decimal(*end);
+            if (!start_value || !end_value)
+                return fail(!start_value ? start_value.error() : end_value.error());
+            const std::vector<std::string> prior_region_values{field("id")};
+            const auto prior_region_rows = connection_->query_text_rows(
+                "SELECT space,CAST(start_address AS TEXT),CAST(end_address AS TEXT) FROM memory_regions "
+                "WHERE entity_id=? LIMIT 1;",
+                prior_region_values);
+            if (!prior_region_rows)
+                return fail(prior_region_rows.error());
+            if (prior_region_rows->size() > 1U ||
+                (!prior_region_rows->empty() && prior_region_rows->front().size() != 3U))
+                return fail(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Prior Listing memory region row is malformed"));
             const std::vector<SqliteParameter> values{
                 field("id"), field("space"), sqlite_integer_or_text(*start), sqlite_integer_or_text(*end), field("name"),
                 sqlite_integer_or_text(field("r") == "1" ? "1" : "0"),
@@ -1772,6 +3334,33 @@ private:
                 "artifact_range_state=excluded.artifact_range_state,artifact_range_start=excluded.artifact_range_start,"
                 "artifact_range_length=excluded.artifact_range_length,provenance=excluded.provenance;",
                 values);
+            if (entity_result) {
+                if (const auto seeded = seed_listing_region_scope_rows(field("space"), *start_value, *end_value); !seeded)
+                    entity_result = seeded;
+                if (entity_result) {
+                    if (const auto touched = mark_listing_region_entity_scopes_dirty(field("space"), *start_value, *end_value);
+                        !touched)
+                        entity_result = touched;
+                }
+                if (entity_result) {
+                    // PE regions can overlap the same 16 KiB scope. Seeding an inserted scope is exact only for
+                    // the first region there; recompute the combined scope from every current PE region.
+                    if (const auto dirtied = mark_listing_region_rank_rows_dirty(
+                            field("space"), *start_value, *end_value);
+                        !dirtied)
+                        entity_result = dirtied;
+                }
+                if (entity_result && !prior_region_rows->empty()) {
+                    const auto old_start = parse_decimal(prior_region_rows->front()[1]);
+                    const auto old_end = parse_decimal(prior_region_rows->front()[2]);
+                    if (!old_start || !old_end)
+                        entity_result = std::unexpected(!old_start ? old_start.error() : old_end.error());
+                    else if (const auto dirtied = mark_listing_region_rank_rows_dirty(
+                                 prior_region_rows->front()[0], *old_start, *old_end);
+                             !dirtied)
+                        entity_result = dirtied;
+                }
+            }
         } else if (event.event_type == "InstructionOverrideChanged") {
             entity_result = persist_instruction_override(event);
         } else if (event.event_type == "ListingStateChanged") {
@@ -2664,10 +4253,16 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 32> derived_tables{
+        static constexpr std::array<std::string_view, 45> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
-            "listing_active_publications", "listing_instruction_overlays", "functions", "memory_regions", "symbols",
+            "listing_active_publications", "listing_scope_row_counts", "listing_rank_dirty_scopes",
+            "listing_rank_blocks", "listing_rank_superblocks", "listing_rank_megablocks", "listing_rank_gigablocks",
+            "listing_rank_totals",
+            "listing_rank_backfill_state", "listing_rank_backfill_scopes",
+            "listing_rank_dirty_blocks", "listing_rank_dirty_superblocks", "listing_rank_dirty_megablocks",
+            "listing_rank_dirty_gigablocks",
+            "listing_instruction_overlays", "functions", "memory_regions", "symbols",
             "symbol_search_fts", "analysis_runs",
             "data_object_string_search_fts", "data_objects", "data_types",
             "data_type_files",
@@ -2693,6 +4288,36 @@ public:
                 span.fail(error, "clear_derived_table");
                 return std::unexpected(std::move(error));
             }
+        }
+        const std::vector<std::string> totals_values{project.value()};
+        const auto totals = connection_->execute(
+            "INSERT INTO listing_rank_totals(project_id,expanded_rows,compact_rows,candidate_rows) "
+            "VALUES(?,0,0,0);",
+            totals_values);
+        if (!totals) {
+            const auto rolled_back = connection_->execute("ROLLBACK;");
+            auto error = totals.error();
+            if (!rolled_back) {
+                error.message.append("; projection-reset rollback also failed: ");
+                error.message.append(rolled_back.error().message);
+            }
+            span.fail(error, "reset_listing_rank_totals");
+            return std::unexpected(std::move(error));
+        }
+        const std::vector<SqliteParameter> backfill_state_values{project.value()};
+        const auto backfill_state = connection_->execute_cached(
+            "INSERT INTO listing_rank_backfill_state(project_id,ready,queue_initialized,completed_scopes,total_scopes) "
+            "VALUES(?,0,0,0,0);",
+            backfill_state_values);
+        if (!backfill_state) {
+            const auto rolled_back = connection_->execute("ROLLBACK;");
+            auto error = backfill_state.error();
+            if (!rolled_back) {
+                error.message.append("; projection-reset rollback also failed: ");
+                error.message.append(rolled_back.error().message);
+            }
+            span.fail(error, "reset_listing_rank_backfill_state");
+            return std::unexpected(std::move(error));
         }
         if (const auto committed = connection_->execute("COMMIT;"); !committed) {
             const auto rolled_back = connection_->execute("ROLLBACK;");
@@ -3771,6 +5396,8 @@ private:
     std::shared_ptr<storage_objects::ObjectStore> object_store_;
     /// Authoritative event source used for on-demand payload hydration and preceding type snapshots.
     std::shared_ptr<core::contracts::IEventStore> event_store_;
+    /// Serializes the single SQLite writer connection across event commits and bounded rank-backfill transactions.
+    mutable std::mutex writer_mutex_;
     /// SQLite connection used to read and persist the current projection.
     std::shared_ptr<SqliteConnection> connection_;
     /// Project identity that scopes this value or operation.

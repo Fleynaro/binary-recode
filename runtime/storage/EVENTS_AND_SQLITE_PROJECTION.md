@@ -246,8 +246,19 @@ applied_events records application, not payload. event_history stores searchable
 | listing_active_publications | Active publication per project/scope/candidate with address sort key | Replaced atomically by ListingChunkPublished or invalidation reducers; indexed by project, scope, address space, and start key |
 | listing_instruction_overlays | Sparse user operations keyed by project and override ID, indexed by address and candidate scope | InstructionOverrideChanged insert; revert/restore update active flag and event order without rewriting the base chunk |
 | listing_chunk_scopes | Producer/candidate scope-to-object ownership and publication identity | Publication reducers replace the indexed object reference with the active scope contents |
+| listing_scope_row_counts | One count-only row per occupied 16 KiB scope, including expanded/compact row totals and candidate count | Exact Listing positions, local scope boundaries, and dirty-scope rank maintenance; stores no instruction/function/reference payload |
+| listing_rank_blocks, listing_rank_superblocks, listing_rank_megablocks, listing_rank_gigablocks, listing_rank_totals | Count aggregates over bounded groups of 1,024 children, ending in one exact project total | Absolute Listing position selection and exact scrollbar size; every direct change updates only affected parent groups |
+| listing_rank_backfill_state, `listing_rank_backfill_scopes`, `listing_rank_schema_state` | Rank compatibility version, readiness/progress, and an indexed bounded work queue | Existing SQLite projections rebuild missing rank metadata in cancellable background batches without blocking project open |
 | data_objects | entity identity, address space/range and sort keys, type/value knowledge states, display/value, flags, selection, provenance | DataObjectStateChanged upsert and DataObjectRemoved tombstone |
 | data_object_string_search_fts | External-content trigram postings for the display and value columns of current string-valued data objects | DataObjectStateChanged maintains postings atomically with the row; DataObjectRemoved removes them |
+
+When an interactive listing page needs function ownership for several instruction addresses, the query contract accepts
+the bounded address batch and the SQLite provider resolves the earliest-entry containing function for each address in
+one set-oriented statement. It uses `function_current_by_range_address` for exact body-range containment and
+`function_current_by_entry` for the stable owner tie-break. The request is capped at 512 addresses and the SQL is split
+into batches of at most 300 addresses to remain below SQLite builds with the 999-variable limit. This avoids issuing a
+separate function lookup for every instruction in the visible page; the point-query API remains available for singular
+interactive lookups.
 
 Typed data objects are separate from instructions and functions. `DataObjectStateChanged` and `DataObjectRemoved` reducers maintain overlapping interpretations independently by entity identity, and revision-pinned `IProjectQuery` pages hydrate each candidate from its authoritative event.
 
@@ -263,6 +274,40 @@ instruction projection and direct-flow references. Chunk reduction and sparse ov
 clear direct-flow references in the same write transaction. RPC exposes the candidate provider through
 `listing/candidatePage`, `listing/candidateRange`,
 and `listing/candidateAddress`, and writes edits through `instruction/override`.
+
+The project-model address cursor API continues direct instruction events, function entries, and symbols by their
+indexed `(space, address_key, entity_id)` keys. Each request reads at most 513 index rows (512 results and one
+continuation probe) and returns at most 512 typed rows; it does not count or offset through the remaining project.
+Function and address-scoped instruction pages seek through their project/space/address primary indexes, while symbol
+pages use `symbols_by_address` and join only the selected current event identities. A separate global instruction
+cursor follows `(space, address_key)` across every address space. `SoftwareModelProjection::instructions()` uses that
+cursor to stream direct events while merging chunk candidates, instead of first building a project-sized address map.
+This is still a compatibility materializer: it retains the final complete instruction vector. The primary WebView
+Listing reads indexed mixed rows from SQLite and does not build or retain that compatibility vector.
+
+The WebView Listing's exact global row positions come from the count-only `listing_scope_row_counts` table. Each row
+summarizes one occupied 16 KiB address scope; it stores row counts and boundaries, never instruction, function, or
+reference payloads. Expanded and compact row counts are aggregated through 1,024-scope blocks, 1,024-block
+superblocks, 1,024-superblock megablocks, and 1,024-megablock gigablocks. Since supported addresses use SQLite's
+nonnegative signed 64-bit range, at most 512 top-level gigablock summaries exist per address space. An absolute
+position lookup scans at most that top set and at most 1,024 child summaries at each lower level, then materializes
+only the selected 16 KiB scope. Exact totals are stored once per project. Rank rows and their parent summaries are
+updated in the same SQLite transaction as directly affected entities; existing projections backfill missing ranks
+in cancellable bounded batches after they become interactive. Persistent growth is one count row per occupied
+16 KiB scope plus progressively smaller parent summaries; RAM use for the index is independent of project size. At
+the 200,000-function/10-million-instruction planning baseline, a layout with one occupied scope per function has
+about 200,000 scope rows; the pathological one-scope-per-instruction case reaches 10 million rows. A rough SQLite
+table-plus-index estimate is 200-300 bytes per scope row (about 40-60 MiB for 200,000 rows, or 2-3 GiB for 10
+million), plus under 0.2% parent summaries. This is a schema-based estimate, not a measured GTA 5 result; the actual
+occupied-scope count and database-size delta must be measured on representative projects before claiming a disk
+budget.
+
+The exact PE section catalog reads only each loader-owned region's start and end scope (at most 512 regions per
+request). These metadata reads use bounded-transient cache admission: they may use the shared interactive capacity for
+one scope at a time, do not add newly loaded groups to the per-reader Listing LRU, and release the scope when its
+segment positions and final row address have been computed. Broad rank backfills and sequential compatibility scans
+continue to preserve the configured 64 MiB interactive reserve; viewport pages use the regular interactive cache.
+This keeps `listing/info` from filling the page cache with every segment boundary before the first viewport request.
 
 ### 6.3. History, search, and payload inspection
 

@@ -21,6 +21,21 @@ using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingRpcService;
 using recode::runtime::rpc::service::source::GeneratedSourceRepository;
 
+/// Finds the first stable function at an entry in the canonical entry-ordered function snapshot.
+/// @param functions Functions ordered by entry address and entity identity.
+/// @param entry Entry address to resolve.
+/// @return The first matching vector index, preserving the former map's duplicate-entry choice.
+[[nodiscard]] inline std::optional<std::size_t> find_function_index_by_entry(
+    const std::vector<core::FunctionSnapshot>& functions, const core::Address& entry) noexcept {
+    const auto found = std::lower_bound(functions.begin(), functions.end(), entry,
+                                        [](const core::FunctionSnapshot& function, const core::Address& address) {
+                                            return function.key.entry < address;
+                                        });
+    if (found == functions.end() || found->key.entry != entry)
+        return std::nullopt;
+    return static_cast<std::size_t>(found - functions.begin());
+}
+
 /// Marks serialized RPC waiters whose awaited decompiler worker may need the backend state lock to publish its result.
 /// The waiter's release/acquire counter lets a source publisher borrow immutable request state without waiting on a
 /// lock held by the RPC that cannot return until the worker completes.
@@ -90,6 +105,8 @@ private:
         std::shared_ptr<const core::contracts::IProjectQuery> project_query;
         /// Projected function records owned or indexed by this value.
         std::vector<core::FunctionSnapshot> functions;
+        /// Total function rows in SQLite; `functions` retains only a fixed-size front-page working set.
+        std::size_t project_function_count{};
         /// Decoded instructions that make up the represented function or range.
         std::vector<core::Instruction> instructions;
         /// Canonical symbol snapshots used by global lookup and address-backed Listing queries.
@@ -102,10 +119,6 @@ private:
         std::vector<ListingRow> listing_rows;
         /// Unknown mapped-byte runs kept as bounded descriptors instead of one resident row per byte.
         std::vector<recode::runtime::rpc::service::ListingUnknownSpan> listing_unknown_spans;
-        /// Instruction locations indexed for listing lookup.
-        std::vector<std::size_t> instruction_positions;
-        /// Map from function entry addresses to their positions in the function vector.
-        std::map<core::Address, std::size_t> function_index_by_entry;
         /// Mapping from function identities to their listing instruction positions.
         std::vector<std::vector<std::size_t>> function_instruction_indices;
         /// Identity of the binary image loaded into the project.

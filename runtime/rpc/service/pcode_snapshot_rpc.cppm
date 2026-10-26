@@ -570,13 +570,9 @@ void add_schema_registers(const PcodeSnapshotRpcContext& context,
 /// Builds one contiguous sequence of grouped instruction operations from the target function body.
 [[nodiscard]] contracts::VmProgram build_program(const PcodeSnapshotRpcContext& context,
                                                  const core::FunctionSnapshot& function) {
-    if (context.instructions == nullptr || context.function_instruction_indices == nullptr ||
-        context.functions == nullptr)
+    if (context.instructions == nullptr || context.functions == nullptr)
         throw rpc::RpcError{-32001, "The active project instruction index is unavailable"};
-    const auto function_index = static_cast<std::size_t>(&function - context.functions->data());
-    if (function_index >= context.function_instruction_indices->size())
-        throw rpc::RpcError{-32001, "The selected function instruction map is inconsistent"};
-    const auto& instruction_indices = context.function_instruction_indices->at(function_index);
+    const auto instruction_indices = core::instruction_indices_in_function(function, *context.instructions);
     std::vector<core::DecodedInstruction> decoded;
     decoded.reserve(instruction_indices.size());
     for (const auto index : instruction_indices) {

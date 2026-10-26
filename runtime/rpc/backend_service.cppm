@@ -463,6 +463,8 @@ public:
             return listing_data_type_set(params);
         if (method == "listing/candidatePage")
             return listing_rpc_service().listing_candidate_page(params);
+        if (method == "listing/cursorPage")
+            return listing_rpc_service().listing_cursor_page(params);
         if (method == "listing/candidateRange")
             return listing_rpc_service().listing_candidate_range(params);
         if (method == "listing/candidateAddress")
@@ -471,6 +473,8 @@ public:
             return listing_rpc_service().listing_xrefs(params);
         if (method == "listing/resolvePosition")
             return listing_rpc_service().listing_resolve_position(params);
+        if (method == "listing/resolvePositions")
+            return listing_rpc_service().listing_resolve_positions(params);
         if (method == "listing/edges")
             return listing_rpc_service().listing_edges(params);
         if (method == "listing/bookmarks")
@@ -758,7 +762,6 @@ private:
                 .preferred_image_base = query_state_.preferred_image_base,
                 .functions = query_state_.functions,
                 .instructions = query_state_.instructions,
-                .function_index_by_entry = query_state_.function_index_by_entry,
                 .function_instruction_indices = query_state_.function_instruction_indices,
                 .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& {
                     return find_function(id);
@@ -1026,41 +1029,6 @@ private:
         if (!project_state_.facade)
             return 0;
         return project_state_.facade->query()->last_modified_at(id).value_or(0);
-    }
-
-    /// Returns the directly called projected functions in deterministic source
-    /// order.  Native flow targets are used instead of display names so calls
-    /// to renamed functions still include the correct stable header.
-    /// @param function Function identity or snapshot to process.
-    [[nodiscard]] std::vector<const core::FunctionSnapshot*>
-    called_functions(const core::FunctionSnapshot& function) const {
-        const auto function_index = query_state_.function_index_by_entry.find(function.key.entry);
-        if (function_index == query_state_.function_index_by_entry.end())
-            return {};
-        std::set<std::size_t> callee_indices;
-        for (const auto instruction_index : query_state_.function_instruction_indices[function_index->second]) {
-            const auto& instruction = query_state_.instructions[instruction_index];
-            const auto is_call = instruction.flow.kind == core::FlowKind::call ||
-                                 instruction.flow.kind == core::FlowKind::conditional_call ||
-                                 instruction.flow.kind == core::FlowKind::indirect_call ||
-                                 instruction.flow.kind == core::FlowKind::branch ||
-                                 instruction.flow.kind == core::FlowKind::conditional_branch;
-            if (!is_call || !instruction.flow.target)
-                continue;
-            const auto callee = query_state_.function_index_by_entry.find(*instruction.flow.target);
-            if (callee != query_state_.function_index_by_entry.end() &&
-                query_state_.functions[callee->second].key.entity != function.key.entity)
-                callee_indices.insert(callee->second);
-        }
-        std::vector<const core::FunctionSnapshot*> result;
-        result.reserve(callee_indices.size());
-        for (const auto index : callee_indices)
-            result.push_back(&query_state_.functions[index]);
-        std::ranges::sort(result, [](const auto* left, const auto* right) {
-            return GeneratedSourceRepository::function_source_name(*left) <
-                   GeneratedSourceRepository::function_source_name(*right);
-        });
-        return result;
     }
 
     /// Parses a hexadecimal or decimal frontend address into the RAM space.
@@ -1714,649 +1682,7 @@ private:
     }
 
     /// Rebuilds all indexed views after a lifecycle or candidate-membership change, then releases derived source caches.
-    void refresh_model() {
-        telemetry::Span refresh_span{"rpc.backend.refresh_model", telemetry::current_operation_id(),
-                                     telemetry::SpanKind::internal, "project"};
-        query_state_.project_query.reset();
-        query_state_.instructions.clear();
-        query_state_.memory_regions.clear();
-        query_state_.function_index_by_entry.clear();
-        query_state_.function_instruction_indices.clear();
-        query_state_.instruction_pcode_cache.clear();
-        query_state_.instruction_pcode_cache_order.clear();
-        query_state_.functions.clear();
-        query_state_.symbols.clear();
-        query_state_.addressable_symbol_count = 0U;
-        query_state_.listing_rows.clear();
-        query_state_.listing_unknown_spans.clear();
-        query_state_.instruction_positions.clear();
-        if (!project_state_.facade) {
-            refresh_span.result("no_project");
-            return;
-        }
-        const auto live_query = project_state_.facade->query();
-        if (!live_query) {
-            refresh_span.result("query_unavailable");
-            return;
-        }
-        // A background event can commit while the RPC model copies rows; pin the local copy to one matching SQLite
-        // checkpoint, then retain only the live facade so RAM-mode writers are not blocked between RPC requests.
-        const auto query = live_query->pinned_snapshot();
-        query_state_.project_query = live_query;
-        {
-            telemetry::Span span{"rpc.backend.refresh_model.load_functions", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "project"};
-            query_state_.functions = query->functions();
-            span.attribute("recode.project.function_count", static_cast<std::int64_t>(query_state_.functions.size()));
-            span.result("loaded");
-        }
-        {
-            telemetry::Span span{"rpc.backend.refresh_model.apply_function_source_overlays",
-                                 telemetry::current_operation_id(), telemetry::SpanKind::internal, "project"};
-            for (auto& function : query_state_.functions)
-                apply_function_source_overlays(function);
-            span.attribute("recode.project.function_count", static_cast<std::int64_t>(query_state_.functions.size()));
-            span.result("applied");
-        }
-        {
-            telemetry::Span span{"rpc.backend.refresh_model.load_instructions", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "project"};
-            query_state_.instructions = query->instructions();
-            span.attribute("recode.project.instruction_count",
-                           static_cast<std::int64_t>(query_state_.instructions.size()));
-            span.result("loaded");
-        }
-        {
-            telemetry::Span span{"rpc.backend.refresh_model.load_memory_regions", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "project"};
-            query_state_.memory_regions = query->memory_regions();
-            // Only loader-owned PE image regions are section boundaries; debugger/trace ranges are a separate feature.
-            std::erase_if(query_state_.memory_regions,
-                          [](const core::MemoryRegion& region) { return region.provenance != "pe_loader"; });
-            std::ranges::sort(query_state_.memory_regions,
-                              [](const auto& left, const auto& right) { return left.range.start < right.range.start; });
-            span.attribute("recode.project.memory_region_count",
-                           static_cast<std::int64_t>(query_state_.memory_regions.size()));
-            span.result("loaded");
-        }
-        {
-            telemetry::Span span{"rpc.backend.refresh_model.load_symbols", telemetry::current_operation_id(),
-                                 telemetry::SpanKind::internal, "project"};
-            query_state_.symbols = query->symbols();
-            span.attribute("recode.project.symbol_count", static_cast<std::int64_t>(query_state_.symbols.size()));
-            span.result("loaded");
-        }
-        // Large native images commonly keep every listing address in one space. Discover that invariant with one
-        // linear pass so the following million-row sorts can compare numeric offsets instead of repeatedly comparing
-        // copied address-space strings. Multi-space projects retain the canonical full-address ordering.
-        std::optional<core::AddressSpaceId> function_address_space;
-        std::optional<core::AddressSpaceId> instruction_address_space;
-        bool single_function_address_space = true;
-        bool single_instruction_address_space = true;
-        const auto observe_address_space = [](std::optional<core::AddressSpaceId>& common_space, bool& single_space,
-                                              const core::Address& address) {
-            if (!single_space)
-                return;
-            if (!common_space)
-                common_space = address.space;
-            else if (*common_space != address.space)
-                single_space = false;
-        };
-        for (const auto& function : query_state_.functions)
-            observe_address_space(function_address_space, single_function_address_space, function.key.entry);
-        for (const auto& instruction : query_state_.instructions)
-            observe_address_space(instruction_address_space, single_instruction_address_space,
-                                  instruction.key.address);
-        const auto function_address_less = [single_function_address_space](const core::Address& left,
-                                                                           const core::Address& right) {
-            return single_function_address_space ? left.offset < right.offset : left < right;
-        };
-        const auto instruction_address_less = [single_instruction_address_space](const core::Address& left,
-                                                                                 const core::Address& right) {
-            return single_instruction_address_space ? left.offset < right.offset : left < right;
-        };
-        const auto single_listing_address_space = [&] {
-            std::optional<core::AddressSpaceId> common_space;
-            bool single_space = true;
-            const auto observe = [&](const core::Address& address) {
-                if (!single_space)
-                    return;
-                if (!common_space)
-                    common_space = address.space;
-                else if (*common_space != address.space)
-                    single_space = false;
-            };
-            for (const auto& function : query_state_.functions)
-                observe(function.key.entry);
-            for (const auto& instruction : query_state_.instructions)
-                observe(instruction.key.address);
-            for (const auto& symbol : query_state_.symbols)
-                if (symbol.address)
-                    observe(*symbol.address);
-            for (const auto& region : query_state_.memory_regions) {
-                observe(region.range.start);
-                observe(region.range.end);
-            }
-            return single_space;
-        }();
-        const auto address_less = [single_listing_address_space](const core::Address& left,
-                                                                 const core::Address& right) {
-            return single_listing_address_space ? left.offset < right.offset : left < right;
-        };
-        telemetry::Span snapshot_sort_span{"rpc.backend.refresh_model.sort_snapshot_addresses",
-                                           telemetry::current_operation_id(), telemetry::SpanKind::internal, "project"};
-        snapshot_sort_span.attribute("recode.project.function_count",
-                                     static_cast<std::int64_t>(query_state_.functions.size()));
-        snapshot_sort_span.attribute("recode.project.instruction_count",
-                                     static_cast<std::int64_t>(query_state_.instructions.size()));
-        snapshot_sort_span.attribute("recode.project.single_function_address_space", single_function_address_space);
-        snapshot_sort_span.attribute("recode.project.single_instruction_address_space",
-                                     single_instruction_address_space);
-        // Entry ties use entity identity as a stable display choice while candidate APIs retain every function.
-        std::ranges::sort(query_state_.functions, [&](const auto& left, const auto& right) {
-            if (function_address_less(left.key.entry, right.key.entry))
-                return true;
-            if (function_address_less(right.key.entry, left.key.entry))
-                return false;
-            return left.key.entity.value() < right.key.entity.value();
-        });
-        const bool instructions_already_ordered = std::ranges::is_sorted(
-            query_state_.instructions, instruction_address_less,
-            [](const auto& instruction) -> const core::Address& { return instruction.key.address; });
-        snapshot_sort_span.attribute("recode.project.instruction_order_validated", instructions_already_ordered);
-        if (!instructions_already_ordered)
-            std::ranges::sort(query_state_.instructions, [&](const auto& left, const auto& right) {
-                return instruction_address_less(left.key.address, right.key.address);
-            });
-        snapshot_sort_span.result("sorted");
-        snapshot_sort_span.end();
-        query_state_.function_instruction_indices.resize(query_state_.functions.size());
-        telemetry::Span instruction_index_span{"rpc.backend.refresh_model.function_instruction_index",
-                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                                               "project"};
-        instruction_index_span.attribute("recode.project.function_count",
-                                         static_cast<std::int64_t>(query_state_.functions.size()));
-        instruction_index_span.attribute("recode.project.instruction_count",
-                                         static_cast<std::int64_t>(query_state_.instructions.size()));
-        for (std::size_t function_index = 0; function_index < query_state_.functions.size(); ++function_index) {
-            // Functions are entry-sorted above, so the end hint keeps this large map build linear while preserving
-            // the first stable candidate at duplicate entries.
-            query_state_.function_index_by_entry.emplace_hint(query_state_.function_index_by_entry.end(),
-                                                             query_state_.functions[function_index].key.entry,
-                                                             function_index);
-        }
-        const auto index_function_range = [&](std::size_t first, std::size_t last) {
-            for (auto function_index = first; function_index < last; ++function_index) {
-                const auto& function = query_state_.functions[function_index];
-                auto& owned_instructions = query_state_.function_instruction_indices[function_index];
-                for (const auto& range : function.body.ranges()) {
-                    auto instruction = std::ranges::lower_bound(
-                        query_state_.instructions, range.start, {},
-                        [](const auto& value) { return value.key.address; });
-                    while (instruction != query_state_.instructions.end() &&
-                           instruction->key.address.space == range.start.space &&
-                           instruction->key.address.offset <= range.end.offset) {
-                        owned_instructions.push_back(
-                            static_cast<std::size_t>(instruction - query_state_.instructions.begin()));
-                        ++instruction;
-                    }
-                }
-            }
-        };
-        constexpr std::size_t maximum_instruction_index_workers{8U};
-        const auto reported_concurrency = std::thread::hardware_concurrency();
-        const auto available_concurrency = std::clamp<std::size_t>(
-            static_cast<std::size_t>(reported_concurrency == 0U ? 4U : reported_concurrency), 1U,
-            maximum_instruction_index_workers);
-        const auto index_worker_count = query_state_.instructions.size() >= 1'000'000U
-                                            ? available_concurrency
-                                            : std::size_t{1U};
-        instruction_index_span.attribute("recode.project.function_instruction_index.worker_count",
-                                         static_cast<std::int64_t>(index_worker_count));
-        if (index_worker_count == 1U) {
-            index_function_range(0U, query_state_.functions.size());
-        } else {
-            std::vector<std::jthread> index_workers;
-            index_workers.reserve(index_worker_count);
-            std::mutex worker_error_mutex;
-            std::exception_ptr worker_error;
-            for (std::size_t worker_index{}; worker_index < index_worker_count; ++worker_index) {
-                const auto first = query_state_.functions.size() * worker_index / index_worker_count;
-                const auto last = query_state_.functions.size() * (worker_index + 1U) / index_worker_count;
-                index_workers.emplace_back([&, first, last] {
-                    try {
-                        index_function_range(first, last);
-                    } catch (...) {
-                        const std::scoped_lock error_lock{worker_error_mutex};
-                        if (!worker_error)
-                            worker_error = std::current_exception();
-                    }
-                });
-            }
-            for (auto& worker : index_workers)
-                worker.join();
-            if (worker_error)
-                std::rethrow_exception(worker_error);
-        }
-        if (query_state_.functions.size() >= std::numeric_limits<std::uint32_t>::max())
-            throw std::length_error("Listing function ownership exceeds the compact index capacity");
-        constexpr auto no_owner = std::numeric_limits<std::uint32_t>::max();
-        // Keep the one instruction-to-function index needed by Listing bounded to refresh_model's peak working set.
-        // ListingRow stores the resolved function index, so retaining a second full-project copy after row building
-        // only wastes 4 bytes per instruction (about 40 MiB at the 10M-instruction planning baseline).
-        std::vector<std::uint32_t> instruction_owner_function_indices(query_state_.instructions.size(), no_owner);
-        for (std::size_t function_index{}; function_index < query_state_.function_instruction_indices.size();
-             ++function_index) {
-            const auto compact_function_index = static_cast<std::uint32_t>(function_index);
-            for (const auto instruction_index : query_state_.function_instruction_indices[function_index]) {
-                auto& owner = instruction_owner_function_indices[instruction_index];
-                // Listing's prior linear lookup chose the first entry-sorted function whose body contains this row.
-                if (owner == no_owner)
-                    owner = compact_function_index;
-            }
-        }
-        instruction_index_span.attribute(
-            "recode.listing.instruction_owner_index_bytes",
-            static_cast<std::int64_t>(instruction_owner_function_indices.capacity() * sizeof(std::uint32_t)));
-        instruction_index_span.attribute(
-            "recode.listing.instruction_owner_index_count",
-            static_cast<std::int64_t>(instruction_owner_function_indices.size()));
-        instruction_index_span.result("indexed");
-        source_state_.repository.clear_artifacts();
-        source_state_.recovered_function_signatures.clear();
-        source_state_.materialized_function_ids.clear();
-        source_state_.repository.clear_generated_global_symbols();
-        rebuild_listing_rows(single_listing_address_space, instruction_owner_function_indices);
-        // Keep the document identity and revision current even while a newly opened project has no decoded rows yet.
-        // Listing callers use these values to request the first page and to detect stale background snapshots.
-        query_state_.image_id = "image." + project_state_.descriptor.id;
-        listing_state_.listing_version = query->current_revision().value;
-        refresh_span.attribute("recode.project.function_count",
-                               static_cast<std::int64_t>(query_state_.functions.size()));
-        refresh_span.attribute("recode.project.instruction_count",
-                               static_cast<std::int64_t>(query_state_.instructions.size()));
-        refresh_span.attribute("recode.project.symbol_count",
-                               static_cast<std::int64_t>(query_state_.symbols.size()));
-        refresh_span.attribute("recode.listing.row_count",
-                               static_cast<std::int64_t>(query_state_.listing_rows.size()));
-        refresh_span.attribute("recode.listing.unknown_span_count",
-                               static_cast<std::int64_t>(query_state_.listing_unknown_spans.size()));
-        refresh_span.attribute("recode.listing.instruction_owner_index_peak_bytes",
-                               static_cast<std::int64_t>(instruction_owner_function_indices.capacity() *
-                                                         sizeof(std::uint32_t)));
-        refresh_span.result("refreshed");
-    }
-
-    /// Rebuilds the stable logical Listing order from PE regions, functions, canonical instructions, and symbols.
-    /// @param single_address_space True when every row address belongs to one space, allowing numeric-only ordering.
-    /// Instruction snapshots can originate from the legacy project model or the chunk-backed candidate index.
-    /// @post Every row is address-sorted, with segment and function headers preceding same-address entries.
-    void rebuild_listing_rows(bool single_address_space,
-                              const std::vector<std::uint32_t>& instruction_owner_function_indices) {
-        query_state_.listing_rows.clear();
-        query_state_.listing_unknown_spans.clear();
-        // Each instruction, function entry, addressable symbol, and memory region contributes at most one physical
-        // row. Reserving that bounded upper estimate prevents vector growth from repeatedly copying millions of rows.
-        auto maximum_physical_rows = query_state_.instructions.size();
-        const auto add_row_capacity = [&maximum_physical_rows](std::size_t additional_rows) {
-            if (additional_rows > (std::numeric_limits<std::size_t>::max)() - maximum_physical_rows)
-                throw std::length_error("Listing row capacity exceeds the supported project size");
-            maximum_physical_rows += additional_rows;
-        };
-        add_row_capacity(query_state_.functions.size());
-        add_row_capacity(query_state_.symbols.size());
-        add_row_capacity(query_state_.memory_regions.size());
-        if (maximum_physical_rows > query_state_.listing_rows.max_size())
-            throw std::length_error("Listing row capacity exceeds the supported container size");
-        query_state_.listing_rows.reserve(maximum_physical_rows);
-        const auto is_imported_external = [](const core::Symbol& symbol) {
-            return symbol.kind == core::SymbolKind::external && symbol.source == core::SymbolSource::import;
-        };
-        const auto address_less = [single_address_space](const core::Address& left, const core::Address& right) {
-            return single_address_space ? left.offset < right.offset : left < right;
-        };
-        std::ranges::sort(query_state_.symbols, [&](const auto& left_symbol, const auto& right_symbol) {
-            if (left_symbol.address.has_value() != right_symbol.address.has_value())
-                return left_symbol.address.has_value();
-            if (left_symbol.address && right_symbol.address) {
-                if (address_less(*left_symbol.address, *right_symbol.address))
-                    return true;
-                if (address_less(*right_symbol.address, *left_symbol.address))
-                    return false;
-            }
-            if (is_imported_external(left_symbol) != is_imported_external(right_symbol))
-                return is_imported_external(left_symbol);
-            if (left_symbol.data_type.has_value() != right_symbol.data_type.has_value())
-                return left_symbol.data_type.has_value();
-            if ((left_symbol.kind == core::SymbolKind::data) != (right_symbol.kind == core::SymbolKind::data))
-                return left_symbol.kind == core::SymbolKind::data;
-            if (left_symbol.primary != right_symbol.primary)
-                return left_symbol.primary;
-            if (left_symbol.source_priority != right_symbol.source_priority)
-                return left_symbol.source_priority > right_symbol.source_priority;
-            return left_symbol.id.value() < right_symbol.id.value();
-        });
-        query_state_.addressable_symbol_count = static_cast<std::size_t>(
-            std::ranges::find_if(query_state_.symbols, [](const auto& symbol) { return !symbol.address; }) -
-            query_state_.symbols.begin());
-        const auto addressable_symbol_end =
-            query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(query_state_.addressable_symbol_count);
-        const auto region_for_address = [&](const core::Address& address) -> const core::MemoryRegion* {
-            const auto region = std::ranges::find_if(query_state_.memory_regions, [&](const auto& candidate) {
-                return candidate.range.contains(address);
-            });
-            return region == query_state_.memory_regions.end() ? nullptr : &*region;
-        };
-        const auto executable_address = [&](const core::Address& address) {
-            const auto* region = region_for_address(address);
-            return region != nullptr && region->permissions.executable;
-        };
-        std::size_t next_function{};
-        for (std::size_t instruction_index{}; instruction_index < query_state_.instructions.size(); ++instruction_index) {
-            const auto& instruction = query_state_.instructions[instruction_index];
-            if (!executable_address(instruction.key.address))
-                continue;
-            while (next_function < query_state_.functions.size() &&
-                   query_state_.functions[next_function].key.entry.offset <= instruction.key.address.offset) {
-                if (executable_address(query_state_.functions[next_function].key.entry))
-                    query_state_.listing_rows.push_back(ListingRow{.instruction_index = instruction_index,
-                                                                   .function_index = next_function,
-                                                                   .function_header = true});
-                ++next_function;
-            }
-            const auto owner = instruction_owner_function_indices[instruction_index];
-            query_state_.listing_rows.push_back(
-                ListingRow{.instruction_index = instruction_index,
-                           .function_index = owner == std::numeric_limits<std::uint32_t>::max()
-                                                 ? std::numeric_limits<std::size_t>::max()
-                                                 : static_cast<std::size_t>(owner),
-                           .function_owner_indexed = true});
-        }
-        while (next_function < query_state_.functions.size()) {
-            if (executable_address(query_state_.functions[next_function].key.entry))
-                query_state_.listing_rows.push_back(ListingRow{.instruction_index = query_state_.instructions.size(),
-                                                               .function_index = next_function,
-                                                               .function_header = true});
-            ++next_function;
-        }
-        const auto code_rows_end = query_state_.listing_rows.size();
-        std::size_t next_function_entry{};
-        for (std::size_t symbol_index{}; symbol_index < query_state_.addressable_symbol_count;) {
-            const auto& symbol = query_state_.symbols[symbol_index];
-            const auto address = *symbol.address;
-            auto group_end = symbol_index + 1U;
-            while (group_end < query_state_.addressable_symbol_count &&
-                   query_state_.symbols[group_end].address == symbol.address)
-                ++group_end;
-
-            // A canonical function header owns its entry address; only a real imported symbol may coexist there.
-            const bool has_imported_external = std::ranges::any_of(
-                query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(symbol_index),
-                query_state_.symbols.begin() + static_cast<std::ptrdiff_t>(group_end), is_imported_external);
-            while (next_function_entry < query_state_.functions.size() &&
-                   query_state_.functions[next_function_entry].key.entry < address)
-                ++next_function_entry;
-            const bool is_function_entry = next_function_entry < query_state_.functions.size() &&
-                                           query_state_.functions[next_function_entry].key.entry == address;
-            if (is_function_entry && !has_imported_external) {
-                symbol_index = group_end;
-                continue;
-            }
-
-            auto previous_instruction = std::ranges::upper_bound(
-                query_state_.instructions, *symbol.address, std::ranges::less{},
-                [](const core::Instruction& instruction) -> const core::Address& {
-                    return instruction.key.address;
-                });
-            bool covered{};
-            if (previous_instruction != query_state_.instructions.begin()) {
-                --previous_instruction;
-                // The old unique map retained the first candidate at duplicate addresses.
-                const auto previous_address = previous_instruction->key.address;
-                previous_instruction = std::ranges::lower_bound(
-                    query_state_.instructions, previous_address, std::ranges::less{},
-                    [](const core::Instruction& instruction) -> const core::Address& {
-                        return instruction.key.address;
-                    });
-                const auto& instruction = *previous_instruction;
-                const auto length = std::max<std::uint64_t>(instruction.length, 1U);
-                covered = executable_address(instruction.key.address) &&
-                          instruction.key.address.space == address.space &&
-                          address.offset >= instruction.key.address.offset &&
-                          address.offset - instruction.key.address.offset < length;
-            }
-            if (!covered)
-                query_state_.listing_rows.push_back(
-                    ListingRow{.instruction_index = query_state_.instructions.size(),
-                               .symbol_index = symbol_index,
-                               .data_row = true});
-            // Multiple projected names can alias one location; Listing chooses one typed, canonical row per address.
-            symbol_index = group_end;
-        }
-        if (query_state_.memory_regions.size() >= ListingRow::no_memory_region_index)
-            throw std::length_error("PE memory region count exceeds listing row index capacity");
-        for (std::size_t region_index{}; region_index < query_state_.memory_regions.size(); ++region_index)
-            query_state_.listing_rows.push_back(ListingRow{
-                .memory_region_index = static_cast<std::uint32_t>(region_index)});
-        // The frontend scrolls by this logical stream, so every row must share one address order.
-        // Explicit identity tie-breakers preserve the prior stable order without stable_sort's full-size scratch copy.
-        telemetry::Span listing_sort_span{"rpc.backend.refresh_model.sort_listing_rows",
-                                          telemetry::current_operation_id(), telemetry::SpanKind::internal, "project"};
-        listing_sort_span.attribute("recode.listing.row_count",
-                                    static_cast<std::int64_t>(query_state_.listing_rows.size()));
-        listing_sort_span.attribute("recode.listing.code_row_count", static_cast<std::int64_t>(code_rows_end));
-        listing_sort_span.attribute("recode.listing.additional_row_count",
-                                    static_cast<std::int64_t>(query_state_.listing_rows.size() - code_rows_end));
-        listing_sort_span.attribute("recode.project.single_address_space", single_address_space);
-        const auto listing_sort_started = std::chrono::steady_clock::now();
-        telemetry::log(telemetry::Severity::info, "project", "Project Listing row ordering started",
-                       std::array{telemetry::Field{"recode.listing.row_count",
-                                                    static_cast<std::int64_t>(query_state_.listing_rows.size())},
-                                  telemetry::Field{"recode.project.single_address_space", single_address_space}});
-        const auto row_less = [&](const auto& left, const auto& right) {
-            const auto& left_address = recode::runtime::rpc::service::listing_row_address_ref(
-                left, query_state_.functions, query_state_.instructions, query_state_.symbols,
-                query_state_.memory_regions);
-            const auto& right_address = recode::runtime::rpc::service::listing_row_address_ref(
-                right, query_state_.functions, query_state_.instructions, query_state_.symbols,
-                query_state_.memory_regions);
-            if (address_less(left_address, right_address))
-                return true;
-            if (address_less(right_address, left_address))
-                return false;
-            const auto left_segment = left.memory_region_index != ListingRow::no_memory_region_index;
-            const auto right_segment = right.memory_region_index != ListingRow::no_memory_region_index;
-            if (left_segment != right_segment)
-                return left_segment;
-            if (left.function_header != right.function_header)
-                return left.function_header;
-            if (left.data_row != right.data_row)
-                return left.data_row < right.data_row;
-            // These fields follow the row-generation order within each category: code position, function, symbol,
-            // then segment. They make the comparator total for equal-address rows, so unstable sort stays deterministic.
-            return std::tuple{left.instruction_index, left.function_index, left.symbol_index,
-                              left.memory_region_index} <
-                   std::tuple{right.instruction_index, right.function_index, right.symbol_index,
-                              right.memory_region_index};
-        };
-        auto& listing_rows = query_state_.listing_rows;
-        const auto listing_rows_end = listing_rows.size();
-        std::ranges::sort(listing_rows.begin() + static_cast<std::ptrdiff_t>(code_rows_end), listing_rows.end(),
-                          row_less);
-        const bool code_rows_are_sorted = std::ranges::is_sorted(
-            listing_rows.begin(), listing_rows.begin() + static_cast<std::ptrdiff_t>(code_rows_end), row_less);
-        if (!code_rows_are_sorted) {
-            // Keep the full sort as a conservative fallback if a future model permits overlapping or unsorted bodies.
-            std::ranges::sort(listing_rows, row_less);
-            listing_sort_span.attribute("recode.listing.merge_used", false);
-        } else {
-            // Code/function rows are emitted in instruction order; data and segment rows form a smaller sorted
-            // suffix. Preserve only that suffix while merging backwards. In-place merging two adjacent runs would
-            // overwrite unread suffix rows when a code row is selected, while copying the full code stream would
-            // require a second allocation proportional to millions of instructions.
-            std::vector<ListingRow> additional_rows;
-            additional_rows.reserve(listing_rows_end - code_rows_end);
-            for (auto row = listing_rows.begin() + static_cast<std::ptrdiff_t>(code_rows_end);
-                 row != listing_rows.end(); ++row)
-                additional_rows.push_back(std::move(*row));
-            listing_sort_span.attribute(
-                "recode.listing.merge_scratch_bytes",
-                static_cast<std::int64_t>(additional_rows.size() * sizeof(ListingRow)));
-            auto left = code_rows_end;
-            auto right = additional_rows.size();
-            auto output = listing_rows_end;
-            while (left != 0U && right != 0U) {
-                const auto& code_row = listing_rows[left - 1U];
-                const auto& additional_row = additional_rows[right - 1U];
-                if (row_less(code_row, additional_row)) {
-                    --right;
-                    --output;
-                    listing_rows[output] = std::move(additional_rows[right]);
-                } else {
-                    --left;
-                    --output;
-                    if (output != left)
-                        listing_rows[output] = std::move(listing_rows[left]);
-                }
-            }
-            while (right != 0U) {
-                --right;
-                --output;
-                listing_rows[output] = std::move(additional_rows[right]);
-            }
-            listing_sort_span.attribute("recode.listing.merge_used", true);
-        }
-        const auto listing_sort_ms = std::chrono::duration<double, std::milli>(
-                                         std::chrono::steady_clock::now() - listing_sort_started)
-                                         .count();
-        listing_sort_span.attribute("recode.listing.elapsed_ms", listing_sort_ms);
-        listing_sort_span.result("sorted");
-        listing_sort_span.end();
-        telemetry::log(telemetry::Severity::info, "project", "Project Listing row ordering completed",
-                       std::array{telemetry::Field{"recode.listing.row_count",
-                                                    static_cast<std::int64_t>(query_state_.listing_rows.size())},
-                                  telemetry::Field{"recode.listing.elapsed_ms", listing_sort_ms}});
-
-        // Section permissions decide whether bytes may be rendered as code. All uncovered initialized image bytes
-        // become lazy one-byte rows; non-executable regions are therefore presented as data, never decoded code.
-        for (std::size_t region_index{}; region_index < query_state_.memory_regions.size(); ++region_index) {
-            const auto& region = query_state_.memory_regions[region_index];
-            if (region.range.start.space != region.range.end.space ||
-                region.range.end.offset < region.range.start.offset)
-                continue;
-            auto instruction_it = std::ranges::lower_bound(
-                query_state_.instructions, region.range.start, std::ranges::less{},
-                [](const core::Instruction& instruction) -> const core::Address& {
-                    return instruction.key.address;
-                });
-            auto symbol_it = std::ranges::lower_bound(
-                query_state_.symbols.begin(), addressable_symbol_end, region.range.start, std::ranges::less{},
-                [](const auto& symbol) -> const core::Address& { return *symbol.address; });
-            std::uint64_t cursor = region.range.start.offset;
-            const auto append_unknown = [&](std::uint64_t first, std::uint64_t last) {
-                while (first <= last) {
-                    const auto remaining = last - first + 1U;
-                    const auto length = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                        remaining, (std::numeric_limits<std::uint32_t>::max)()));
-                    const auto physical = std::ranges::upper_bound(
-                        query_state_.listing_rows, core::Address{region.range.start.space, first},
-                        std::ranges::less{}, [&](const ListingRow& row) {
-                            return listing_row_address(row, query_state_.functions, query_state_.instructions,
-                                                       query_state_.symbols, query_state_.memory_regions);
-                        });
-                    const auto physical_index = static_cast<std::uint32_t>(physical - query_state_.listing_rows.begin());
-                    const auto expanded_prefix = query_state_.listing_unknown_spans.empty()
-                                                     ? 0U
-                                                     : query_state_.listing_unknown_spans.back().expanded_prefix_count +
-                                                           query_state_.listing_unknown_spans.back().byte_count;
-                    query_state_.listing_unknown_spans.push_back(ListingUnknownSpan{
-                        .start_delta = static_cast<std::uint32_t>(first - region.range.start.offset),
-                        .byte_count = length,
-                        .memory_region_index = static_cast<std::uint32_t>(region_index),
-                        .physical_index = physical_index,
-                        .expanded_prefix_count = expanded_prefix});
-                    if (length == remaining)
-                        break;
-                    first += length;
-                }
-            };
-            bool region_end_covered{};
-            const auto add_coverage = [&](std::uint64_t covered_start, std::uint64_t covered_end) {
-                if (covered_end < cursor)
-                    return;
-                if (covered_start > cursor)
-                    append_unknown(cursor, covered_start - 1U);
-                if (covered_end == (std::numeric_limits<std::uint64_t>::max)()) {
-                    cursor = covered_end;
-                    region_end_covered = true;
-                    return;
-                }
-                cursor = std::max(cursor, covered_end + 1U);
-                region_end_covered = cursor > region.range.end.offset;
-            };
-
-            // Both source streams are already ordered by address. Walk their union directly instead of retaining and
-            // sorting one 16-byte coverage pair per instruction (160 MiB at the 10M-instruction planning baseline).
-            // The interval sweep also keeps unknown-byte output and peak scratch memory proportional to gaps only.
-            while (!region_end_covered) {
-                const bool has_instruction = region.permissions.executable &&
-                                             instruction_it != query_state_.instructions.end() &&
-                                             instruction_it->key.address.space == region.range.start.space &&
-                                             instruction_it->key.address.offset <= region.range.end.offset;
-                const bool has_symbol = symbol_it != addressable_symbol_end &&
-                                        (*symbol_it).address->space == region.range.start.space &&
-                                        (*symbol_it).address->offset <= region.range.end.offset;
-                if (!has_instruction && !has_symbol)
-                    break;
-                const bool take_instruction = has_instruction &&
-                                              (!has_symbol || instruction_it->key.address.offset <=
-                                                                  (*symbol_it).address->offset);
-                if (take_instruction) {
-                    const auto& instruction = *instruction_it;
-                    const auto length = std::max<std::uint64_t>(instruction.length, 1U);
-                    const auto last = instruction.key.address.offset >
-                                              (std::numeric_limits<std::uint64_t>::max)() - (length - 1U)
-                                          ? (std::numeric_limits<std::uint64_t>::max)()
-                                          : instruction.key.address.offset + length - 1U;
-                    add_coverage(instruction.key.address.offset, std::min(last, region.range.end.offset));
-                    const auto& instruction_address = instruction_it->key.address;
-                    instruction_it = std::ranges::upper_bound(
-                        query_state_.instructions, instruction_address, std::ranges::less{},
-                        [](const core::Instruction& candidate) -> const core::Address& {
-                            return candidate.key.address;
-                        });
-                } else {
-                    const auto symbol_address = (*symbol_it).address->offset;
-                    add_coverage(symbol_address, symbol_address);
-                    do {
-                        ++symbol_it;
-                    } while (symbol_it != addressable_symbol_end &&
-                             (*symbol_it).address->space == region.range.start.space &&
-                             (*symbol_it).address->offset == symbol_address);
-                }
-            }
-            if (!region_end_covered && cursor <= region.range.end.offset)
-                append_unknown(cursor, region.range.end.offset);
-        }
-
-        // Add lazy byte counts to each physical row's canonical position without allocating a row per image byte.
-        query_state_.instruction_positions.assign(query_state_.instructions.size(),
-                                                  (std::numeric_limits<std::size_t>::max)());
-        std::size_t span_index{};
-        std::uint64_t expanded_rows_before{};
-        for (std::size_t row_index{}; row_index < query_state_.listing_rows.size(); ++row_index) {
-            while (span_index < query_state_.listing_unknown_spans.size() &&
-                   query_state_.listing_unknown_spans[span_index].physical_index <= row_index) {
-                expanded_rows_before += query_state_.listing_unknown_spans[span_index].byte_count;
-                ++span_index;
-            }
-            const auto position = row_index + expanded_rows_before;
-            const auto& row = query_state_.listing_rows[row_index];
-            if (row.memory_region_index == ListingRow::no_memory_region_index && !row.function_header &&
-                !row.data_row && row.instruction_index < query_state_.instruction_positions.size())
-                query_state_.instruction_positions[row.instruction_index] = position;
-        }
-    }
+    void refresh_model();
 
     /// Evicts generated source for one function after a scoped edit changes its body or declaration.
     /// @param function_id Stable ID of the function whose source artifact must be regenerated.
@@ -2522,8 +1848,9 @@ private:
         remove_generated_root(previous_root);
         project_state_.facade.reset();
         query_state_.functions.clear();
+        query_state_.project_function_count = 0U;
+        function_snapshot_cache_.clear();
         query_state_.instructions.clear();
-        query_state_.function_index_by_entry.clear();
         query_state_.function_instruction_indices.clear();
         query_state_.instruction_pcode_cache.clear();
         query_state_.instruction_pcode_cache_order.clear();
@@ -2532,7 +1859,6 @@ private:
         std::vector<core::MemoryRegion>{}.swap(query_state_.memory_regions);
         query_state_.listing_rows.clear();
         query_state_.listing_unknown_spans.clear();
-        query_state_.instruction_positions.clear();
         listing_state_.bookmarks.clear();
         listing_state_.breakpoints.clear();
         listing_state_.marker_sequence = 0;
@@ -2857,16 +2183,56 @@ private:
             .current_workspace =
                 [this](std::size_t function_offset, std::size_t function_limit) {
                     JsonValue::Array functions;
-                    const auto function_count = query_state_.functions.size();
-                    const auto page_offset = std::min(function_offset, function_count);
-                    const auto page_size = std::min(function_limit, function_count - page_offset);
-                    functions.reserve(page_size);
-                    for (auto index = page_offset; index < page_offset + page_size; ++index)
-                        functions.push_back(function_summary(query_state_.functions[index]));
+                    constexpr auto page_limit = core::contracts::maximum_project_model_enumeration_page_size;
+                    const auto live_query = project_state_.facade ? project_state_.facade->query() : nullptr;
+                    const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+                    std::size_t function_count = query_state_.project_function_count;
+                    std::size_t page_offset = std::min(function_offset, function_count);
+                    std::vector<core::FunctionSnapshot> function_page;
+                    if (query) {
+                        const auto requested_page_size = std::min(function_limit, page_limit);
+                        if (requested_page_size == 0U || page_offset >= function_count) {
+                            const auto probe = query->project_model_enumeration_page(
+                                core::contracts::ProjectModelEnumeration{
+                                    core::contracts::ProjectModelEnumerationKind::functions}, 0U, 1U);
+                            if (!probe)
+                                throw RpcError{-32001, "Unable to read the workspace function count: " +
+                                                           probe.error().message};
+                            function_count = probe->total_count;
+                            page_offset = std::min(function_offset, function_count);
+                        } else {
+                            const auto page = query->project_model_enumeration_page(
+                                core::contracts::ProjectModelEnumeration{
+                                    core::contracts::ProjectModelEnumerationKind::functions},
+                                page_offset, requested_page_size);
+                            if (!page)
+                                throw RpcError{-32001, "Unable to read the workspace function page: " +
+                                                           page.error().message};
+                            function_count = page->total_count;
+                            if (const auto* rows =
+                                    std::get_if<std::vector<core::FunctionSnapshot>>(&page->rows); rows != nullptr)
+                                function_page = *rows;
+                            else
+                                throw RpcError{-32001, "Workspace function page returned an invalid row family"};
+                        }
+                    } else {
+                        page_offset = std::min(function_offset, query_state_.functions.size());
+                        const auto page_size = std::min({function_limit, page_limit,
+                                                         query_state_.functions.size() - page_offset});
+                        function_page.insert(function_page.end(), query_state_.functions.begin() +
+                                                 static_cast<std::ptrdiff_t>(page_offset),
+                                             query_state_.functions.begin() +
+                                                 static_cast<std::ptrdiff_t>(page_offset + page_size));
+                    }
+                    functions.reserve(function_page.size());
+                    for (auto& function : function_page) {
+                        apply_function_source_overlays(function);
+                        functions.push_back(function_summary(function));
+                    }
                     const auto initial_function = std::ranges::find_if(
-                        query_state_.functions, [](const auto& function) { return !function.blocks.empty(); });
+                        function_page, [](const auto& function) { return !function.blocks.empty(); });
                     JsonValue initial_function_summary;
-                    if (initial_function != query_state_.functions.end())
+                    if (initial_function != function_page.end())
                         initial_function_summary = function_summary(*initial_function);
                     return WorkspaceSnapshot{
                         .project =
@@ -2884,7 +2250,7 @@ private:
                         .functions = std::move(functions),
                         .function_count = function_count,
                         .function_offset = page_offset,
-                        .functions_complete = page_offset == 0U && page_size == function_count,
+                        .functions_complete = page_offset == 0U && function_page.size() == function_count,
                         .initial_function = std::move(initial_function_summary),
                     };
                 },
@@ -3575,9 +2941,25 @@ private:
     [[nodiscard]] const core::FunctionSnapshot& find_function(std::string_view id) const {
         const auto iterator = std::ranges::find(query_state_.functions, id,
                                                 [](const auto& function) { return function.key.entity.value(); });
-        if (iterator == query_state_.functions.end())
+        if (iterator != query_state_.functions.end())
+            return *iterator;
+        if (const auto cached = function_snapshot_cache_.find(std::string{id});
+            cached != function_snapshot_cache_.end())
+            return cached->second;
+        const auto query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
+        if (!query)
+            throw RpcError{-32001, "Project function query is unavailable"};
+        auto projected = query->function_by_identity(id);
+        if (!projected)
+            throw RpcError{-32000, "Unable to read function snapshot: " + projected.error().message};
+        if (!projected->has_value())
             throw RpcError{-32602, "Unknown function: " + std::string(id)};
-        return *iterator;
+        auto function = std::move(projected->value());
+        apply_function_source_overlays(function);
+        constexpr std::size_t maximum_cached_function_snapshots{256U};
+        if (function_snapshot_cache_.size() >= maximum_cached_function_snapshots)
+            function_snapshot_cache_.erase(function_snapshot_cache_.begin());
+        return function_snapshot_cache_.emplace(std::string{id}, std::move(function)).first->second;
     }
 
     /// Builds the function endpoint collaborator with canonical snapshots and narrow mutation callbacks.
@@ -3587,12 +2969,21 @@ private:
         return FunctionRpcService{FunctionRpcContext{
             .functions = query_state_.functions,
             .instructions = query_state_.instructions,
-            .function_index_by_entry = query_state_.function_index_by_entry,
             .function_instruction_indices = query_state_.function_instruction_indices,
             .image_id = query_state_.image_id,
             .listing_version = listing_state_.listing_version,
             .facade = project_state_.facade,
             .project_query = project_query,
+            .function_containing = [this, project_query](core::Address address)
+                -> std::optional<core::FunctionSnapshot> {
+                const auto query = project_query ? project_query->pinned_snapshot() : nullptr;
+                if (!query)
+                    return std::nullopt;
+                auto function = query->function_containing(address);
+                if (function)
+                    apply_function_source_overlays(*function);
+                return function;
+            },
             .find_function = [this](std::string_view id) -> const core::FunctionSnapshot& { return find_function(id); },
             .function_summary = [this](const core::FunctionSnapshot& function) { return function_summary(function); },
             .function_metadata = [this, project_query](const core::FunctionSnapshot& function) {
@@ -3681,11 +3072,14 @@ private:
     /// @param instruction Decoded instruction to encode, inspect, or add to the function snapshot.
     [[nodiscard]] JsonValue instruction_dto(const core::Instruction& instruction) const {
         const auto* owner = static_cast<const core::FunctionSnapshot*>(nullptr);
-        for (const auto& function : query_state_.functions)
-            if (function.body.contains(instruction.key.address)) {
-                owner = &function;
-                break;
-            }
+        std::optional<core::FunctionSnapshot> queried_owner;
+        const auto query = query_state_.project_query ? query_state_.project_query->pinned_snapshot() : nullptr;
+        if (query)
+            queried_owner = query->function_containing(instruction.key.address);
+        if (queried_owner) {
+            apply_function_source_overlays(*queried_owner);
+            owner = std::addressof(*queried_owner);
+        }
         return instruction_value(instruction, owner);
     }
 
@@ -3766,7 +3160,6 @@ private:
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.memory_regions,
             query_state_.listing_rows, query_state_.listing_unknown_spans,
-            query_state_.instruction_positions,
             query_state_.image_id, listing_state_.listing_version,
             listing_state_.bookmarks, listing_state_.breakpoints, listing_state_.settings,
             listing_state_.marker_sequence, listing_state_.service_timestamp,
@@ -3786,6 +3179,15 @@ private:
                     return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
                 return project_query->listing_page(offset, limit, direction, cancellation);
+            },
+            [project_query](std::optional<core::Address> start_address,
+                            std::optional<core::contracts::ListingQueryCursor> cursor, std::size_t limit,
+                            core::contracts::ListingQueryDirection direction, std::stop_token cancellation) {
+                if (!project_query)
+                    return core::Result<core::contracts::ListingQueryCursorPage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
+                return project_query->listing_cursor_page(std::move(start_address), std::move(cursor), limit,
+                                                          direction, cancellation);
             },
             [project_query](const core::contracts::ListingQueryRange& range, std::stop_token cancellation) {
                 if (!project_query)
@@ -3831,6 +3233,38 @@ private:
                     return core::Result<core::Bytes>{std::unexpected(core::Error::make(
                         core::DiagnosticCode::resource_unavailable, "Project primary image is unavailable"))};
                 return project_state_.facade->read_primary_image(std::move(address), size);
+            },
+            [project_query](std::span<const core::Address> addresses) {
+                if (!project_query)
+                    return core::Result<std::vector<core::contracts::ProjectModelFunctionContainmentMatch>>{
+                        std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                          "Project function-owner query is unavailable"))};
+                return project_query->function_candidates_containing_batch(addresses);
+            },
+            [project_query](bool expand_unknown_bytes) {
+                if (!project_query)
+                    return core::Result<std::size_t>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project mixed Listing query is unavailable"))};
+                return project_query->listing_view_count(expand_unknown_bytes);
+            },
+            [project_query](std::size_t offset, std::size_t limit, bool expand_unknown_bytes) {
+                if (!project_query)
+                    return core::Result<core::contracts::ListingViewPage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project mixed Listing query is unavailable"))};
+                return project_query->listing_view_page(offset, limit, expand_unknown_bytes);
+            },
+            [project_query](std::span<const core::Address> addresses, bool expand_unknown_bytes) {
+                if (!project_query)
+                    return core::Result<std::vector<std::optional<std::size_t>>>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project mixed Listing query is unavailable"))};
+                return project_query->listing_view_positions(addresses, expand_unknown_bytes);
+            },
+            [project_query](bool expand_unknown_bytes) {
+                if (!project_query)
+                    return core::Result<std::vector<core::contracts::ListingViewSegment>>{
+                        std::unexpected(core::Error::make(
+                            core::DiagnosticCode::projection_failure, "Project mixed Listing query is unavailable"))};
+                return project_query->listing_view_segments(expand_unknown_bytes);
             }}};
     }
 
@@ -5030,11 +4464,16 @@ private:
 
     /// Returns the first projected listing address, including the PE headers row, or zero for an empty image.
     [[nodiscard]] std::string first_address() const {
-        return query_state_.listing_rows.empty()
-                   ? "0x0"
-                   : address_string(listing_row_address(query_state_.listing_rows.front(), query_state_.functions,
-                                                        query_state_.instructions, query_state_.symbols,
-                                                        query_state_.memory_regions));
+        if (!query_state_.memory_regions.empty())
+            return address_string(query_state_.memory_regions.front().range.start);
+        const auto live_query = project_state_.facade ? project_state_.facade->query() : nullptr;
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (query) {
+            const auto page = query->listing_view_page(0U, 1U, true);
+            if (page && !page->rows.empty())
+                return address_string(page->rows.front().address);
+        }
+        return "0x0";
     }
 
     /// Returns the last mapped PE address even when no decoded row reaches that region's final byte.
@@ -5045,11 +4484,17 @@ private:
                 query_state_.memory_regions, {}, [](const auto& region) { return region.range.end; });
             return address_string(last_region->range.end);
         }
-        if (query_state_.listing_rows.empty())
-            return "0x0";
-        return address_string(listing_row_address(query_state_.listing_rows.back(), query_state_.functions,
-                                                  query_state_.instructions, query_state_.symbols,
-                                                  query_state_.memory_regions));
+        const auto live_query = project_state_.facade ? project_state_.facade->query() : nullptr;
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (query) {
+            const auto count = query->listing_view_count(true);
+            if (count && *count != 0U) {
+                const auto page = query->listing_view_page(*count - 1U, 1U, true);
+                if (page && !page->rows.empty())
+                    return address_string(page->rows.back().address);
+            }
+        }
+        return "0x0";
     }
 
     /// State bundles are shared with endpoint collaborators without transferring their ownership.
@@ -5070,6 +4515,8 @@ private:
     service::BackendProjectState project_state_;
     /// Canonical function, instruction, symbol, and address indexes for RPC queries.
     service::BackendQueryState query_state_;
+    /// Fixed-capacity on-demand function snapshots for legacy service callbacks.
+    mutable std::map<std::string, core::FunctionSnapshot> function_snapshot_cache_;
     /// Frontend listing markers and display settings.
     service::BackendListingState listing_state_;
     /// Generated-source repository and process-local naming overlays.

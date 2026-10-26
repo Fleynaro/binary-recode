@@ -440,6 +440,7 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     config.id = core::ProjectId{"end-to-end-project"};
     config.directory = test_directory();
     config.promote_legacy_analysis = true;
+    config.automatic_analysis_enabled = false;
     config.primary_artifact = core::BinaryArtifact{
         core::ArtifactId{"primary"}, "test.exe", "PE", fixture.string(), 0, "fixture", "x86-64", true};
     set_primary_test_artifact_identity(config);
@@ -452,6 +453,39 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(loaded) << (loaded ? "" : loaded.error().message);
     EXPECT_GT(loaded->memory_regions, 0U);
     EXPECT_GT(loaded->decoded_instructions, 0U);
+    ASSERT_TRUE(loaded->entry_function);
+    const auto collect_listing_instructions = [&](const auto& query) -> core::Result<std::vector<core::Instruction>> {
+        std::vector<core::Instruction> instructions;
+        std::optional<core::contracts::ListingQueryCursor> cursor;
+        do {
+            auto page = query->listing_cursor_page(
+                std::nullopt, cursor, core::contracts::maximum_listing_query_page_size,
+                core::contracts::ListingQueryDirection::forward, {},
+                core::contracts::QueryAccessPattern::sequential_scan);
+            if (!page)
+                return std::unexpected(page.error());
+            instructions.reserve(instructions.size() + page->records.size());
+            for (const auto& record : page->records)
+                instructions.push_back(record.instruction);
+            if (!page->has_more)
+                break;
+            if (!page->next_cursor)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Listing cursor omitted its continuation while initial instructions were captured"));
+            cursor = page->next_cursor;
+        } while (true);
+        return instructions;
+    };
+    const auto initial_listing_instructions = collect_listing_instructions(facade->query());
+    ASSERT_TRUE(initial_listing_instructions)
+        << (initial_listing_instructions ? "" : initial_listing_instructions.error().message);
+    ASSERT_FALSE(initial_listing_instructions->empty());
+    const auto initial_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
+    ASSERT_TRUE(initial_entry_listing) << (initial_entry_listing ? "" : initial_entry_listing.error().message);
+    ASSERT_EQ(initial_entry_listing->candidates.size(), 1U)
+        << "PrimaryBinaryLoader should publish one canonical entry instruction before the full profile runs";
+    const auto initial_entry_instruction = initial_entry_listing->candidates.front().instruction;
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
 
@@ -460,12 +494,45 @@ TEST(ProjectRuntimeTest, RealExecutableCompletesNativePipeline) {
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto promoted_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
+    ASSERT_TRUE(promoted_entry_listing) << (promoted_entry_listing ? "" : promoted_entry_listing.error().message);
+    ASSERT_EQ(promoted_entry_listing->candidates.size(), 1U)
+        << "The completed compatibility profile must update the canonical decode, not add a duplicate candidate";
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.key.address,
+              initial_entry_instruction.key.address);
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.length, initial_entry_instruction.length);
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.mnemonic, initial_entry_instruction.mnemonic);
+    EXPECT_EQ(promoted_entry_listing->candidates.front().instruction.bytes.values(),
+              initial_entry_instruction.bytes.values());
+    const auto promoted_listing_instructions = collect_listing_instructions(facade->query());
+    ASSERT_TRUE(promoted_listing_instructions)
+        << (promoted_listing_instructions ? "" : promoted_listing_instructions.error().message);
+    std::map<std::uint64_t, std::vector<const core::Instruction*>> promoted_by_address;
+    for (const auto& instruction : *promoted_listing_instructions)
+        promoted_by_address[instruction.key.address.offset].push_back(&instruction);
+    for (const auto& initial : *initial_listing_instructions) {
+        const auto at_address = promoted_by_address.find(initial.key.address.offset);
+        std::size_t identical_rows{};
+        if (at_address != promoted_by_address.end())
+            identical_rows = static_cast<std::size_t>(std::ranges::count_if(
+                at_address->second, [&](const auto* current) {
+                    return current->key.address.space == initial.key.address.space && current->length == initial.length &&
+                           current->mnemonic == initial.mnemonic && current->bytes == initial.bytes;
+                }));
+        EXPECT_EQ(identical_rows, 1U)
+            << "Initial loader instruction at " << core::format_address(initial.key.address)
+            << " must survive once after the complete profile";
+    }
     const auto first_functions = facade->query()->functions();
     ASSERT_FALSE(first_functions.empty());
     const auto repeated = facade->analyze();
     ASSERT_TRUE(repeated) << (repeated ? "" : repeated.error().message);
     ASSERT_TRUE(wait_for_project_analysis_quiescence(*facade, runtime->workers(), std::chrono::seconds{10},
                                                      std::chrono::milliseconds{250}));
+    const auto repeated_entry_listing = facade->query()->lookup_listing_address(loaded->entry_function->entry);
+    ASSERT_TRUE(repeated_entry_listing) << (repeated_entry_listing ? "" : repeated_entry_listing.error().message);
+    ASSERT_EQ(repeated_entry_listing->candidates.size(), 1U)
+        << "Repeated full profiles must keep reusing the canonical candidate owner";
     const auto analysis_end = facade->state().revision;
     const auto repeated_functions = facade->query()->functions();
     ASSERT_EQ(repeated_functions.size(), first_functions.size());

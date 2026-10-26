@@ -1,0 +1,51 @@
+# Unify Listing Publication for One Binary Source
+
+## Task Statement
+
+Determine how the initial binary loader and `LegacyAnalysisAdapter` publish instruction listings, identify which path should be authoritative for one primary binary, and remove duplicate visible instruction rows caused by redundant publications. Preserve instructions that are genuinely discovered or refined during analysis, retain distinct interpretations only when they represent real alternatives, and keep the existing Listing behavior and SQLite-backed bounded reads intact. Explain whether instruction payloads are stored in chunk objects, `events.log`, or SQLite. Validate the change with focused backend tests; do not run frontend E2E tests.
+
+## Execution Timeline
+
+- 2026-10-26 22:53 UTC - Started by tracing both publication paths and the chunk/event/projection storage boundary.
+- 22:55 UTC - Confirmed the adapter verifies the same primary PE digest and compiled SLA fingerprint, writes immutable instruction-chunk objects, and returns `ListingChunkPublished` drafts for `AnalysisCoordinator` to commit. SQLite materializes chunk publication/scope metadata and derived flow references; it does not insert these chunk-backed instruction snapshots into the `instructions` table.
+- 22:57 UTC - Changed complete-profile publication to reuse the loader's `sleigh` / `primary-binary` candidate/scope identity and withdraw old `legacy-analyzer` / `legacy-profile` publications. Kept explicit partial profiles isolated because their subset cannot safely replace a complete scope. Added regression assertions for the entry instruction before analysis, after analysis, and after repeated analysis.
+- 22:58-23:00 UTC - Ran the focused project test three times while iterating on assertions and candidate-specific replacement semantics. All runs passed.
+- 23:01 UTC - Updated analysis architecture documentation and ran `git diff --check` successfully.
+- 23:04 UTC - Inspected `AnalysisContext::define_instruction`, the complete-profile seed set, and the entry-point analyzer. Confirmed `instructions()` is the temporary context's decoded map, not an exhaustive scan or read of every persisted project instruction.
+- 23:08 UTC - Expanded the regression to capture every initial loader instruction through bounded listing cursors and verify each remains exactly once after the complete profile. The focused test passed again.
+
+## Implementation Details
+
+- The true input remains the single primary PE artifact. [`PrimaryBinaryLoader`](../runtime/project/loading/primary_binary_loader.cppm) emits the initial decoded listing as `sleigh` / `primary-binary`. [`LegacyAnalysisAdapter`](../runtime/project/analysis/legacy_analysis_adapter.cppm) independently opens the pinned same PE, verifies its digest and SLA identity, runs the compatibility profile, then promotes its richer decoded instruction snapshots. The old adapter assigned those same decoded instructions a second owner, `legacy-analyzer` / `legacy-profile`, which made exact repeats appear as simultaneous candidate rows.
+- Complete-profile output now updates the existing `sleigh` / `primary-binary` candidate by scope (`add_candidate`, which replaces the same candidate publication while preserving other candidate identities). Prior `legacy-analyzer` / `legacy-profile` scopes are unpublished. Explicit partial profiles retain the isolated legacy owner so a subset cannot erase a complete canonical scope.
+- The adapter writes each serialized immutable instruction chunk to the object store before it hands the corresponding `ListingChunkPublished` draft to `AnalysisCoordinator`. The committed event log stores the publication reference and identity, not a second full instruction copy. SQLite stores the active scope/publication/chunk metadata and derives flow-reference rows; chunk-backed instruction snapshots are read from the object chunks and are not inserted into SQLite's direct-event `instructions` table. P-code operations are derived from the stored bytes and decoder; the chunk snapshot stores the typed decode facts and p-code count.
+- `AnalysisContext::instructions()` is the complete ordered map retained by that temporary profile after its analyzers run. `define_instruction` inserts decoded code units into this map; it does not enumerate every possible code unit from the PE. The complete profile seeds initialized PE region starts, the entry point, executable exports, TLS callbacks, and runtime-function starts, then its analyzers decode reachable or heuristically discovered bodies. The entry-point analyzer explicitly does not scan an entire executable section. The adapter starts from a fresh PE context, so it does not import project-only Listing edits or arbitrary migrated instruction facts. It is therefore a contributor for one profile run, not an exhaustive source of every instruction in the whole project.
+- The single durable Listing truth is the object-backed chunk publication state selected by `events.log` and indexed by SQLite; the loader and complete profile are producers feeding the same canonical owner. Added regression coverage in [`project_tests.cppm`](../runtime/project/tests/project_tests.cppm): automatic analysis is disabled, all initial loader instructions are captured through bounded Listing cursors, and the test verifies each one survives byte/decode-identical and exactly once after the complete profile, as well as checking the entry candidate after repeated full profiles.
+- Updated [`runtime/project/analysis/README.md`](../runtime/project/analysis/README.md) and [`ANALYZER_ARCHITECTURE.md`](../services/analyzers/ANALYZER_ARCHITECTURE.md) to document the actual chunk/object/event/SQLite split and the canonical owner policy.
+
+## Problems and Resolutions
+
+- The candidate names initially looked like separate source files. Source inspection showed they were two backend producers for one verified PE/SLA input; the compatibility adapter re-read the same artifact and published a second object-backed candidate. Resolution: complete profiles now reuse the canonical loader identity, and old compatibility scopes are withdrawn on the next complete profile.
+- A first combined documentation patch did not match one long line due to its source encoding/text form. No file was partially changed by that failed patch; splitting the documentation edits into smaller exact patches succeeded.
+- Existing projects that already contain the old `legacy-profile` candidate are cleaned when a complete profile next runs. The code does not rewrite an already-open project's event history at startup.
+- The adapter's complete-profile name describes its enabled analyzer set, not exhaustive disassembly of every byte or a complete inventory of pre-existing project instructions. The full fixture regression confirms preservation of all initial loader rows on that executable, but does not establish exhaustive coverage for arbitrary PE files or imported/user-edited project facts.
+
+## Validation
+
+- Ran `.\build.bat project --test --gtest_filter=ProjectRuntimeTest.RealExecutableCompletesNativePipeline` four times; all builds and the selected test passed. The test outcomes were 5.75 s, 5.07 s, 4.95 s, and 5.11 s respectively. Total command durations were approximately 55.2 s (initial CMake/vcpkg/configure and build), 14.3 s, 42.2 s (adapter dependency rebuild and incremental link/test), and 14.6 s (test-only rebuild/link/test).
+- Ran `git diff --check` for the changed implementation, test, and documentation paths; passed with no whitespace errors.
+- No full backend suite or frontend E2E run was performed; this change is backend-only and the user had previously prohibited E2E runs.
+
+## Performance and Process Reflection
+
+- Total wall-clock time was about 15.5 minutes (22:53-23:09 UTC). Approximate breakdown: 5 minutes tracing producer semantics and storage, 4 minutes editing implementation/tests/docs, about 2.1 minutes waiting for four focused build/test commands, and the remainder reviewing correctness and clarifying the source-of-truth boundary.
+- The first focused build spent most of its 55.2 s on initial CMake reconfiguration, dependency checks, C++ module dependency scanning, and build graph generation; the selected test itself took 5.75 s. Subsequent selected tests took 5.07 s, 4.95 s, and 5.11 s. Four runs were necessary because assertions and publication semantics changed, then the preservation check was broadened from entry-only to every initial loader row. No full suite was repeated.
+- One patch attempt failed to match a long documentation paragraph and was immediately split into successful narrow patches. There were no compile/test failures, setup retries, parallel-agent conflicts, or worktree conflicts.
+- One source-search batch was initially run from the parent directory and returned path-not-found errors in under a second; it was immediately rerun from the repository root. No code or test failure resulted.
+- For similar work, inspect and patch the precise producer owner first, then add the behavioral assertion before the initial build. This would avoid an extra focused rebuild; the initial CMake scan cost can be reduced by reusing the configured build directory, as the later commands did.
+
+## Final Outcome
+
+- Complete profiles now publish one canonical candidate per primary binary/Sleigh decoder identity instead of duplicating the loader's instructions as a legacy candidate. Previously created `legacy-profile` chunks are removed when a complete profile runs. The focused real-executable regression verifies every initial loader row survives exactly once, and documentation explains where chunks, event references, and SQLite metadata live.
+- Explicit partial profiles intentionally remain isolated under the legacy candidate owner; replacing a complete chunk scope with partial output would otherwise lose decoded rows. Existing already-open projects are not rewritten automatically; they need one complete profile run for old legacy scopes to be withdrawn. No frontend work, E2E, or full backend test suite was run.
+- `LegacyAnalysisAdapter` is not an exhaustive inventory of all project instructions. It is a producer of decoded facts for one compatibility-profile run; the canonical project Listing is the object/event-backed state fed by the primary loader and analysis contributions.

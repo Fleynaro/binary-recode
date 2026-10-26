@@ -19,6 +19,7 @@ TEST(RuntimeCacheBudget, EnforcesAggregateAndScanReserveLimits) {
     limits.total_compressed_bytes = 16U;
     limits.total_mapped_bytes = 32U;
     limits.interactive_reserve_bytes = 16U;
+    limits.bounded_transient_reserve_bytes = 0U;
     limits.category_limits.fill(storage::CacheFootprint{64U, 16U, 32U});
     limits.category_limits[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)] =
         storage::CacheFootprint{64U, 8U, 16U};
@@ -54,6 +55,7 @@ TEST(RuntimeCacheBudget, TransfersAndReleasesReservationsWithLeaseOwnership) {
     limits.total_compressed_bytes = 0U;
     limits.total_mapped_bytes = 0U;
     limits.interactive_reserve_bytes = 0U;
+    limits.bounded_transient_reserve_bytes = 0U;
     limits.category_limits.fill(storage::CacheFootprint{48U, 0U, 0U});
     storage::CacheBudgetManager manager{limits};
 
@@ -75,8 +77,8 @@ TEST(RuntimeCacheBudget, TransfersAndReleasesReservationsWithLeaseOwnership) {
                     .has_value());
 }
 
-/// Confirms retained and active scan scopes leave room for a same-sized interactive read under the fixed process cap.
-TEST(RuntimeCacheBudget, LeavesInteractiveListingHeadroomBesideRetainedScanScopes) {
+/// Confirms retained and active scan scopes leave room for the selected-function transient window.
+TEST(RuntimeCacheBudget, LeavesBoundedTransientListingHeadroomBesideRetainedScanScopes) {
     storage::CacheBudgetManager manager;
     constexpr std::uint64_t scope_resident_bytes{31'372'708ULL};
     std::vector<storage::CacheBudgetLease> decompilation_scopes;
@@ -91,18 +93,47 @@ TEST(RuntimeCacheBudget, LeavesInteractiveListingHeadroomBesideRetainedScanScope
         decompilation_scopes.push_back(std::move(*lease));
     }
 
-    // The same-size interactive range stays admissible beside retained scans under the unchanged 256 MiB total cap.
+    // An ordinary Listing page stays within the retained-cache share.
     auto interactive_page = manager.try_reserve(storage::CacheCategory::listing_chunks,
                                                 {scope_resident_bytes, 0U, 0U},
                                                 storage::CacheAccessPattern::interactive);
     ASSERT_TRUE(interactive_page.has_value());
+    // The selection window borrows the reserved transient share without increasing the process bound.
+    auto selection_window = manager.try_reserve(storage::CacheCategory::listing_chunks,
+                                                {scope_resident_bytes, 0U, 0U},
+                                                storage::CacheAccessPattern::bounded_transient);
+    ASSERT_TRUE(selection_window.has_value());
     EXPECT_EQ(manager.limits().total_resident_bytes, 256ULL * 1024ULL * 1024ULL);
     EXPECT_EQ(manager.limits().category_limits[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)]
                   .resident_bytes,
-              224ULL * 1024ULL * 1024ULL);
+              256ULL * 1024ULL * 1024ULL);
     EXPECT_EQ(manager.snapshot().by_category[static_cast<std::size_t>(storage::CacheCategory::listing_chunks)]
                   .resident_bytes,
-              scope_resident_bytes * 7U);
+              scope_resident_bytes * 8U);
+}
+
+/// Confirms ordinary cache owners cannot consume the space needed for one bounded instruction-window read.
+TEST(RuntimeCacheBudget, RetainedInteractiveCachesLeaveTransientReadReserve) {
+    storage::CacheBudgetLimits limits;
+    limits.total_resident_bytes = 256U;
+    limits.total_compressed_bytes = 0U;
+    limits.total_mapped_bytes = 0U;
+    limits.interactive_reserve_bytes = 64U;
+    limits.bounded_transient_reserve_bytes = 32U;
+    limits.category_limits.fill(storage::CacheFootprint{256U, 0U, 0U});
+    storage::CacheBudgetManager manager{limits};
+
+    auto retained = manager.try_reserve(storage::CacheCategory::generated_artifacts, {224U, 0U, 0U},
+                                        storage::CacheAccessPattern::interactive);
+    ASSERT_TRUE(retained.has_value());
+    EXPECT_FALSE(manager.try_reserve(storage::CacheCategory::generated_artifacts, {1U, 0U, 0U},
+                                     storage::CacheAccessPattern::interactive)
+                     .has_value());
+
+    auto selected_function = manager.try_reserve(storage::CacheCategory::listing_chunks, {32U, 0U, 0U},
+                                                 storage::CacheAccessPattern::bounded_transient);
+    ASSERT_TRUE(selected_function.has_value());
+    EXPECT_EQ(manager.snapshot().total.resident_bytes, 256U);
 }
 
 } // namespace recode::runtime::tests

@@ -138,6 +138,24 @@ TEST(CoreDomainTest, BasicBlockBuilderMatchesBoundedInstructionIndices) {
                  std::out_of_range);
 }
 
+/// Verifies that one function's address ranges can be resolved without a project-wide instruction membership index.
+TEST(CoreDomainTest, FunctionInstructionIndicesSeekOnlyNormalizedBodyRanges) {
+    const AddressSpaceId ram{"ram"};
+    FunctionSnapshot function;
+    function.key = FunctionKey{EntityId{"function-range-seek"}, Address{ram, 0x1000}};
+    function.body.add(AddressRange{Address{ram, 0x1000}, Address{ram, 0x1004}});
+    function.body.add(AddressRange{Address{ram, 0x2000}, Address{ram, 0x2004}});
+    std::vector<Instruction> instructions;
+    for (const auto address : {0x0ff0U, 0x1000U, 0x1002U, 0x1004U, 0x1800U, 0x2000U, 0x2004U, 0x3000U}) {
+        Instruction instruction;
+        instruction.key.address = Address{ram, address};
+        instruction.length = 1U;
+        instructions.push_back(std::move(instruction));
+    }
+
+    EXPECT_EQ(instruction_indices_in_function(function, instructions), (std::vector<std::size_t>{1U, 2U, 3U, 5U, 6U}));
+}
+
 /// Verifies that formatted addresses accepted by diagnostics also parse back into the same domain value.
 TEST(CoreDomainTest, AddressFactoryParsesFormattedHexOffsets) {
     AddressFactory factory{

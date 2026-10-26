@@ -1003,19 +1003,22 @@ private:
         return metadata;
     }
 
-    /// Finds directly called project functions from the caller's precomputed instruction ownership index.
-    /// @param function Caller snapshot whose precomputed instruction index bounds flow-target inspection.
+    /// Finds directly called project functions from the caller's indexed body ranges.
+    /// @param function Caller snapshot whose body ranges bound flow-target inspection.
     /// @return Stable pointers into the current function vector; the request lock must remain held while used.
     [[nodiscard]] std::vector<const core::FunctionSnapshot*> called_functions(
         const core::FunctionSnapshot& function) const {
-        const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);
-        if (function_index == context_.query_state.function_index_by_entry.end())
+        telemetry::Span span{"rpc.backend.source.called_functions", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.function.id", function.key.entity.value());
+        const auto function_index = find_function_index_by_entry(context_.query_state.functions, function.key.entry);
+        if (!function_index) {
+            span.result("caller_missing_from_snapshot");
             return {};
-        if (function_index->second >= context_.query_state.function_instruction_indices.size())
-            return {};
+        }
 
-        // Reuse the instruction ownership index built with the current query snapshot. This avoids opening another
-        // listing cache scope for each queue worker and cannot increase the project's resident instruction set.
+        // Read only this function's instruction body through the projection's address indexes instead of scanning
+        // every instruction in the project for each generated artifact.
         std::set<std::size_t> callee_indices;
         /// Adds a direct in-project target while scanning the caller's already-indexed instructions.
         /// @param instruction One instruction already owned by the current query snapshot.
@@ -1027,14 +1030,27 @@ private:
                                  instruction.flow.kind == core::FlowKind::conditional_branch;
             if (!is_call || !instruction.flow.target)
                 return;
-            const auto callee = context_.query_state.function_index_by_entry.find(*instruction.flow.target);
-            if (callee != context_.query_state.function_index_by_entry.end() &&
-                context_.query_state.functions[callee->second].key.entity != function.key.entity)
-                callee_indices.insert(callee->second);
+            const auto callee = find_function_index_by_entry(context_.query_state.functions, *instruction.flow.target);
+            if (callee && context_.query_state.functions[*callee].key.entity != function.key.entity)
+                callee_indices.insert(*callee);
         };
-        for (const auto instruction_index : context_.query_state.function_instruction_indices[function_index->second]) {
-            if (instruction_index < context_.query_state.instructions.size())
-                add_callee(context_.query_state.instructions[instruction_index]);
+        const auto live_query = context_.query_state.project_query;
+        const auto query = live_query ? live_query->pinned_snapshot() : nullptr;
+        if (query) {
+            const auto owned_instructions = query->instructions_in(function.body);
+            span.attribute("recode.function.body_instruction_count",
+                           static_cast<std::int64_t>(owned_instructions.size()));
+            for (const auto& instruction : owned_instructions)
+                add_callee(instruction);
+        } else {
+            const auto instruction_indices =
+                core::instruction_indices_in_function(function, context_.query_state.instructions);
+            span.attribute("recode.function.body_instruction_count",
+                           static_cast<std::int64_t>(instruction_indices.size()));
+            span.attribute("recode.function.instruction_lookup", "legacy_snapshot_scan");
+            for (const auto instruction_index : instruction_indices)
+                if (instruction_index < context_.query_state.instructions.size())
+                    add_callee(context_.query_state.instructions[instruction_index]);
         }
         std::vector<const core::FunctionSnapshot*> result;
         result.reserve(callee_indices.size());
@@ -1044,6 +1060,8 @@ private:
             return GeneratedSourceRepository::function_source_name(*left) <
                    GeneratedSourceRepository::function_source_name(*right);
         });
+        span.attribute("recode.function.called_function_count", static_cast<std::int64_t>(result.size()));
+        span.result(query ? "indexed_body_range" : "legacy_snapshot_scan");
         return result;
     }
 
@@ -2716,11 +2734,10 @@ public:
         const auto& branch = *current;
         if (!branch.mnemonic.starts_with("J") && !branch.mnemonic.starts_with("B"))
             return std::nullopt;
-        const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);
-        if (function_index == context_.query_state.function_index_by_entry.end())
-            return std::nullopt;
         std::optional<std::size_t> previous;
-        for (const auto instruction_index : context_.query_state.function_instruction_indices[function_index->second]) {
+        const auto instruction_indices = core::instruction_indices_in_function(function,
+                                                                               context_.query_state.instructions);
+        for (const auto instruction_index : instruction_indices) {
             const auto& candidate = context_.query_state.instructions[instruction_index];
             if (candidate.key.address.offset < address &&
                 (candidate.mnemonic == "CMP" || candidate.mnemonic == "TEST" || candidate.mnemonic == "TST") &&

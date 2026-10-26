@@ -398,11 +398,37 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         << "the fresh PE project must expose its chunk-backed candidates to lazy listing RPCs";
     EXPECT_GE(candidate_page.at("totalCount").integer(),
               static_cast<std::int64_t>(candidate_page.at("candidates").array().size()));
+    stage = "reading the first keyset candidate page";
+    const auto cursor_page = service().handle(
+        "listing/cursorPage", object({{"imageId", image}, {"limit", std::int64_t{1}}}));
+    EXPECT_EQ(cursor_page.at("direction").string(), "forward");
+    EXPECT_LE(cursor_page.at("candidates").array().size(), 1U);
+    ASSERT_FALSE(cursor_page.at("candidates").array().empty()) << cursor_page.stringify();
+    ASSERT_TRUE(cursor_page.at("nextCursor").is_object()) << cursor_page.stringify();
+    EXPECT_TRUE(cursor_page.at("hasMore").boolean());
+    const auto cursor_continuation = service().handle(
+        "listing/cursorPage", object({{"imageId", image}, {"limit", std::int64_t{1}},
+                                      {"cursor", cursor_page.at("nextCursor")}}));
+    EXPECT_LE(cursor_continuation.at("candidates").array().size(), 1U);
+    ASSERT_FALSE(cursor_continuation.at("candidates").array().empty()) << cursor_continuation.stringify();
+    EXPECT_EQ(cursor_continuation.at("candidates").array().front().at("instruction").at("address").string(),
+              cursor_page.at("candidates").array().back().at("instruction").at("address").string());
+    EXPECT_NE(cursor_continuation.at("candidates").array().front().at("candidateId").string(),
+              cursor_page.at("candidates").array().back().at("candidateId").string())
+        << "a candidate cursor must preserve alternative decodes at the same instruction address";
     if (!candidate_page.at("candidates").array().empty()) {
         const auto& candidate = candidate_page.at("candidates").array().front();
         ASSERT_FALSE(candidate.at("candidateId").string().empty());
         ASSERT_TRUE(candidate.at("instruction").is_object());
         const auto instruction_address = candidate.at("instruction").at("address").string();
+        stage = "seeking a candidate page from an address";
+        const auto anchored_page = service().handle(
+            "listing/cursorPage",
+            object({{"imageId", image}, {"addressSpace", "ram"}, {"startOffset", instruction_address},
+                    {"limit", std::int64_t{2}}}));
+        ASSERT_FALSE(anchored_page.at("candidates").array().empty()) << anchored_page.stringify();
+        EXPECT_EQ(anchored_page.at("candidates").array().front().at("instruction").at("address").string(),
+                  instruction_address);
         stage = "reading the candidate instruction range";
         auto candidate_range = service().handle(
             "listing/candidateRange",
@@ -437,28 +463,38 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         [&] { return service().handle("listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
                                                                           {"limit", 1.5}})); },
         -32602, "limit must be a positive integer");
+    expect_rpc_error(
+        [&] { return service().handle("listing/cursorPage", object({{"imageId", image}, {"limit", std::int64_t{513}}})); },
+        -32602, "must not exceed 512");
 
     stage = "finding the first instruction row in the Listing";
     JsonValue first;
     {
         recode::observability::telemetry::SpanCaptureScope captured_owner_lookup;
         first = first_instruction_entry();
-        const auto indexed_owner_page = std::ranges::find_if(
+        const auto owner_batch_page = std::ranges::find_if(
             captured_owner_lookup.spans(), [](const auto& span) {
                 if (span.name != "rpc.listing.range")
                     return false;
                 const auto count = std::ranges::find_if(span.attributes, [](const auto& attribute) {
-                    return attribute.key == "recode.listing.indexed_function_owner_rows";
+                    return attribute.key == "recode.listing.function_owner_batch_match_count";
                 });
                 return count != span.attributes.end() && std::holds_alternative<std::int64_t>(count->value) &&
                        std::get<std::int64_t>(count->value) > 0;
             });
-        ASSERT_NE(indexed_owner_page, captured_owner_lookup.spans().end());
+        ASSERT_NE(owner_batch_page, captured_owner_lookup.spans().end());
+        const auto owner_batch_addresses =
+            std::ranges::find_if(owner_batch_page->attributes, [](const auto& attribute) {
+                return attribute.key == "recode.listing.function_owner_batch_address_count";
+            });
+        ASSERT_NE(owner_batch_addresses, owner_batch_page->attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(owner_batch_addresses->value));
+        EXPECT_GT(std::get<std::int64_t>(owner_batch_addresses->value), 0);
         const auto fallback_owner_scans =
-            std::ranges::find_if(indexed_owner_page->attributes, [](const auto& attribute) {
+            std::ranges::find_if(owner_batch_page->attributes, [](const auto& attribute) {
                 return attribute.key == "recode.listing.fallback_function_owner_scans";
             });
-        ASSERT_NE(fallback_owner_scans, indexed_owner_page->attributes.end());
+        ASSERT_NE(fallback_owner_scans, owner_batch_page->attributes.end());
         ASSERT_TRUE(std::holds_alternative<std::int64_t>(fallback_owner_scans->value));
         EXPECT_EQ(std::get<std::int64_t>(fallback_owner_scans->value), 0);
     }
@@ -498,10 +534,20 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", first.at("address")}}));
     EXPECT_EQ(resolved.at("entryId").string(), first.at("id").string());
     EXPECT_EQ(resolved.at("address").string(), first.at("address").string());
+    stage = "resolving a bounded address batch to Listing positions";
+    const auto resolved_batch = service().handle(
+        "listing/resolvePositions",
+        object({{"imageId", image}, {"addresses", JsonValue::Array{first.at("address"), "0x1"}}}));
+    ASSERT_EQ(resolved_batch.at("positions").array().size(), 2U);
+    EXPECT_EQ(resolved_batch.at("positions").array()[0].at("position").integer(), first.at("position").integer());
+    EXPECT_TRUE(resolved_batch.at("positions").array()[1].at("position").is_null());
     stage = "reading Listing control-flow edges";
+    const auto edge_start = static_cast<std::int64_t>(first.at("position").integer());
+    const auto listing_end = info.at("entryCount").integer();
+    const auto edge_end = listing_end - edge_start > 512 ? edge_start + 512 : listing_end;
     const auto edges = service().handle(
         "listing/edges",
-        object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"endPosition", info.at("entryCount")}}));
+        object({{"imageId", image}, {"startPosition", edge_start}, {"endPosition", edge_end}}));
     ASSERT_FALSE(edges.at("edges").array().empty());
     EXPECT_TRUE(edges.at("edges").array().size() <= 512U);
     for (const auto& edge : edges.at("edges").array()) {
@@ -620,6 +666,13 @@ TEST_F(BackendServiceIntegrationTest, ListingRangeReusesPinnedQueryForFunctionTy
     });
     // A fresh snapshot per rendered function serializes Listing against other RPCs; the pinned revision needs none.
     EXPECT_LE(snapshot_count, 1U) << "Listing reopened " << snapshot_count << " SQLite query snapshots";
+    const auto projection_snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "projection.query_snapshot";
+    });
+    // Each selected event is reduced into a detached one-row view; hydrating its row must not pin another project
+    // snapshot. This catches accidental per-instruction/per-function snapshot work in a bounded Listing page.
+    EXPECT_LE(projection_snapshot_count, 1U)
+        << "Listing hydrated rows through " << projection_snapshot_count << " additional model snapshots";
 }
 
 /// Verifies a user-assigned structure is durable and expands into addressable, byte-backed Listing fields.

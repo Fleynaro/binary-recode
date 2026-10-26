@@ -59,6 +59,7 @@ target_sources(recode_runtime_rpc PUBLIC
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES ${RECODE_RUNTIME_RPC_MODULES}
+    PRIVATE backend_service_refresh.cppm
 )
 add_library(ReCode::RuntimeRpc ALIAS recode_runtime_rpc)
 target_link_libraries(recode_runtime_rpc PUBLIC

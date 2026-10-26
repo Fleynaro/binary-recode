@@ -658,9 +658,11 @@ Within the legacy pipeline, `computed_jump` is also treated as a control-flow re
 
 ### The instruction model versus the durable listing snapshot
 
-In memory, a [legacy InstructionRecord](shared/src/analyzer_types.cppm) contains the decoded Sleigh instruction, including its bytes, decoded operands, flow and full p-code operations. define_instruction stores this richer object in the temporary context.
+In memory, a [legacy InstructionRecord](shared/src/analyzer_types.cppm) contains the decoded Sleigh instruction, including its bytes, decoded operands, flow and full p-code operations. `define_instruction` stores this richer object in the temporary context.
 
-When the project loader or adapter commits an instruction, [listing_state_changed](../../core/events/code_events.cppm) creates one ListingStateChanged event for that instruction address. The payload is a delimiter-safe, escaped key=value; string, not JSON. The fields are:
+The primary loader and the complete legacy profile both read the same pinned PE and compiled SLA. The loader publishes initial seed-function scopes as `sleigh` / `primary-binary`; after full analysis, the adapter updates the same candidate/scope identity. This keeps one canonical decode candidate for one binary/decoder pair while preserving other candidate identities. The adapter first writes an immutable instruction-chunk object, then returns a `ListingChunkPublished` event draft for the coordinator to commit. Caller-selected partial profiles remain isolated as `legacy-analyzer` / `legacy-profile` candidates because their output is not complete enough to replace a canonical scope.
+
+`ListingStateChanged` is a separate direct-event path used for address-level instruction updates and compatibility fallback. Its payload is a delimiter-safe, escaped key=value string, not JSON. The fields are:
 
 | Payload field | Meaning |
 |---|---|
@@ -673,7 +675,7 @@ When the project loader or adapter commits an instruction, [listing_state_change
 | flow_kind, flow_fallthrough, flow_terminal, flow_target | Control-flow summary |
 | pcode_count | Number of p-code operations only; not their opcodes/inputs/outputs |
 
-Identical retries are deduplicated with a SHA-256 content idempotency key over producer/source plus payload. Thus two producers can create distinct history events for the same instruction contents if their source identity differs (for example, loader source sleigh versus promoted legacy source legacy-analyzer), while the materialized instruction row is keyed by instruction entity and updated in place.
+Direct `ListingStateChanged` retries are deduplicated with a SHA-256 content idempotency key over producer/source plus payload. Chunk publications instead use a stable producer/candidate/scope owner and an immutable object identity; full-profile output reuses the loader's canonical owner rather than creating a second candidate for identical bytes and decoder identity.
 
 ### Physical event-log format
 
@@ -683,7 +685,7 @@ Identical retries are deduplicated with a SHA-256 content idempotency key over p
 
 ### SQLite representation and redundancy
 
-The event’s full hydrated payload remains in the authoritative event log or its retained-payload object. event_history carries searchable/presentation metadata, while selected details resolve the event through a rebuilt stable-ID locator index. A separate instructions materialized table stores entity ID, address space/address, length, mnemonic, assembly, hex bytes, instruction mask, flow kind/fall-through/terminal/target, p-code count and source service. It does **not** store compact operands in a dedicated normalized column and does **not** store the full p-code stream. Compact operands remain in the authoritative event payload.
+The event’s full hydrated payload remains in the authoritative event log or its retained-payload object. `event_history` carries searchable/presentation metadata, while selected details resolve the event through a rebuilt stable-ID locator index. A separate `instructions` materialized table stores direct `ListingStateChanged` rows: entity ID, address space/address, length, mnemonic, assembly, hex bytes, instruction mask, flow kind/fall-through/terminal/target, p-code count and source service. Chunk-backed Listing instructions are stored in immutable object chunks and referenced by publication events; their per-instruction snapshots are not copied into `instructions`. Neither path stores the full p-code stream. Compact operands remain in the direct event payload or chunk snapshot.
 
 The software projection decodes the payload into a core Instruction, including operands/flow, and assigns a p-code instruction address, but it cannot restore the absent full Sleigh p-code operations. It also derives listing flow references from stored flow summaries. The decompiler uses the mapped PE provider and Sleigh decoder when it needs p-code again.
 
@@ -709,8 +711,9 @@ So the expensive durability transaction/WAL boundary is amortized across all ins
 
 | Result | Legacy temporary context | Durable path today |
 |---|---|---|
-| Loader entry/export instructions | Decoded while loading | ListingStateChanged events regardless of legacy-promotion setting |
-| Legacy-disassembled instructions | Full Sleigh objects in context | ListingStateChanged only when promotion is enabled |
+| Loader entry/export instructions | Decoded while loading | Immutable listing chunks published as `sleigh` / `primary-binary` |
+| Complete legacy-profile instructions | Full Sleigh objects in context | Replaces or extends the same canonical `sleigh` / `primary-binary` chunk scopes when promotion is enabled |
+| Caller-selected partial-profile instructions | Full Sleigh objects in context | Isolated `legacy-analyzer` / `legacy-profile` chunk scopes when promotion is enabled |
 | Functions/body/CFG | Context function and blocks | Promoted function snapshot/metadata or candidate evidence when enabled |
 | Direct listing flow | Instruction flow summary | Stored in listing payload; projection derives direct/fall-through references |
 | Analyzer references | Context Reference set | Complete analyzer-owned reference-set event on a complete promoted legacy profile |
