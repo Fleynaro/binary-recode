@@ -997,7 +997,12 @@ public:
             return fail_open("object_store", object_store.error());
         telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
-        auto log = event_store::AppendOnlyLog::open(config.directory / "events.log");
+        event_store::AppendOnlyLogOptions event_log_options;
+        // A current SQLite checkpoint already provides the queryable state. Retained payloads are content-addressed
+        // and are verified when read; if projection recovery needs history replay, that path hydrates and verifies
+        // every payload before applying it. Avoid rereading gigabytes of cold payloads on the ordinary fast path.
+        event_log_options.verify_retained_payloads_on_open = false;
+        auto log = event_store::AppendOnlyLog::open(config.directory / "events.log", std::move(event_log_options));
         if (!log) {
             event_log_span.fail(log.error().message);
             return fail_open("event_log", log.error());

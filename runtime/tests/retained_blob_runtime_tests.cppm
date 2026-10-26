@@ -323,6 +323,65 @@ TEST(RuntimeInfrastructureTest, EventLogCommittedRetainedPayloadRequiresIntegrit
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
 }
 
+/// Allows a project to defer cold retained-payload reads while preserving checksum validation on selected reads.
+TEST(RuntimeInfrastructureTest, EventLogCanDeferRetainedPayloadValidationUntilRead) {
+    const auto directory = temporary_project_path("retained-blob-lazy-open");
+    const auto log_path = directory / "events.log";
+    const core::ProjectId project{"retained-blob-lazy-open-project"};
+    const core::events::EventDraft draft{project,
+                                         "runtime_test",
+                                         "payload",
+                                         "RetainedPayloadPublished",
+                                         1U,
+                                         core::CorrelationId{"retained-blob-lazy-open-correlation"},
+                                         std::nullopt,
+                                         "test",
+                                         "retained-lazy-open",
+                                         std::string(4096U, 'L')};
+    event_store::AppendOnlyLogOptions eager_options;
+    eager_options.inline_payload_limit_bytes = 32U;
+    auto created = event_store::AppendOnlyLog::open(log_path, eager_options);
+    ASSERT_TRUE(created);
+    const auto committed = (*created)->append(project, std::span{&draft, 1});
+    ASSERT_TRUE(committed);
+    ASSERT_TRUE(committed->batch.events.front().payload_reference);
+    const auto event_id = committed->batch.events.front().event_id;
+    const auto reference = *committed->batch.events.front().payload_reference;
+    (*created)->close();
+
+    auto blob_store = storage::RetainedBlobStore::open(directory / "event-blobs");
+    ASSERT_TRUE(blob_store);
+    const auto blob_path = (*blob_store)->blob_path(reference);
+    std::fstream bytes(blob_path, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(bytes);
+    char first{};
+    bytes.read(&first, 1);
+    ASSERT_EQ(bytes.gcount(), 1);
+    first ^= 0x01;
+    bytes.seekp(0);
+    bytes.write(&first, 1);
+    bytes.close();
+    ASSERT_TRUE(bytes);
+
+    event_store::AppendOnlyLogOptions lazy_options;
+    lazy_options.inline_payload_limit_bytes = 32U;
+    lazy_options.verify_retained_payloads_on_open = false;
+    telemetry::SpanCaptureScope captured_open;
+    auto reopened = event_store::AppendOnlyLog::open(log_path, lazy_options);
+    ASSERT_TRUE(reopened);
+    EXPECT_EQ(std::ranges::count(captured_open.spans(), "event_store.recover.verify_retained_payload_batch",
+                                 &telemetry::CapturedSpanRecord::name),
+              0);
+
+    const auto selected = (*reopened)->read_event(project, event_id);
+    ASSERT_FALSE(selected);
+    EXPECT_EQ(selected.error().code, core::DiagnosticCode::event_corrupt);
+    (*reopened)->close();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    ASSERT_FALSE(cleanup_error);
+}
+
 /// Verifies recovery checks every retained payload concurrently within its fixed read-memory budget.
 TEST(RuntimeInfrastructureTest, EventLogRecoveryVerifiesRetainedPayloadsWithBoundedWorkers) {
     const auto directory = temporary_project_path("retained-blob-parallel-recovery");

@@ -6,6 +6,8 @@ Run the complete backend test suite in the main checkout. Fix failing tests and 
 
 ## Execution Timeline
 
+- 2026-10-26 10:00 UTC - Focused retained-payload tests passed (3 selected GoogleTests; runtime CTest 0.29s). The first RPC build was interrupted by user steering before CTest after about 90 seconds; it resumed incrementally. `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.ProjectMigrationImportsTheGhidraGzfArchive` then passed 3/3 registered CTest entries, including the GZF project-open integration test (RPC CTest 96.22s). The resumed build emitted non-fatal CMake module-location disagreement diagnostics for `analyzer_pdb_universal` and `analyzer_demangler_microsoft`.
+
 
 - 2026-10-26 01:52:04 UTC — Started the task and created this report before investigation or implementation.
 - 01:52–02:00 UTC — Confirmed the local disk/RAM headroom and the GTA 5 archive/project paths. Read `build.bat --help` to confirm the full-suite invocation.
@@ -66,6 +68,8 @@ Run the complete backend test suite in the main checkout. Fix failing tests and 
 - 2026-10-26 09:32 UTC — Source inspection confirmed `refresh_model()` eagerly copies every function, all 6.38M instructions, and every symbol into `BackendQueryState`, derives per-function instruction membership, builds temporary instruction-owner storage, and materializes/sorts all listing rows. The Listing candidate page/range/address RPCs already have bounded SQLite-backed callbacks that do not require this full instruction vector. Continuing to map remaining callers before changing refresh semantics.
 ## Implementation Details
 
+- Project sessions now skip eager reads of every retained event payload during event-log open when the SQLite checkpoint is current. Standalone event-log opens retain eager verification by default; individual reads and history replay still verify selected payload bytes. This removes the observed 2,906-blob/3.785-GB cold-read stage from the current-checkpoint open path without adding RAM or disk state. It intentionally means corruption in an unused retained blob is reported when first read rather than at project open; see [EVENTS_AND_SQLITE_PROJECTION.md](../runtime/storage/EVENTS_AND_SQLITE_PROJECTION.md).
+
 - Replaced GZF instruction decoding from prototype-template bytes with exact bytes sampled from initialized Program memory staged in the extractor's temporary SQLite database. The instruction lookup uses an indexed range query plus `substr()` for one rolling 64 KiB window; each emitted instruction retains only a fixed 16-byte sample. The extra extraction RAM is therefore bounded by a 64 KiB window plus one 16,384-row batch of fixed-size samples (about 256 KiB, excluding ordinary row/entity buffers). Aggregate hit, miss, and peak-window attributes/logs are emitted once per extraction.
 - Parallel instruction workers receive immutable exact-byte samples with their row batches; worker decoder state remains thread-local and entity output order remains source-row order.
 - When saved memory is unavailable, prototype bytes remain as instruction metadata/fallback but are not used to invent a direct control-flow target from a relative displacement template.
@@ -101,6 +105,9 @@ Run the complete backend test suite in the main checkout. Fix failing tests and 
 
 ## Validation
 
+- Passed: focused runtime retained-payload tests via `build.bat runtime --test --gtest_filter=RuntimeInfrastructureTest.EventLogCommittedRetainedPayloadRequiresIntegrityAndPresence:RuntimeInfrastructureTest.EventLogCanDeferRetainedPayloadValidationUntilRead:RuntimeInfrastructureTest.EventLogRecoveryVerifiesRetainedPayloadsWithBoundedWorkers`; CTest passed (0.29s; wrapper wall 7.96s). Eager corruption validation, deferred validation on selected read, and bounded parallel recovery all passed.
+- Passed: `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.ProjectMigrationImportsTheGhidraGzfArchive` with isolated `RECODE_SOURCE_ROOT=C:\RE\re-full-suite-publish`, `RECODE_BUILD_DIR=C:\RE\re-full-suite-build`, two build workers, and serial CTest. All 3 registered CTest entries passed; the focused RPC test took 96.22s. The command rebuilt the backend and exercised actual migration/project open with the lazy payload policy.
+
 - Passed: `CMAKE_BUILD_PARALLEL_LEVEL=6`, `CTEST_PARALLEL_LEVEL=1`; `build.bat runtime --test --gtest_filter=RuntimeInfrastructureTest.EventHistoryDescriptionExplainsTypeSnapshotChanges:RuntimeInfrastructureTest.AnalyzerReferenceSetsMaterializeInSqlite` — 44.8 seconds including rebuild.
 - Passed: `CMAKE_BUILD_PARALLEL_LEVEL=6`, `CTEST_PARALLEL_LEVEL=1`; `build.bat rpc --test --gtest_filter=BackendServiceIntegrationTest.ProjectMigrationImportsTheGhidraGzfArchive` — 181 seconds total; RPC integration CTest 91.31 seconds; all 3 selected/required CTest entries passed.
 - Previously failed: an earlier `build.bat all --test` reported 63/65 passing; focused WinDbg shutdown rerun passed (~3.9 seconds).
@@ -133,6 +140,8 @@ Run the complete backend test suite in the main checkout. Fix failing tests and 
 
 ## Performance and Process Reflection
 
+- The retained-payload policy change was edited and its focused tests revalidated in roughly 8 seconds. The first RPC build attempt was interrupted before CTest; resuming took several minutes because the C++ module dependency graph rebuilt broadly after the EventStore interface changed. The migration integration case itself took 96.22s. This build cost is one reason to keep the ongoing listing/query work in a small number of batched module-interface edits.
+
 - At this checkpoint about 3h59m of wall time had elapsed since the report start at 01:52:04 UTC. The final clean full build/test took 32m18s: approximately 21m16s for configure/build and 662.15s for all 65 CTest entries. Its longest test, `recode_runtime_rpc_tests`, took 465.77s; `architecture_end_to_end_tests` took 69.47s. CTest was run once for this final clean build; no focused rerun was needed because it was green. Earlier focused checks and failed build attempts are itemized above.
 - At 07:53 UTC about 6h01m had elapsed since report creation. The current WIP full build/test took approximately 21m05s wall, inferred from Ninja's 12:30:40 local start and the 12:51:45 local CTest log write; configure/build used about 9m31s and serial CTest used 693.51s. This full command was run once after the WIP and all 65 tests passed. Its longest test was the RPC executable at 473.52s. The preceding main-build attempt cost 0.34s and failed before compilation due to the user's locked DLLs. The isolated compiler reached about 708 MB working set. Earlier investigation and editing dominate total task time; their exact split was not captured reliably.
 - The completed full-suite attempt used two build jobs and serial CTest to limit memory and avoid debugger-test contention. Configuration/build took about 9m31s and all 65 serial CTest entries took 693.51s.
@@ -149,6 +158,8 @@ Run the complete backend test suite in the main checkout. Fix failing tests and 
 - 09:22-09:32 UTC - Spent about 10 minutes on one live open attempt and Grafana trace inspection. The backend used an older binary, so this run cannot validate the WIP source-tree inventory cap. It remained stuck for about 9.5 minutes and reached 3.87 GiB private memory before I stopped the task-owned process. The user-visible <10 second goal is not met. One PowerShell Get-Date -AsUTC attempt failed because this host PowerShell lacks that parameter (<1 second); timestamps were taken from the UTC clock tool instead. A few initial rg invocations used paths or wildcards unsupported by PowerShell; reruns against exact module paths succeeded. No build/test was rerun in this interval.
 
 ## Final Outcome
+
+- The current uncommitted EventStore change defers cold retained-payload reads for ProjectSession when a current checkpoint is reusable. Its focused runtime tests and the real GZF migration/open integration test pass. The much larger `refresh_model()` full-model load remains present; opening time, listing/search latency, and GTA5 RAM for the current binary are not yet remeasured, so the <10-second opening and <3-second interactive-operation targets remain unmet.
 
 - GZF instruction flow extraction remains corrected and protected by fixture assertions. The full backend suite passed all 65 entries; the subsequent page-cap change passed focused runtime and listing RPC checks. Current working changes have not yet been committed.
 - The larger GTA5 performance objective remains in progress. A newer live attempt opened the populated `gta5-open-perf` project far enough to finish event-store recovery in 33.38 seconds and SQLite open in 2.307 seconds, but `workspace/initialize` remained blocked for about 9.5 minutes and the task-owned backend reached 3.87 GiB private memory before it was stopped. This backend was an older main build (revision 814c41021892), so the current source-tree WIP has not yet been measured live. The open bottleneck is not resolved; end-to-end global-search, listing, and mutation latency on the populated GTA5 project remain unverified. No speedup is claimed.

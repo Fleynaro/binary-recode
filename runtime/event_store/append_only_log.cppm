@@ -37,7 +37,7 @@ using EventLogAppendFaultInjector = std::function<bool(EventLogAppendFaultPoint)
 using EventLogIdempotencyHashOverrideForTesting =
     std::function<std::size_t(std::string_view, std::string_view)>;
 
-/// Collects optional persistence fault seams and the maximum event payload kept inline in events.log.
+/// Collects optional persistence fault seams and retained-payload validation policy for events.log.
 struct AppendOnlyLogOptions final {
     /// Optional deterministic event-frame failure hook; empty in normal project opens.
     EventLogAppendFaultInjector append_fault_injector;
@@ -47,6 +47,8 @@ struct AppendOnlyLogOptions final {
     EventLogIdempotencyHashOverrideForTesting idempotency_hash_override_for_testing;
     /// Payloads larger than this byte count are retained by digest beside the event log.
     std::size_t inline_payload_limit_bytes{1024U * 1024U};
+    /// Verify every referenced blob before returning from open; later event reads always verify their selected blob.
+    bool verify_retained_payloads_on_open{true};
 };
 
 /// Owns one append-only framed binary project history file.
@@ -70,10 +72,11 @@ public:
         return open(std::move(path), std::move(options));
     }
 
-    /// Opens an event log and verifies every retained payload referenced by its committed records.
+    /// Opens an event log and optionally verifies every retained payload referenced by its committed records.
     /// @param path Filesystem path of the selected artifact or resource.
-    /// @param options Inline threshold and optional deterministic persistence fault hooks.
-    /// @return Recovered append-only log or a storage diagnostic.
+    /// @param options Inline threshold, retained-payload validation policy, and deterministic persistence fault hooks.
+    /// @return Recovered append-only log or a history/format diagnostic, and a payload diagnostic when eager checking
+    /// is enabled.
     [[nodiscard]] static core::Result<std::shared_ptr<AppendOnlyLog>> open(std::filesystem::path path,
                                                                            AppendOnlyLogOptions options) {
         telemetry::Span span{"event_store.open", telemetry::current_operation_id(), telemetry::SpanKind::internal,
@@ -102,7 +105,8 @@ public:
         auto result =
             std::shared_ptr<AppendOnlyLog>(new AppendOnlyLog(std::move(path), std::move(options.append_fault_injector),
                                                              std::move(*blobs), options.inline_payload_limit_bytes,
-                                                             std::move(options.idempotency_hash_override_for_testing)));
+                                                             std::move(options.idempotency_hash_override_for_testing),
+                                                             options.verify_retained_payloads_on_open));
         if (const auto recovered = result->recover(); !recovered) {
             span.attribute("recode.event_store.open.failure_stage", "recovery");
             span.fail("Event log recovery did not complete");
@@ -1118,12 +1122,14 @@ private:
     /// @param blob_store Project-local content-addressed storage for external event payloads.
     /// @param inline_payload_limit_bytes Maximum payload size stored directly in event frames.
     /// @param hash_override Optional deterministic collision injection used only by storage tests.
+    /// @param verify_retained_payloads_on_open Whether recovery validates every referenced blob eagerly.
     AppendOnlyLog(std::filesystem::path path, EventLogAppendFaultInjector fault_injector,
                   std::shared_ptr<storage::RetainedBlobStore> blob_store, std::size_t inline_payload_limit_bytes,
-                  EventLogIdempotencyHashOverrideForTesting hash_override)
+                  EventLogIdempotencyHashOverrideForTesting hash_override, bool verify_retained_payloads_on_open)
         : path_(std::move(path)), fault_injector_(std::move(fault_injector)), blob_store_(std::move(blob_store)),
           inline_payload_limit_bytes_(inline_payload_limit_bytes),
-          idempotency_hash_override_for_testing_(std::move(hash_override)) {}
+          idempotency_hash_override_for_testing_(std::move(hash_override)),
+          verify_retained_payloads_on_open_(verify_retained_payloads_on_open) {}
 
     /// Computes a process-local hash for project-scoped idempotency lookup without copying either string.
     /// @param project Project identity used to preserve the store's current key scope.
@@ -1432,6 +1438,8 @@ private:
         telemetry::Span span{"event_store.recover", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "event_store"};
         span.attribute("recode.event_store.file_name", "events.log");
+        span.attribute("recode.event_store.recovery.retained_payload_validation_mode",
+                       verify_retained_payloads_on_open_ ? "eager_on_open" : "on_demand_read");
         std::size_t frame_count{};
         std::size_t batch_frame_count{};
         std::size_t retained_payload_count{};
@@ -1666,26 +1674,28 @@ private:
                                      const EventLocation& location) -> core::Result<void> {
                 if (event.payload_reference) {
                     const auto& reference = *event.payload_reference;
-                    if (!pending_retained_payloads.empty() &&
-                        (pending_retained_payloads.size() >= maximum_retained_payload_verification_batch_count ||
-                         reference.byte_length >
-                             retained_payload_verification_memory_budget_bytes - pending_retained_payload_bytes)) {
-                        if (const auto verified = verify_retained_payload_batch(); !verified) {
-                            retained_payload_verification_error = verified.error();
-                            return std::unexpected(verified.error());
+                    if (verify_retained_payloads_on_open_) {
+                        if (!pending_retained_payloads.empty() &&
+                            (pending_retained_payloads.size() >= maximum_retained_payload_verification_batch_count ||
+                             reference.byte_length > retained_payload_verification_memory_budget_bytes -
+                                                         pending_retained_payload_bytes)) {
+                            if (const auto verified = verify_retained_payload_batch(); !verified) {
+                                retained_payload_verification_error = verified.error();
+                                return std::unexpected(verified.error());
+                            }
+                        }
+                        pending_retained_payload_bytes += reference.byte_length;
+                        pending_retained_payloads.push_back(reference);
+                        if (pending_retained_payloads.size() >= maximum_retained_payload_verification_batch_count ||
+                            pending_retained_payload_bytes >= retained_payload_verification_memory_budget_bytes) {
+                            if (const auto verified = verify_retained_payload_batch(); !verified) {
+                                retained_payload_verification_error = verified.error();
+                                return std::unexpected(verified.error());
+                            }
                         }
                     }
                     ++retained_payload_count;
                     retained_payload_bytes += reference.byte_length;
-                    pending_retained_payload_bytes += reference.byte_length;
-                    pending_retained_payloads.push_back(reference);
-                    if (pending_retained_payloads.size() >= maximum_retained_payload_verification_batch_count ||
-                        pending_retained_payload_bytes >= retained_payload_verification_memory_budget_bytes) {
-                        if (const auto verified = verify_retained_payload_batch(); !verified) {
-                            retained_payload_verification_error = verified.error();
-                            return std::unexpected(verified.error());
-                        }
-                    }
                 }
                 if (const auto sequence = validate_next_event(event); !sequence)
                     return std::unexpected(sequence.error());
@@ -1979,6 +1989,8 @@ private:
     std::size_t inline_payload_limit_bytes_{};
     /// Optional deterministic collision hook used only by storage correctness tests.
     EventLogIdempotencyHashOverrideForTesting idempotency_hash_override_for_testing_;
+    /// Whether the initial frame scan also reads every referenced blob; point reads always verify independently.
+    bool verify_retained_payloads_on_open_{true};
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
     /// Rolling SHA-256 identity for the complete committed event-log prefix after the last indexed frame.
