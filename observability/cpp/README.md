@@ -41,6 +41,9 @@ snapshots retain opaque propagation state so asynchronous workers can restore a
 parent trace without sharing SDK internals across module boundaries. Backend
 tracer/logger/meter instrumentation scope is `recode.backend`; the existing
 `recode.runtime.*` operation metric names remain stable for query compatibility.
+`SpanCaptureScope` keeps a 4,096-record cap for tests and accepts an optional
+exact span-name filter. High-volume integration tests can capture a specific
+operation boundary without retaining every nested per-entity span.
 
 `RECODE_DISABLE_TELEMETRY=1` (also `true`, `yes`, or `on`, case-insensitive)
 disables backend spans, structured telemetry logs, and metrics before any SDK

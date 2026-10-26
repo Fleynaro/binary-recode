@@ -31,10 +31,10 @@ using contracts::MigrationProgressSnapshot;
 using contracts::MigrationSourceInspection;
 using Json = nlohmann::json;
 
-/// Holds the optional local Sleigh decoder and the language context needed for saved prototype bytes.
+/// Holds the optional local Sleigh decoder and the language context needed for saved Program-memory bytes.
 ///
-/// Ghidra stores instruction bytes and prototype IDs rather than persisted assembly text. The decoder is optional
-/// because a valid archive may target a language whose compiled SLA is not shipped in this ReCode build.
+/// Ghidra stores instruction prototype IDs separately from current instruction bytes in MemoryMapDB. The decoder is
+/// optional because a valid archive may target a language whose compiled SLA is not shipped in this ReCode build.
 struct GzfInstructionDecoder final {
     /// Decoder for one supported source language, or null when no local SLA can represent the language.
     std::unique_ptr<sleigh_runtime::Decoder> decoder;
@@ -131,6 +131,25 @@ struct GzfMemoryByteSegment final {
     std::uint64_t start_address{};
     /// Immutable range bytes shared by string rows that address the same initialized memory segment.
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+};
+
+/// Holds at most one exact instruction-byte sample copied from a bounded staged-memory window.
+///
+/// Ghidra's `Instructions` table stores prototype IDs, not concrete instruction bytes. The imported current bytes come
+/// from MemoryMapDB and are sampled here without materializing an entire memory block or allocating per instruction.
+struct GzfInstructionBytes final {
+    /// Largest supported x86/ARM instruction byte count used by this extractor's decoder boundary.
+    static constexpr std::size_t capacity{16U};
+    /// Exact bytes copied from initialized Program memory at this instruction address.
+    std::array<std::uint8_t, capacity> values{};
+    /// Number of valid bytes copied, or zero when the address has no saved initialized memory.
+    std::uint8_t size{};
+
+    /// Exposes the valid prefix to the native Sleigh decoder.
+    /// @return Exact initialized-memory prefix for one saved instruction address.
+    [[nodiscard]] std::span<const std::uint8_t> view() const noexcept {
+        return std::span<const std::uint8_t>{values}.first(size);
+    }
 };
 
 /// Reads one named Ghidra schema column from a decoded typed-field array.
@@ -544,7 +563,8 @@ class GzfEntityExtractor final {
         /// @param transform Pure per-row payload builder; shared source lookups are serialized by the index owner.
         InstructionDecodeWorkers(std::string language_id, std::size_t requested_workers,
                                   std::function<core::Result<MigrationEntity>(
-                                     const GzfDatabaseRecord&, const GzfInstructionDecoder&)> transform)
+                                     const GzfDatabaseRecord&, const GzfInstructionDecoder&,
+                                     const GzfInstructionBytes&)> transform)
             : language_id_(std::move(language_id)), transform_(std::move(transform)) {
             workers_.reserve(requested_workers);
             for (std::size_t index{}; index < requested_workers; ++index) {
@@ -584,9 +604,14 @@ class GzfEntityExtractor final {
         /// @param rows Owned rows whose strings stay alive until every worker has completed the current batch.
         /// @return Ordered entities, or the first source-row diagnostic raised by a worker.
         [[nodiscard]] core::Result<std::vector<MigrationEntity>> transform_batch(
-            const std::vector<GzfDatabaseRecord>& rows) {
+            const std::vector<GzfDatabaseRecord>& rows,
+            const std::vector<GzfInstructionBytes>& instruction_bytes) {
             if (rows.empty())
                 return std::vector<MigrationEntity>{};
+            if (rows.size() != instruction_bytes.size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "A GZF instruction-byte batch does not match its source-row batch"));
             if (workers_.size() < 2U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::unsupported,
@@ -596,6 +621,7 @@ class GzfEntityExtractor final {
             {
                 std::scoped_lock lock{mutex_};
                 current_rows_ = &rows;
+                current_instruction_bytes_ = &instruction_bytes;
                 current_results_ = &results;
                 next_row_.store(0U, std::memory_order_relaxed);
                 active_workers_ = workers_.size();
@@ -606,6 +632,7 @@ class GzfEntityExtractor final {
                 std::unique_lock lock{mutex_};
                 batch_complete_.wait(lock, [this] { return active_workers_ == 0U; });
                 current_rows_ = nullptr;
+                current_instruction_bytes_ = nullptr;
                 current_results_ = nullptr;
             }
 
@@ -639,6 +666,7 @@ class GzfEntityExtractor final {
                 observed_generation = generation_;
                 const auto* rows = current_rows_;
                 auto* results = current_results_;
+                const auto* instruction_bytes = current_instruction_bytes_;
                 lock.unlock();
 
                 std::size_t range_begin{};
@@ -646,13 +674,15 @@ class GzfEntityExtractor final {
                 for (;;) {
                     if (range_begin == range_end) {
                         range_begin = next_row_.fetch_add(instruction_rows_per_claim, std::memory_order_relaxed);
-                        if (rows == nullptr || results == nullptr || range_begin >= rows->size())
+                        if (rows == nullptr || instruction_bytes == nullptr || results == nullptr ||
+                            range_begin >= rows->size())
                             break;
                         range_end = std::min(rows->size(), range_begin + instruction_rows_per_claim);
                     }
                     const auto index = range_begin++;
                     try {
-                        (*results)[index].emplace(transform_((*rows)[index], decoder));
+                        (*results)[index].emplace(
+                            transform_((*rows)[index], decoder, (*instruction_bytes)[index]));
                     } catch (const std::exception& error) {
                         (*results)[index].emplace(std::unexpected(record_error(
                             "Unexpected instruction-row decoding error: " + std::string{error.what()},
@@ -669,7 +699,8 @@ class GzfEntityExtractor final {
         /// Source language identity copied into each independent worker decoder.
         std::string language_id_;
         /// Payload conversion callback shared read-only by the worker threads.
-        std::function<core::Result<MigrationEntity>(const GzfDatabaseRecord&, const GzfInstructionDecoder&)> transform_;
+        std::function<core::Result<MigrationEntity>(
+            const GzfDatabaseRecord&, const GzfInstructionDecoder&, const GzfInstructionBytes&)> transform_;
         /// Persistent workers each retain their own mutable Sleigh runtime between bounded batches.
         std::vector<std::jthread> workers_;
         /// Protects batch pointers, completion counts, and worker generation publication.
@@ -680,6 +711,8 @@ class GzfEntityExtractor final {
         std::condition_variable batch_complete_;
         /// Current immutable source batch; valid only while active_workers_ is nonzero.
         const std::vector<GzfDatabaseRecord>* current_rows_{};
+        /// Bounded exact memory-byte samples prepared serially before workers decode the current batch.
+        const std::vector<GzfInstructionBytes>* current_instruction_bytes_{};
         /// Per-row entities written at distinct indices before the batch completion notification.
         std::vector<std::optional<core::Result<MigrationEntity>>>* current_results_{};
         /// Next row claimed by a worker without serializing the expensive transformation.
@@ -1569,10 +1602,12 @@ public:
                     telemetry::SpanKind::internal, "project"};
                 constexpr std::size_t instruction_batch_size{16'384U};
                 const auto transform = [&](const GzfDatabaseRecord& instruction,
-                                           const GzfInstructionDecoder& decoder) -> core::Result<MigrationEntity> {
+                                           const GzfInstructionDecoder& decoder,
+                                           const GzfInstructionBytes& instruction_bytes)
+                    -> core::Result<MigrationEntity> {
                     const auto payload = build_record_payload(
                         table, instruction, *address_decoder, source_index, decoder,
-                        builtin_type_widths, instruction_prototypes);
+                        builtin_type_widths, instruction_prototypes, nullptr, &instruction_bytes);
                     if (!payload)
                         return std::unexpected(payload.error());
                     // Serialize each decoded record beside its worker-owned Sleigh runtime; the owner only commits the
@@ -1585,8 +1620,28 @@ public:
                 if (workers.worker_count() >= 2U) {
                     std::vector<GzfDatabaseRecord> batch;
                     batch.reserve(instruction_batch_size);
+                    std::vector<GzfInstructionBytes> instruction_bytes_batch;
+                    instruction_bytes_batch.reserve(instruction_batch_size);
                     const auto flush_batch = [&]() -> core::Result<void> {
-                        const auto entities = workers.transform_batch(batch);
+                        instruction_bytes_batch.clear();
+                        for (const auto& row : batch) {
+                            const auto encoded_address = parse_signed_key(row.key);
+                            if (!encoded_address)
+                                return std::unexpected(record_error(
+                                    "A saved Ghidra instruction has a nonnumeric address key", table.name, row.key));
+                            const auto decoded_address = address_decoder->decode(
+                                static_cast<std::uint64_t>(*encoded_address));
+                            const auto address_offset = parse_default_space_address(decoded_address);
+                            if (!address_offset) {
+                                instruction_bytes_batch.emplace_back();
+                                continue;
+                            }
+                            auto sample = source_index.instruction_bytes_at(*address_offset);
+                            if (!sample)
+                                return std::unexpected(sample.error());
+                            instruction_bytes_batch.push_back(std::move(*sample));
+                        }
+                        const auto entities = workers.transform_batch(batch, instruction_bytes_batch);
                         if (!entities)
                             return std::unexpected(entities.error());
                         for (auto& entity : *entities) {
@@ -2185,6 +2240,12 @@ public:
                                   bounded_cache_count(memory_range_cache_stats.misses));
         extraction_span.attribute("recode.migration.memory_range_cache_peak_bytes",
                                   bounded_cache_count(memory_range_cache_stats.peak_bytes));
+        extraction_span.attribute("recode.migration.instruction_memory_window_hits",
+                                  bounded_cache_count(memory_range_cache_stats.instruction_window_hits));
+        extraction_span.attribute("recode.migration.instruction_memory_window_misses",
+                                  bounded_cache_count(memory_range_cache_stats.instruction_window_misses));
+        extraction_span.attribute("recode.migration.instruction_memory_window_peak_bytes",
+                                  bounded_cache_count(memory_range_cache_stats.instruction_window_peak_bytes));
         telemetry::log_required(
             telemetry::Severity::info, "project", "GZF memory-range cache completed",
             std::array{telemetry::Field{"recode.migration.memory_range_cache_hits",
@@ -2194,7 +2255,15 @@ public:
                        telemetry::Field{"recode.migration.memory_range_cache_peak_bytes",
                                         bounded_cache_count(memory_range_cache_stats.peak_bytes)},
                        telemetry::Field{"recode.migration.memory_range_cache_limit_bytes",
-                                        static_cast<std::int64_t>(maximum_cached_memory_range_bytes)}});
+                                        static_cast<std::int64_t>(maximum_cached_memory_range_bytes)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_hits",
+                                        bounded_cache_count(memory_range_cache_stats.instruction_window_hits)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_misses",
+                                        bounded_cache_count(memory_range_cache_stats.instruction_window_misses)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_peak_bytes",
+                                        bounded_cache_count(memory_range_cache_stats.instruction_window_peak_bytes)},
+                       telemetry::Field{"recode.migration.instruction_memory_window_limit_bytes",
+                                        static_cast<std::int64_t>(instruction_memory_window_capacity_bytes)}});
         extraction_span.result("completed");
         return manifest;
     }
@@ -2234,6 +2303,8 @@ private:
     static constexpr std::size_t maximum_calling_convention_lookup_entries{4'096U};
     /// Keeps repeated string reads from copying large memory rows while bounding retained bytes to one 32 MiB range.
     static constexpr std::size_t maximum_cached_memory_range_bytes{32U * 1024U * 1024U};
+    /// Bounds exact GZF instruction-byte sampling to one 64 KiB rolling window regardless of memory-block size.
+    static constexpr std::size_t instruction_memory_window_capacity_bytes{64U * 1024U};
 
     /// Retains only hot function joins so large imports avoid hundreds of thousands of random SQLite probes.
     /// Symbol fields and body ranges are immutable after source indexing; worker readers share this bounded cache.
@@ -2501,6 +2572,12 @@ private:
             std::uint64_t misses{};
             /// Largest range retained in the cache during this extraction, in bytes.
             std::uint64_t peak_bytes{};
+            /// Instruction rows served from the fixed-size current-memory window.
+            std::uint64_t instruction_window_hits{};
+            /// Instruction rows that loaded a new fixed-size memory window from the staged SQLite index.
+            std::uint64_t instruction_window_misses{};
+            /// Largest instruction-memory window retained by the source index.
+            std::uint64_t instruction_window_peak_bytes{};
         };
 
         /// Creates a unique temporary SQLite database and initializes bounded-cache staging tables.
@@ -2608,11 +2685,20 @@ private:
               file_bytes_slice_(std::exchange(other.file_bytes_slice_, nullptr)),
               memory_range_insert_(std::exchange(other.memory_range_insert_, nullptr)),
               memory_range_lookup_(std::exchange(other.memory_range_lookup_, nullptr)),
+              instruction_memory_range_lookup_(std::exchange(other.instruction_memory_range_lookup_, nullptr)),
+              instruction_memory_window_slice_(std::exchange(other.instruction_memory_window_slice_, nullptr)),
               memory_range_cache_bytes_(std::move(other.memory_range_cache_bytes_)),
               memory_range_cache_start_address_(std::exchange(other.memory_range_cache_start_address_, 0U)),
               memory_range_cache_hits_(std::exchange(other.memory_range_cache_hits_, 0U)),
               memory_range_cache_misses_(std::exchange(other.memory_range_cache_misses_, 0U)),
               memory_range_cache_peak_bytes_(std::exchange(other.memory_range_cache_peak_bytes_, 0U)),
+              instruction_memory_window_bytes_(std::move(other.instruction_memory_window_bytes_)),
+              instruction_memory_window_start_address_(
+                  std::exchange(other.instruction_memory_window_start_address_, 0U)),
+              instruction_memory_window_hits_(std::exchange(other.instruction_memory_window_hits_, 0U)),
+              instruction_memory_window_misses_(std::exchange(other.instruction_memory_window_misses_, 0U)),
+              instruction_memory_window_peak_bytes_(
+                  std::exchange(other.instruction_memory_window_peak_bytes_, 0U)),
               function_metadata_cache_(std::move(other.function_metadata_cache_)),
               namespace_path_cache_(std::move(other.namespace_path_cache_)),
               category_path_cache_(std::move(other.category_path_cache_)),
@@ -2758,7 +2844,9 @@ private:
         /// Returns cache activity for repeated strings stored in the same initialized memory range.
         /// @return Lookup hits, misses, and the largest range retained during this extraction.
         [[nodiscard]] MemoryRangeCacheStats memory_range_cache_stats() const noexcept {
-            return {memory_range_cache_hits_, memory_range_cache_misses_, memory_range_cache_peak_bytes_};
+            return {memory_range_cache_hits_, memory_range_cache_misses_, memory_range_cache_peak_bytes_,
+                    instruction_memory_window_hits_, instruction_memory_window_misses_,
+                    instruction_memory_window_peak_bytes_};
         }
 
         /// Returns aggregate function metadata cache counters shared by this connection and all worker readers.
@@ -3174,6 +3262,104 @@ private:
             return {};
         }
 
+        /// Samples up to one maximum instruction from initialized Ghidra memory using a 64 KiB rolling window.
+        /// @param address Default-space address of the saved instruction row.
+        /// @return A bounded exact-byte sample, or a storage diagnostic; missing/uninitialized memory returns empty.
+        [[nodiscard]] core::Result<GzfInstructionBytes> instruction_bytes_at(std::uint64_t address) {
+            constexpr auto instruction_window_bytes = GzfEntityExtractor::instruction_memory_window_capacity_bytes;
+            const auto copy_sample = [&](std::uint64_t window_start,
+                                         std::span<const std::uint8_t> window) noexcept {
+                GzfInstructionBytes sample;
+                if (address < window_start || address - window_start >= window.size())
+                    return sample;
+                const auto offset = static_cast<std::size_t>(address - window_start);
+                const auto count = std::min(GzfInstructionBytes::capacity, window.size() - offset);
+                std::ranges::copy(window.subspan(offset, count), sample.values.begin());
+                sample.size = static_cast<std::uint8_t>(count);
+                return sample;
+            };
+            if (!instruction_memory_window_bytes_.empty() && address >= instruction_memory_window_start_address_ &&
+                address - instruction_memory_window_start_address_ < instruction_memory_window_bytes_.size()) {
+                ++instruction_memory_window_hits_;
+                return copy_sample(instruction_memory_window_start_address_, instruction_memory_window_bytes_);
+            }
+            ++instruction_memory_window_misses_;
+
+            constexpr std::string_view range_sql{
+                "SELECT row_id,start_address,byte_count FROM memory_byte_ranges "
+                "WHERE start_address<=? ORDER BY start_address DESC,row_id DESC LIMIT 1;"};
+            if (!prepare_cached(instruction_memory_range_lookup_, range_sql))
+                return std::unexpected(storage_error("Unable to prepare an exact GZF instruction-memory lookup",
+                                                     database_));
+            reset_statement(instruction_memory_range_lookup_);
+            const auto encoded_address = encode_address(address);
+            if (!bind_blob(instruction_memory_range_lookup_, 1, encoded_address)) {
+                reset_statement(instruction_memory_range_lookup_);
+                return std::unexpected(storage_error("Unable to bind an exact GZF instruction-memory lookup",
+                                                     database_));
+            }
+            const auto range_step = sqlite3_step(instruction_memory_range_lookup_);
+            if (range_step == SQLITE_DONE) {
+                reset_statement(instruction_memory_range_lookup_);
+                return GzfInstructionBytes{};
+            }
+            if (range_step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read the GZF instruction-memory range index", database_);
+                reset_statement(instruction_memory_range_lookup_);
+                return std::unexpected(error);
+            }
+            const auto range_row_id = sqlite3_column_int64(instruction_memory_range_lookup_, 0);
+            const auto range_start = column_blob(instruction_memory_range_lookup_, 1);
+            const auto range_size = sqlite3_column_int64(instruction_memory_range_lookup_, 2);
+            reset_statement(instruction_memory_range_lookup_);
+            if (range_row_id <= 0 || !range_start || range_start->size() != 8U || range_size <= 0)
+                return std::unexpected(storage_error("A GZF instruction-memory range index row is malformed"));
+            const auto start_address = decode_address(*range_start);
+            const auto byte_count = static_cast<std::uint64_t>(range_size);
+            if (address < start_address || address - start_address >= byte_count)
+                return GzfInstructionBytes{};
+
+            const auto relative_address = address - start_address;
+            const auto window_offset = relative_address / instruction_window_bytes * instruction_window_bytes;
+            const auto window_length = static_cast<std::size_t>(
+                std::min<std::uint64_t>(instruction_window_bytes, byte_count - window_offset));
+            constexpr std::string_view slice_sql{
+                "SELECT substr(bytes,?,?) FROM memory_byte_ranges WHERE row_id=?;"};
+            if (!prepare_cached(instruction_memory_window_slice_, slice_sql))
+                return std::unexpected(storage_error("Unable to prepare a bounded GZF instruction-memory slice",
+                                                     database_));
+            reset_statement(instruction_memory_window_slice_);
+            const bool slice_bound =
+                sqlite3_bind_int64(instruction_memory_window_slice_, 1,
+                                   static_cast<sqlite3_int64>(window_offset + 1U)) == SQLITE_OK &&
+                sqlite3_bind_int64(instruction_memory_window_slice_, 2,
+                                   static_cast<sqlite3_int64>(window_length)) == SQLITE_OK &&
+                sqlite3_bind_int64(instruction_memory_window_slice_, 3, range_row_id) == SQLITE_OK;
+            if (!slice_bound) {
+                reset_statement(instruction_memory_window_slice_);
+                return std::unexpected(storage_error("Unable to bind a bounded GZF instruction-memory slice",
+                                                     database_));
+            }
+            const auto slice_step = sqlite3_step(instruction_memory_window_slice_);
+            if (slice_step != SQLITE_ROW) {
+                const auto error = storage_error("Unable to read a bounded GZF instruction-memory slice", database_);
+                reset_statement(instruction_memory_window_slice_);
+                return std::unexpected(error);
+            }
+            auto window = column_blob(instruction_memory_window_slice_, 0);
+            reset_statement(instruction_memory_window_slice_);
+            if (!window || window->size() != window_length)
+                return std::unexpected(storage_error("A bounded GZF instruction-memory slice is incomplete"));
+            if (window_offset > std::numeric_limits<std::uint64_t>::max() - start_address)
+                return std::unexpected(storage_error("A GZF instruction-memory window address overflows"));
+            instruction_memory_window_start_address_ = start_address + window_offset;
+            instruction_memory_window_bytes_ = std::move(*window);
+            instruction_memory_window_peak_bytes_ =
+                std::max(instruction_memory_window_peak_bytes_,
+                         static_cast<std::uint64_t>(instruction_memory_window_bytes_.size()));
+            return copy_sample(instruction_memory_window_start_address_, instruction_memory_window_bytes_);
+        }
+
         /// Looks up the initialized range containing one address and loads only that range for string decoding.
         /// Ghidra's MemoryDB forbids overlapping initialized blocks, so the nearest preceding start is sufficient.
         /// @param address Decoded default-space address referenced by a saved Data record.
@@ -3583,7 +3769,8 @@ private:
                                      source_lookup_, distinct_source_key_count_, related_scan_,
                                      function_parameter_scan_, function_range_scan_, file_bytes_insert_,
                                      file_bytes_lookup_, file_bytes_slice_,
-                                     memory_range_insert_, memory_range_lookup_}) {
+                                     memory_range_insert_, memory_range_lookup_,
+                                     instruction_memory_range_lookup_, instruction_memory_window_slice_}) {
                 if (statement != nullptr)
                     static_cast<void>(sqlite3_finalize(statement));
             }
@@ -3738,6 +3925,10 @@ private:
         sqlite3_stmt* memory_range_insert_{};
         /// Reused indexed lookup statement for the range containing one string address.
         sqlite3_stmt* memory_range_lookup_{};
+        /// Reused indexed metadata lookup for the initialized-memory range containing an instruction address.
+        sqlite3_stmt* instruction_memory_range_lookup_{};
+        /// Reused bounded substring query that loads a fixed-size window from one staged memory range.
+        sqlite3_stmt* instruction_memory_window_slice_{};
         /// Most recently used memory range; its single-entry budget prevents string rows from copying the same BLOB.
         std::shared_ptr<const std::vector<std::uint8_t>> memory_range_cache_bytes_;
         /// Start address belonging to memory_range_cache_bytes_.
@@ -3747,6 +3938,14 @@ private:
         std::uint64_t memory_range_cache_misses_{};
         /// Largest retained byte count; the single-entry cache never exceeds maximum_cached_memory_range_bytes.
         std::uint64_t memory_range_cache_peak_bytes_{};
+        /// One rolling initialized-memory window used only while copying exact GZF instruction bytes.
+        std::vector<std::uint8_t> instruction_memory_window_bytes_;
+        /// Inclusive starting address of instruction_memory_window_bytes_.
+        std::uint64_t instruction_memory_window_start_address_{};
+        /// Aggregate instruction-memory window outcomes emitted once after extraction.
+        std::uint64_t instruction_memory_window_hits_{};
+        std::uint64_t instruction_memory_window_misses_{};
+        std::uint64_t instruction_memory_window_peak_bytes_{};
         /// Shared immutable function joins within explicit symbol and body-range memory budgets.
         std::shared_ptr<FunctionMetadataCache> function_metadata_cache_;
         /// Bounded namespace ID to resolved path cache; repeated function/symbol namespaces avoid SQLite joins.
@@ -7342,7 +7541,7 @@ private:
     /// @param row Serialized row from the native DB reader.
     /// @param address_decoder Saved Program address map decoder.
     /// @param source_index Disk-backed primary-key index for datatype, prototype, and namespace joins.
-    /// @param instruction_decoder Optional native decoder for persisted prototype bytes and language context.
+    /// @param instruction_decoder Optional native decoder for exact saved memory bytes and language context.
     /// @param builtin_type_widths ABI widths from the source Program, used when built-in rows omit their lengths.
     /// @return Common payload object with lossless typed source columns, or a malformed-field diagnostic.
     [[nodiscard]] static core::Result<Json> build_record_payload(
@@ -7351,7 +7550,8 @@ private:
         SourceRecordIndex& source_index, const GzfInstructionDecoder& instruction_decoder,
         const GzfBuiltinTypeWidths& builtin_type_widths,
         const GzfInstructionPrototypeCache& instruction_prototypes,
-        const GzfDataTypeLookup* data_type_lookup = nullptr) {
+        const GzfDataTypeLookup* data_type_lookup = nullptr,
+        const GzfInstructionBytes* prefetched_instruction_bytes = nullptr) {
         const auto fields = parsed_fields(row);
         if (!fields)
             return std::unexpected(fields.error());
@@ -7487,17 +7687,33 @@ private:
                 return std::unexpected(record_error(
                     "A saved Ghidra instruction has a nonnumeric address key", table.name, row.key));
             const auto decoded_address = address_decoder.decode(static_cast<std::uint64_t>(*encoded_address));
-            payload["length"] = prototype_bytes->size();
-            payload["bytes_hex"] = hexadecimal_bytes(*prototype_bytes);
+            const auto address_offset = parse_default_space_address(decoded_address);
+            GzfInstructionBytes owned_instruction_bytes;
+            const GzfInstructionBytes* instruction_bytes = prefetched_instruction_bytes;
+            if (instruction_bytes == nullptr && address_offset) {
+                auto sampled = source_index.instruction_bytes_at(*address_offset);
+                if (!sampled)
+                    return std::unexpected(sampled.error());
+                owned_instruction_bytes = std::move(*sampled);
+                instruction_bytes = &owned_instruction_bytes;
+            }
+            const auto exact_memory_bytes = instruction_bytes == nullptr
+                                                ? std::span<const std::uint8_t>{}
+                                                : instruction_bytes->view();
+            const bool has_exact_memory_bytes = !exact_memory_bytes.empty();
+            const auto prototype_span = std::span<const std::uint8_t>{*prototype_bytes};
+            const auto initial_bytes = has_exact_memory_bytes ? exact_memory_bytes : prototype_span;
+            const auto initial_length = std::min(prototype_bytes->size(), initial_bytes.size());
+            payload["length"] = initial_length;
+            payload["bytes_hex"] = hexadecimal_bytes(initial_bytes.first(initial_length));
             payload["mnemonic"] = "UNKNOWN";
             payload["operands"] = Json::array();
             payload["flow_type"] = "FALL_THROUGH";
-            payload["decode_status"] = "saved_bytes_only";
+            payload["decode_status"] = has_exact_memory_bytes ? "memory_bytes_only" : "prototype_bytes_only";
 
-            const auto address_offset = parse_default_space_address(decoded_address);
-            if (instruction_decoder.decoder && address_offset) {
+            if (instruction_decoder.decoder && address_offset && initial_length != 0U) {
                 const auto decoded = instruction_decoder.decoder->decode(
-                    *address_offset, *prototype_bytes, instruction_decoder.context);
+                    *address_offset, initial_bytes.first(initial_bytes.size()), instruction_decoder.context);
                 if (decoded) {
                     payload["length"] = decoded->length;
                     payload["bytes_hex"] = hexadecimal_bytes(decoded->bytes);
@@ -7508,11 +7724,14 @@ private:
                     payload["flow_type"] = flow_type_name(decoded->flow.kind);
                     // Only RAM varnodes are concrete project addresses; register and constant varnodes describe
                     // computed flow and must not be misreported as direct references.
-                    if (decoded->flow.target && decoded->flow.target->space == "ram")
+                    // Prototype bytes are instruction templates: their embedded relative displacement is not the
+                    // saved program's address-specific operand. Never derive a control-flow edge from that template.
+                    if (has_exact_memory_bytes && decoded->flow.target && decoded->flow.target->space == "ram")
                         payload["flow_target"] = "0x" + hexadecimal(decoded->flow.target->offset);
                     payload["decode_status"] = "decoded";
                 } else {
-                    payload["decode_status"] = "saved_bytes_only";
+                    payload["decode_status"] = has_exact_memory_bytes ? "memory_bytes_only"
+                                                                         : "prototype_bytes_only";
                 }
             }
         }

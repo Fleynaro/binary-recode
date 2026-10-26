@@ -880,6 +880,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     bool update_entity_pointer_parameters_found{};
     bool qsort_parameters_found{};
     bool direct_tail_target_found{};
+    bool update_entity_tail_jump_bytes_found{};
+    bool msize_tail_jump_bytes_found{};
     bool incoming_reference_to_engine_state_found{};
     std::set<std::string> engine_state_reference_sources;
     std::size_t named_function_count{};
@@ -1087,6 +1089,22 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
                 EXPECT_EQ(payload.at("flow_target"), "0x1400012b0") << payload.dump();
                 direct_tail_target_found = true;
             }
+            // Instruction prototype bytes are templates: these two JMPs share the prototype but have distinct
+            // address-specific rel32 displacements in Program memory and must keep their own direct targets.
+            if (payload.at("address") == "0x140002001") {
+                EXPECT_EQ(payload.at("bytes_hex"), "e9daffffff") << payload.dump();
+                EXPECT_EQ(payload.at("flow_type"), "UNCONDITIONAL_JUMP") << payload.dump();
+                ASSERT_TRUE(payload.contains("flow_target")) << payload.dump();
+                EXPECT_EQ(payload.at("flow_target"), "0x140001fe0") << payload.dump();
+                update_entity_tail_jump_bytes_found = true;
+            }
+            if (payload.at("address") == "0x140005bc0") {
+                EXPECT_EQ(payload.at("bytes_hex"), "e9bbffffff") << payload.dump();
+                EXPECT_EQ(payload.at("flow_type"), "UNCONDITIONAL_JUMP") << payload.dump();
+                ASSERT_TRUE(payload.contains("flow_target")) << payload.dump();
+                EXPECT_EQ(payload.at("flow_target"), "0x140005b80") << payload.dump();
+                msize_tail_jump_bytes_found = true;
+            }
             if (payload.at("decode_status") == "decoded")
                 ++decoded_instruction_count;
         } else if (entity.kind == "string") {
@@ -1134,6 +1152,8 @@ TEST_F(GzfArchiveReaderTest, ExtractsNativeProgramEntitiesAndProgress) {
     EXPECT_TRUE(known_fixture_string_found) << known_string_record;
     EXPECT_EQ(counts["instruction"], 11'178U);
     EXPECT_GT(decoded_instruction_count, 0U);
+    EXPECT_TRUE(update_entity_tail_jump_bytes_found);
+    EXPECT_TRUE(msize_tail_jump_bytes_found);
     const auto reference_table_row_count = std::ranges::fold_left(
         std::views::filter(*source_catalog, [](const auto& table) {
             return table.indexed_column == -1 && (table.name == "FROM REFS" || table.name == "TO REFS");

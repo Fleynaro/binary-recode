@@ -119,7 +119,8 @@ struct CapturedSpanRecord final {
 class SpanCaptureScope final {
 public:
     /// Installs a new capture and restores the enclosing capture when destroyed.
-    SpanCaptureScope();
+    /// @param name_filter Optional exact span name to capture; empty captures all spans up to the fixed limit.
+    explicit SpanCaptureScope(std::string_view name_filter = {});
 
     /// Restores the previous capture without changing records already observed.
     ~SpanCaptureScope();
@@ -802,12 +803,18 @@ struct DiagnosticCaptureBuffer final {
 
 /// Owns bounded span records captured for one test operation across propagated worker contexts.
 struct SpanCaptureBuffer final {
+    /// Optional exact span name retained by this scope; empty accepts every span.
+    const std::string name_filter;
     /// Protects records when nested or parallel work completes spans concurrently.
     mutable std::mutex mutex;
     /// Completed spans retained before the fixed cap is reached.
     std::vector<CapturedSpanRecord> spans;
     /// Records omitted after reaching the global cap or after an allocation failure.
     std::size_t truncated_span_count{};
+
+    /// Initializes an optional filter before the capture is shared with propagated worker contexts.
+    /// @param filter Exact span name to retain, or empty for the ordinary all-span capture.
+    explicit SpanCaptureBuffer(std::string filter = {}) : name_filter(std::move(filter)) {}
 
     /// Appends one completed span while enforcing the test-only capture cap.
     /// @param name Stable instrumentation span name.
@@ -816,6 +823,8 @@ struct SpanCaptureBuffer final {
     /// @param attributes Bounded attributes retained for deterministic assertions.
     void capture_span(std::string_view name, std::string_view outcome, double duration_ms,
                       std::span<const Field> attributes) noexcept {
+        if (!name_filter.empty() && name != name_filter)
+            return;
         constexpr std::size_t maximum_captured_spans = 4096U;
         const std::scoped_lock lock(mutex);
         if (spans.size() >= maximum_captured_spans) {
@@ -1304,6 +1313,7 @@ void retain_captured_span_attribute(SpanState& span, Field field) noexcept {
     if (!span.capture_enabled || active_span_capture_state == nullptr)
         return;
     if (!(field.key.starts_with("recode.rpc.") || field.key.starts_with("recode.storage.") ||
+          field.key.starts_with("recode.migration.") || field.key.starts_with("recode.project.migration.") ||
           field.key.starts_with("recode.decompiler.") ||
           field.key.starts_with("recode.function.") ||
           field.key.starts_with("recode.result") || field.key.starts_with("recode.error.")))
@@ -1570,9 +1580,9 @@ void DiagnosticCaptureScope::capture_span_event(std::string_view name, std::span
 }
 
 /// Installs a shared span buffer that operation snapshots can carry to worker threads.
-SpanCaptureScope::SpanCaptureScope() {
+SpanCaptureScope::SpanCaptureScope(std::string_view name_filter) {
     previous_state_ = active_span_capture_state;
-    state_ = std::make_shared<SpanCaptureBuffer>();
+    state_ = std::make_shared<SpanCaptureBuffer>(std::string{name_filter.substr(0U, 128U)});
     active_span_capture_state = state_;
 }
 

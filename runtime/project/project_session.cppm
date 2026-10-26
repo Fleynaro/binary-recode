@@ -169,7 +169,11 @@ namespace core = recode::core;
     if (!entry)
         return std::unexpected(migration_entity_error("A normalized function entry address is invalid"));
     core::FunctionSnapshot function;
-    function.key = {core::EntityId{entity.source_id}, *entry};
+    // Function rows need the same project identity as the native binary loader. GZF carries its own table key in
+    // `entity.source_id`, but keeping that as a second active function at the same entry makes indexed queries pick
+    // the loader's incomplete prototype/CFG row. The normalized GZF source key remains in the event payload for
+    // provenance; the canonical model identity is shared with ordinary analysis.
+    function.key = {core::EntityId{core::make_identifier("function", entry->offset)}, *entry};
     function.name = payload["name"].get<std::string>();
     function.namespace_name = payload["namespace"].get<std::string>();
     function.source = std::string{format_id};
@@ -446,12 +450,16 @@ namespace core = recode::core;
         instruction.assembly.append(instruction.operands[index].text);
     }
     const auto flow = payload.value("flow_type", std::string{"FALL_THROUGH"});
-    instruction.flow.kind = flow == "BRANCH" ? core::FlowKind::branch
-                            : flow == "CONDITIONAL_BRANCH" || flow == "CBRANCH" ? core::FlowKind::conditional_branch
+    // GZF entities use the stable labels emitted by GzfEntityExtractor::flow_type_name. Keep the older
+    // provider-neutral aliases as well; otherwise saved GZF branches silently become fall-through instructions,
+    // breaking the canonical listing CFG and producing missing-flow warnings in decompiled functions.
+    instruction.flow.kind = flow == "BRANCH" || flow == "UNCONDITIONAL_JUMP" ? core::FlowKind::branch
+                            : flow == "CONDITIONAL_BRANCH" || flow == "CBRANCH" || flow == "CONDITIONAL_JUMP"
+                                ? core::FlowKind::conditional_branch
                             : flow == "CONDITIONAL_CALL" ? core::FlowKind::conditional_call
                             : flow == "CALL" ? core::FlowKind::call
-                            : flow == "INDIRECT_BRANCH" ? core::FlowKind::indirect_branch
-                            : flow == "INDIRECT_CALL" ? core::FlowKind::indirect_call
+                            : flow == "INDIRECT_BRANCH" || flow == "COMPUTED_JUMP" ? core::FlowKind::indirect_branch
+                            : flow == "INDIRECT_CALL" || flow == "COMPUTED_CALL" ? core::FlowKind::indirect_call
                             : flow == "RETURN" ? core::FlowKind::return_op
                             : core::FlowKind::none;
     instruction.flow.has_fallthrough = instruction.flow.kind != core::FlowKind::branch &&

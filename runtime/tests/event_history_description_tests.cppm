@@ -1,5 +1,5 @@
 // Module purpose: This test-only module checks that the SQLite event-history projection explains complete type
-// snapshot deltas and reference-set history. It exercises the
+// state changes and reference-set history. It exercises the
 // same public persistence and history-query boundary used by project replay while keeping fixtures out of the large
 // runtime infrastructure test module.
 module;
@@ -51,57 +51,6 @@ namespace event_store = recode::runtime::event_store;
 }
 
 } // namespace
-
-/// Verifies the low-allocation migration envelope scanner preserves nested JSON and rejects malformed payloads.
-TEST(RuntimeInfrastructureTest, MigrationSnapshotEntityScannerKeepsRawPayloadAndValidatesStructure) {
-    constexpr std::string_view valid_line{
-        R"({"record":"entity","schema_version":1,"kind":"function","source_id":"fn-1","payload":{"name":"qsort","nested":[{"value":"brace } inside string"}]}})"};
-    const auto parsed = storage::migration_projection_detail::parse_migration_snapshot_entity(valid_line);
-    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
-    EXPECT_EQ(parsed->kind, "function");
-    EXPECT_EQ(parsed->source_id, "fn-1");
-    EXPECT_EQ(parsed->payload_json,
-              R"({"name":"qsort","nested":[{"value":"brace } inside string"}]})");
-
-    // Escape-bearing identities retain the full JSON decoder path; the common unescaped path above remains byte exact.
-    constexpr std::string_view escaped_identity_line{
-        R"({"record":"entity","schema_version":1,"kind":"fun\u0063tion","source_id":"fn\u002d1","payload":{}})"};
-    const auto escaped_identity = storage::migration_projection_detail::parse_migration_snapshot_entity(
-        escaped_identity_line);
-    ASSERT_TRUE(escaped_identity) << (escaped_identity ? "" : escaped_identity.error().message);
-    EXPECT_EQ(escaped_identity->kind, "function");
-    EXPECT_EQ(escaped_identity->source_id, "fn-1");
-
-    constexpr std::string_view malformed_line{
-        R"({"record":"entity","schema_version":1,"kind":"function","source_id":"fn-1","payload":{"nested":[}})"};
-    EXPECT_FALSE(storage::migration_projection_detail::parse_migration_snapshot_entity(malformed_line));
-    constexpr std::string_view malformed_identity_line{
-        R"({"record":"entity","schema_version":1,"kind":"fun\qction","source_id":"fn-1","payload":{}})"};
-    EXPECT_FALSE(storage::migration_projection_detail::parse_migration_snapshot_entity(malformed_identity_line));
-}
-
-/// Verifies saved-memory records larger than the former 16 MiB cap remain parseable within the explicit memory ceiling.
-TEST(RuntimeInfrastructureTest, MigrationSnapshotEntityScannerAcceptsLargeSavedBytesRecords) {
-    constexpr std::size_t previous_record_limit{16U * 1024U * 1024U};
-    constexpr std::size_t large_payload_bytes{previous_record_limit + 1U};
-    std::string line{
-        R"({"record":"entity","schema_version":1,"kind":"memory_file_bytes","source_id":"file-bytes:1","payload":{"bytes_hex":")"};
-    line.append(large_payload_bytes, 'a');
-    line.append(R"("}})");
-
-    EXPECT_GT(line.size(), previous_record_limit);
-    EXPECT_TRUE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(line.size()));
-    EXPECT_TRUE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(
-        storage::migration_projection_detail::maximum_migration_snapshot_record_bytes));
-    EXPECT_FALSE(storage::migration_projection_detail::migration_snapshot_record_size_is_supported(
-        storage::migration_projection_detail::maximum_migration_snapshot_record_bytes + 1U));
-
-    const auto parsed = storage::migration_projection_detail::parse_migration_snapshot_entity(line);
-    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
-    EXPECT_EQ(parsed->kind, "memory_file_bytes");
-    EXPECT_EQ(parsed->source_record_bytes, line.size());
-    EXPECT_EQ(parsed->payload_json.size(), large_payload_bytes + std::string_view{R"({"bytes_hex":""})"}.size());
-}
 
 /// Verifies type-history prose reports stable-ID member edits and remains tied to event order during replay.
 TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChanges) {
