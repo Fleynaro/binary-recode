@@ -544,7 +544,7 @@ public:
     /// Copies one bounded, stable-identity page from this exact project query revision.
     /// @param enumeration Collection family being read by the analyzer.
     /// @param offset Zero-based position in the stable collection order.
-    /// @param limit Maximum row copies requested by the caller; the core contract caps this at 64.
+    /// @param limit Maximum row copies requested by the caller; the core contract caps this at 512.
     /// @return Exact page and stable total, or a validation diagnostic for an invalid range.
     [[nodiscard]] core::Result<core::contracts::ProjectModelEnumerationPage>
     project_model_enumeration_page(const core::contracts::ProjectModelEnumeration& enumeration, std::size_t offset,
@@ -554,7 +554,7 @@ public:
         using core::contracts::maximum_project_model_enumeration_page_size;
         if (limit == 0U || limit > maximum_project_model_enumeration_page_size)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A project-model enumeration page limit must be from 1 through 64"));
+                                                     "A project-model enumeration page limit must be from 1 through 512"));
         if (offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Project-model enumeration page offset exceeds its supported iterator range"));

@@ -93,7 +93,9 @@ struct ProjectModelEnumeration final {
 };
 
 /// Maximum number of owned project rows a provider may return in one enumeration page.
-inline constexpr std::size_t maximum_project_model_enumeration_page_size{64U};
+// Large model hydration is paged through SQLite and immutable objects. A 512-row page cuts query and
+// event-hydration round trips by 8x versus 64 while keeping each transient batch strictly bounded.
+inline constexpr std::size_t maximum_project_model_enumeration_page_size{512U};
 
 /// Maximum row count a whole-collection currentness fingerprint may normalize.
 inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
@@ -511,7 +513,7 @@ struct ProjectModelTypeFilePath final {
     std::size_t requested_limit, std::optional<std::size_t> expected_total = std::nullopt) {
     if (requested_limit == 0U || requested_limit > maximum_project_model_enumeration_page_size)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "A project-model name-search page limit must be from 1 through 64"));
+                                           "A project-model name-search page limit must be from 1 through 512"));
     if (page.kind != expected_kind || page.offset != expected_offset || page.offset > page.total_count ||
         (expected_total && page.total_count != *expected_total))
         return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
@@ -666,7 +668,7 @@ validate_project_model_partition_page(const ProjectModelPartitionPage& page, Pro
                                       std::optional<std::size_t> expected_total = std::nullopt) {
     if (requested_limit == 0U || requested_limit > maximum_project_model_enumeration_page_size)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "A scoped project-model page limit must be from 1 through 64"));
+                                           "A scoped project-model page limit must be from 1 through 512"));
     if ((expected_kind != ProjectModelPartitionKind::instruction_range &&
          expected_kind != ProjectModelPartitionKind::references_from) ||
         page.kind != expected_kind || page.offset != expected_offset ||
